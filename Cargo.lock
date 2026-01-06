@@ -1348,7 +1348,7 @@ dependencies = [
 [[package]]
 name = "dpi"
 version = "0.1.1"
-source = "git+ssh://git@github.com/kora-desktop/winit.git?rev=93c9352#93c9352004aa3e025f63b69ec1cc15cc68c09230"
+source = "git+ssh://git@github.com/kora-desktop/winit.git?rev=ca806c66#ca806c66a4cbdb87047e47a6295c7352689e1192"
 
 [[package]]
 name = "editor"
@@ -7502,7 +7502,7 @@ checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
 [[package]]
 name = "winit"
 version = "0.30.12"
-source = "git+ssh://git@github.com/kora-desktop/winit.git?rev=93c9352#93c9352004aa3e025f63b69ec1cc15cc68c09230"
+source = "git+ssh://git@github.com/kora-desktop/winit.git?rev=ca806c66#ca806c66a4cbdb87047e47a6295c7352689e1192"
 dependencies = [
  "ahash",
  "android-activity",
