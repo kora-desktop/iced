@@ -197,8 +197,7 @@ pub fn load(handle: &image::Handle) -> Result<Buffer, image::Error> {
 
     let (width, height, pixels) = match handle {
         image::Handle::Path(_, path) => {
-            crate::file::regular(path)
-                .map_err(|error| image::Error::Inaccessible(std::sync::Arc::new(error)))?;
+            crate::file::regular(path)?;
 
             let image = open_image(path).map_err(to_error)?;
 
@@ -281,7 +280,9 @@ fn open_image(path: &std::path::Path) -> Result<::image::DynamicImage, ::image::
         return decode_jxl_file(path);
     }
 
-    ::image::open(path)
+    ::image::ImageReader::open(path)?
+        .with_guessed_format()?
+        .decode()
 }
 
 /// Load an image from memory bytes, with JPEG XL support.
