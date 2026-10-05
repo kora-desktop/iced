@@ -201,8 +201,8 @@ bitflags = "2.0"
 bytemuck = { version = "1.0", features = ["derive"] }
 bytes = "1.6"
 cargo-hot = { version = "0.1", package = "cargo-hot-protocol" }
-cosmic-text = { git = "https://github.com/kora-desktop/cosmic-text.git", rev = "7844e2c7a4370e41206d85b3778ff9bad5d8a652", features = ["shape-run-cache", "kern-fast-path"] }
-cryoglyph = { git = "https://github.com/kora-desktop/cryoglyph.git", rev = "16d6c78b9416851e234434a21234032563621546" }
+cosmic-text = { git = "https://github.com/kora-desktop/cosmic-text.git", rev = "665b7033cddc345101ba4482ff8f90d1149ca09e", features = ["shape-run-cache", "kern-fast-path"] }
+cryoglyph = { git = "https://github.com/kora-desktop/cryoglyph.git", rev = "7e16c4b81002fbee0b7817a4629307b80f85712f" }
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 glam = "0.25"
 guillotiere = "0.6"
