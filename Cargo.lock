@@ -1125,7 +1125,7 @@ dependencies = [
 [[package]]
 name = "cosmic-text"
 version = "0.18.0"
-source = "git+https://github.com/kora-desktop/cosmic-text.git?rev=8d1b26aef8dfe4a34b5b61d2ff0a7fe63acc547c#8d1b26aef8dfe4a34b5b61d2ff0a7fe63acc547c"
+source = "git+https://github.com/kora-desktop/cosmic-text.git?rev=9d1a7ab3b1ad8fc4a8dfe4512238029e33b351de#9d1a7ab3b1ad8fc4a8dfe4512238029e33b351de"
 dependencies = [
  "bitflags 2.13.1",
  "font-types 0.11.3",
@@ -1252,7 +1252,7 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 [[package]]
 name = "cryoglyph"
 version = "0.1.0"
-source = "git+https://github.com/kora-desktop/cryoglyph.git?rev=9f265cdcebdf27b5e9b484cb2300f9bcba09a9eb#9f265cdcebdf27b5e9b484cb2300f9bcba09a9eb"
+source = "git+https://github.com/kora-desktop/cryoglyph.git?rev=0790d5050f91fdf74f76c78e7326b3c7f2e4a54f#0790d5050f91fdf74f76c78e7326b3c7f2e4a54f"
 dependencies = [
  "cosmic-text",
  "etagere",
