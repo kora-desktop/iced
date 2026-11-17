@@ -249,7 +249,7 @@ web-sys = "0.3.69"
 web-time = "1.1"
 wgpu = { git = "https://github.com/kora-desktop/wgpu.git", rev = "1b9a82c33", default-features = false, features = ["std", "wgsl"] }
 #winit = { path = "../winit", default-features = false, features = ["rwh_06"] }
-winit = { git = "https://github.com/kora-desktop/winit.git", rev = "60215a04640a687cb37e4cecb1e1e7c6cfe97f5f", default-features = false, features = ["rwh_06"] }
+winit = { git = "https://github.com/kora-desktop/winit.git", rev = "e533bedac79f49e9895b67697aaebefae2ab02dd", default-features = false, features = ["rwh_06"] }
 
 [workspace.lints.rust]
 rust_2018_idioms = { level = "deny", priority = -1 }
