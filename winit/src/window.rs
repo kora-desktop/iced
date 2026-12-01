@@ -74,6 +74,7 @@ where
                 surface: Some(surface),
                 surface_version,
                 surface_error_at: None,
+                safe_area: crate::core::Padding::ZERO,
                 renderer,
                 mouse_interaction: mouse::Interaction::None,
                 redraw_at: None,
@@ -174,6 +175,8 @@ where
     pub surface: Option<C::Surface>,
     pub surface_version: u64,
     pub surface_error_at: Option<Instant>,
+    /// The last safe area the program was told about, in logical pixels.
+    pub safe_area: crate::core::Padding,
     pub renderer: P::Renderer,
     pub redraw_at: Option<Instant>,
     /// When a frame was last asked for and not yet drawn, for the automation door.
@@ -219,6 +222,16 @@ where
 
     /// Asks winit for a frame. With the automation door compiled in, also notes
     /// when, so the door's `idle` knows a frame is still coming.
+    /// Reads the platform's safe area and returns it when it changed.
+    pub fn update_safe_area(&mut self) -> Option<crate::core::Padding> {
+        let safe_area = safe_area(&self.raw, self.state.scale_factor() as f32);
+
+        (safe_area != self.safe_area).then(|| {
+            self.safe_area = safe_area;
+            safe_area
+        })
+    }
+
     pub fn request_frame(&mut self) {
         self.raw.request_redraw();
 
@@ -517,4 +530,23 @@ where
             }
         });
     }
+}
+
+#[cfg(target_os = "android")]
+fn safe_area(window: &winit::window::Window, scale_factor: f32) -> crate::core::Padding {
+    use winit::platform::android::WindowExtAndroid;
+
+    let insets = window.safe_area();
+
+    crate::core::Padding {
+        top: insets.top as f32 / scale_factor,
+        right: insets.right as f32 / scale_factor,
+        bottom: insets.bottom as f32 / scale_factor,
+        left: insets.left as f32 / scale_factor,
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn safe_area(_window: &winit::window::Window, _scale_factor: f32) -> crate::core::Padding {
+    crate::core::Padding::ZERO
 }
