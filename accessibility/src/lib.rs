@@ -11,6 +11,12 @@
 //! [`accesskit`]: https://docs.rs/accesskit
 pub use accesskit;
 
+mod focus;
+mod spoken;
+
+pub use focus::Focus;
+pub use spoken::Spoken;
+
 use crate::core::widget::operation::accessible::{
     Accessible, Live as IcedLive, Orientation as IcedOrientation, Role as IcedRole,
     Value as IcedValue,
