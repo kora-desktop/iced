@@ -57,33 +57,10 @@ pub trait Program: Sized {
         window: window::Id,
     ) -> Element<'a, Self::Message, Self::Theme, Self::Renderer>;
 
+    /// Returns the title of a window; by default the program's name in
+    /// title case, which assistive technology reads as the app's name.
     fn title(&self, _state: &Self::State, _window: window::Id) -> String {
-        let mut title = String::new();
-
-        for (i, part) in Self::name().split("_").enumerate() {
-            use std::borrow::Cow;
-
-            let part = match part {
-                "a" | "an" | "of" | "in" | "and" => Cow::Borrowed(part),
-                _ => {
-                    let mut part = part.to_owned();
-
-                    if let Some(first_letter) = part.get_mut(0..1) {
-                        first_letter.make_ascii_uppercase();
-                    }
-
-                    Cow::Owned(part)
-                }
-            };
-
-            if i > 0 {
-                title.push(' ');
-            }
-
-            title.push_str(&part);
-        }
-
-        format!("{title} - Iced")
+        default_title(Self::name())
     }
 
     fn subscription(&self, _state: &Self::State) -> Subscription<Self::Message> {
@@ -605,5 +582,46 @@ impl<P: Program> Instance<P> {
     /// Returns the current scale factor of the [`Instance`].
     pub fn scale_factor(&self, window: window::Id) -> f32 {
         self.program.scale_factor(&self.state, window)
+    }
+}
+
+/// Turns a crate name like `kora_panel` into a title like `Kora Panel`.
+fn default_title(name: &str) -> String {
+    let mut title = String::new();
+
+    for (i, part) in name.split("_").enumerate() {
+        use std::borrow::Cow;
+
+        let part = match part {
+            "a" | "an" | "of" | "in" | "and" => Cow::Borrowed(part),
+            _ => {
+                let mut part = part.to_owned();
+
+                if let Some(first_letter) = part.get_mut(0..1) {
+                    first_letter.make_ascii_uppercase();
+                }
+
+                Cow::Owned(part)
+            }
+        };
+
+        if i > 0 {
+            title.push(' ');
+        }
+
+        title.push_str(&part);
+    }
+
+    title
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_title;
+
+    #[test]
+    fn the_default_title_is_the_name_alone() {
+        assert_eq!(default_title("kora_panel"), "Kora Panel");
+        assert_eq!(default_title("game_of_life"), "Game of Life");
     }
 }

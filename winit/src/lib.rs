@@ -1006,6 +1006,10 @@ async fn run_instance<P>(
     let mut pending_announcements: Vec<String> = Vec::new();
     #[cfg(feature = "a11y")]
     let mut a11y_tree_dirty = true;
+    #[cfg(feature = "a11y")]
+    let mut a11y_focus = a11y::Focus::default();
+    #[cfg(feature = "a11y")]
+    let mut a11y_spoken = a11y::Spoken::default();
 
     #[cfg(all(feature = "linux-theme-detection", target_os = "linux"))]
     let mut system_theme = {
@@ -1156,6 +1160,7 @@ async fn run_instance<P>(
                             }
                         }),
                     ));
+                    a11y_focus.window_opened();
                     a11y_tree_dirty = true;
                 }
 
@@ -1359,6 +1364,11 @@ async fn run_instance<P>(
                 {
                     popup.modifiers = popup::track_modifiers(popup.modifiers, &event);
                     let (iced_id, root_window) = (popup.iced_id, popup.root_window);
+
+                    #[cfg(feature = "a11y")]
+                    if let winit::event::WindowEvent::Focused(focused) = &event {
+                        a11y_focus.popup_keyboard(root_window, *focused);
+                    }
 
                     if let Some(event) =
                         conversion::window_event(event, popup.scale_factor, popup.modifiers)
@@ -2091,11 +2101,22 @@ async fn run_instance<P>(
                         };
 
                         #[cfg(feature = "a11y")]
+                        match &window_event {
+                            winit::event::WindowEvent::Focused(focused) => {
+                                a11y_focus.keyboard(id, *focused);
+                            }
+                            winit::event::WindowEvent::KeyboardInput { .. }
+                            | winit::event::WindowEvent::MouseInput { .. }
+                            | winit::event::WindowEvent::MouseWheel { .. }
+                            | winit::event::WindowEvent::Touch(_) => {
+                                a11y_focus.input(id);
+                            }
+                            _ => {}
+                        }
+
+                        #[cfg(feature = "a11y")]
                         if let Some(adapter) = &mut window.adapter {
                             match &window_event {
-                                winit::event::WindowEvent::Focused(focused) => {
-                                    adapter.set_focused(*focused);
-                                }
                                 winit::event::WindowEvent::Moved(_)
                                 | winit::event::WindowEvent::Resized(_) => {
                                     if let Some((outer, inner)) = a11y_window_bounds(&window.raw) {
@@ -2243,6 +2264,18 @@ async fn run_instance<P>(
                             &mut events,
                             &messages,
                         );
+
+                        // Only the window that holds the keyboard is focused, so
+                        // screen readers follow focus there, as across a desktop.
+                        #[cfg(feature = "a11y")]
+                        if let Some(focused) = a11y_focus.take_change() {
+                            for (id, window) in window_manager.iter_mut() {
+                                if let Some(adapter) = &mut window.adapter {
+                                    adapter.set_focused(Some(id) == focused);
+                                }
+                            }
+                        }
+
                         // N.B. Accessibility actions must be drained BEFORE
                         // the early-continue guard below. Synthetic events
                         // from AT actions need to be in the queue when the
@@ -2338,7 +2371,17 @@ async fn run_instance<P>(
                             }
                         }
 
-                        if events.is_empty() && messages.is_empty() && window_manager.is_idle() {
+                        // An announcement that arrived alone is still published.
+                        #[cfg(feature = "a11y")]
+                        let announced = !pending_announcements.is_empty();
+                        #[cfg(not(feature = "a11y"))]
+                        let announced = false;
+
+                        if events.is_empty()
+                            && messages.is_empty()
+                            && window_manager.is_idle()
+                            && !announced
+                        {
                             continue;
                         }
 
@@ -2676,25 +2719,46 @@ async fn run_instance<P>(
                             }
                         }
 
+                        // An announcement is said on one window and stays in its
+                        // tree until the next, so a screen reader finds it.
+                        #[cfg(feature = "a11y")]
+                        if !pending_announcements.is_empty() {
+                            let mut active = false;
+                            let mut first = None;
+                            for (id, window) in window_manager.iter_mut() {
+                                first = first.or(Some(id));
+                                active |= window
+                                    .adapter
+                                    .as_ref()
+                                    .is_some_and(a11y::Adapter::is_active);
+                            }
+                            let speaker =
+                                a11y_focus.speaker(|id| window_manager.get(id).is_some(), first);
+
+                            match speaker {
+                                Some(speaker) if active => {
+                                    a11y_spoken
+                                        .say(speaker, std::mem::take(&mut pending_announcements));
+                                    a11y_tree_dirty = true;
+                                }
+                                _ => pending_announcements.clear(),
+                            }
+                        }
+
                         #[cfg(feature = "a11y")]
                         if a11y_tree_dirty {
-                            let mut a11y_had_active = false;
                             for (id, ui) in user_interfaces.iter_mut() {
                                 if let Some(window) = window_manager.get_mut(*id)
                                     && let Some(ref mut adapter) = window.adapter
                                     && adapter.is_active()
                                 {
-                                    a11y_had_active = true;
-                                    let mut builder = a11y::TreeBuilder::new(window.state.title())
-                                        .with_announcements(&pending_announcements);
+                                    let mut builder = a11y::TreeBuilder::new(window.state.title());
                                     ui.operate(&window.renderer, &mut builder);
-                                    let tree = builder.build();
+                                    let mut tree = builder.build();
+                                    a11y_spoken.attach(*id, &mut tree.update);
                                     window.a11y_node_map = tree.node_map;
                                     adapter.update_if_active(|| tree.update);
                                 }
-                            }
-                            if a11y_had_active {
-                                pending_announcements.clear();
                             }
                             a11y_tree_dirty = false;
                         }
