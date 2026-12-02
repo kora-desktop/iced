@@ -432,7 +432,13 @@ where
             )
             .await
             {
-                Ok(compositor) => return Ok(Self::Secondary(compositor)),
+                Ok(compositor) => {
+                    if !errors.is_empty() {
+                        log::warn!("Falling back to the secondary renderer: {errors:?}");
+                    }
+
+                    return Ok(Self::Secondary(compositor));
+                }
                 Err(error) => {
                     errors.push(error);
                 }

@@ -184,8 +184,14 @@ pub fn font_system() -> &'static RwLock<FontSystem> {
         let system_fonts = SYSTEM_FONTS.load(Ordering::SeqCst);
 
         let raw = if system_fonts {
+            #[cfg(target_os = "android")]
+            let built_in = built_in.into_iter().chain(android::system_fonts());
+
             #[allow(unused_mut)]
             let mut raw = cosmic_text::FontSystem::new_with_fonts(built_in);
+
+            #[cfg(target_os = "android")]
+            android::name_generic_families(raw.db_mut());
 
             // fontdb looks in no folder on iOS, and its default families are
             // not installed there.
@@ -260,6 +266,72 @@ fn bundled_only(mut database: cosmic_text::fontdb::Database) -> cosmic_text::Fon
     database.set_serif_family("DejaVu Serif");
 
     cosmic_text::FontSystem::new_with_locale_and_db(String::from("en-US"), database)
+}
+
+/// fontdb finds no system fonts on Android, and the generic families it names by default
+/// are not there.
+#[cfg(target_os = "android")]
+mod android {
+    use cosmic_text::fontdb::{Database, Source};
+
+    /// Android ships hundreds of font files, most of them large and for other scripts.
+    /// Loading them all left fallback reading every one into memory on the first frame, so
+    /// only the Latin, symbol and emoji faces load; programs load others as they need them.
+    const FILES: &[&str] = &[
+        "Roboto",
+        "NotoSerif",
+        "DroidSansMono",
+        "CutiveMono",
+        "NotoSansSymbols",
+        "NotoColorEmoji",
+    ];
+
+    pub fn system_fonts() -> impl Iterator<Item = Source> {
+        ["/system/fonts", "/product/fonts"]
+            .into_iter()
+            .filter_map(|dir| std::fs::read_dir(dir).ok())
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                let name = path.file_name()?.to_str()?;
+
+                FILES
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+                    .then(|| Source::File(path))
+            })
+    }
+
+    /// Points the generic families at faces that loaded, preferring Android's own.
+    pub fn name_generic_families(database: &mut Database) {
+        let family = |database: &Database, names: &[&str]| {
+            names
+                .iter()
+                .find(|name| {
+                    database
+                        .faces()
+                        .any(|face| face.families.iter().any(|(family, _)| family == *name))
+                })
+                .map(|name| name.to_string())
+        };
+
+        if let Some(name) = family(database, &["Roboto", "Roboto Static"]) {
+            database.set_sans_serif_family(name);
+        }
+        if let Some(name) = family(database, &["Noto Serif"]) {
+            database.set_serif_family(name);
+        }
+        if let Some(name) = family(database, &["Droid Sans Mono", "Cutive Mono"]) {
+            database.set_monospace_family(name);
+        }
+
+        log::info!(
+            "Android fonts: {} faces, sans-serif {:?}, monospace {:?}",
+            database.len(),
+            database.family_name(&cosmic_text::fontdb::Family::SansSerif),
+            database.family_name(&cosmic_text::fontdb::Family::Monospace),
+        );
+    }
 }
 
 /// A set of system fonts.

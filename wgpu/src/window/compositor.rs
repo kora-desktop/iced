@@ -32,6 +32,15 @@ pub enum Error {
     /// No device request succeeded.
     #[error("no device request succeeded: {0:?}")]
     RequestDeviceFailed(Vec<(wgpu::Limits, wgpu::RequestDeviceError)>),
+    /// The device could not create its first pipelines, as when a driver runs out of memory
+    /// or rejects a shader.
+    #[error("the {backend} device could not create its pipelines: {reason}")]
+    PipelinesFailed {
+        /// The backend of the device.
+        backend: wgpu::Backend,
+        /// What failed.
+        reason: String,
+    },
 }
 
 impl From<Error> for graphics::Error {
@@ -56,7 +65,8 @@ impl Compositor {
             unix,
             any(feature = "wayland", feature = "x11"),
             not(target_os = "macos"),
-            not(target_os = "redox")
+            not(target_os = "redox"),
+            not(target_os = "android")
         ))]
         let scanout_ids = compatible_window
             .as_ref()
@@ -66,7 +76,8 @@ impl Compositor {
             unix,
             any(feature = "wayland", feature = "x11"),
             not(target_os = "macos"),
-            not(target_os = "redox")
+            not(target_os = "redox"),
+            not(target_os = "android")
         )))]
         let scanout_ids: Option<(u16, u16)> = None;
 
@@ -137,7 +148,8 @@ impl Compositor {
             unix,
             any(feature = "wayland", feature = "x11"),
             not(target_os = "macos"),
-            not(target_os = "redox")
+            not(target_os = "redox"),
+            not(target_os = "android")
         ))]
         let preferred = match scanout_ids {
             // An explicit preference is the caller overriding us; leave it alone.
@@ -161,7 +173,8 @@ impl Compositor {
             unix,
             any(feature = "wayland", feature = "x11"),
             not(target_os = "macos"),
-            not(target_os = "redox")
+            not(target_os = "redox"),
+            not(target_os = "android")
         )))]
         let preferred: Option<wgpu::Adapter> = None;
 
@@ -320,6 +333,15 @@ impl Compositor {
 
             match result {
                 Ok((device, queue)) => {
+                    // Some drivers only fail once the pipelines are built: out of memory on
+                    // old PowerVR Vulkan, or a shader the GLES compiler rejects.
+                    let scopes = [
+                        wgpu::ErrorFilter::OutOfMemory,
+                        wgpu::ErrorFilter::Validation,
+                        wgpu::ErrorFilter::Internal,
+                    ]
+                    .map(|filter| device.push_error_scope(filter));
+
                     let engine = Engine::new(
                         &adapter,
                         device,
@@ -328,6 +350,25 @@ impl Compositor {
                         settings.antialiasing,
                         shell,
                     );
+
+                    let mut failures = Vec::new();
+
+                    for scope in scopes.into_iter().rev() {
+                        if let Some(error) = scope.pop().await {
+                            failures.push(error.to_string());
+                        }
+                    }
+
+                    if engine.health().is_lost() {
+                        failures.push(String::from("device lost"));
+                    }
+
+                    if !failures.is_empty() {
+                        return Err(Error::PipelinesFailed {
+                            backend: adapter.get_info().backend,
+                            reason: failures.join("; "),
+                        });
+                    }
 
                     return Ok(Compositor {
                         instance,
@@ -463,7 +504,19 @@ impl graphics::Compositor for Compositor {
                     settings.present_mode = present_mode;
                 }
 
-                Ok(new(settings, compatible_window, shell).await?)
+                // A backend that cannot draw gives way to the next one, and the last
+                // error to a software renderer, when there is one.
+                loop {
+                    match new(settings, compatible_window.clone(), shell.clone()).await {
+                        Err(Error::PipelinesFailed { backend, reason })
+                            if settings.backends != wgpu::Backends::from(backend) =>
+                        {
+                            log::warn!("{backend} cannot draw ({reason}), trying another backend");
+                            settings.backends.remove(backend.into());
+                        }
+                        result => return Ok(result?),
+                    }
+                }
             }
             Some(backend) => Err(graphics::Error::GraphicsAdapterNotFound {
                 backend: "wgpu",
