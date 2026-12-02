@@ -299,6 +299,8 @@ pub fn window_event(
             }
             Ime::Commit(content) => input_method::Event::Commit(content),
             Ime::Disabled => input_method::Event::Closed,
+            // Text-editing support for these lands with the mobile text work (iced#107).
+            Ime::DeleteSurrounding { .. } | Ime::Select { .. } => return None,
         })),
         WindowEvent::Focused(focused) => Some(Event::Window(if focused {
             window::Event::Focused
