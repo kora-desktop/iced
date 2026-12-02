@@ -175,6 +175,9 @@ where
         use winit::platform::android::EventLoopBuilderExtAndroid;
 
         let app = android::take_app().expect("call `android::set_app` before running on Android");
+        // The event loop keeps the app, and with it the activity's reference.
+        #[cfg(feature = "a11y")]
+        a11y::set_android_activity(app.activity_as_ptr());
         let _ = event_loop.with_android_app(app);
     }
 
@@ -1197,7 +1200,7 @@ async fn run_instance<P>(
                 #[cfg(feature = "a11y")]
                 {
                     let wake = std::sync::Mutex::new(proxy.clone());
-                    window.adapter = Some(a11y::Adapter::new(
+                    window.adapter = Some(a11y::Adapter::for_window(
                         id,
                         window.state.title(),
                         Arc::new(move || {
@@ -1205,6 +1208,7 @@ async fn run_instance<P>(
                                 proxy.send_action(Action::Tick);
                             }
                         }),
+                        window.raw.as_ref(),
                     ));
                     a11y_focus.window_opened();
                     a11y_tree_dirty = true;
@@ -2495,15 +2499,27 @@ async fn run_instance<P>(
                         }
 
                         // An announcement that arrived alone is still published.
+                        // A screen reader that just connected wakes an idle loop
+                        // with nothing else to do; it still needs the tree.
                         #[cfg(feature = "a11y")]
-                        let announced = !pending_announcements.is_empty();
+                        for (_, window) in window_manager.iter_mut() {
+                            if let Some(adapter) = &window.adapter
+                                && adapter.take_activated()
+                            {
+                                log::info!("a11y: sending the full tree");
+                                a11y_tree_dirty = true;
+                            }
+                        }
+
+                        #[cfg(feature = "a11y")]
+                        let a11y_pending = !pending_announcements.is_empty() || a11y_tree_dirty;
                         #[cfg(not(feature = "a11y"))]
-                        let announced = false;
+                        let a11y_pending = false;
 
                         if events.is_empty()
                             && messages.is_empty()
                             && window_manager.is_idle()
-                            && !announced
+                            && !a11y_pending
                         {
                             continue;
                         }
@@ -2526,6 +2542,13 @@ async fn run_instance<P>(
 
                             if window_events.is_empty() {
                                 continue;
+                            }
+
+                            // Input can change what a screen reader reads (focus, a
+                            // pressed toggle) without a message.
+                            #[cfg(feature = "a11y")]
+                            {
+                                a11y_tree_dirty = true;
                             }
 
                             let (ui_state, statuses) = user_interfaces
@@ -2755,6 +2778,12 @@ async fn run_instance<P>(
                                 cached_interfaces,
                             ));
 
+                            // A rebuilt interface is a new screen for a screen reader.
+                            #[cfg(feature = "a11y")]
+                            {
+                                a11y_tree_dirty = true;
+                            }
+
                             // Widget tree diff may have dropped a focused
                             // widget (e.g. page navigation).  Check the
                             // dirty flag and broadcast FocusChanged so
@@ -2835,15 +2864,6 @@ async fn run_instance<P>(
                             }
                         }
 
-                        #[cfg(feature = "a11y")]
-                        for (_, window) in window_manager.iter_mut() {
-                            if let Some(adapter) = &window.adapter
-                                && adapter.take_activated()
-                            {
-                                a11y_tree_dirty = true;
-                            }
-                        }
-
                         // An announcement is said on one window and stays in its
                         // tree until the next, so a screen reader finds it.
                         #[cfg(feature = "a11y")]
@@ -2877,9 +2897,24 @@ async fn run_instance<P>(
                                     && let Some(ref mut adapter) = window.adapter
                                     && adapter.is_active()
                                 {
-                                    let mut builder = a11y::TreeBuilder::new(window.state.title());
+                                    let mut builder = a11y::TreeBuilder::new(window.state.title())
+                                        .with_scale_factor(window.state.scale_factor());
                                     ui.operate(&window.renderer, &mut builder);
                                     let mut tree = builder.build();
+                                    log::debug!(
+                                        "a11y: tree sent, {} nodes, text fields {:?}",
+                                        tree.update.nodes.len(),
+                                        tree.update
+                                            .nodes
+                                            .iter()
+                                            .filter(|(_, node)| matches!(
+                                                node.role(),
+                                                a11y::accesskit::Role::TextInput
+                                                    | a11y::accesskit::Role::MultilineTextInput
+                                            ))
+                                            .map(|(_, node)| node.value().unwrap_or_default())
+                                            .collect::<Vec<_>>()
+                                    );
                                     a11y_spoken.attach(*id, &mut tree.update);
                                     window.a11y_node_map = tree.node_map;
                                     adapter.update_if_active(|| tree.update);
