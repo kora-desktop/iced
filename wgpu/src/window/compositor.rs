@@ -416,11 +416,15 @@ pub fn present(
     // broken pipe panics (EPIPE / os error 32) that surface operations
     // can trigger during rapid maximize/unmaximize transitions.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        match surface.get_current_texture() {
+        let acquire_start = std::time::Instant::now();
+        let acquired = surface.get_current_texture();
+        crate::graphics::frame_stats::set(0, acquire_start.elapsed());
+        match acquired {
             Ok(frame) => {
                 let view = &frame
                     .texture
                     .create_view(&wgpu::TextureViewDescriptor::default());
+                let record_start = std::time::Instant::now();
 
                 // Use present_with_texture to enable backdrop blur effects
                 let _submission = renderer.present_with_texture(
@@ -431,6 +435,8 @@ pub fn present(
                     viewport,
                 );
 
+                crate::graphics::frame_stats::set(1, record_start.elapsed());
+
                 // Part of this frame failed to allocate. Dropping it unpresented
                 // keeps the last good frame on screen.
                 if ran_out() {
@@ -439,7 +445,9 @@ pub fn present(
 
                 // Present the frame
                 on_pre_present();
+                let swap_start = std::time::Instant::now();
                 frame.present();
+                crate::graphics::frame_stats::set(2, swap_start.elapsed());
 
                 Ok(())
             }

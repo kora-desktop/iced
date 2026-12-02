@@ -148,10 +148,13 @@ pub fn present(
 ) -> Result<(), compositor::SurfaceError> {
     let physical_size = viewport.physical_size();
 
+    let acquire_start = std::time::Instant::now();
     let mut buffer = surface
         .window
         .buffer_mut()
         .map_err(|_| compositor::SurfaceError::Lost)?;
+    crate::graphics::frame_stats::set(0, acquire_start.elapsed());
+    let record_start = std::time::Instant::now();
 
     let last_frame = {
         let age = buffer.age();
@@ -207,8 +210,12 @@ pub fn present(
         );
     }
 
+    crate::graphics::frame_stats::set(1, record_start.elapsed());
     on_pre_present();
-    buffer.present().map_err(|_| compositor::SurfaceError::Lost)
+    let swap_start = std::time::Instant::now();
+    let presented = buffer.present().map_err(|_| compositor::SurfaceError::Lost);
+    crate::graphics::frame_stats::set(2, swap_start.elapsed());
+    presented
 }
 
 pub fn screenshot(

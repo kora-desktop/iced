@@ -36,6 +36,7 @@ pub mod conversion;
 pub use iced_accessibility as a11y;
 
 mod error;
+mod frame_log;
 mod proxy;
 mod window;
 
@@ -1553,6 +1554,8 @@ async fn run_instance<P>(
                             continue;
                         }
 
+                        let frame_start = Instant::now();
+
                         // Test hook: simulate a heavy/slow frame on the render
                         // thread. With `off-thread-render` this sleep is on the
                         // worker, so the main thread must stay responsive and the
@@ -1703,7 +1706,9 @@ async fn run_instance<P>(
                                         .map(|(id, interface)| (id, interface.into_cache()))
                                         .collect();
 
+                                let update_start = Instant::now();
                                 let actions = update(&mut program, &mut runtime, &mut messages);
+                                frame_log::rebuild(frame_log::Part::Update, update_start.elapsed());
 
                                 user_interfaces = ManuallyDrop::new(build_user_interfaces(
                                     &program,
@@ -1835,6 +1840,7 @@ async fn run_instance<P>(
                             }
                         }
 
+                        let frame_events = frame_start.elapsed();
                         let draw_span = debug::draw(id);
                         interface.draw(
                             &mut window.renderer,
@@ -1845,6 +1851,7 @@ async fn run_instance<P>(
                             cursor,
                         );
                         draw_span.finish();
+                        let frame_drawn = frame_start.elapsed();
 
                         if let user_interface::State::Updated {
                             redraw_request,
@@ -1967,6 +1974,12 @@ async fn run_instance<P>(
                         ) {
                             Ok(()) => {
                                 present_span.finish();
+                                frame_log::frame(
+                                    frame_start,
+                                    frame_events,
+                                    frame_drawn,
+                                    frame_start.elapsed(),
+                                );
 
                                 // Render child popups for this window
                                 #[cfg(all(
@@ -2732,7 +2745,9 @@ async fn run_instance<P>(
                                     .map(|(id, ui)| (id, ui.into_cache()))
                                     .collect();
 
+                            let update_start = Instant::now();
                             let actions = update(&mut program, &mut runtime, &mut messages);
+                            frame_log::rebuild(frame_log::Part::Update, update_start.elapsed());
 
                             user_interfaces = ManuallyDrop::new(build_user_interfaces(
                                 &program,
@@ -2903,11 +2918,15 @@ where
     P::Theme: theme::Base,
 {
     let view_span = debug::view(id);
+    let view_start = Instant::now();
     let view = program.view(id);
+    frame_log::rebuild(frame_log::Part::View, view_start.elapsed());
     view_span.finish();
 
     let layout_span = debug::layout(id);
+    let build_start = Instant::now();
     let user_interface = UserInterface::build(view, size, cache, renderer);
+    frame_log::rebuild(frame_log::Part::Build, build_start.elapsed());
     layout_span.finish();
 
     user_interface
