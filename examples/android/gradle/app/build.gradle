@@ -27,6 +27,8 @@ android {
 }
 
 dependencies {
+    // Lines up the Kotlin standard library that appcompat and games-activity pull in.
+    implementation platform("org.jetbrains.kotlin:kotlin-bom:1.8.22")
     implementation "androidx.appcompat:appcompat:1.7.0"
     // Must match the GameActivity sources that android-activity builds.
     implementation "androidx.games:games-activity:4.4.0"
