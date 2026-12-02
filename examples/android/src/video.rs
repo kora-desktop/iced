@@ -68,11 +68,13 @@ static LAYER: Mutex<Option<Layer>> = Mutex::new(None);
 /// Starts decoding on its own thread. Frames show once a window exists.
 pub fn start(app: &AndroidApp) {
     let app = app.clone();
-    let _ = std::thread::Builder::new().name("video".into()).spawn(move || {
-        if let Err(error) = decode(app) {
-            log::error!("video: {error}");
-        }
-    });
+    let _ = std::thread::Builder::new()
+        .name("video".into())
+        .spawn(move || {
+            if let Err(error) = decode(app) {
+                log::error!("video: {error}");
+            }
+        });
 }
 
 /// Moves the layer onto the current native window. Android gives the app a new window
@@ -96,7 +98,11 @@ pub fn follow_window() {
         // SAFETY: the window is alive while `layer.window` holds a reference to it.
         layer.control =
             unsafe { ASurfaceControl_createFromWindow(window.ptr().as_ptr(), c"video".as_ptr()) };
-        log::info!("video: layer on window {}x{}", window.width(), window.height());
+        log::info!(
+            "video: layer on window {}x{}",
+            window.width(),
+            window.height()
+        );
     }
     layer.window = window;
 }
@@ -143,11 +149,27 @@ fn present(
         return;
     }
 
-    let scale = f64::min(window_w as f64 / video_w as f64, window_h as f64 / video_h as f64);
-    let (w, h) = ((video_w as f64 * scale) as i32, (video_h as f64 * scale) as i32);
+    let scale = f64::min(
+        window_w as f64 / video_w as f64,
+        window_h as f64 / video_h as f64,
+    );
+    let (w, h) = (
+        (video_w as f64 * scale) as i32,
+        (video_h as f64 * scale) as i32,
+    );
     let (x, y) = ((window_w - w) / 2, (window_h - h) / 2);
-    let source = sys::ARect { left: 0, top: 0, right: video_w, bottom: video_h };
-    let destination = sys::ARect { left: x, top: y, right: x + w, bottom: y + h };
+    let source = sys::ARect {
+        left: 0,
+        top: 0,
+        right: video_w,
+        bottom: video_h,
+    };
+    let destination = sys::ARect {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    };
 
     // SAFETY: control and buffer are valid for the transaction's lifetime.
     unsafe {
@@ -208,8 +230,10 @@ fn decode(app: AndroidApp) -> Result<(), String> {
         {
             return Err("cannot make an image reader".into());
         }
-        let mut listener =
-            sys::AImageReader_ImageListener { context: null_mut(), onImageAvailable: Some(on_image) };
+        let mut listener = sys::AImageReader_ImageListener {
+            context: null_mut(),
+            onImageAvailable: Some(on_image),
+        };
         let _ = sys::AImageReader_setImageListener(reader, &mut listener);
         std::mem::forget(listener);
         let mut output = null_mut();
@@ -241,17 +265,28 @@ fn decode(app: AndroidApp) -> Result<(), String> {
                 let slot = sys::AMediaCodec_dequeueInputBuffer(codec, 2_000);
                 if slot >= 0 {
                     let mut capacity = 0;
-                    let buffer = sys::AMediaCodec_getInputBuffer(codec, slot as usize, &mut capacity);
+                    let buffer =
+                        sys::AMediaCodec_getInputBuffer(codec, slot as usize, &mut capacity);
                     let size = sys::AMediaExtractor_readSampleData(extractor, buffer, capacity);
                     if size < 0 {
                         let _ = sys::AMediaCodec_queueInputBuffer(
-                            codec, slot as usize, 0, 0, 0, END_OF_STREAM,
+                            codec,
+                            slot as usize,
+                            0,
+                            0,
+                            0,
+                            END_OF_STREAM,
                         );
                         input_done = true;
                     } else {
                         let time = sys::AMediaExtractor_getSampleTime(extractor);
                         let _ = sys::AMediaCodec_queueInputBuffer(
-                            codec, slot as usize, 0, size as usize, time as u64, 0,
+                            codec,
+                            slot as usize,
+                            0,
+                            size as usize,
+                            time as u64,
+                            0,
                         );
                         let _ = sys::AMediaExtractor_advance(extractor);
                     }
