@@ -51,8 +51,8 @@ impl Screen {
                     }
                     window::Event::SafeAreaChanged(padding) => {
                         (self.chat.log)(&format!(
-                            "chat safe area {} {} {} {}",
-                            padding.top, padding.right, padding.bottom, padding.left
+                            "chat safe area: top {} bottom {} left {} right {}",
+                            padding.top, padding.bottom, padding.left, padding.right
                         ));
                         self.safe_area = padding;
                     }

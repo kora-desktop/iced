@@ -267,6 +267,117 @@ check "software renderer chosen" "wait_logged 'Falling back to the secondary ren
 shot software
 adb shell setprop debug.iced.backend "''"
 
+# Gate G1 text items on the chat screen: a long thread above a multi-line composer.
+note "chat screen: long thread, composer at the bottom"
+adb shell setprop debug.iced.screen chat
+adb shell am force-stop $app
+launch 6
+check "chat screen running" running
+check "chat screen logged its safe area" "wait_logged 'chat safe area: '"
+shot chat
+dp() { awk -v v="$1" -v s="$(scale)" 'BEGIN {printf "%d", v / s}'; }
+# The tools row (Copy, Cut, Paste, Send) is under the top inset; the composer is the
+# bottom row, one line tall until the keyboard pushes it up.
+tool() {
+    cell=$((($(dp "$width") - $(inset left) - $(inset right) - 40) / 4))
+    tap $((8 + $1 * (cell + 8) + cell / 2)) 28
+    sleep 1
+}
+composer() {
+    tap $(($(dp "$width") / 2 - $(inset left))) $(($(dp "$height") - $(inset top) - $(inset bottom) - 29))
+    for _ in $(seq 40); do keyboard_shown && keyboard_up && break; sleep 0.5; done
+    sleep 1
+}
+ime() {
+    adb shell am broadcast -p rs.iced.testime -a rs.iced.testime.DO "$@" > /dev/null
+    sleep 1
+}
+ime_logged() { adb logcat -d -s testime:I | grep -c -F "$1"; }
+
+note "1e: the keyboard comes up under the composer and the thread's last message"
+composer
+check "soft keyboard up on the chat screen" "keyboard_shown && keyboard_up"
+shot chat-keyboard
+
+note "1b: the keyboard's autocorrection: teh, space"
+keys_top=$((height - $(px "$(inset bottom)")))
+keys_h=$((height - keys_top))
+row1=$((keys_top + keys_h * 225 / 1000))
+row2=$((keys_top + keys_h * 400 / 1000))
+row3=$((keys_top + keys_h * 576 / 1000))
+row4=$((keys_top + keys_h * 752 / 1000))
+tap_word teh
+adb shell input tap $((width / 2)) "$row4"
+check "1b autocorrection: teh became the" "wait_logged 'composer \"the '"
+shot autocorrected
+note "1b: the suggestion bar's middle word replaces the word being typed"
+tap_word helo
+sleep 2
+shot suggestions
+adb shell input tap $((width / 2)) $((keys_top + keys_h * 60 / 1000))
+check "1b suggestion: helo became hello" "wait_logged 'composer \"the hello'"
+shot suggestion-picked
+adb logcat -d -s GameTextInput:V iced:V > "$out/logcat-chat-keyboard.txt"
+
+note "1d: switch to the test keyboard, an app that writes and reads the clipboard"
+adb install -r gradle/testime/build/outputs/apk/debug/testime-debug.apk > /dev/null ||
+    note "FAIL install the test keyboard"
+adb shell ime enable rs.iced.testime/.TestIme > /dev/null
+adb shell ime set rs.iced.testime/.TestIme > /dev/null
+sleep 2
+ime --es op clip-set --es text "' from another app'"
+check "1d the other app wrote the clipboard" "[ \$(ime_logged 'clip-set ok') -ge 1 ]"
+tool 2
+check "1d paste from another app" "wait_logged 'chat pasted \" from another app\"'"
+shot pasted-from-another-app
+tool 1
+check "1d cut" "wait_logged 'chat copied \"the hello'"
+copied=$(adb logcat -d -s iced:I | grep 'chat copied ' | tail -1 | sed 's/.*chat copied "\(.*\)"$/\1/')
+ime --es op clip-get
+check "1d the other app reads what was cut ($copied)" "adb logcat -d -s testime:I | grep -q -F 'clip-get ok: $copied'"
+shot cut
+tool 2
+check "1d paste back" "wait_logged 'chat pasted \"$copied\"'"
+tool 3
+check "the composer sent" "wait_logged 'chat sent '"
+
+note "1a: composition from the test keyboard, as Gboard's Japanese keyboard sends it"
+composer
+check "test keyboard up" "keyboard_shown && keyboard_up"
+ime --es op compose --es text 'にほん'
+shot composing-kana
+ime --es op compose --es text '日本'
+shot composing-kanji
+ime --es op commit --es text '日本'
+check "1a Japanese composition committed" "wait_logged 'composer \"日本\"'"
+shot committed
+note "1b: the keyboard sees the field's text, and a correction away from the cursor lands on its word"
+ime --es op before
+check "the keyboard reads the field's text" "[ \$(ime_logged 'before ok: 日本') -ge 1 ]"
+ime --es op commit --es text "' I saw teh cat'"
+ime --es op region --ei start 9 --ei end 12 --es text the
+check "1b correction replaced the right word" "wait_logged 'composer \"日本 I saw the cat\"'"
+shot corrected-away-from-cursor
+tool 3
+
+note "1e: rotate with the keyboard up"
+adb shell ime reset > /dev/null
+composer
+check "keyboard up before rotating" "keyboard_shown && keyboard_up"
+shot chat-keyboard-portrait
+adb shell settings put system accelerometer_rotation 0
+adb shell settings put system user_rotation 1
+sleep 4
+check "app running in landscape with the keyboard" running
+check "keyboard counted in landscape" "[ \$(inset bottom) -gt 100 ]"
+shot chat-keyboard-landscape
+adb shell settings put system user_rotation 0
+sleep 4
+check "keyboard counted back in portrait" "[ \$(inset bottom) -gt 100 ]"
+shot chat-keyboard-portrait-again
+adb logcat -d -s testime:I iced:I > "$out/logcat-chat.txt"
+adb shell setprop debug.iced.screen "''"
+
 check "no ANR in the app" "! adb logcat -d | grep -q 'ANR in rs.iced.android'"
 if adb logcat -d | grep -q 'ANR in rs.iced.android'; then
     adb shell 'cat /data/anr/anr_*' > "$out/anr-traces.txt" 2>&1
