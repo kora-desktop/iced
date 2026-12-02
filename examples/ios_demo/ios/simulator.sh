@@ -84,7 +84,7 @@ check() {
 check "1e safe area counts the keyboard" '^chat safe area: top [0-9.]+ bottom [1-9][0-9]{2}'
 check "1b autocorrection: helo became hello or help" '^composer "[Hh]el(lo|p) '
 check "1b suggestion bar: teh became the" '^composer "[Hh]el(lo|p|o) the '
-check "1c long press selected the word" '^composer "wonderful afternoon tea" at 0:(9 from 0:0|0 from 0:9)$'
+check "1c double tap selected the word" '^composer "wonderful afternoon tea" at 0:(9 from 0:0|0 from 0:9)$'
 check "1c the end handle extended the selection" '^composer "wonderful afternoon tea" at 0:(1[0-9]|2[0-3]) from 0:0$'
 check "1c menu: select all" '^composer "wonderful afternoon tea" at 0:(23 from 0:0|0 from 0:23)$'
 check "1c menu: copy, then paste over a word" '^composer "wonderful afternoon tea afternoon tea"'
