@@ -34,7 +34,11 @@ fn android_main(app: iced::android::AndroidApp) {
     });
     if let Some(backend) = backend.filter(|backend| !backend.is_empty()) {
         log::info!("backend: {backend}");
-        let variable = if backend == "tiny-skia" { "ICED_BACKEND" } else { "WGPU_BACKEND" };
+        let variable = if backend == "tiny-skia" {
+            "ICED_BACKEND"
+        } else {
+            "WGPU_BACKEND"
+        };
         // SAFETY: nothing else runs yet.
         unsafe { std::env::set_var(variable, backend) };
     }
