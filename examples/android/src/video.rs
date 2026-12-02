@@ -144,6 +144,12 @@ fn present(
     (video_w, video_h): (i32, i32),
     (window_w, window_h): (i32, i32),
 ) {
+    // A window being torn down reports an error code as its size; SurfaceFlinger aborts the
+    // process on an empty destination.
+    if window_w <= 0 || window_h <= 0 || video_w <= 0 || video_h <= 0 {
+        return;
+    }
+
     let mut buffer = null_mut();
     // SAFETY: valid image; the buffer stays owned by the image.
     if unsafe { sys::AImage_getHardwareBuffer(image, &mut buffer) }.0 != 0 || buffer.is_null() {

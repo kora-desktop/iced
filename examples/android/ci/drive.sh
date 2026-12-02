@@ -23,7 +23,7 @@ check() {
     if eval "$2"; then note "PASS $1"; else note "FAIL $1"; failed=1; fi
 }
 running() { [ -n "$(adb shell pidof $app | tr -d '\r')" ]; }
-launch() { adb shell am start -W -n $app/.MainActivity > /dev/null; sleep "${1:-4}"; }
+launch() { adb shell am start -W -n $app/.MainActivity > /dev/null; sleep "${1:-4}"; adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS > /dev/null; }
 
 # The app logs its window size and safe area in logical pixels; the scale is the density.
 scale() { adb shell wm density | tr -d '\r' | awk '{d=$NF} END {print d / 160}'; }
@@ -48,6 +48,9 @@ input_x=200
 input_y=219
 pad_y=360
 
+# A cold emulator often shows "Pixel Launcher isn't responding" over everything.
+adb shell settings put global hide_error_dialogs 1
+adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS > /dev/null
 adb logcat -c
 adb install -r "$apk" > /dev/null || { note "FAIL install"; exit 1; }
 
