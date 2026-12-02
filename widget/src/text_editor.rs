@@ -766,22 +766,17 @@ where
 
     /// Returns the text of the [`Content`].
     pub fn text(&self) -> String {
-        let mut contents = String::new();
-        let mut lines = self.lines().peekable();
+        join_lines(self.lines(), None)
+    }
 
-        while let Some(line) = lines.next() {
-            contents.push_str(&line.text);
+    /// Returns the text of the [`Content`] with what an input method is
+    /// still composing at the cursor: the editor draws it, but it is not
+    /// part of the [`Content`] until the input method commits it. A screen
+    /// reader reads this.
+    pub fn text_with_preedit(&self, preedit: Option<&str>) -> String {
+        let preedit = preedit.filter(|preedit| !preedit.is_empty());
 
-            if lines.peek().is_some() {
-                contents.push_str(if line.ending == LineEnding::None {
-                    LineEnding::default().as_str()
-                } else {
-                    line.ending.as_str()
-                });
-            }
-        }
-
-        contents
+        join_lines(self.lines(), preedit.map(|p| (self.cursor().position, p)))
     }
 
     /// Returns the selected text of the [`Content`].
@@ -1581,7 +1576,12 @@ where
         let state = tree.state.downcast_mut::<State<Highlighter>>();
 
         let label = self.placeholder.as_deref();
-        let text = self.content.text();
+        let text = self.content.text_with_preedit(
+            state
+                .preedit
+                .as_ref()
+                .map(|preedit| preedit.content.as_str()),
+        );
 
         operation.accessible(
             self.id.as_ref(),
@@ -2154,6 +2154,41 @@ pub(crate) fn convert_macos_shortcut(
     Some(keyboard::Key::Named(key))
 }
 
+/// Joins lines into one text, with `composing` (where the cursor is, and
+/// what an input method is composing there) inserted.
+fn join_lines<'a>(
+    lines: impl Iterator<Item = Line<'a>>,
+    composing: Option<(Position, &str)>,
+) -> String {
+    let mut contents = String::new();
+    let mut lines = lines.enumerate().peekable();
+
+    while let Some((i, line)) = lines.next() {
+        match composing {
+            Some((at, preedit)) if at.line == i => {
+                let mut column = at.column.min(line.text.len());
+                while !line.text.is_char_boundary(column) {
+                    column -= 1;
+                }
+                contents.push_str(&line.text[..column]);
+                contents.push_str(preedit);
+                contents.push_str(&line.text[column..]);
+            }
+            _ => contents.push_str(&line.text),
+        }
+
+        if lines.peek().is_some() {
+            contents.push_str(if line.ending == LineEnding::None {
+                LineEnding::default().as_str()
+            } else {
+                line.ending.as_str()
+            });
+        }
+    }
+
+    contents
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2202,6 +2237,25 @@ mod tests {
             assert_eq!(layout.boxes.len(), surrounding.text.chars().count() + 1);
             assert!(layout.boxes.iter().all(|b| b.x >= 10.0 && b.y >= 20.0));
         }
+    }
+
+    #[test]
+    fn what_is_being_composed_is_part_of_the_value_read() {
+        let lines = |text: &'static str| {
+            text.split('\n').map(|text| Line {
+                text: text.into(),
+                ending: LineEnding::Lf,
+            })
+        };
+
+        assert_eq!(join_lines(lines("h"), Some((at(0, 1), "el"))), "hel");
+        assert_eq!(
+            join_lines(lines("Dear\ncafé"), Some((at(1, 3), "x"))),
+            "Dear\ncafxé"
+        );
+        // Inside a character, the insertion backs up to its start.
+        assert_eq!(join_lines(lines("é"), Some((at(0, 1), "x"))), "xé");
+        assert_eq!(join_lines(lines("a\nb"), None), "a\nb");
     }
 
     #[test]
