@@ -199,6 +199,9 @@ tap_word() {
         word=$rest
     done
 }
+# The keyboard restarts its session after the previous phrase was sent; a tap during
+# the restart is lost (the emulator dropped the "h" of "hello" twice).
+sleep 3
 tap_word hello
 adb shell input tap $((width / 2)) "$row4"; sleep 0.3
 tap_word world
