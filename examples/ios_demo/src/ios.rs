@@ -423,3 +423,13 @@ pub fn log_text_input() {
         ::log::set_max_level(::log::LevelFilter::Debug);
     }
 }
+
+/// Writes a panic's message and place into `ios_demo.log`, as a crash report omits them.
+pub fn log_panics() {
+    std::panic::set_hook(Box::new(|info| {
+        log(&format!(
+            "panic {info}\n{}",
+            std::backtrace::Backtrace::force_capture()
+        ));
+    }));
+}

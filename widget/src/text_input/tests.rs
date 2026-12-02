@@ -222,6 +222,7 @@ fn around(text: &str, cursor: usize, anchor: usize) -> Option<input_method::Surr
         text: text.to_owned(),
         cursor,
         anchor,
+        layout: None,
     })
 }
 

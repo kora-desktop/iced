@@ -350,6 +350,13 @@ where
                     .map(conversion::ime_surrounding_text)
                     .as_ref(),
             );
+            self.raw.set_ime_text_layout(
+                surrounding
+                    .as_ref()
+                    .and_then(|surrounding| surrounding.layout.as_ref())
+                    .map(conversion::ime_text_layout)
+                    .as_ref(),
+            );
 
             self.ime_surrounding = surrounding;
         }
