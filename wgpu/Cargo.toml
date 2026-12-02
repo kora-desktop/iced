@@ -63,7 +63,7 @@ lyon.optional = true
 resvg.workspace = true
 resvg.optional = true
 
-[target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "redox")))'.dependencies]
+[target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "redox"), not(target_os = "android")))'.dependencies]
 raw-window-handle = { version = "0.6", optional = true }
 rustix = { version = "0.38", features = ["fs"], optional = true }
 smithay-client-toolkit = { version = "0.19", default-features = false, optional = true }
