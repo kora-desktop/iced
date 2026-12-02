@@ -7,6 +7,14 @@ use crate::graphics::{self, Shell, Viewport};
 use crate::settings::{self, Settings};
 use crate::{Engine, Renderer};
 
+/// Frames queued ahead of the display. On iOS the compositor keeps a presented
+/// drawable a vsync longer than the display does, so with the two drawables of a
+/// latency of 1 every `nextDrawable` waits a whole vsync and frames halve.
+#[cfg(target_os = "ios")]
+const MAX_FRAME_LATENCY: u32 = 2;
+#[cfg(not(target_os = "ios"))]
+const MAX_FRAME_LATENCY: u32 = 1;
+
 /// A window graphics backend for iced powered by `wgpu`.
 pub struct Compositor {
     instance: wgpu::Instance,
@@ -595,7 +603,7 @@ impl graphics::Compositor for Compositor {
             height,
             alpha_mode: self.alpha_mode,
             view_formats: vec![],
-            desired_maximum_frame_latency: 1,
+            desired_maximum_frame_latency: MAX_FRAME_LATENCY,
         };
 
         // Wrap surface.configure in catch_unwind to handle Wayland broken pipe
