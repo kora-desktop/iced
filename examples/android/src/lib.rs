@@ -16,6 +16,10 @@ use std::collections::BTreeMap;
 mod video;
 
 #[cfg(target_os = "android")]
+#[path = "../../ios_demo/src/chat.rs"]
+mod chat;
+
+#[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 fn android_main(app: iced::android::AndroidApp) {
     android_logger::init_once(
@@ -52,7 +56,13 @@ fn android_main(app: iced::android::AndroidApp) {
     video::start(&app);
     iced::android::set_app(app);
 
-    if let Err(error) = run() {
+    // `setprop debug.iced.screen chat` opens the chat screen the text tests drive.
+    let result = if system_property("debug.iced.screen").as_deref() == Some("chat") {
+        chat::run(|line| log::info!("{line}"))
+    } else {
+        run()
+    };
+    if let Err(error) = result {
         log::error!("{error}");
     }
 }

@@ -39,6 +39,18 @@ defaults write com.apple.iphonesimulator DevicePreferences -dict-add "$udid" \
 
 xcrun simctl boot "$udid" 2>/dev/null || true
 xcrun simctl bootstatus "$udid" -b
+
+# The text test needs the Japanese Romaji keyboard next to English, with autocorrection
+# and predictions on. Keyboards are read at boot, so boot again.
+prefs() { xcrun simctl spawn "$udid" defaults write "$@"; }
+prefs -g AppleKeyboards -array 'en_US@sw=QWERTY;hw=Automatic' \
+    'ja_JP-Romaji@sw=QWERTY-Japanese;hw=Automatic' 'emoji@sw=Emoji'
+prefs -g AppleKeyboardsExpanded -int 1
+prefs com.apple.Preferences KeyboardAutocorrection -bool true
+prefs com.apple.Preferences KeyboardPrediction -bool true
+xcrun simctl shutdown "$udid"
+xcrun simctl boot "$udid"
+xcrun simctl bootstatus "$udid" -b
 xcrun simctl install "$udid" "$app"
 
 cd examples/ios_demo/ios/uitests
@@ -56,5 +68,27 @@ xcrun simctl io "$udid" screenshot "$out/shots/99-end.png" || true
 data=$(xcrun simctl get_app_container "$udid" "$bundle" data)
 cp "$data/tmp/ios_demo.log" "$out/" || true
 cat "$out/ios_demo.log" || true
+
+# What reached the chat screen's composer, from the app's log.
+log="$out/ios_demo.log"
+check() {
+    if grep -qE "$2" "$log"; then result=PASS; else result=FAIL; status=1; fi
+    echo "$result $1" | tee -a "$out/checks.txt"
+}
+check "1e safe area counts the keyboard" '^chat safe area [0-9.]+ [0-9.]+ [1-9][0-9]{2}'
+check "1b autocorrection: teh became the" '^composer "the '
+check "1b suggestion bar: helo became hello" '^composer "the hello'
+check "1d paste from another app" '^chat pasted " from another app"'
+check "1d cut" '^chat copied "the hello +from another app"'
+check "1a Japanese composition committed" '^composer "[^"]*(日本|にほん)'
+copied=$(grep '^chat copied ' "$log" | tail -1 | sed 's/^chat copied "\(.*\)"$/\1/')
+host=$(xcrun simctl pbpaste "$udid" || true)
+echo "clipboard on the host: $host" | tee -a "$out/checks.txt"
+if [ -n "$copied" ] && [ "$host" = "$copied" ]; then
+    echo "PASS 1d copy reaches other apps" | tee -a "$out/checks.txt"
+else
+    echo "FAIL 1d copy reaches other apps (copied '$copied')" | tee -a "$out/checks.txt"
+    status=1
+fi
 
 exit "$status"
