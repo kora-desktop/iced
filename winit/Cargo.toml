@@ -51,7 +51,7 @@ sysinfo.optional = true
 workspace = true
 optional = true
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "android")))'.dependencies]
 arboard.workspace = true
 
 image.workspace = true

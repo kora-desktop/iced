@@ -210,7 +210,7 @@ bytemuck = { version = "1.0", features = ["derive"] }
 bytes = "1.6"
 cargo-hot = { version = "0.1", package = "cargo-hot-protocol" }
 cosmic-text = { git = "https://github.com/kora-desktop/cosmic-text.git", rev = "9d1a7ab3b1ad8fc4a8dfe4512238029e33b351de", features = ["shape-run-cache", "kern-fast-path"] }
-cryoglyph = { git = "https://github.com/kora-desktop/cryoglyph.git", rev = "0790d5050f91fdf74f76c78e7326b3c7f2e4a54f" }
+cryoglyph = { git = "https://github.com/kora-desktop/cryoglyph.git", rev = "d59a90c40ae0a5b7694beacae35da7901fb53848" }
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 glam = "0.25"
 guillotiere = "0.6"
@@ -241,8 +241,8 @@ sha2 = "0.10"
 sipper = "0.1"
 smol = "2"
 smol_str = "0.2"
-# Wayland surfaces present premultiplied ARGB8888 (playtron-os/softbuffer#1).
-softbuffer = { git = "https://github.com/kora-desktop/softbuffer.git", rev = "32e21d75208525b1bcd57d130e6bf8a8e67aba76", default-features = false }
+# Wayland and Android surfaces present premultiplied alpha (playtron-os/softbuffer#1).
+softbuffer = { git = "https://github.com/kora-desktop/softbuffer.git", rev = "97fcabe4e2a1301ef992932dd8686abb510a635f", default-features = false }
 sysinfo = "0.33"
 thiserror = "2"
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
@@ -255,9 +255,9 @@ wasm-bindgen-futures = "0.4"
 wasmtimer = "0.4.2"
 web-sys = "0.3.69"
 web-time = "1.1"
-wgpu = { git = "https://github.com/kora-desktop/wgpu.git", rev = "1b9a82c33", default-features = false, features = ["std", "wgsl"] }
+wgpu = { git = "https://github.com/kora-desktop/wgpu.git", rev = "7e260695e", default-features = false, features = ["std", "wgsl"] }
 #winit = { path = "../winit", default-features = false, features = ["rwh_06"] }
-winit = { git = "https://github.com/kora-desktop/winit.git", rev = "cd7f09de4fae36ca9f14ab2a600125e0caef353a", default-features = false, features = ["rwh_06"] }
+winit = { git = "https://github.com/kora-desktop/winit.git", rev = "d4e95caa7116e3b0234ca9aaa20344a5f3369598", default-features = false, features = ["rwh_06"] }
 wl-clipboard-rs = "0.9"
 
 [workspace.lints.rust]
