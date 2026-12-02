@@ -161,6 +161,72 @@ impl editor::Editor for Editor {
         Some(caret_point(buffer, cursor, internal.hint_factor))
     }
 
+    fn char_boxes(&self) -> Vec<Rectangle> {
+        let internal = self.internal();
+        let buffer = buffer_from_editor(&internal.editor);
+        let line_height = buffer.metrics().line_height;
+
+        if buffer.lines.is_empty() {
+            return Vec::new();
+        }
+
+        let mut boxes = Vec::new();
+        let (mut top, _) = visual_line_bounds(buffer, 0, 0);
+
+        for line in &buffer.lines {
+            let starts: Vec<usize> = line.text().char_indices().map(|(i, _)| i).collect();
+            let mut found = vec![None; starts.len()];
+            let layout = line.layout_opt().map(Vec::as_slice).unwrap_or_default();
+
+            let mut end = Rectangle::new(Point::new(0.0, top), Size::new(0.0, line_height));
+            let mut previous = end;
+
+            for (visual_line, run) in layout.iter().enumerate() {
+                let height = layout_line_height(buffer, run);
+
+                if visual_line == 0 {
+                    previous = Rectangle::new(Point::new(0.0, top), Size::new(0.0, height));
+                }
+
+                for glyph in run.glyphs.iter() {
+                    // A ligature's chars share its glyph.
+                    let from = starts.partition_point(|&start| start < glyph.start);
+                    let to = starts.partition_point(|&start| start < glyph.end);
+                    let width = glyph.w / (to - from).max(1) as f32;
+
+                    for (k, slot) in found[from..to].iter_mut().enumerate() {
+                        *slot = Some(Rectangle {
+                            x: glyph.x + width * k as f32,
+                            y: top,
+                            width,
+                            height,
+                        });
+                    }
+                }
+
+                end = Rectangle::new(Point::new(run.w, top), Size::new(0.0, height));
+                top += height;
+            }
+
+            for slot in found {
+                let char_box = slot.unwrap_or(previous);
+                boxes.push(char_box);
+                previous = Rectangle {
+                    x: char_box.x + char_box.width,
+                    width: 0.0,
+                    ..char_box
+                };
+            }
+
+            boxes.push(end);
+        }
+
+        boxes
+            .into_iter()
+            .map(|char_box| char_box * (1.0 / internal.hint_factor))
+            .collect()
+    }
+
     fn copy(&self) -> Option<String> {
         self.internal().editor.copy_selection()
     }

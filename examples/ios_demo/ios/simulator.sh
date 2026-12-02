@@ -85,6 +85,11 @@ check "1c menu: copy, then paste over a word" '^composer "wonderful afternoon te
 check "1c menu: cut" '^composer " afternoon tea afternoon tea"'
 check "1d paste from another app" '^chat pasted " from another app"'
 check "1d cut" '^chat copied "[Hh]el(lo|p|o) the +from another app"'
+check "1d system menu paste of another app's text" '^composer "[^"]*from_the_runner'
+check "1c UIKit's text interaction is on" 'text interaction on'
+check "1d the edit menu's paste" '^.*paste Some'
+if grep -q '^PASS' "$out/shots/menu-paste.txt" 2>/dev/null; then result=PASS; else result=FAIL; status=1; fi
+echo "$result 1d no Allow Paste prompt from the system menu: $(cat "$out/shots/menu-paste.txt" 2>/dev/null)" | tee -a "$out/checks.txt"
 check "1a Japanese composition committed" '^composer "[^"]*(日本|にほん)'
 copied=$(grep '^chat copied ' "$log" | tail -1 | sed 's/^chat copied "\(.*\)"$/\1/')
 host=$(xcrun simctl pbpaste "$udid" || true)

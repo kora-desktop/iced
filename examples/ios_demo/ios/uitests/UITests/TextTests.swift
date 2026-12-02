@@ -71,6 +71,56 @@ final class TextTests: XCTestCase {
         }
     }
 
+    /// Taps an item of the system's edit menu; false when the menu does not offer it.
+    @discardableResult
+    func menu(_ label: String) -> Bool {
+        for element in [app.menuItems[label], app.buttons[label], app.staticTexts[label]] {
+            if element.waitForExistence(timeout: 2) && element.isHittable {
+                element.tap()
+                return true
+            }
+        }
+        print("no \(label) in the edit menu")
+        return false
+    }
+
+    /// Taps at `at` until the edit menu shows, at most twice.
+    func showMenu(at: CGPoint) {
+        for _ in 0..<2 {
+            if app.menuItems.count > 0 || app.buttons["Paste"].exists || app.buttons["Copy"].exists {
+                return
+            }
+            point(at.x, at.y).tap()
+            sleep(1)
+        }
+    }
+
+    /// Whether iOS asked to allow a paste; declines it so the test sees no paste.
+    func allowPasteShown() -> Bool {
+        let deny = springboard.buttons["Don’t Allow Paste"]
+        let allow = springboard.buttons["Allow Paste"]
+        if allow.waitForExistence(timeout: 2) {
+            if deny.exists { deny.tap() } else { allow.tap() }
+            return true
+        }
+        return false
+    }
+
+    /// Holds a finger still at `at` for `seconds`, and screenshots after `shotAfter` while it
+    /// is still down, as the loupe shows.
+    func holdWithShot(at: CGPoint, seconds: TimeInterval, shotAfter: TimeInterval, name: String) {
+        let done = expectation(description: "hold")
+        let origin = app.frame.origin
+        let spot = CGPoint(x: origin.x + at.x, y: origin.y + at.y)
+        MultiTouchPlay([FingerPath(from: spot, to: spot)], seconds) { error in
+            if let error { print("hold failed: \(error)") }
+            done.fulfill()
+        }
+        Thread.sleep(forTimeInterval: shotAfter)
+        shot(name)
+        wait(for: [done], timeout: seconds + 10)
+    }
+
     // The tools row at the top of the screen, under the status bar.
     func tapCopy() { point(52, 87).tap() }
     func tapCut() { point(148, 87).tap() }
@@ -136,36 +186,59 @@ final class TextTests: XCTestCase {
         tapSend()
         sleep(1)
 
-        // 1c: a long press selects a word, its end handle extends the selection, and the
-        // menu selects all, pastes over a word and cuts one. With the keyboard up the
-        // composer's line runs from y 477 to 498, its text from x 18; the menu sits 8 above
-        // it, 40 tall: Cut, Copy, Paste and Select All, about 50, 60, 62 and 94 wide from x 8.
+        // 1c: UIKit selects in the composer (UITextInteraction): a long press selects a word
+        // with the loupe under the finger, the end handle extends the selection, and the
+        // system's edit menu selects all, copies, pastes over a word and cuts one. With the
+        // keyboard up the composer's line runs from y 477 to 498, its text from x 18.
         point(196, 790).tap()
         sleep(2)
         type("wonderful afternoon tea")
         sleep(1)
-        point(40, 487).press(forDuration: 1.2)
+        holdWithShot(at: CGPoint(x: 40, y: 487), seconds: 1.6, shotAfter: 1.0, name: "34-loupe")
         sleep(1)
         shot("34-word-selected")
+        save("34-tree.txt", Data(app.debugDescription.utf8))
         point(94, 504).press(forDuration: 0.3, thenDragTo: point(190, 504))
         sleep(1)
         shot("35-handle-dragged")
-        point(227, 449).tap()
+        if !menu("Select All") {
+            point(60, 487).tap()
+            sleep(1)
+            _ = menu("Select All")
+        }
         sleep(1)
         shot("36-select-all")
-        point(88, 449).tap()
+        showMenu(at: CGPoint(x: 100, y: 487))
+        _ = menu("Copy")
         sleep(1)
         point(40, 487).press(forDuration: 1.2)
         sleep(1)
-        point(149, 449).tap()
-        allowPaste()
+        _ = menu("Paste")
+        let promptedForCopy = allowPasteShown()
         sleep(1)
         shot("37-pasted-over-word")
         point(40, 487).press(forDuration: 1.2)
         sleep(1)
-        point(33, 449).tap()
+        _ = menu("Cut")
         sleep(1)
         shot("38-cut-word")
+
+        // 1d: text another app (this test runner) copied pastes from the system menu, with
+        // no "Allow Paste" prompt. A tap after the text puts the caret there, a tap on the
+        // caret shows the menu.
+        UIPasteboard.general.string = " from_the_runner"
+        point(370, 487).tap()
+        sleep(1)
+        showMenu(at: CGPoint(x: 370, y: 487))
+        shot("39-caret-menu")
+        let pasted = menu("Paste")
+        let prompted = allowPasteShown()
+        sleep(1)
+        shot("40-pasted-from-runner")
+        let verdict = pasted && !prompted && !promptedForCopy ? "PASS" : "FAIL"
+        save("menu-paste.txt", Data("\(verdict) menu paste: shown \(pasted), prompted \(prompted || promptedForCopy)\n".utf8))
+        XCTAssertTrue(pasted, "no Paste in the system menu")
+        XCTAssertFalse(prompted || promptedForCopy, "iOS asked to allow the paste")
         tapSend()
         sleep(1)
 

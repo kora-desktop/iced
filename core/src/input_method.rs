@@ -1,5 +1,5 @@
 //! Listen to input method events.
-use crate::{Pixels, Rectangle};
+use crate::{Pixels, Rectangle, Vector};
 
 use std::ops::Range;
 
@@ -32,7 +32,7 @@ pub enum InputMethod<T = String> {
 }
 
 /// The text around the cursor of an [`InputMethod`].
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Surrounding {
     /// The text of the input, or of the lines around the cursor; never a pre-edit.
     pub text: String,
@@ -41,6 +41,32 @@ pub struct Surrounding {
     /// The byte offset in `text` of the other end of the selection, or `cursor`
     /// when nothing is selected.
     pub anchor: usize,
+    /// Where `text` is drawn, for platforms that select text themselves (iOS): their
+    /// handles, magnifier and edit menu then work on it. `None` leaves selecting to the
+    /// widget.
+    pub layout: Option<TextLayout>,
+}
+
+/// Where an input draws the text of its [`Surrounding`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TextLayout {
+    /// The part of the window that shows the text.
+    pub area: Rectangle,
+    /// The box of each `char` of the text, in order, followed by the caret after the last
+    /// one. A line break's box is the caret at the end of its line; a char out of sight may
+    /// have an empty box at the edge of `area`.
+    pub boxes: Vec<Rectangle>,
+}
+
+impl TextLayout {
+    /// Moves the layout by `offset`.
+    pub fn translate(&mut self, offset: Vector) {
+        self.area = self.area + offset;
+
+        for b in &mut self.boxes {
+            *b = *b + offset;
+        }
+    }
 }
 
 /// The pre-edit of an [`InputMethod`].
@@ -111,7 +137,7 @@ impl InputMethod {
     ///     cursor: Rectangle::new(Point::ORIGIN, Size::UNIT),
     ///     purpose: Purpose::Normal,
     ///     preedit: Some(Preedit { content: "1".to_owned(), selection: None, text_size: None }),
-    ///     surrounding: Some(Surrounding { text: "Find".to_owned(), cursor: 4, anchor: 4 }),
+    ///     surrounding: Some(Surrounding { text: "Find".to_owned(), cursor: 4, anchor: 4, layout: None }),
     /// };
     ///
     /// let open_2 = InputMethod::Enabled {
