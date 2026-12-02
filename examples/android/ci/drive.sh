@@ -186,6 +186,28 @@ adb shell input text 'from%sa%sphone'
 adb shell input keyevent KEYCODE_ENTER
 check "key events typed the phrase intact" "wait_logged 'sent: \"from a phone\"'"
 shot keyboard-phrase-keys
+note "1c in the single-line input: a long press selects a word, the menu cuts and pastes"
+# The emulator delivers a hold in bursts seconds late, so it holds well past the long press.
+hold() {
+    adb shell input swipe "$(px "$(($(inset left) + $1))")" "$(px "$(($(inset top) + $2))")" \
+        "$(px "$(($(inset left) + $1))")" "$(px "$(($(inset top) + $2))")" 4000
+    sleep 2
+}
+adb shell input text 'wonderful%safternoon'
+check "1c input: text to select" "wait_logged 'draft: \"wonderful afternoon\"'"
+# The menu (Cut, Copy, Paste, Select all, about 58, 68, 70 and 96 px wide) sits 8 px
+# above the input's 23 px line, 48 px tall, from x 8.
+input_menu_y=$((input_y - 12 - 8 - 24))
+hold 70 $input_y
+shot 1c-input-word-selected
+tap 37 $input_menu_y
+check "1c input: long press, then Cut, took the word" "wait_logged 'draft: \" afternoon\"'"
+shot 1c-input-cut
+hold 70 $input_y
+tap 169 $input_menu_y
+check "1c input: Paste over a word" "wait_logged 'draft: \" wonderful\"'"
+shot 1c-input-pasted
+adb shell input keyevent KEYCODE_ENTER
 note "type a phrase on the keyboard's own keys, word by word"
 row2=$((keys_top + keys_h * 400 / 1000))
 # LatinIME's letter rows: ten keys, nine keys offset by half a key, then seven between
@@ -397,12 +419,6 @@ check "1c text to select" "wait_logged 'composer \"wonderful afternoon tea\" at 
 # Cut, Copy, Paste and Select all, about 58, 68, 70 and 96 px wide.
 line_top=$(($(dp "$height") - $(inset top) - $(inset bottom) - 8 - 41 + 10))
 menu_y=$((line_top - 32))
-# The emulator delivers a hold in bursts seconds late, so it holds well past the long press.
-hold() {
-    adb shell input swipe "$(px "$(($(inset left) + $1))")" "$(px "$(($(inset top) + $2))")" \
-        "$(px "$(($(inset left) + $1))")" "$(px "$(($(inset top) + $2))")" 4000
-    sleep 2
-}
 wait_logged_re() {
     for _ in $(seq 40); do adb logcat -d -s iced:I | grep -q -E "$1" && return 0; sleep 0.5; done
     return 1
