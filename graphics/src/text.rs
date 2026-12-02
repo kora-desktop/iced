@@ -184,7 +184,21 @@ pub fn font_system() -> &'static RwLock<FontSystem> {
         let system_fonts = SYSTEM_FONTS.load(Ordering::SeqCst);
 
         let raw = if system_fonts {
-            cosmic_text::FontSystem::new_with_fonts(built_in)
+            #[allow(unused_mut)]
+            let mut raw = cosmic_text::FontSystem::new_with_fonts(built_in);
+
+            // fontdb looks in no folder on iOS, and its default families are
+            // not installed there.
+            #[cfg(target_os = "ios")]
+            {
+                let database = raw.db_mut();
+                database.load_fonts_dir("/System/Library/Fonts");
+                database.set_sans_serif_family("Helvetica");
+                database.set_serif_family("Times New Roman");
+                database.set_monospace_family("Menlo");
+            }
+
+            raw
         } else {
             let mut database = cosmic_text::fontdb::Database::new();
 
