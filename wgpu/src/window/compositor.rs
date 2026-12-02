@@ -252,6 +252,13 @@ impl Compositor {
                 let preferred_alpha =
                     if alpha_modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
                         wgpu::CompositeAlphaMode::PreMultiplied
+                    } else if cfg!(target_os = "ios")
+                        && alpha_modes.contains(&wgpu::CompositeAlphaMode::PostMultiplied)
+                    {
+                        // Metal's only see-through mode, so native layers under
+                        // iced's (video, say) can show. Core Animation still
+                        // reads the pixels as premultiplied.
+                        wgpu::CompositeAlphaMode::PostMultiplied
                     } else {
                         wgpu::CompositeAlphaMode::Auto
                     };
