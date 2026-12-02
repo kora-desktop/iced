@@ -32,7 +32,7 @@ use crate::core::widget::operation::accessible::{
 use crate::core::widget::operation::{Focusable, Scrollable, TextInput};
 use crate::core::widget::{self, Operation};
 use crate::core::window;
-use crate::core::{Rectangle, Vector};
+use crate::core::{Rectangle, Size, Vector};
 
 use accesskit::{
     ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler, Live, Node, NodeId, Role,
@@ -606,6 +606,9 @@ pub struct TreeBuilder {
     focused: Option<NodeId>,
     announcements: Vec<String>,
     scroll_offset: Vector,
+    /// Where the enclosing scrollables show their content, in window
+    /// coordinates; a node outside it is not on screen.
+    clip: Option<Rectangle>,
     /// Pending `labelled_by` cross-node relationships to resolve in `build()`.
     label_refs: Vec<(NodeId, widget::Id)>,
     /// Pending `described_by` cross-node relationships to resolve in `build()`.
@@ -628,6 +631,7 @@ impl TreeBuilder {
             focused: None,
             announcements: Vec::new(),
             scroll_offset: Vector::ZERO,
+            clip: None,
             label_refs: Vec::new(),
             desc_refs: Vec::new(),
         }
@@ -693,6 +697,22 @@ impl TreeBuilder {
             y: bounds.y - self.scroll_offset.y,
             ..bounds
         }
+    }
+
+    /// Whether a node with these (adjusted) bounds is scrolled out of every
+    /// viewport that holds it. A screen reader would stop on it with nothing
+    /// to show. A node with no area is judged by its position.
+    fn clipped_out(&self, bounds: Rectangle) -> bool {
+        let Some(clip) = self.clip else {
+            return false;
+        };
+        if bounds.width <= 0.0 || bounds.height <= 0.0 {
+            return !clip.contains(bounds.position());
+        }
+        bounds.x + bounds.width <= clip.x
+            || bounds.x >= clip.x + clip.width
+            || bounds.y + bounds.height <= clip.y
+            || bounds.y >= clip.y + clip.height
     }
 
     fn current_parent(&self) -> NodeId {
@@ -770,6 +790,7 @@ impl Operation for TreeBuilder {
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
         let parent = self.current_accessible.take();
         let saved_offset = self.scroll_offset;
+        let saved_clip = self.clip;
 
         if let Some(node_id) = parent {
             self.parent_stack.push(node_id);
@@ -781,6 +802,7 @@ impl Operation for TreeBuilder {
         // leak to the parent's next sibling.
         self.current_accessible = None;
         self.scroll_offset = saved_offset;
+        self.clip = saved_clip;
 
         if parent.is_some() {
             let _ = self.parent_stack.pop();
@@ -803,6 +825,9 @@ impl Operation for TreeBuilder {
 
         // Previous sibling's stale state or no accessible -- create container
         self.current_accessible = None;
+        if self.clipped_out(adjusted) {
+            return;
+        }
         let node_id = self.alloc_id(id);
         let mut node = Node::new(Role::GenericContainer);
         node.set_bounds(to_accesskit_rect(adjusted));
@@ -819,10 +844,15 @@ impl Operation for TreeBuilder {
         bounds: Rectangle,
         accessible: &Accessible<'_>,
     ) {
+        let adjusted = self.adjusted_bounds(bounds);
+        if self.clipped_out(adjusted) {
+            self.current_accessible = None;
+            return;
+        }
+
         let node_id = self.alloc_id(id);
         let mut node = Node::new(convert_role(accessible.role));
 
-        let adjusted = self.adjusted_bounds(bounds);
         node.set_bounds(to_accesskit_rect(adjusted));
 
         if let Some(label) = accessible.label {
@@ -960,13 +990,16 @@ impl Operation for TreeBuilder {
         // descendant Label nodes automatically (via its built-in
         // descendant_label_filter). GenericContainers in between are
         // transparently skipped.
+        let adjusted = self.adjusted_bounds(bounds);
+        if self.clipped_out(adjusted) {
+            return;
+        }
         let parent = self.current_parent();
         let node_id = self.alloc_id(id);
         let mut node = Node::new(Role::Label);
         // Label-role nodes expose their content via `value`, not
         // `label` (accesskit's label_comes_from_value).
         node.set_value(text.to_string());
-        let adjusted = self.adjusted_bounds(bounds);
         node.set_bounds(to_accesskit_rect(adjusted));
 
         self.add_child(parent, node_id);
@@ -998,6 +1031,21 @@ impl Operation for TreeBuilder {
         translation: Vector,
         _state: &mut dyn Scrollable,
     ) {
+        // Where the scrollable shows its content, before its own scroll
+        // moves the coordinates.
+        let viewport = self
+            .current_accessible
+            .and_then(|id| self.node_map.get(&id))
+            .map(|(_, adjusted)| *adjusted);
+        if let Some(viewport) = viewport {
+            self.clip = Some(match self.clip {
+                Some(outer) => outer
+                    .intersection(&viewport)
+                    .unwrap_or(Rectangle::new(viewport.position(), Size::ZERO)),
+                None => viewport,
+            });
+        }
+
         self.scroll_offset += translation;
 
         // Set scroll position and range on the parent accessible node.
@@ -1030,7 +1078,7 @@ impl Operation for TreeBuilder {
             scrollbar
                 .set_max_numeric_value((content_bounds.height - bounds.height).max(0.0) as f64);
             scrollbar.set_controls(vec![parent_id]);
-            let adjusted = self.adjusted_bounds(bounds);
+            let adjusted = viewport.unwrap_or(bounds);
             let sb_bounds = Rectangle {
                 x: adjusted.x + adjusted.width - SCROLLBAR_WIDTH,
                 y: adjusted.y,
@@ -2234,9 +2282,19 @@ mod tests {
 
         let scroll_translation = Vector::new(0.0, 100.0);
 
-        // Simulate scrollable container
-        builder.container(None, UNIT);
-        builder.scrollable(None, UNIT, UNIT, scroll_translation, &mut MockScrollable);
+        // Simulate scrollable container, tall enough to show the child
+        let viewport = Rectangle {
+            height: 400.0,
+            ..UNIT
+        };
+        builder.container(None, viewport);
+        builder.scrollable(
+            None,
+            viewport,
+            viewport,
+            scroll_translation,
+            &mut MockScrollable,
+        );
         builder.traverse(&mut |op| {
             let child_bounds = Rectangle {
                 x: 10.0,
@@ -2826,5 +2884,91 @@ mod tests {
             Some(accesskit::AriaCurrent::True)
         );
         assert_eq!(tree.update.nodes[2].1.aria_current(), None);
+    }
+
+    #[test]
+    fn nodes_scrolled_out_of_the_viewport_are_left_out() {
+        let mut builder = TreeBuilder::new("Test Window");
+        let viewport = Rectangle {
+            x: 0.0,
+            y: 100.0,
+            width: 400.0,
+            height: 200.0,
+        };
+        let content = Rectangle {
+            height: 1200.0,
+            ..viewport
+        };
+        let button = |label: &'static str| Accessible {
+            role: IcedRole::Button,
+            label: Some(label),
+            ..Accessible::default()
+        };
+        let row = |y: f32| Rectangle {
+            x: 0.0,
+            y,
+            width: 400.0,
+            height: 80.0,
+        };
+
+        builder.accessible(None, UNIT, &Accessible::default());
+        builder.traverse(&mut |op| {
+            op.accessible(
+                None,
+                viewport,
+                &Accessible {
+                    role: IcedRole::ScrollView,
+                    ..Accessible::default()
+                },
+            );
+            op.scrollable(
+                None,
+                viewport,
+                content,
+                Vector::new(0.0, 500.0),
+                &mut MockScrollable,
+            );
+            op.traverse(&mut |op| {
+                // Content coordinates; the view is scrolled by 500, so the
+                // window shows y - 500.
+                op.accessible(None, row(100.0), &button("far above"));
+                op.accessible(None, row(500.0), &button("just above"));
+                op.accessible(None, row(590.0), &button("cut at the top"));
+                op.accessible(None, row(650.0), &button("visible"));
+                op.accessible(None, row(790.0), &button("cut at the bottom"));
+                op.accessible(None, row(800.0), &button("just below"));
+                op.accessible(None, row(1200.0), &button("far below"));
+                // A child of a hidden row is hidden with it.
+                op.traverse(&mut |op| {
+                    op.text(None, row(1200.0), "hidden child");
+                });
+            });
+            // Outside the scrollable, in window coordinates.
+            op.accessible(None, row(700.0), &button("composer"));
+        });
+
+        let tree = builder.build();
+        let mut labels: Vec<_> = tree
+            .update
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.label().map(str::to_owned))
+            .filter(|label| label != "Test Window")
+            .collect();
+        labels.sort();
+
+        assert_eq!(
+            labels,
+            ["composer", "cut at the bottom", "cut at the top", "visible"],
+            "only what the viewport shows is read"
+        );
+        assert!(
+            !tree
+                .update
+                .nodes
+                .iter()
+                .any(|(_, node)| node.value() == Some("hidden child")),
+            "text inside a hidden row is hidden"
+        );
     }
 }
