@@ -213,6 +213,9 @@ final class TextTests: XCTestCase {
         showMenu(at: CGPoint(x: 100, y: 487))
         _ = menu("Copy")
         sleep(1)
+        // A tap past the text drops the selection, so the double tap selects afresh.
+        point(300, 487).tap()
+        sleep(1)
         point(40, 487).doubleTap()
         sleep(1)
         _ = menu("Paste")
