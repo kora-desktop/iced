@@ -401,18 +401,27 @@ pub fn log(line: &str) {
     }
 }
 
-/// Copies winit's log of what the keyboard sends the text input into `ios_demo.log`.
-pub fn log_text_input() {
+/// Copies winit's log of what the keyboard sends the text input, and of the
+/// display link that paces redraws, into `ios_demo.log`.
+pub fn log_winit() {
     struct Logger;
+
+    const TARGETS: [(&str, &str); 2] = [
+        ("winit::ios::text_input", "uikit"),
+        ("winit::ios::display_link", "display link:"),
+    ];
 
     impl ::log::Log for Logger {
         fn enabled(&self, metadata: &::log::Metadata<'_>) -> bool {
-            metadata.target().starts_with("winit::ios::text_input")
+            TARGETS
+                .iter()
+                .any(|(target, _)| metadata.target().starts_with(target))
         }
 
         fn log(&self, record: &::log::Record<'_>) {
-            if self.enabled(record.metadata()) {
-                log(&format!("uikit {}", record.args()));
+            let target = record.metadata().target();
+            if let Some((_, prefix)) = TARGETS.iter().find(|(t, _)| target.starts_with(t)) {
+                log(&format!("{prefix} {}", record.args()));
             }
         }
 
