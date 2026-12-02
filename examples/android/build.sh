@@ -6,7 +6,7 @@ set -eu
 cd "$(dirname "$0")"
 abi=${1:-x86_64}
 
-cargo ndk -t "$abi" --platform 29 -o target/jniLibs build -p android --lib --release
+cargo ndk -t "$abi" --platform 29 -o target/jniLibs build -p android --lib --release --keep-going
 
 mkdir -p target/assets
 [ -f target/assets/clip.mp4 ] || ffmpeg -loglevel error -f lavfi -i testsrc2=size=1280x720:rate=30 \
