@@ -26,6 +26,8 @@ pub use program::graphics;
 pub use runtime::futures;
 pub use winit;
 
+#[cfg(target_os = "android")]
+pub mod android;
 pub mod clipboard;
 pub mod conversion;
 
@@ -165,9 +167,17 @@ where
         log::warn!("the text system was built before `system_fonts` could apply");
     }
 
-    let event_loop = EventLoop::with_user_event()
-        .build()
-        .expect("Create event loop");
+    let mut event_loop = EventLoop::with_user_event();
+
+    #[cfg(target_os = "android")]
+    {
+        use winit::platform::android::EventLoopBuilderExtAndroid;
+
+        let app = android::take_app().expect("call `android::set_app` before running on Android");
+        let _ = event_loop.with_android_app(app);
+    }
+
+    let event_loop = event_loop.build().expect("Create event loop");
 
     let graphics_settings = settings.clone().into();
     let display_handle = event_loop.owned_display_handle();
