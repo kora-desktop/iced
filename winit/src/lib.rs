@@ -1703,15 +1703,15 @@ async fn run_instance<P>(
                                         .map(|(id, interface)| (id, interface.into_cache()))
                                         .collect();
 
-                                let rebuild_start = Instant::now();
+                                let update_start = Instant::now();
                                 let actions = update(&mut program, &mut runtime, &mut messages);
+                                frame_log::rebuild(frame_log::Part::Update, update_start.elapsed());
 
                                 user_interfaces = ManuallyDrop::new(build_user_interfaces(
                                     &program,
                                     &mut window_manager,
                                     caches,
                                 ));
-                                frame_log::rebuild(rebuild_start.elapsed());
 
                                 for action in actions {
                                     // Defer all window actions to avoid compositor
@@ -2735,15 +2735,15 @@ async fn run_instance<P>(
                                     .map(|(id, ui)| (id, ui.into_cache()))
                                     .collect();
 
-                            let rebuild_start = Instant::now();
+                            let update_start = Instant::now();
                             let actions = update(&mut program, &mut runtime, &mut messages);
+                            frame_log::rebuild(frame_log::Part::Update, update_start.elapsed());
 
                             user_interfaces = ManuallyDrop::new(build_user_interfaces(
                                 &program,
                                 &mut window_manager,
                                 cached_interfaces,
                             ));
-                            frame_log::rebuild(rebuild_start.elapsed());
 
                             // Widget tree diff may have dropped a focused
                             // widget (e.g. page navigation).  Check the
@@ -2908,11 +2908,15 @@ where
     P::Theme: theme::Base,
 {
     let view_span = debug::view(id);
+    let view_start = Instant::now();
     let view = program.view(id);
+    frame_log::rebuild(frame_log::Part::View, view_start.elapsed());
     view_span.finish();
 
     let layout_span = debug::layout(id);
+    let build_start = Instant::now();
     let user_interface = UserInterface::build(view, size, cache, renderer);
+    frame_log::rebuild(frame_log::Part::Build, build_start.elapsed());
     layout_span.finish();
 
     user_interface
