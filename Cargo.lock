@@ -21,7 +21,7 @@ checksum = "366ffbaa4442f4684d91e2cd7c5ea7c4ed8add41959a31447066e279e432b618"
 [[package]]
 name = "accesskit"
 version = "0.25.2"
-source = "git+https://github.com/kora-desktop/accesskit?rev=4783fda58274c2678deb418b8413ac28f430dc21#4783fda58274c2678deb418b8413ac28f430dc21"
+source = "git+https://github.com/kora-desktop/accesskit?rev=6852040552e08991e221491c07399b590c5fba89#6852040552e08991e221491c07399b590c5fba89"
 dependencies = [
  "uuid",
 ]
@@ -29,7 +29,7 @@ dependencies = [
 [[package]]
 name = "accesskit_android"
 version = "0.9.1"
-source = "git+https://github.com/kora-desktop/accesskit?rev=4783fda58274c2678deb418b8413ac28f430dc21#4783fda58274c2678deb418b8413ac28f430dc21"
+source = "git+https://github.com/kora-desktop/accesskit?rev=6852040552e08991e221491c07399b590c5fba89#6852040552e08991e221491c07399b590c5fba89"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -40,7 +40,7 @@ dependencies = [
 [[package]]
 name = "accesskit_atspi_common"
 version = "0.21.1"
-source = "git+https://github.com/kora-desktop/accesskit?rev=4783fda58274c2678deb418b8413ac28f430dc21#4783fda58274c2678deb418b8413ac28f430dc21"
+source = "git+https://github.com/kora-desktop/accesskit?rev=6852040552e08991e221491c07399b590c5fba89#6852040552e08991e221491c07399b590c5fba89"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -53,7 +53,7 @@ dependencies = [
 [[package]]
 name = "accesskit_consumer"
 version = "0.39.2"
-source = "git+https://github.com/kora-desktop/accesskit?rev=4783fda58274c2678deb418b8413ac28f430dc21#4783fda58274c2678deb418b8413ac28f430dc21"
+source = "git+https://github.com/kora-desktop/accesskit?rev=6852040552e08991e221491c07399b590c5fba89#6852040552e08991e221491c07399b590c5fba89"
 dependencies = [
  "accesskit",
  "hashbrown 0.17.1",
@@ -62,7 +62,7 @@ dependencies = [
 [[package]]
 name = "accesskit_ios"
 version = "0.2.2"
-source = "git+https://github.com/kora-desktop/accesskit?rev=4783fda58274c2678deb418b8413ac28f430dc21#4783fda58274c2678deb418b8413ac28f430dc21"
+source = "git+https://github.com/kora-desktop/accesskit?rev=6852040552e08991e221491c07399b590c5fba89#6852040552e08991e221491c07399b590c5fba89"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -75,7 +75,7 @@ dependencies = [
 [[package]]
 name = "accesskit_unix"
 version = "0.24.1"
-source = "git+https://github.com/kora-desktop/accesskit?rev=4783fda58274c2678deb418b8413ac28f430dc21#4783fda58274c2678deb418b8413ac28f430dc21"
+source = "git+https://github.com/kora-desktop/accesskit?rev=6852040552e08991e221491c07399b590c5fba89#6852040552e08991e221491c07399b590c5fba89"
 dependencies = [
  "accesskit",
  "accesskit_atspi_common",
@@ -1399,7 +1399,7 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 [[package]]
 name = "cryoglyph"
 version = "0.1.0"
-source = "git+https://github.com/playtron-os/cryoglyph.git?rev=f15f81d01d92b6f204c22b41b046dd110a94340c#f15f81d01d92b6f204c22b41b046dd110a94340c"
+source = "git+https://github.com/playtron-os/cryoglyph.git?rev=02a5fd3fed1a22a11b64374057c8eaf6a1076e1d#02a5fd3fed1a22a11b64374057c8eaf6a1076e1d"
 dependencies = [
  "cosmic-text",
  "etagere",
@@ -1618,7 +1618,7 @@ dependencies = [
 [[package]]
 name = "dpi"
 version = "0.1.1"
-source = "git+https://github.com/playtron-os/winit.git?rev=620bd97169405c58e182c2367fbdac3a2dba3fc4#620bd97169405c58e182c2367fbdac3a2dba3fc4"
+source = "git+https://github.com/playtron-os/winit.git?rev=a2c76509e475640a8ca892f6d1fab1478a3b3214#a2c76509e475640a8ca892f6d1fab1478a3b3214"
 
 [[package]]
 name = "dtor"
@@ -2979,8 +2979,12 @@ dependencies = [
  "iced_test",
  "iced_widget",
  "image",
+ "jni 0.21.1",
  "log",
  "mundy",
+ "ndk-context",
+ "objc2 0.5.2",
+ "objc2-foundation 0.2.2",
  "rustc-hash 2.1.3",
  "sysinfo",
  "thiserror 2.0.19",
@@ -3181,8 +3185,10 @@ name = "ios_demo"
 version = "0.1.0"
 dependencies = [
  "iced",
+ "log",
  "objc2 0.6.4",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -4088,7 +4094,7 @@ checksum = "13d2233c9842d08cfe13f9eac96e207ca6a2ea10b80259ebe8ad0268be27d2af"
 [[package]]
 name = "naga"
 version = "28.0.1"
-source = "git+https://github.com/playtron-os/wgpu.git?rev=e63c2e486#e63c2e486a93150f506d66dd5152f0ad5e05208a"
+source = "git+https://github.com/playtron-os/wgpu.git?rev=edb663b828e280780ad97179c07ade9b175a542a#edb663b828e280780ad97179c07ade9b175a542a"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -6306,7 +6312,7 @@ dependencies = [
 [[package]]
 name = "softbuffer"
 version = "0.4.8"
-source = "git+https://github.com/playtron-os/softbuffer.git?rev=97fcabe4e2a1301ef992932dd8686abb510a635f#97fcabe4e2a1301ef992932dd8686abb510a635f"
+source = "git+https://github.com/playtron-os/softbuffer.git?rev=4274b3ff771e5c79f98d4842beb20a38860e7fe8#4274b3ff771e5c79f98d4842beb20a38860e7fe8"
 dependencies = [
  "as-raw-xcb-connection",
  "bytemuck",
@@ -7675,7 +7681,7 @@ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 [[package]]
 name = "wgpu"
 version = "28.0.1"
-source = "git+https://github.com/playtron-os/wgpu.git?rev=e63c2e486#e63c2e486a93150f506d66dd5152f0ad5e05208a"
+source = "git+https://github.com/playtron-os/wgpu.git?rev=edb663b828e280780ad97179c07ade9b175a542a#edb663b828e280780ad97179c07ade9b175a542a"
 dependencies = [
  "arrayvec",
  "bitflags 2.13.1",
@@ -7704,7 +7710,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core"
 version = "28.0.1"
-source = "git+https://github.com/playtron-os/wgpu.git?rev=e63c2e486#e63c2e486a93150f506d66dd5152f0ad5e05208a"
+source = "git+https://github.com/playtron-os/wgpu.git?rev=edb663b828e280780ad97179c07ade9b175a542a#edb663b828e280780ad97179c07ade9b175a542a"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -7736,7 +7742,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-apple"
 version = "28.0.1"
-source = "git+https://github.com/playtron-os/wgpu.git?rev=e63c2e486#e63c2e486a93150f506d66dd5152f0ad5e05208a"
+source = "git+https://github.com/playtron-os/wgpu.git?rev=edb663b828e280780ad97179c07ade9b175a542a#edb663b828e280780ad97179c07ade9b175a542a"
 dependencies = [
  "wgpu-hal",
 ]
@@ -7744,7 +7750,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-emscripten"
 version = "28.0.1"
-source = "git+https://github.com/playtron-os/wgpu.git?rev=e63c2e486#e63c2e486a93150f506d66dd5152f0ad5e05208a"
+source = "git+https://github.com/playtron-os/wgpu.git?rev=edb663b828e280780ad97179c07ade9b175a542a#edb663b828e280780ad97179c07ade9b175a542a"
 dependencies = [
  "wgpu-hal",
 ]
@@ -7752,7 +7758,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-wasm"
 version = "28.0.1"
-source = "git+https://github.com/playtron-os/wgpu.git?rev=e63c2e486#e63c2e486a93150f506d66dd5152f0ad5e05208a"
+source = "git+https://github.com/playtron-os/wgpu.git?rev=edb663b828e280780ad97179c07ade9b175a542a#edb663b828e280780ad97179c07ade9b175a542a"
 dependencies = [
  "wgpu-hal",
 ]
@@ -7760,7 +7766,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-windows-linux-android"
 version = "28.0.1"
-source = "git+https://github.com/playtron-os/wgpu.git?rev=e63c2e486#e63c2e486a93150f506d66dd5152f0ad5e05208a"
+source = "git+https://github.com/playtron-os/wgpu.git?rev=edb663b828e280780ad97179c07ade9b175a542a#edb663b828e280780ad97179c07ade9b175a542a"
 dependencies = [
  "wgpu-hal",
 ]
@@ -7768,7 +7774,7 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "28.0.1"
-source = "git+https://github.com/playtron-os/wgpu.git?rev=e63c2e486#e63c2e486a93150f506d66dd5152f0ad5e05208a"
+source = "git+https://github.com/playtron-os/wgpu.git?rev=edb663b828e280780ad97179c07ade9b175a542a#edb663b828e280780ad97179c07ade9b175a542a"
 dependencies = [
  "android_system_properties",
  "arrayvec",
@@ -7815,7 +7821,7 @@ dependencies = [
 [[package]]
 name = "wgpu-types"
 version = "28.0.1"
-source = "git+https://github.com/playtron-os/wgpu.git?rev=e63c2e486#e63c2e486a93150f506d66dd5152f0ad5e05208a"
+source = "git+https://github.com/playtron-os/wgpu.git?rev=edb663b828e280780ad97179c07ade9b175a542a#edb663b828e280780ad97179c07ade9b175a542a"
 dependencies = [
  "bitflags 2.13.1",
  "bytemuck",
@@ -8263,7 +8269,7 @@ checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
 [[package]]
 name = "winit"
 version = "0.30.12"
-source = "git+https://github.com/playtron-os/winit.git?rev=620bd97169405c58e182c2367fbdac3a2dba3fc4#620bd97169405c58e182c2367fbdac3a2dba3fc4"
+source = "git+https://github.com/playtron-os/winit.git?rev=a2c76509e475640a8ca892f6d1fab1478a3b3214#a2c76509e475640a8ca892f6d1fab1478a3b3214"
 dependencies = [
  "ahash",
  "android-activity",
