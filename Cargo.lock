@@ -1618,7 +1618,7 @@ dependencies = [
 [[package]]
 name = "dpi"
 version = "0.1.1"
-source = "git+https://github.com/playtron-os/winit.git?rev=c3614142d69f36cd766590adb1f6b9f9e4f07834#c3614142d69f36cd766590adb1f6b9f9e4f07834"
+source = "git+https://github.com/playtron-os/winit.git?rev=7c91787624c102847233a82b098039f0fff7d709#7c91787624c102847233a82b098039f0fff7d709"
 
 [[package]]
 name = "dtor"
@@ -3174,15 +3174,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "ios_demo"
-version = "0.1.0"
-dependencies = [
- "iced",
- "objc2 0.6.4",
- "tokio",
 ]
 
 [[package]]
@@ -8263,7 +8254,7 @@ checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
 [[package]]
 name = "winit"
 version = "0.30.12"
-source = "git+https://github.com/playtron-os/winit.git?rev=c3614142d69f36cd766590adb1f6b9f9e4f07834#c3614142d69f36cd766590adb1f6b9f9e4f07834"
+source = "git+https://github.com/playtron-os/winit.git?rev=7c91787624c102847233a82b098039f0fff7d709#7c91787624c102847233a82b098039f0fff7d709"
 dependencies = [
  "ahash",
  "android-activity",

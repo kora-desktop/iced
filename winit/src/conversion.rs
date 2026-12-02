@@ -301,6 +301,8 @@ pub fn window_event(
             }
             Ime::Commit(content) => input_method::Event::Commit(content),
             Ime::Disabled => input_method::Event::Closed,
+            // iced has no surrounding-text editing yet.
+            Ime::DeleteSurrounding { .. } | Ime::Select { .. } => return None,
         })),
         WindowEvent::Focused(focused) => Some(Event::Window(if focused {
             window::Event::Focused

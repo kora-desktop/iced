@@ -2886,7 +2886,7 @@ async fn run_instance<P>(
                                         .with_scale_factor(window.state.scale_factor());
                                     ui.operate(&window.renderer, &mut builder);
                                     let mut tree = builder.build();
-                                    log::info!(
+                                    log::debug!(
                                         "a11y: tree sent, {} nodes, text fields {:?}",
                                         tree.update.nodes.len(),
                                         tree.update
