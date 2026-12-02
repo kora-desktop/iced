@@ -1,0 +1,39 @@
+name: iOS
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "examples/ios_demo/**"
+      - "core/**"
+      - "winit/**"
+      - "wgpu/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/ios.yml"
+  push:
+    branches:
+      - "feat/ios-*"
+jobs:
+  simulator:
+    name: Demo in the iOS simulator
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal --target aarch64-apple-ios-sim
+          rustup default 1.95.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Build, run and drive the demo
+        run: OUT="$RUNNER_TEMP/ios-demo" examples/ios_demo/ios/simulator.sh
+      - name: Upload screenshots and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-demo
+          path: |
+            ${{ runner.temp }}/ios-demo/shots
+            ${{ runner.temp }}/ios-demo/*.log
