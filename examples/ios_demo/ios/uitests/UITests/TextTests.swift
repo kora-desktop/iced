@@ -186,19 +186,21 @@ final class TextTests: XCTestCase {
         tapSend()
         sleep(1)
 
-        // 1c: UIKit selects in the composer (UITextInteraction): a long press selects a word
-        // with the loupe under the finger, the end handle extends the selection, and the
-        // system's edit menu selects all, copies, pastes over a word and cuts one. With the
+        // 1c: UIKit selects in the composer (UITextInteraction): a long press moves the caret
+        // with the loupe under the finger, a double tap selects a word, the end handle extends
+        // the selection, and the system's edit menu selects all, copies, pastes over a word and cuts one. With the
         // keyboard up the composer's line runs from y 477 to 498, its text from x 18.
         point(196, 790).tap()
         sleep(2)
         type("wonderful afternoon tea")
         sleep(1)
         holdWithShot(at: CGPoint(x: 40, y: 487), seconds: 1.6, shotAfter: 1.0, name: "34-loupe")
+        // The loupe moves the caret; a double tap selects the word under it.
+        point(40, 487).doubleTap()
         sleep(1)
         shot("34-word-selected")
         save("34-tree.txt", Data(app.debugDescription.utf8))
-        point(94, 504).press(forDuration: 0.3, thenDragTo: point(190, 504))
+        point(88, 505).press(forDuration: 0.3, thenDragTo: point(190, 504))
         sleep(1)
         shot("35-handle-dragged")
         if !menu("Select All") {
@@ -211,13 +213,13 @@ final class TextTests: XCTestCase {
         showMenu(at: CGPoint(x: 100, y: 487))
         _ = menu("Copy")
         sleep(1)
-        point(40, 487).press(forDuration: 1.2)
+        point(40, 487).doubleTap()
         sleep(1)
         _ = menu("Paste")
         let promptedForCopy = allowPasteShown()
         sleep(1)
         shot("37-pasted-over-word")
-        point(40, 487).press(forDuration: 1.2)
+        point(40, 487).doubleTap()
         sleep(1)
         _ = menu("Cut")
         sleep(1)
