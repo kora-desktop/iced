@@ -359,10 +359,7 @@ where
                     let now = Instant::now();
                     shell.request_redraw_at(state.touch.press(id, position - origin, now));
                 } else if state.focus.is_some() {
-                    state.focus = None;
-                    state.drag_click = None;
-                    state.touch.hide();
-                    shell.request_redraw();
+                    state.touch.press_outside(id, position - origin);
                 }
                 touch_selection::Outcome::None
             }
@@ -391,6 +388,13 @@ where
 
         match outcome {
             touch_selection::Outcome::None => return,
+            touch_selection::Outcome::Unfocus => {
+                state.focus = None;
+                state.drag_click = None;
+                state.touch.hide();
+                shell.request_redraw();
+                return;
+            }
             touch_selection::Outcome::Click(at) => {
                 state.focus = Some(Focus::now());
                 shell.publish(on_edit(Action::Click(at)));
@@ -1715,6 +1719,7 @@ where
                     color: Color::from_rgba(0.0, 0.0, 0.0, 0.3),
                     offset: Vector::new(0.0, 2.0),
                     blur_radius: 8.0,
+                    ..Shadow::default()
                 },
                 ..renderer::Quad::default()
             },

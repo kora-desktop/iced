@@ -379,6 +379,59 @@ check "1b correction replaced the right word" "wait_logged 'composer \"日本 I 
 shot corrected-away-from-cursor
 tool 3
 
+note "1c: a long press selects a word, a handle extends it, the menu edits it"
+check "the composer sent before 1c" "wait_logged 'chat sent \"日本 I saw the cat\"'"
+ime --es op commit --es text "'wonderful afternoon tea'"
+check "1c text to select" "wait_logged 'composer \"wonderful afternoon tea\" at 0:23'"
+# The composer's line, inside the safe area: 8 px of screen padding, 10 of the editor's,
+# 16 px text on 21 px lines. Its menu sits 8 px above the line, 48 px tall, from x 8:
+# Cut, Copy, Paste and Select all, about 58, 68, 70 and 96 px wide.
+line_top=$(($(dp "$height") - $(inset top) - $(inset bottom) - 8 - 41 + 10))
+menu_y=$((line_top - 32))
+hold() {
+    adb shell input swipe "$(px "$(($(inset left) + $1))")" "$(px "$(($(inset top) + $2))")" \
+        "$(px "$(($(inset left) + $1))")" "$(px "$(($(inset top) + $2))")" 1500
+    sleep 2
+}
+wait_logged_re() {
+    for _ in $(seq 40); do adb logcat -d -s iced:I | grep -q -E "$1" && return 0; sleep 0.5; done
+    return 1
+}
+hold 40 $((line_top + 10))
+check "1c long press selected the word" \
+    "wait_logged_re 'composer \"wonderful afternoon tea\" at 0:(9 from 0:0|0 from 0:9)\$'"
+shot 1c-word-selected
+# The end handle hangs below the end of "wonderful", about 76 px of text in.
+swipe 104 $((line_top + 31)) 190 $((line_top + 31)) 800
+sleep 2
+check "1c the end handle extended the selection" \
+    "wait_logged_re 'composer \"wonderful afternoon tea\" at 0:(1[0-9]|2[0-3]) from 0:0\$'"
+shot 1c-handle-dragged
+tap 252 $menu_y
+check "1c menu: select all" \
+    "wait_logged_re 'composer \"wonderful afternoon tea\" at 0:(23 from 0:0|0 from 0:23)\$'"
+shot 1c-menu-select-all
+composers=$(logged 'composer ')
+swipe 200 300 200 600 500
+sleep 2
+check "1c selection survives a scroll of the thread" "[ \$(logged 'composer ') -eq $composers ] && keyboard_shown"
+shot 1c-after-scroll
+tap 100 $menu_y
+ime --es op clip-get
+clip_is() { adb logcat -d -s testime:I | grep 'clip-get' | tail -1 | grep -q -x ".*clip-get ok: $1"; }
+check "1c menu: copy" "clip_is 'wonderful afternoon tea'"
+hold 40 $((line_top + 10))
+tap 169 $menu_y
+check "1c menu: paste over a word" "wait_logged 'composer \"wonderful afternoon tea afternoon tea\"'"
+shot 1c-menu-paste
+hold 40 $((line_top + 10))
+tap 37 $menu_y
+check "1c menu: cut" "wait_logged 'composer \" afternoon tea afternoon tea\"'"
+ime --es op clip-get
+check "1c the cut word is on the clipboard" "clip_is wonderful"
+shot 1c-menu-cut
+tool 3
+
 note "1e: rotate with the keyboard up"
 adb shell ime reset > /dev/null
 sleep 2
