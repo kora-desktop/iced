@@ -1430,7 +1430,10 @@ async fn run_instance<P>(
                             window.request_frame();
                         }
                     }
-                    event::Event::Suspended => {
+                    // iOS keeps the layer across suspend and only forbids drawing in
+                    // the background, which `Occluded` reports; a new surface there
+                    // would stack another Metal layer on the old one.
+                    event::Event::Suspended if cfg!(target_os = "android") => {
                         for (_id, window) in window_manager.iter_mut() {
                             window.surface = None;
                         }
@@ -1524,7 +1527,7 @@ async fn run_instance<P>(
                             continue;
                         };
 
-                        if window.surface.is_none() {
+                        if window.surface.is_none() || cfg!(target_os = "ios") && window.occluded {
                             continue;
                         }
 
@@ -2212,6 +2215,13 @@ async fn run_instance<P>(
                                 #[cfg(feature = "a11y")]
                                 {
                                     a11y_tree_dirty = true;
+                                }
+                            }
+                            winit::event::WindowEvent::Occluded(occluded) => {
+                                window.occluded = occluded;
+
+                                if !occluded {
+                                    window.request_frame();
                                 }
                             }
                             winit::event::WindowEvent::ThemeChanged(theme) => {
