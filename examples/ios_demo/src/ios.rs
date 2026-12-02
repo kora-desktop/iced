@@ -400,3 +400,26 @@ pub fn log(line: &str) {
         let _ = writeln!(file, "{line}");
     }
 }
+
+/// Copies winit's log of what the keyboard sends the text input into `ios_demo.log`.
+pub fn log_text_input() {
+    struct Logger;
+
+    impl ::log::Log for Logger {
+        fn enabled(&self, metadata: &::log::Metadata<'_>) -> bool {
+            metadata.target().starts_with("winit::ios::text_input")
+        }
+
+        fn log(&self, record: &::log::Record<'_>) {
+            if self.enabled(record.metadata()) {
+                log(&format!("uikit {}", record.args()));
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    if ::log::set_logger(&Logger).is_ok() {
+        ::log::set_max_level(::log::LevelFilter::Debug);
+    }
+}

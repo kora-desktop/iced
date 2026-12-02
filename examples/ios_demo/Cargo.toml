@@ -11,3 +11,6 @@ iced = { path = "../..", default-features = false, features = ["wgpu", "crisp", 
 [target.'cfg(target_os = "ios")'.dependencies]
 objc2 = "0.6"
 tokio = { workspace = true, features = ["time"] }
+# winit logs the keyboard's text input calls through `tracing`, which forwards them to `log`.
+log = "0.4"
+tracing = { version = "0.1", default-features = false, features = ["std", "log"] }
