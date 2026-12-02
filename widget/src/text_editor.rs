@@ -32,6 +32,7 @@
 //! }
 //! ```
 pub mod drag;
+pub mod touch_selection;
 
 use crate::core::alignment;
 use crate::core::clipboard;
@@ -41,6 +42,7 @@ use crate::core::keyboard;
 use crate::core::keyboard::key;
 use crate::core::layout::{self, Layout};
 use crate::core::mouse;
+use crate::core::overlay;
 use crate::core::renderer;
 use crate::core::text::editor::Editor as _;
 use crate::core::text::highlighter::{self, Highlighter};
@@ -337,6 +339,100 @@ where
     pub fn class(mut self, class: impl Into<Theme::Class<'a>>) -> Self {
         self.class = class.into();
         self
+    }
+
+    /// Drives the touch gestures of `touch_selection` with a finger's `event`.
+    fn update_touch(
+        &self,
+        state: &mut State<Highlighter>,
+        event: &touch::Event,
+        bounds: Rectangle,
+        renderer: &Renderer,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        let origin = Vector::new(bounds.x + self.padding.left, bounds.y + self.padding.top);
+
+        let outcome = match *event {
+            touch::Event::FingerPressed { id, position } => {
+                if bounds.contains(position) {
+                    let now = Instant::now();
+                    shell.request_redraw_at(state.touch.press(id, position - origin, now));
+                } else if state.focus.is_some() {
+                    state.touch.press_outside(id, position - origin);
+                }
+                touch_selection::Outcome::None
+            }
+            touch::Event::FingerMoved { id, position } => {
+                // A finger held past the long press selects even if no redraw came.
+                let held = state.touch.tick(Instant::now());
+                self.apply_touch(state, held, renderer, shell);
+                state.touch.moved(id, position - origin)
+            }
+            touch::Event::FingerLifted { id, .. } => {
+                let held = state.touch.tick(Instant::now());
+                self.apply_touch(state, held, renderer, shell);
+                state.touch.lifted(id)
+            }
+            touch::Event::FingerLost { id, .. } => {
+                state.touch.lost(id);
+                touch_selection::Outcome::None
+            }
+        };
+
+        self.apply_touch(state, outcome, renderer, shell);
+    }
+
+    /// Applies what the touch gestures ask for.
+    fn apply_touch(
+        &self,
+        state: &mut State<Highlighter>,
+        outcome: touch_selection::Outcome,
+        renderer: &Renderer,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        let Some(on_edit) = self.on_edit.as_ref() else {
+            return;
+        };
+
+        match outcome {
+            touch_selection::Outcome::None => return,
+            touch_selection::Outcome::Unfocus => {
+                state.focus = None;
+                state.drag_click = None;
+                state.touch.hide();
+                shell.request_redraw();
+                return;
+            }
+            touch_selection::Outcome::Click(at) => {
+                state.focus = Some(Focus::now());
+                shell.publish(on_edit(Action::Click(at)));
+            }
+            touch_selection::Outcome::SelectWord(at) => {
+                state.focus = Some(Focus::now());
+                shell.publish(on_edit(Action::Click(at)));
+                shell.publish(on_edit(Action::SelectWord));
+            }
+            touch_selection::Outcome::Drag(at) => {
+                shell.publish(on_edit(Action::Drag(at)));
+            }
+            touch_selection::Outcome::Scroll(pixels) => {
+                if self.content.0.borrow().editor.bounds().height >= i32::MAX as f32 {
+                    return;
+                }
+                let text_size = self.text_size.unwrap_or_else(|| renderer.default_size());
+                let line_height: f32 = self.line_height.to_absolute(text_size).into();
+                let lines = pixels / line_height + state.partial_scroll;
+                state.partial_scroll = lines.fract();
+                if lines as i32 != 0 {
+                    shell.publish(on_edit(Action::Scroll {
+                        lines: lines as i32,
+                    }));
+                }
+            }
+        }
+
+        shell.capture_event();
+        shell.request_redraw();
     }
 
     /// Drives a drag of the selection. Returns whether `event` was the
@@ -691,6 +787,7 @@ pub struct State<Highlighter: text::Highlighter> {
     last_click: Option<mouse::Click>,
     drag_click: Option<mouse::click::Kind>,
     drag: drag::Gesture,
+    touch: touch_selection::Touch,
     partial_scroll: f32,
     last_theme: RefCell<Option<String>>,
     highlighter: RefCell<Highlighter>,
@@ -764,6 +861,7 @@ where
             last_click: None,
             drag_click: None,
             drag: drag::Gesture::default(),
+            touch: touch_selection::Touch::default(),
             partial_scroll: 0.0,
             last_theme: RefCell::default(),
             highlighter: RefCell::new(Highlighter::new(&self.highlighter_settings)),
@@ -889,6 +987,16 @@ where
                         focus.now + Duration::from_millis(millis_until_redraw as u64),
                     );
                 }
+
+                let outcome = state.touch.tick(*now);
+                self.apply_touch(state, outcome, renderer, shell);
+            }
+            // Typing hides the handles and the menu.
+            Event::Keyboard(keyboard::Event::KeyPressed { .. })
+            | Event::InputMethod(
+                input_method::Event::Commit(_) | input_method::Event::DeleteSurrounding { .. },
+            ) => {
+                state.touch.hide();
             }
             Event::Clipboard(clipboard::Event::Read(Ok(content))) => {
                 if let clipboard::Content::Text(text) = content.as_ref()
@@ -901,18 +1009,32 @@ where
             _ => {}
         }
 
-        if self.drag_selection(state, event, layout.bounds(), cursor, viewport, shell) {
+        // Fingers select as on phones; see `touch_selection`.
+        let is_touch = if let Event::Touch(event) = event {
+            self.update_touch(state, event, layout.bounds(), renderer, shell);
+            true
+        } else {
+            false
+        };
+
+        if !is_touch && self.drag_selection(state, event, layout.bounds(), cursor, viewport, shell)
+        {
             return;
         }
 
-        if let Some(update) = Update::from_event(
-            event,
-            state,
-            layout.bounds(),
-            self.padding,
-            cursor,
-            self.key_binding.as_deref(),
-        ) {
+        if let Some(update) = (!is_touch)
+            .then(|| {
+                Update::from_event(
+                    event,
+                    state,
+                    layout.bounds(),
+                    self.padding,
+                    cursor,
+                    self.key_binding.as_deref(),
+                )
+            })
+            .flatten()
+        {
             match update {
                 Update::Click(click)
                     if matches!(event, Event::Mouse(_))
@@ -984,6 +1106,22 @@ where
                     }
                     Ime::Commit(text) => {
                         shell.publish(on_edit(Action::Edit(Edit::Paste(Arc::new(text)))));
+                    }
+                    Ime::DeleteSurrounding { before, after } => {
+                        shell.publish(on_edit(Action::Edit(Edit::DeleteSurrounding {
+                            before,
+                            after,
+                        })));
+                    }
+                    Ime::Select { cursor, anchor } => {
+                        // The surrounding text is the cursor's line.
+                        let line = self.content.0.borrow().editor.cursor().position.line;
+                        let at = |column| text::editor::Position { line, column };
+
+                        shell.publish(on_edit(Action::SelectRange {
+                            cursor: at(cursor),
+                            anchor: at(anchor),
+                        }));
                     }
                 },
                 Update::Binding(binding) => {
@@ -1274,6 +1412,43 @@ where
         }
     }
 
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut widget::Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        let on_edit = self.on_edit.as_deref()?;
+        let state = tree.state.downcast_mut::<State<Highlighter>>();
+        if state.focus.is_none() || !state.touch.has_handles() {
+            return None;
+        }
+
+        let text_bounds = (layout.bounds() + translation).shrink(self.padding);
+        let clip = text_bounds.intersection(&(*viewport + translation))?;
+        let text_size = self.text_size.unwrap_or_else(|| renderer.default_size());
+
+        let class = &self.class;
+
+        Some(overlay::Element::new(Box::new(touch_selection::Overlay {
+            target: Box::new(TouchTarget {
+                state,
+                content: self.content,
+                on_edit,
+            }),
+            colors: Box::new(move |theme: &Theme| {
+                let style = theme.style(class, Status::Focused { is_hovered: false });
+                (style.selection, style.value)
+            }),
+            origin: text_bounds.position() - Point::ORIGIN,
+            clip,
+            line_height: self.line_height.to_absolute(text_size).into(),
+            font: self.font.unwrap_or_else(|| renderer.default_font()),
+        })))
+    }
+
     fn mouse_interaction(
         &self,
         tree: &widget::Tree,
@@ -1337,6 +1512,57 @@ where
             }
         } else {
             operation.text(self.id.as_ref(), layout.bounds(), &self.content.text());
+        }
+    }
+}
+
+/// The handles and the floating menu of a selection made by touch, drawn above
+/// everything else so they can reach past the editor.
+/// A text editor, as the touch selection overlay serves it.
+struct TouchTarget<'a, Highlighter, Message, Renderer>
+where
+    Highlighter: text::Highlighter,
+    Renderer: text::Renderer,
+{
+    state: &'a mut State<Highlighter>,
+    content: &'a Content<Renderer>,
+    on_edit: &'a dyn Fn(Action) -> Message,
+}
+
+impl<Highlighter, Message, Renderer> touch_selection::Target<Message>
+    for TouchTarget<'_, Highlighter, Message, Renderer>
+where
+    Highlighter: text::Highlighter,
+    Renderer: text::Renderer,
+{
+    fn touch(&self) -> &touch_selection::Touch {
+        &self.state.touch
+    }
+
+    fn touch_mut(&mut self) -> &mut touch_selection::Touch {
+        &mut self.state.touch
+    }
+
+    fn selection(&self) -> Selection {
+        self.content.0.borrow().editor.selection()
+    }
+
+    fn request(&mut self, request: touch_selection::Request, shell: &mut Shell<'_, Message>) {
+        use touch_selection::Request;
+
+        match request {
+            Request::Click(at) => shell.publish((self.on_edit)(Action::Click(at))),
+            Request::Drag(at) => shell.publish((self.on_edit)(Action::Drag(at))),
+            Request::SelectAll => shell.publish((self.on_edit)(Action::SelectAll)),
+            Request::Cut | Request::Copy => {
+                if let Some(selection) = self.content.selection() {
+                    shell.write_clipboard(clipboard::Content::Text(selection));
+                    if request == Request::Cut {
+                        shell.publish((self.on_edit)(Action::Edit(Edit::Delete)));
+                    }
+                }
+            }
+            Request::Paste => shell.read_clipboard(clipboard::Kind::Text),
         }
     }
 }
@@ -1519,6 +1745,14 @@ enum Ime {
         selection: Option<ops::Range<usize>>,
     },
     Commit(String),
+    DeleteSurrounding {
+        before: usize,
+        after: usize,
+    },
+    Select {
+        cursor: usize,
+        anchor: usize,
+    },
 }
 
 impl<Message> Update<Message> {
@@ -1620,6 +1854,20 @@ impl<Message> Update<Message> {
                 }
                 input_method::Event::Commit(content) if state.focus.is_some() => {
                     Some(Update::InputMethod(Ime::Commit(content.clone())))
+                }
+                input_method::Event::DeleteSurrounding { before, after }
+                    if state.focus.is_some() =>
+                {
+                    Some(Update::InputMethod(Ime::DeleteSurrounding {
+                        before: *before,
+                        after: *after,
+                    }))
+                }
+                input_method::Event::Select { cursor, anchor } if state.focus.is_some() => {
+                    Some(Update::InputMethod(Ime::Select {
+                        cursor: *cursor,
+                        anchor: *anchor,
+                    }))
                 }
                 _ => None,
             },

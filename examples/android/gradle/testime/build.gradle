@@ -1,0 +1,23 @@
+plugins {
+    id "com.android.application"
+}
+
+// A scripted input method for the emulator run: it sends the composition, commit and
+// replacement calls a real keyboard makes, and reads and writes the clipboard as another app.
+android {
+    namespace "rs.iced.testime"
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "rs.iced.testime"
+        minSdk 29
+        targetSdk 35
+        versionCode 1
+        versionName "0.1.0"
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}

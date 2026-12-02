@@ -51,6 +51,7 @@ use crate::core::keyboard;
 use crate::core::keyboard::key;
 use crate::core::layout;
 use crate::core::mouse::{self, click};
+use crate::core::overlay;
 use crate::core::renderer;
 use crate::core::text::paragraph::{self, Paragraph as _};
 use crate::core::text::{self, Text};
@@ -65,6 +66,7 @@ use crate::core::{
     Alignment, Background, Border, Color, Element, Event, InputMethod, Layout, Length, Outline,
     Padding, Pixels, Point, Rectangle, Shell, Size, Theme, Vector, Widget,
 };
+use crate::text_editor::touch_selection;
 
 /// A field that can be filled with text.
 ///
@@ -723,6 +725,296 @@ where
     }
 }
 
+impl<Message, Theme, Renderer> TextInput<'_, Message, Theme, Renderer>
+where
+    Message: Clone,
+    Theme: Catalog,
+    Renderer: text::Renderer,
+{
+    /// The value as drawn: dots when secure.
+    fn shown_value(&self) -> Value {
+        if self.is_secure {
+            self.value.secure()
+        } else {
+            self.value.clone()
+        }
+    }
+
+    /// Drives the touch gestures of `touch_selection` with a finger's `event`.
+    fn update_touch(
+        &mut self,
+        tree: &mut Tree,
+        event: &touch::Event,
+        layout: Layout<'_>,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        if self.on_input.is_none() {
+            return;
+        }
+
+        let text_bounds = layout.children().next().unwrap().bounds();
+        let shown = self.shown_value();
+        let state = state::<Renderer>(tree);
+        let origin = touch_origin(text_bounds, &shown, state, self.alignment);
+
+        let outcome = match *event {
+            touch::Event::FingerPressed { id, position } => {
+                if layout.bounds().contains(position) {
+                    let now = Instant::now();
+                    shell.request_redraw_at(state.touch.press(id, position - origin, now));
+                } else if state.is_focused.is_some() {
+                    state.touch.press_outside(id, position - origin);
+                }
+                touch_selection::Outcome::None
+            }
+            touch::Event::FingerMoved { id, position } => {
+                // A finger held past the long press selects even if no redraw came.
+                let held = state.touch.tick(Instant::now());
+                self.apply_touch(tree, held, shell);
+                self::state::<Renderer>(tree)
+                    .touch
+                    .moved(id, position - origin)
+            }
+            touch::Event::FingerLifted { id, .. } => {
+                let held = state.touch.tick(Instant::now());
+                self.apply_touch(tree, held, shell);
+                let touch = &mut self::state::<Renderer>(tree).touch;
+                let outcome = touch.lifted(id);
+                // Lifting after a long press opens the menu, which no other event draws.
+                if touch.has_menu() {
+                    shell.request_redraw();
+                }
+                outcome
+            }
+            touch::Event::FingerLost { id, .. } => {
+                state.touch.lost(id);
+                touch_selection::Outcome::None
+            }
+        };
+
+        self.apply_touch(tree, outcome, shell);
+    }
+
+    /// Applies what the touch gestures ask for.
+    fn apply_touch(
+        &mut self,
+        tree: &mut Tree,
+        outcome: touch_selection::Outcome,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        use touch_selection::Outcome;
+
+        let shown = self.shown_value();
+        let state = state::<Renderer>(tree);
+        // The text's own space is the paragraph's.
+        let index = |state: &State<Renderer::Paragraph>, at: Point| index_at(state, &shown, at.x);
+
+        match outcome {
+            // A drag on a single line scrolls whatever holds it.
+            Outcome::None | Outcome::Scroll(_) => return,
+            Outcome::Unfocus => {
+                state.is_focused = None;
+                state.touch.hide();
+                shell.request_redraw();
+                return;
+            }
+            Outcome::Click(at) => {
+                let position = index(state, at);
+                touch_focus(state);
+                state.cursor.move_to(position);
+            }
+            Outcome::SelectWord(at) => {
+                let position = index(state, at);
+                touch_focus(state);
+                state.touch_word = if self.is_secure {
+                    (0, self.value.len())
+                } else {
+                    (
+                        self.value.previous_start_of_word(position),
+                        self.value.next_end_of_word(position),
+                    )
+                };
+                state
+                    .cursor
+                    .select_range(state.touch_word.0, state.touch_word.1);
+            }
+            // Only a long press drags here; the handles drag in the overlay.
+            Outcome::Drag(at) => {
+                let position = index(state, at);
+                let (start, end) = state.touch_word;
+                if self.is_secure {
+                    state.cursor.select_all(&self.value);
+                } else if position < start {
+                    state
+                        .cursor
+                        .select_range(end, self.value.previous_start_of_word(position));
+                } else {
+                    state
+                        .cursor
+                        .select_range(start, self.value.next_end_of_word(position).max(end));
+                }
+            }
+        }
+
+        shell.capture_event();
+        shell.request_redraw();
+    }
+}
+
+/// Focuses `state` for a finger, keeping the focus it has.
+fn touch_focus<P: text::Paragraph>(state: &mut State<P>) {
+    let now = Instant::now();
+
+    match &mut state.is_focused {
+        Some(focus) => focus.updated_at = now,
+        None => {
+            state.is_focused = Some(Focus {
+                updated_at: now,
+                now,
+                is_window_focused: true,
+            });
+        }
+    }
+}
+
+/// Where the text's own space, as `touch_selection` takes it, starts on the
+/// screen: the text's start, moved by its alignment and its scroll.
+fn touch_origin<P: text::Paragraph>(
+    text_bounds: Rectangle,
+    shown: &Value,
+    state: &State<P>,
+    alignment: alignment::Horizontal,
+) -> Vector {
+    let shift = alignment_offset(text_bounds.width, state.value.raw().min_width(), alignment)
+        - offset(text_bounds, shown, state);
+
+    Vector::new(text_bounds.x + shift, text_bounds.y)
+}
+
+/// The grapheme index nearest `x`, in the text's own space.
+fn index_at<P: text::Paragraph>(state: &State<P>, shown: &Value, x: f32) -> usize {
+    let paragraph = state.value.raw();
+    let text = shown.to_string();
+    let hit = paragraph
+        .hit_test(Point::new(x.max(0.0), paragraph.min_height() / 2.0))
+        .map(text::Hit::cursor);
+
+    match hit {
+        Some(byte) => unicode_segmentation::UnicodeSegmentation::graphemes(
+            &text[..byte.min(text.len())],
+            true,
+        )
+        .count(),
+        None if x <= 0.0 => 0,
+        None => shown.len(),
+    }
+}
+
+/// The caret or the selection of `state`, in the text's own space.
+fn touch_selection_of<P: text::Paragraph>(
+    state: &State<P>,
+    shown: &Value,
+    line_height: f32,
+) -> text::editor::Selection {
+    let x = |index: usize| {
+        state
+            .value
+            .raw()
+            .grapheme_position(0, index)
+            .map_or(0.0, |point| point.x)
+    };
+
+    match state.cursor.state(shown) {
+        cursor::State::Index(index) => text::editor::Selection::Caret(Point::new(x(index), 0.0)),
+        cursor::State::Selection { start, end } => {
+            let (low, high) = (x(start.min(end)), x(start.max(end)));
+            text::editor::Selection::Range(vec![Rectangle::new(
+                Point::new(low, 0.0),
+                Size::new(high - low, line_height),
+            )])
+        }
+    }
+}
+
+/// A text input, as the touch selection overlay serves it.
+struct TouchTarget<'a, P: text::Paragraph, Message> {
+    state: &'a mut State<P>,
+    value: &'a mut Value,
+    shown: Value,
+    is_secure: bool,
+    line_height: f32,
+    on_input: &'a dyn Fn(String) -> Message,
+}
+
+impl<P: text::Paragraph, Message> touch_selection::Target<Message> for TouchTarget<'_, P, Message> {
+    fn touch(&self) -> &touch_selection::Touch {
+        &self.state.touch
+    }
+
+    fn touch_mut(&mut self) -> &mut touch_selection::Touch {
+        &mut self.state.touch
+    }
+
+    fn selection(&self) -> text::editor::Selection {
+        touch_selection_of(self.state, &self.shown, self.line_height)
+    }
+
+    fn request(&mut self, request: touch_selection::Request, shell: &mut Shell<'_, Message>) {
+        use touch_selection::Request;
+
+        let index = |state: &State<P>, at: Point| index_at(state, &self.shown, at.x);
+
+        match request {
+            Request::Click(at) => {
+                let position = index(self.state, at);
+                self.state.cursor.move_to(position);
+            }
+            Request::Drag(at) => {
+                let position = index(self.state, at);
+                let anchor = self.state.cursor.start(self.value);
+                self.state.cursor.select_range(anchor, position);
+            }
+            Request::SelectAll => self.state.cursor.select_all(self.value),
+            Request::Copy | Request::Cut => {
+                let Some((start, end)) = self.state.cursor.selection(self.value) else {
+                    return;
+                };
+                if !self.is_secure {
+                    shell.write_clipboard(clipboard::Content::Text(
+                        self.value.select(start, end).to_string(),
+                    ));
+                }
+                if request == Request::Copy || self.is_secure {
+                    return;
+                }
+
+                let state = &mut *self.state;
+                commit_pending_impl(
+                    &mut state.pending_entry,
+                    &mut state.pending_edit_kind,
+                    &mut state.undo_stack,
+                );
+                state.undo_stack.push(HistoryEntry {
+                    value: self.value.clone(),
+                    cursor: state.cursor,
+                });
+                state.redo_stack.clear();
+
+                let mut editor = Editor::new(self.value, &mut state.cursor);
+                editor.delete();
+                shell.publish((self.on_input)(editor.contents()));
+            }
+            Request::Paste => {
+                self.state.is_pasting = Some(Paste::Reading);
+                self.state.touch_paste = true;
+                shell.read_clipboard(clipboard::Kind::Text);
+            }
+        }
+
+        shell.request_redraw();
+    }
+}
+
 impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
     for TextInput<'_, Message, Theme, Renderer>
 where
@@ -761,6 +1053,51 @@ where
         limits: &layout::Limits,
     ) -> layout::Node {
         self.layout(tree, renderer, limits, None)
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        let on_input = self.on_input.as_deref()?;
+        let state = tree.state.downcast_mut::<State<Renderer::Paragraph>>();
+        if state.is_focused.is_none() || !state.touch.has_handles() {
+            return None;
+        }
+
+        let text_bounds = layout.children().next()?.bounds();
+        let shown = if self.is_secure {
+            self.value.secure()
+        } else {
+            self.value.clone()
+        };
+        let origin = touch_origin(text_bounds, &shown, state, self.alignment);
+        let clip = (text_bounds + translation).intersection(&(*viewport + translation))?;
+        let class = &self.class;
+        let font = self.font.unwrap_or_else(|| renderer.default_font());
+
+        Some(overlay::Element::new(Box::new(touch_selection::Overlay {
+            target: Box::new(TouchTarget {
+                state,
+                value: &mut self.value,
+                shown,
+                is_secure: self.is_secure,
+                line_height: text_bounds.height,
+                on_input,
+            }),
+            colors: Box::new(move |theme: &Theme| {
+                let style = theme.style(class, Status::Focused { is_hovered: false });
+                (style.selection, style.value)
+            }),
+            origin: origin + translation,
+            clip,
+            line_height: text_bounds.height,
+            font,
+        })))
     }
 
     fn operate(
@@ -808,6 +1145,17 @@ where
         // Track focus state before processing event to detect unfocus
         let was_focused = state::<Renderer>(tree).is_focused();
 
+        // Typing hides the selection handles and the menu.
+        if matches!(
+            event,
+            Event::Keyboard(keyboard::Event::KeyPressed { .. })
+                | Event::InputMethod(
+                    input_method::Event::Commit(_) | input_method::Event::DeleteSurrounding { .. }
+                )
+        ) {
+            state::<Renderer>(tree).touch.hide();
+        }
+
         let update_cache = |state, value| {
             replace_paragraph(
                 renderer,
@@ -822,8 +1170,11 @@ where
         };
 
         match &event {
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
-            | Event::Touch(touch::Event::FingerPressed { .. }) => {
+            // Fingers select as on phones; see `touch_selection`.
+            Event::Touch(event) => {
+                self.update_touch(tree, event, layout, shell);
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 let state = state::<Renderer>(tree);
                 let cursor_before = state.cursor;
 
@@ -921,13 +1272,10 @@ where
                     shell.capture_event();
                 }
             }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
-            | Event::Touch(touch::Event::FingerLifted { .. })
-            | Event::Touch(touch::Event::FingerLost { .. }) => {
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                 state::<Renderer>(tree).is_dragging = None;
             }
-            Event::Mouse(mouse::Event::CursorMoved { position })
-            | Event::Touch(touch::Event::FingerMoved { position, .. }) => {
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
                 let state = state::<Renderer>(tree);
 
                 if let Some(is_dragging) = &state.is_dragging {
@@ -1543,6 +1891,11 @@ where
                     shell.publish(message);
                     shell.capture_event();
 
+                    // A paste from the touch menu has no key release to end it.
+                    if std::mem::take(&mut state.touch_paste) {
+                        state.is_pasting = None;
+                    }
+
                     focus.updated_at = Instant::now();
                     update_cache(state, &self.value);
                     return;
@@ -1603,6 +1956,61 @@ where
                         update_cache(state, &self.value);
                     }
                 }
+                input_method::Event::DeleteSurrounding { before, after } => {
+                    let state = state::<Renderer>(tree);
+
+                    if let Some(focus) = &mut state.is_focused {
+                        let Some(on_input) = &self.on_input else {
+                            return;
+                        };
+                        if state.cursor.selection(&self.value).is_some() {
+                            return;
+                        }
+
+                        let caret = state.cursor.end(&self.value);
+                        let byte = self.value.byte_offset(caret);
+                        let start = index_at_byte(&self.value, byte.saturating_sub(*before), false);
+                        let end = index_at_byte(&self.value, byte.saturating_add(*after), true);
+                        if start == end {
+                            return;
+                        }
+
+                        commit_pending_impl(
+                            &mut state.pending_entry,
+                            &mut state.pending_edit_kind,
+                            &mut state.undo_stack,
+                        );
+                        state.undo_stack.push(HistoryEntry {
+                            value: self.value.clone(),
+                            cursor: state.cursor,
+                        });
+                        state.redo_stack.clear();
+
+                        state.cursor.select_range(start, end);
+                        let mut editor = Editor::new(&mut self.value, &mut state.cursor);
+                        editor.delete();
+
+                        focus.updated_at = Instant::now();
+                        let message = (on_input)(editor.contents());
+                        shell.publish(message);
+                        shell.capture_event();
+
+                        update_cache(state, &self.value);
+                    }
+                }
+                input_method::Event::Select { cursor, anchor } => {
+                    let state = state::<Renderer>(tree);
+
+                    if let Some(focus) = &mut state.is_focused {
+                        let cursor = index_at_byte(&self.value, *cursor, false);
+                        let anchor = index_at_byte(&self.value, *anchor, false);
+
+                        state.cursor.select_range(anchor, cursor);
+                        focus.updated_at = Instant::now();
+                        shell.capture_event();
+                        shell.request_redraw();
+                    }
+                }
             },
             Event::Window(window::Event::Unfocused) => {
                 let state = state::<Renderer>(tree);
@@ -1623,6 +2031,12 @@ where
             }
             Event::Window(window::Event::RedrawRequested(now)) => {
                 let state = state::<Renderer>(tree);
+
+                if state.is_focused.is_some() {
+                    let held = state.touch.tick(*now);
+                    self.apply_touch(tree, held, shell);
+                }
+                let state = self::state::<Renderer>(tree);
 
                 if let Some(focus) = &mut state.is_focused
                     && focus.is_window_focused
@@ -1822,6 +2236,12 @@ pub struct State<P: text::Paragraph> {
     /// Set by [`operation::Focusable::press`] when a gamepad Confirm reaches
     /// this field; consumed in the next `update()` to publish `on_press`.
     press_pending: bool,
+    /// The touch gestures: long press, handles and the floating menu.
+    touch: touch_selection::Touch,
+    /// Whether the clipboard read under way is the touch menu's paste.
+    touch_paste: bool,
+    /// The word a long press selected: dragging on extends by whole words.
+    touch_word: (usize, usize),
     /// The previous status before the last border color transition (for animation).
     previous_status: Option<Status>,
     /// When the last border status transition started.
@@ -2052,6 +2472,17 @@ fn offset<P: text::Paragraph>(text_bounds: Rectangle, value: &Value, state: &Sta
 
 /// The text of `value`, with the byte offsets of the caret and of the
 /// selection's other end.
+/// The grapheme index at a byte offset of `value`, rounded down, or up when `up`.
+fn index_at_byte(value: &Value, byte: usize, up: bool) -> usize {
+    let after = (0..=value.len()).find(|&index| value.byte_offset(index) >= byte);
+
+    match after {
+        Some(index) if up || value.byte_offset(index) == byte => index,
+        Some(index) => index.saturating_sub(1),
+        None => value.len(),
+    }
+}
+
 fn surrounding(value: &Value, cursor: &Cursor) -> input_method::Surrounding {
     let (caret, anchor) = match cursor.state(value) {
         cursor::State::Index(index) => (index, index),
