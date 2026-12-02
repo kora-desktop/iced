@@ -24,17 +24,19 @@ fn android_main(app: iced::android::AndroidApp) {
             .with_tag("iced"),
     );
 
-    // `setprop debug.iced.backend gl` forces the GLES path, and so does a `backend` file in
-    // the app's own files, which needs no device setting:
+    // `setprop debug.iced.backend gl` forces the GLES path, `tiny-skia` the software renderer,
+    // and so does a `backend` file in the app's own files, which needs no device setting:
     // `adb shell run-as rs.iced.android sh -c 'mkdir -p files && echo gl > files/backend'`.
+    // Without one, iced tries each GPU backend and then draws in software.
     let backend = system_property("debug.iced.backend").or_else(|| {
         let file = app.internal_data_path()?.join("backend");
         Some(std::fs::read_to_string(file).ok()?.trim().to_owned())
     });
     if let Some(backend) = backend.filter(|backend| !backend.is_empty()) {
         log::info!("backend: {backend}");
+        let variable = if backend == "tiny-skia" { "ICED_BACKEND" } else { "WGPU_BACKEND" };
         // SAFETY: nothing else runs yet.
-        unsafe { std::env::set_var("WGPU_BACKEND", backend) };
+        unsafe { std::env::set_var(variable, backend) };
     }
 
     video::start(&app);
@@ -92,9 +94,13 @@ impl Phone {
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Tapped => self.taps += 1,
-            Message::Edited(draft) => self.draft = draft,
+            Message::Edited(draft) => {
+                log::info!("draft: {draft:?}");
+                self.draft = draft;
+            }
             Message::Submitted => {
                 if !self.draft.is_empty() {
+                    log::info!("sent: {:?}", self.draft);
                     self.sent.push(std::mem::take(&mut self.draft));
                 }
             }

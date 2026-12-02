@@ -64,9 +64,20 @@ struct Layer {
 unsafe impl Send for Layer {}
 
 static LAYER: Mutex<Option<Layer>> = Mutex::new(None);
+static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Starts decoding on its own thread. Frames show once a window exists.
+///
+/// A recreated activity calls this again with its own app; the decoder keeps running and
+/// moves its layer to the new activity's window.
 pub fn start(app: &AndroidApp) {
+    if let Some(layer) = LAYER.lock().unwrap().as_mut() {
+        layer.app = app.clone();
+    }
+    if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+
     let app = app.clone();
     let _ = std::thread::Builder::new()
         .name("video".into())
