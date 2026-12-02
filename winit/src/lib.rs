@@ -2122,13 +2122,12 @@ async fn run_instance<P>(
                                                         );
                                                     }
                                                 } else {
-                                                    window.surface = Some(
-                                                        current_compositor.create_surface(
+                                                    window.surface =
+                                                        Some(current_compositor.create_surface(
                                                             window.raw.clone(),
                                                             physical_size.width,
                                                             physical_size.height,
-                                                        ),
-                                                    );
+                                                        ));
                                                 }
                                             }),
                                         );
