@@ -26,6 +26,8 @@ pub use program::graphics;
 pub use runtime::futures;
 pub use winit;
 
+#[cfg(target_os = "android")]
+pub mod android;
 pub mod clipboard;
 pub mod conversion;
 
@@ -165,9 +167,17 @@ where
         log::warn!("the text system was built before `system_fonts` could apply");
     }
 
-    let event_loop = EventLoop::with_user_event()
-        .build()
-        .expect("Create event loop");
+    let mut event_loop = EventLoop::with_user_event();
+
+    #[cfg(target_os = "android")]
+    {
+        use winit::platform::android::EventLoopBuilderExtAndroid;
+
+        let app = android::take_app().expect("call `android::set_app` before running on Android");
+        let _ = event_loop.with_android_app(app);
+    }
+
+    let event_loop = event_loop.build().expect("Create event loop");
 
     let graphics_settings = settings.clone().into();
     let display_handle = event_loop.owned_display_handle();
@@ -1430,7 +1440,10 @@ async fn run_instance<P>(
                             window.request_frame();
                         }
                     }
-                    event::Event::Suspended => {
+                    // iOS keeps the layer across suspend and only forbids drawing in
+                    // the background, which `Occluded` reports; a new surface there
+                    // would stack another Metal layer on the old one.
+                    event::Event::Suspended if cfg!(target_os = "android") => {
                         for (_id, window) in window_manager.iter_mut() {
                             window.surface = None;
                         }
@@ -1524,7 +1537,7 @@ async fn run_instance<P>(
                             continue;
                         };
 
-                        if window.surface.is_none() {
+                        if window.surface.is_none() || cfg!(target_os = "ios") && window.occluded {
                             continue;
                         }
 
@@ -2212,6 +2225,13 @@ async fn run_instance<P>(
                                 #[cfg(feature = "a11y")]
                                 {
                                     a11y_tree_dirty = true;
+                                }
+                            }
+                            winit::event::WindowEvent::Occluded(occluded) => {
+                                window.occluded = occluded;
+
+                                if !occluded {
+                                    window.request_frame();
                                 }
                             }
                             winit::event::WindowEvent::ThemeChanged(theme) => {

@@ -277,8 +277,17 @@ pub struct Pipeline {
 impl Pipeline {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
         let cache = cryoglyph::Cache::new(device);
-        let atlas =
+        let mut atlas =
             cryoglyph::TextAtlas::with_color_mode(device, queue, &cache, format, COLOR_MODE);
+
+        // Build the render pipeline now, so a driver that rejects it fails with the
+        // compositor instead of at the first frame. The atlas keeps it for later renderers.
+        let _ = cryoglyph::TextRenderer::new(
+            &mut atlas,
+            device,
+            wgpu::MultisampleState::default(),
+            None,
+        );
 
         Pipeline {
             format,
