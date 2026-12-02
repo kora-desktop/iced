@@ -24,8 +24,15 @@ fn android_main(app: iced::android::AndroidApp) {
             .with_tag("iced"),
     );
 
-    // `setprop debug.iced.backend gl` forces the GLES path.
-    if let Some(backend) = system_property("debug.iced.backend") {
+    // `setprop debug.iced.backend gl` forces the GLES path, and so does a `backend` file in
+    // the app's own files, which needs no device setting:
+    // `adb shell run-as rs.iced.android sh -c 'mkdir -p files && echo gl > files/backend'`.
+    let backend = system_property("debug.iced.backend").or_else(|| {
+        let file = app.internal_data_path()?.join("backend");
+        Some(std::fs::read_to_string(file).ok()?.trim().to_owned())
+    });
+    if let Some(backend) = backend.filter(|backend| !backend.is_empty()) {
+        log::info!("backend: {backend}");
         // SAFETY: nothing else runs yet.
         unsafe { std::env::set_var("WGPU_BACKEND", backend) };
     }
