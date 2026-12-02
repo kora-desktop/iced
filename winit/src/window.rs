@@ -220,11 +220,9 @@ where
         self.state.logical_size()
     }
 
-    /// Asks winit for a frame. With the automation door compiled in, also notes
-    /// when, so the door's `idle` knows a frame is still coming.
     /// Reads the platform's safe area and returns it when it changed.
     pub fn update_safe_area(&mut self) -> Option<crate::core::Padding> {
-        let safe_area = safe_area(&self.raw, self.state.scale_factor() as f32);
+        let safe_area = safe_area(&self.raw, self.state.scale_factor());
 
         (safe_area != self.safe_area).then(|| {
             self.safe_area = safe_area;
@@ -232,6 +230,8 @@ where
         })
     }
 
+    /// Asks winit for a frame. With the automation door compiled in, also notes
+    /// when, so the door's `idle` knows a frame is still coming.
     pub fn request_frame(&mut self) {
         self.raw.request_redraw();
 
