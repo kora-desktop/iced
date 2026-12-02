@@ -482,6 +482,9 @@ use iced_winit::program;
 use iced_winit::runtime;
 
 pub use iced_futures::futures;
+
+#[cfg(target_os = "android")]
+pub use iced_winit::android;
 pub use iced_futures::stream;
 
 #[cfg(not(any(
