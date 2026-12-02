@@ -36,6 +36,7 @@ pub mod conversion;
 pub use iced_accessibility as a11y;
 
 mod error;
+mod frame_log;
 mod proxy;
 mod window;
 
@@ -1550,6 +1551,8 @@ async fn run_instance<P>(
                             continue;
                         }
 
+                        let frame_start = Instant::now();
+
                         // Test hook: simulate a heavy/slow frame on the render
                         // thread. With `off-thread-render` this sleep is on the
                         // worker, so the main thread must stay responsive and the
@@ -1700,6 +1703,7 @@ async fn run_instance<P>(
                                         .map(|(id, interface)| (id, interface.into_cache()))
                                         .collect();
 
+                                let rebuild_start = Instant::now();
                                 let actions = update(&mut program, &mut runtime, &mut messages);
 
                                 user_interfaces = ManuallyDrop::new(build_user_interfaces(
@@ -1707,6 +1711,7 @@ async fn run_instance<P>(
                                     &mut window_manager,
                                     caches,
                                 ));
+                                frame_log::rebuild(rebuild_start.elapsed());
 
                                 for action in actions {
                                     // Defer all window actions to avoid compositor
@@ -1832,6 +1837,7 @@ async fn run_instance<P>(
                             }
                         }
 
+                        let frame_events = frame_start.elapsed();
                         let draw_span = debug::draw(id);
                         interface.draw(
                             &mut window.renderer,
@@ -1842,6 +1848,7 @@ async fn run_instance<P>(
                             cursor,
                         );
                         draw_span.finish();
+                        let frame_drawn = frame_start.elapsed();
 
                         if let user_interface::State::Updated {
                             redraw_request,
@@ -1964,6 +1971,12 @@ async fn run_instance<P>(
                         ) {
                             Ok(()) => {
                                 present_span.finish();
+                                frame_log::frame(
+                                    frame_start,
+                                    frame_events,
+                                    frame_drawn,
+                                    frame_start.elapsed(),
+                                );
 
                                 // Render child popups for this window
                                 #[cfg(all(
@@ -2722,6 +2735,7 @@ async fn run_instance<P>(
                                     .map(|(id, ui)| (id, ui.into_cache()))
                                     .collect();
 
+                            let rebuild_start = Instant::now();
                             let actions = update(&mut program, &mut runtime, &mut messages);
 
                             user_interfaces = ManuallyDrop::new(build_user_interfaces(
@@ -2729,6 +2743,7 @@ async fn run_instance<P>(
                                 &mut window_manager,
                                 cached_interfaces,
                             ));
+                            frame_log::rebuild(rebuild_start.elapsed());
 
                             // Widget tree diff may have dropped a focused
                             // widget (e.g. page navigation).  Check the
