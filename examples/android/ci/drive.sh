@@ -1,7 +1,7 @@
 #!/bin/sh
 # Drives the example on a booted emulator and saves screenshots and logs to $1:
 # launch, tap, drag, two fingers, the soft keyboard, rotation with a display cutout,
-# background and foreground, and the GLES backend.
+# background and foreground, the GLES backend and the software renderer.
 # Positions are in iced's logical pixels, measured from the window's top-left corner.
 set -u
 out=${1:-shots}
@@ -42,6 +42,12 @@ swipe() {
         "$(px "$(($(inset left) + $3))")" "$(px "$(($(inset top) + $4))")" "$5"
 }
 keyboard_shown() { adb shell dumpsys input_method | grep -q 'mInputShown=true'; }
+# The emulator runs the app slowly: wait until it logs a line, up to 20 s.
+logged() { adb logcat -d -s iced:I | grep -c -F "$1"; }
+wait_logged() {
+    for _ in $(seq 40); do [ "$(logged "$1")" -ge "${2:-1}" ] && return 0; sleep 0.5; done
+    return 1
+}
 
 # Layout of the screen (lib.rs): 12 px padding, then the header panel, the tap panel and
 # the input panel, 12 px apart; the touch pad fills the rest.
@@ -135,25 +141,27 @@ row3=$((keys_top + keys_h * 576 / 1000))
 row4=$((keys_top + keys_h * 752 / 1000))
 key() { adb shell input tap $((width * (2 * $1 + 1) / 20)) "$row1"; sleep 0.5; }
 key 4; key 5; key 9; key 2  # t y p e
-sleep 1
+sleep 3
 shot keyboard-composing
 note "the keyboard's backspace twice"
 adb shell input tap $((width * 958 / 1000)) "$row3"; sleep 0.5
-adb shell input tap $((width * 958 / 1000)) "$row3"; sleep 1
+adb shell input tap $((width * 958 / 1000)) "$row3"; sleep 3
 shot keyboard-ime-backspace
 note "type with key events, delete one with a key event"
 adb shell input text 'd%siced'
+# Key events and the IME's text reach the app on separate queues; let the text land first.
+wait_logged 'iced"' || sleep 3
 adb shell input keyevent KEYCODE_DEL
-sleep 1
+wait_logged 'ice"' || sleep 3
 shot keyboard-typed
 note "the keyboard's action key sends"
 adb shell input tap $((width * 92 / 100)) "$row4"
-sleep 1
+check "the action key sent the draft" "wait_logged 'sent: '"
 shot keyboard-sent-by-action
 note "Enter as a key event sends too"
 adb shell input text 'again'
 adb shell input keyevent KEYCODE_ENTER
-sleep 1
+check "Enter sent the draft" "wait_logged 'sent: ' 2"
 shot keyboard-sent-by-enter
 
 note "tap outside the input: the soft keyboard closes"
@@ -163,8 +171,11 @@ check "soft keyboard hidden" "! keyboard_shown"
 shot keyboard-closed
 
 note "display cutout, then landscape"
+# The overlay changes the app's assets, which Android only handles by recreating the activity.
+windows=$(logged 'window: ')
 adb shell cmd overlay enable com.android.internal.display.cutout.emulation.tall
-sleep 3
+check "activity recreated with the cutout" "wait_logged 'window: ' $((windows + 1))"
+sleep 2
 shot cutout-portrait
 adb shell settings put system accelerometer_rotation 0
 adb shell settings put system user_rotation 1
@@ -200,7 +211,19 @@ check "app running on GLES" running
 shot gles
 adb shell setprop debug.iced.backend "''"
 
+note "software renderer"
+adb shell setprop debug.iced.backend tiny-skia
+adb shell am force-stop $app
+launch 6
+check "app running in software" running
+check "software renderer chosen" "wait_logged 'Falling back to the secondary renderer'"
+shot software
+adb shell setprop debug.iced.backend "''"
+
 check "no ANR in the app" "! adb logcat -d | grep -q 'ANR in rs.iced.android'"
+if adb logcat -d | grep -q 'ANR in rs.iced.android'; then
+    adb shell 'cat /data/anr/anr_*' > "$out/anr-traces.txt" 2>&1
+fi
 adb logcat -d > "$out/logcat.txt"
 adb logcat -d -s iced:V RustStdoutStderr:V AndroidRuntime:E DEBUG:V > "$out/logcat-app.txt"
 note "done, failed=$failed"
