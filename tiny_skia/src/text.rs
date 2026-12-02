@@ -329,7 +329,16 @@ fn fill_decoration_rect(
     if width <= 0.0 || height <= 0.0 || color.a <= 0.0 {
         return;
     }
-    let Some(rect) = tiny_skia::Rect::from_xywh(x, y, width, height) else {
+    // Each glyph brings its own rect. Rounding the edges, as wgpu's quad snap does, makes
+    // neighbours tile; rounding the width left a pixel gap every few glyphs.
+    let left = (x + 0.001).round();
+    let right = (x + width + 0.001).round();
+    if right <= left {
+        return;
+    }
+    let top = (y + 0.001).round();
+    let bottom = (y + height + 0.001).round().max(top + 1.0);
+    let Some(rect) = tiny_skia::Rect::from_ltrb(left, top, right, bottom) else {
         return;
     };
     let mut paint = tiny_skia::Paint::default();
@@ -447,5 +456,33 @@ impl GlyphCache {
         } else {
             self.trim_count += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glyph_backgrounds_tile_without_gaps() {
+        let mut pixmap = tiny_skia::Pixmap::new(48, 4).expect("pixmap");
+        let advance = 8.4;
+        for i in 0..5 {
+            fill_decoration_rect(
+                &mut pixmap.as_mut(),
+                1.5 + advance * i as f32,
+                0.3,
+                advance,
+                3.0,
+                Color::BLACK,
+                None,
+            );
+        }
+        let row: Vec<u8> = (0..48)
+            .map(|x| pixmap.pixel(x, 1).expect("pixel").alpha())
+            .collect();
+        let end = (1.5_f32 + advance * 5.0).round() as usize;
+        assert!(row[2..end].iter().all(|&a| a == 255), "{row:?}");
+        assert!(row[end..].iter().all(|&a| a == 0), "{row:?}");
     }
 }
