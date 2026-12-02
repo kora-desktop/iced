@@ -2531,6 +2531,13 @@ async fn run_instance<P>(
                                 continue;
                             }
 
+                            // Input can change what a screen reader reads (focus, a
+                            // pressed toggle) without a message.
+                            #[cfg(feature = "a11y")]
+                            {
+                                a11y_tree_dirty = true;
+                            }
+
                             let (ui_state, statuses) = user_interfaces
                                 .get_mut(&id)
                                 .expect("Get user interface")
@@ -2755,6 +2762,12 @@ async fn run_instance<P>(
                                 &mut window_manager,
                                 cached_interfaces,
                             ));
+
+                            // A rebuilt interface is a new screen for a screen reader.
+                            #[cfg(feature = "a11y")]
+                            {
+                                a11y_tree_dirty = true;
+                            }
 
                             // Widget tree diff may have dropped a focused
                             // widget (e.g. page navigation).  Check the
