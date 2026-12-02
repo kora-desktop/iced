@@ -286,11 +286,12 @@ mod platform {
 }
 
 #[cfg(target_os = "android")]
+#[allow(unsafe_code)]
 mod platform {
     use accesskit::{ActionHandler, ActivationHandler, DeactivationHandler, Rect, TreeUpdate};
     use accesskit_android::InjectingAdapter;
     use accesskit_android::jni::JavaVM;
-    use accesskit_android::jni::objects::JObject;
+    use accesskit_android::jni::objects::{JObject, JValueGen};
 
     pub struct Adapter(InjectingAdapter);
 
@@ -316,7 +317,7 @@ mod platform {
                     "mSurfaceView",
                     "Lcom/google/androidgamesdk/GameActivity$InputEnabledSurfaceView;",
                 )
-                .and_then(|view| view.l());
+                .and_then(JValueGen::l);
 
             match view {
                 Ok(view) if !view.is_null() => Some(Self(InjectingAdapter::new(
@@ -341,6 +342,7 @@ mod platform {
 }
 
 #[cfg(target_os = "ios")]
+#[allow(unsafe_code)]
 mod platform {
     use accesskit::{ActionHandler, ActivationHandler, DeactivationHandler, Rect, TreeUpdate};
     use accesskit_ios::SubclassingAdapter;
