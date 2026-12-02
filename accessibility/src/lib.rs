@@ -119,15 +119,12 @@ pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
 /// Per-window accessibility adapter.
 ///
-/// On Linux it registers the window on the AT-SPI bus through
-/// `accesskit_unix`; elsewhere it is inert. Dropping it unregisters the
-/// window.
+/// It publishes the window's tree to the platform's assistive technology:
+/// AT-SPI through `accesskit_unix` on Linux, TalkBack through
+/// `accesskit_android` on Android and VoiceOver through `accesskit_ios` on
+/// iOS. Elsewhere it is inert. Dropping it unregisters the window.
 pub struct Adapter {
-    #[cfg(all(
-        unix,
-        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
-    ))]
-    adapter: accesskit_unix::Adapter,
+    platform: Option<platform::Adapter>,
     action_queue: Arc<Mutex<Vec<A11yActionRequest>>>,
     active: Arc<AtomicBool>,
     activated: Arc<AtomicBool>,
@@ -146,16 +143,38 @@ impl Adapter {
     ///
     /// `wake` runs on the bridge's thread whenever assistive technology
     /// asks for an action, so the shell can drain [`Self::drain_action_requests`].
+    ///
+    /// On iOS the adapter needs the window's view: use [`Self::for_window`].
     pub fn new(iced_id: window::Id, title: &str, wake: Waker) -> Self {
+        Self::create(iced_id, title, wake, None)
+    }
+
+    /// Creates an adapter for the window `iced_id` titled `title`, drawn
+    /// in `window`.
+    ///
+    /// iOS reads the window's `UIView` from its handle; Android finds the
+    /// activity's view through the process's Android context.
+    pub fn for_window(
+        iced_id: window::Id,
+        title: &str,
+        wake: Waker,
+        window: &dyn raw_window_handle::HasWindowHandle,
+    ) -> Self {
+        Self::create(iced_id, title, wake, Some(window))
+    }
+
+    fn create(
+        iced_id: window::Id,
+        title: &str,
+        wake: Waker,
+        window: Option<&dyn raw_window_handle::HasWindowHandle>,
+    ) -> Self {
         let action_queue = Arc::new(Mutex::new(Vec::new()));
         let active = Arc::new(AtomicBool::new(false));
         let activated = Arc::new(AtomicBool::new(false));
 
-        #[cfg(all(
-            unix,
-            not(any(target_os = "macos", target_os = "ios", target_os = "android"))
-        ))]
-        let adapter = accesskit_unix::Adapter::new(
+        let platform = platform::Adapter::new(
+            window,
             IcedActivationHandler {
                 active: Arc::clone(&active),
                 activated: Arc::clone(&activated),
@@ -171,18 +190,9 @@ impl Adapter {
                 active: Arc::clone(&active),
             },
         );
-        #[cfg(not(all(
-            unix,
-            not(any(target_os = "macos", target_os = "ios", target_os = "android"))
-        )))]
-        let _ = (iced_id, title, wake);
 
         Self {
-            #[cfg(all(
-                unix,
-                not(any(target_os = "macos", target_os = "ios", target_os = "android"))
-            ))]
-            adapter,
+            platform,
             action_queue,
             active,
             activated,
@@ -204,32 +214,17 @@ impl Adapter {
 
     /// Tells assistive technology whether the window has keyboard focus.
     pub fn set_focused(&mut self, focused: bool) {
-        #[cfg(all(
-            unix,
-            not(any(target_os = "macos", target_os = "ios", target_os = "android"))
-        ))]
-        self.adapter.update_window_focus_state(focused);
-        #[cfg(not(all(
-            unix,
-            not(any(target_os = "macos", target_os = "ios", target_os = "android"))
-        )))]
-        let _ = focused;
+        if let Some(platform) = &mut self.platform {
+            platform.set_focused(focused);
+        }
     }
 
     /// Tells assistive technology where the window is on screen, outer
     /// frame and content area, in physical pixels.
     pub fn set_bounds(&mut self, outer: Rectangle, inner: Rectangle) {
-        #[cfg(all(
-            unix,
-            not(any(target_os = "macos", target_os = "ios", target_os = "android"))
-        ))]
-        self.adapter
-            .set_root_window_bounds(to_accesskit_rect(outer), to_accesskit_rect(inner));
-        #[cfg(not(all(
-            unix,
-            not(any(target_os = "macos", target_os = "ios", target_os = "android"))
-        )))]
-        let _ = (outer, inner);
+        if let Some(platform) = &mut self.platform {
+            platform.set_bounds(to_accesskit_rect(outer), to_accesskit_rect(inner));
+        }
     }
 
     /// Pushes an accessibility tree update if accessibility is active.
@@ -237,16 +232,9 @@ impl Adapter {
     /// If accessibility has not been activated for this window, the
     /// update closure is not called.
     pub fn update_if_active(&mut self, update_fn: impl FnOnce() -> TreeUpdate) {
-        #[cfg(all(
-            unix,
-            not(any(target_os = "macos", target_os = "ios", target_os = "android"))
-        ))]
-        self.adapter.update_if_active(update_fn);
-        #[cfg(not(all(
-            unix,
-            not(any(target_os = "macos", target_os = "ios", target_os = "android"))
-        )))]
-        let _ = update_fn;
+        if let Some(platform) = &mut self.platform {
+            platform.update_if_active(update_fn);
+        }
     }
 
     /// Drains all pending action requests from assistive technology.
@@ -256,6 +244,167 @@ impl Adapter {
         } else {
             log::warn!("a11y: action queue lock poisoned");
             Vec::new()
+        }
+    }
+}
+
+#[cfg(all(
+    unix,
+    not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+))]
+mod platform {
+    use accesskit::{ActionHandler, ActivationHandler, DeactivationHandler, Rect, TreeUpdate};
+
+    pub struct Adapter(accesskit_unix::Adapter);
+
+    impl Adapter {
+        pub fn new(
+            _window: Option<&dyn raw_window_handle::HasWindowHandle>,
+            activation: impl 'static + ActivationHandler + Send,
+            action: impl 'static + ActionHandler + Send,
+            deactivation: impl 'static + DeactivationHandler + Send,
+        ) -> Option<Self> {
+            Some(Self(accesskit_unix::Adapter::new(
+                activation,
+                action,
+                deactivation,
+            )))
+        }
+
+        pub fn set_focused(&mut self, focused: bool) {
+            self.0.update_window_focus_state(focused);
+        }
+
+        pub fn set_bounds(&mut self, outer: Rect, inner: Rect) {
+            self.0.set_root_window_bounds(outer, inner);
+        }
+
+        pub fn update_if_active(&mut self, update: impl FnOnce() -> TreeUpdate) {
+            self.0.update_if_active(update);
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+mod platform {
+    use accesskit::{ActionHandler, ActivationHandler, DeactivationHandler, Rect, TreeUpdate};
+    use accesskit_android::InjectingAdapter;
+    use accesskit_android::jni::JavaVM;
+    use accesskit_android::jni::objects::JObject;
+
+    pub struct Adapter(InjectingAdapter);
+
+    impl Adapter {
+        /// Injects the tree into the activity's `GameActivity` surface view,
+        /// the view TalkBack explores.
+        pub fn new(
+            _window: Option<&dyn raw_window_handle::HasWindowHandle>,
+            activation: impl 'static + ActivationHandler + Send,
+            action: impl 'static + ActionHandler + Send,
+            _deactivation: impl 'static + DeactivationHandler,
+        ) -> Option<Self> {
+            let context = ndk_context::android_context();
+            // SAFETY: android-activity fills the context with the process's
+            // VM and the running activity before the app's main runs.
+            let vm = unsafe { JavaVM::from_raw(context.vm().cast()) }.ok()?;
+            // Attached for good: the adapter posts its updates from this thread too.
+            let mut env = vm.attach_current_thread_permanently().ok()?;
+            let activity = unsafe { JObject::from_raw(context.context().cast()) };
+            let view = env
+                .get_field(
+                    &activity,
+                    "mSurfaceView",
+                    "Lcom/google/androidgamesdk/GameActivity$InputEnabledSurfaceView;",
+                )
+                .and_then(|view| view.l());
+
+            match view {
+                Ok(view) if !view.is_null() => Some(Self(InjectingAdapter::new(
+                    &mut env, &view, activation, action,
+                ))),
+                Ok(_) | Err(_) => {
+                    let _ = env.exception_clear();
+                    log::warn!("a11y: the activity has no GameActivity surface view");
+                    None
+                }
+            }
+        }
+
+        pub fn set_focused(&mut self, _focused: bool) {}
+
+        pub fn set_bounds(&mut self, _outer: Rect, _inner: Rect) {}
+
+        pub fn update_if_active(&mut self, update: impl FnOnce() -> TreeUpdate) {
+            self.0.update_if_active(update);
+        }
+    }
+}
+
+#[cfg(target_os = "ios")]
+mod platform {
+    use accesskit::{ActionHandler, ActivationHandler, DeactivationHandler, Rect, TreeUpdate};
+    use accesskit_ios::SubclassingAdapter;
+    use raw_window_handle::RawWindowHandle;
+
+    pub struct Adapter(SubclassingAdapter);
+
+    impl Adapter {
+        /// Answers VoiceOver for the window's `UIView`, which it subclasses.
+        pub fn new(
+            window: Option<&dyn raw_window_handle::HasWindowHandle>,
+            activation: impl 'static + ActivationHandler,
+            action: impl 'static + ActionHandler,
+            deactivation: impl 'static + DeactivationHandler,
+        ) -> Option<Self> {
+            let handle = window?.window_handle().ok()?;
+            let RawWindowHandle::UiKit(handle) = handle.as_raw() else {
+                return None;
+            };
+            // SAFETY: the handle names the window's live view, and iced
+            // creates the adapter on the main thread that owns it.
+            Some(Self(unsafe {
+                SubclassingAdapter::new(handle.ui_view.as_ptr(), activation, action, deactivation)
+            }))
+        }
+
+        pub fn set_focused(&mut self, _focused: bool) {}
+
+        pub fn set_bounds(&mut self, _outer: Rect, _inner: Rect) {}
+
+        pub fn update_if_active(&mut self, update: impl FnOnce() -> TreeUpdate) {
+            if let Some(events) = self.0.update_if_active(update) {
+                events.raise();
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", not(unix)))]
+mod platform {
+    use accesskit::{ActionHandler, ActivationHandler, DeactivationHandler, Rect, TreeUpdate};
+
+    pub enum Adapter {}
+
+    impl Adapter {
+        pub fn new(
+            _window: Option<&dyn raw_window_handle::HasWindowHandle>,
+            _activation: impl 'static + ActivationHandler,
+            _action: impl 'static + ActionHandler,
+            _deactivation: impl 'static + DeactivationHandler,
+        ) -> Option<Self> {
+            None
+        }
+
+        pub fn set_focused(&mut self, _focused: bool) {
+            match *self {}
+        }
+
+        pub fn set_bounds(&mut self, _outer: Rect, _inner: Rect) {
+            match *self {}
+        }
+
+        pub fn update_if_active(&mut self, _update: impl FnOnce() -> TreeUpdate) {
+            match *self {}
         }
     }
 }
@@ -450,6 +599,17 @@ impl TreeBuilder {
 }
 
 impl TreeBuilder {
+    /// Scales the tree from logical to physical pixels, the space every
+    /// AccessKit adapter reads bounds in.
+    pub fn with_scale_factor(mut self, scale_factor: f32) -> Self {
+        if (scale_factor - 1.0).abs() > f32::EPSILON
+            && let Some((_, root)) = self.nodes.iter_mut().find(|(id, _)| *id == ROOT_ID)
+        {
+            root.set_transform(accesskit::Affine::scale(f64::from(scale_factor)));
+        }
+        self
+    }
+
     /// Adds pending announcements that will appear as assertive
     /// live-region nodes in the tree.
     pub fn with_announcements(mut self, announcements: &[String]) -> Self {

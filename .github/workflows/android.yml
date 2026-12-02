@@ -5,6 +5,7 @@ on:
       - '.github/workflows/android.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'accessibility/**'
       - 'core/**'
       - 'winit/**'
       - 'examples/android/**'
@@ -13,6 +14,7 @@ on:
       - '.github/workflows/android.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'accessibility/**'
       - 'core/**'
       - 'winit/**'
       - 'examples/android/**'
@@ -47,6 +49,8 @@ jobs:
       run: |
         sudo apt-get -qq update
         sudo apt-get install -y -qq ffmpeg
+    - name: Lint the accessibility bridge on Android
+      run: ANDROID_NDK_HOME="$ANDROID_NDK_ROOT" cargo ndk -t x86_64 clippy -p iced_accessibility -p iced_winit --features iced_winit/a11y --no-deps -- -D warnings
     - name: Build the APK
       run: ANDROID_NDK_HOME="$ANDROID_NDK_ROOT" sh examples/android/build.sh x86_64 arm64-v8a armeabi-v7a
     - name: Enable KVM
