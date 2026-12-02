@@ -12,6 +12,8 @@ app=rs.iced.android
 n=0
 failed=0
 
+# Every adb call gets a deadline, so a stuck step shows in the log instead of hanging the job.
+adb() { timeout 120 command adb "$@"; }
 note() { echo "== $*"; echo "== $*" >> "$out/steps.txt"; }
 shot() {
     n=$((n + 1))
