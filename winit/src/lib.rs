@@ -1240,6 +1240,13 @@ async fn run_instance<P>(
                     }),
                 ));
 
+                if let Some(safe_area) = window.update_safe_area() {
+                    events.push((
+                        id,
+                        core::Event::Window(window::Event::SafeAreaChanged(safe_area)),
+                    ));
+                }
+
                 let _ = on_open.send(id);
                 is_window_opening = false;
             }
@@ -2264,6 +2271,18 @@ async fn run_instance<P>(
                         } else {
                             if window.state.update(&program, &window.raw, &window_event) {
                                 window.request_frame();
+                            }
+
+                            if matches!(
+                                window_event,
+                                winit::event::WindowEvent::Resized(_)
+                                    | winit::event::WindowEvent::ScaleFactorChanged { .. }
+                            ) && let Some(safe_area) = window.update_safe_area()
+                            {
+                                events.push((
+                                    id,
+                                    core::Event::Window(window::Event::SafeAreaChanged(safe_area)),
+                                ));
                             }
 
                             // If a mouse button is pressed on a window that has active popups,

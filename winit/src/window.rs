@@ -74,6 +74,7 @@ where
                 surface: Some(surface),
                 surface_version,
                 surface_error_at: None,
+                safe_area: crate::core::Padding::ZERO,
                 renderer,
                 mouse_interaction: mouse::Interaction::None,
                 redraw_at: None,
@@ -174,6 +175,8 @@ where
     pub surface: Option<C::Surface>,
     pub surface_version: u64,
     pub surface_error_at: Option<Instant>,
+    /// The last safe area the program was told about, in logical pixels.
+    pub safe_area: crate::core::Padding,
     pub renderer: P::Renderer,
     pub redraw_at: Option<Instant>,
     /// When a frame was last asked for and not yet drawn, for the automation door.
@@ -215,6 +218,16 @@ where
 
     pub fn logical_size(&self) -> Size {
         self.state.logical_size()
+    }
+
+    /// Reads the platform's safe area and returns it when it changed.
+    pub fn update_safe_area(&mut self) -> Option<crate::core::Padding> {
+        let safe_area = safe_area(&self.raw, self.state.scale_factor());
+
+        (safe_area != self.safe_area).then(|| {
+            self.safe_area = safe_area;
+            safe_area
+        })
     }
 
     /// Asks winit for a frame. With the automation door compiled in, also notes
@@ -514,5 +527,17 @@ where
                 );
             }
         });
+    }
+}
+
+/// The part of the window that system UI leaves uncovered; zero where winit reports none.
+fn safe_area(window: &winit::window::Window, scale_factor: f32) -> crate::core::Padding {
+    let insets = window.safe_area();
+
+    crate::core::Padding {
+        top: insets.top as f32 / scale_factor,
+        right: insets.right as f32 / scale_factor,
+        bottom: insets.bottom as f32 / scale_factor,
+        left: insets.left as f32 / scale_factor,
     }
 }
