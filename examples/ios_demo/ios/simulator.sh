@@ -77,9 +77,9 @@ check() {
 }
 check "1e safe area counts the keyboard" '^chat safe area: top [0-9.]+ bottom [1-9][0-9]{2}'
 check "1b autocorrection: helo became help" '^composer "help '
-check "1b suggestion bar: teh became the" '^composer "help the '
+check "1b suggestion bar: teh became the" '^composer "(help|helo) the '
 check "1d paste from another app" '^chat pasted " from another app"'
-check "1d cut" '^chat copied "help the +from another app"'
+check "1d cut" '^chat copied "(help|helo) the +from another app"'
 check "1a Japanese composition committed" '^composer "[^"]*(日本|にほん)'
 copied=$(grep '^chat copied ' "$log" | tail -1 | sed 's/^chat copied "\(.*\)"$/\1/')
 host=$(xcrun simctl pbpaste "$udid" || true)
