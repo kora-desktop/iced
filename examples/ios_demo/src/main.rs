@@ -35,6 +35,8 @@ fn pause(seconds: u64) -> Task<Message> {
 pub fn main() -> iced::Result {
     // The UI test launches the chat screen with this argument.
     if std::env::args().any(|argument| argument == "--chat") {
+        #[cfg(target_os = "ios")]
+        ios::log_text_input();
         return chat::run(|line| {
             println!("ios_demo: {line}");
             #[cfg(target_os = "ios")]

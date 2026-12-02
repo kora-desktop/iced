@@ -1594,7 +1594,7 @@ dependencies = [
 [[package]]
 name = "dpi"
 version = "0.1.1"
-source = "git+https://github.com/kora-desktop/winit.git?rev=45106aa38a0ad67155a86fc08845f3d0f539dfec#45106aa38a0ad67155a86fc08845f3d0f539dfec"
+source = "git+https://github.com/kora-desktop/winit.git?rev=4a691ea3b393c2a993299b5a3cefb929e6cf130e#4a691ea3b393c2a993299b5a3cefb929e6cf130e"
 
 [[package]]
 name = "dtor"
@@ -3157,8 +3157,10 @@ name = "ios_demo"
 version = "0.1.0"
 dependencies = [
  "iced",
+ "log",
  "objc2 0.6.4",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -8239,7 +8241,7 @@ checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
 [[package]]
 name = "winit"
 version = "0.30.12"
-source = "git+https://github.com/kora-desktop/winit.git?rev=45106aa38a0ad67155a86fc08845f3d0f539dfec#45106aa38a0ad67155a86fc08845f3d0f539dfec"
+source = "git+https://github.com/kora-desktop/winit.git?rev=4a691ea3b393c2a993299b5a3cefb929e6cf130e#4a691ea3b393c2a993299b5a3cefb929e6cf130e"
 dependencies = [
  "ahash",
  "android-activity",
