@@ -73,3 +73,4 @@ jobs:
         path: |
           android-run/
           examples/android/gradle/app/build/outputs/apk/debug/app-debug.apk
+          examples/android/gradle/testime/build/outputs/apk/debug/testime-debug.apk
