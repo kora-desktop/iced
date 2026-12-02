@@ -94,11 +94,21 @@ impl Phone {
             Message::Window(event) => match event {
                 window::Event::Opened { size, .. } | window::Event::Resized(size) => {
                     self.size = size;
+                    log::info!("window: {}x{}", size.width, size.height);
 
                     #[cfg(target_os = "android")]
                     video::follow_window();
                 }
-                window::Event::SafeAreaChanged(safe_area) => self.safe_area = safe_area,
+                window::Event::SafeAreaChanged(safe_area) => {
+                    log::info!(
+                        "safe area: top {} bottom {} left {} right {}",
+                        safe_area.top,
+                        safe_area.bottom,
+                        safe_area.left,
+                        safe_area.right
+                    );
+                    self.safe_area = safe_area;
+                }
                 _ => {}
             },
             Message::Finger(id, position) => {
@@ -149,7 +159,7 @@ impl Phone {
 
         let header = panel(
             column![
-                text("Kora on Android").size(24).font(Font::MONOSPACE),
+                text("iced on Android").size(24).font(Font::MONOSPACE),
                 status,
             ]
             .spacing(4),
