@@ -851,9 +851,20 @@ where
                 );
 
                 if !had_input_method
-                    && let InputMethod::Enabled { cursor, .. } = shell.input_method_mut()
+                    && let InputMethod::Enabled {
+                        cursor,
+                        surrounding,
+                        ..
+                    } = shell.input_method_mut()
                 {
                     *cursor = *cursor - translation;
+
+                    if let Some(layout) = surrounding
+                        .as_mut()
+                        .and_then(|surrounding| surrounding.layout.as_mut())
+                    {
+                        layout.translate(-translation);
+                    }
                 }
             };
 

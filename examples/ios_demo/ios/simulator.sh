@@ -65,6 +65,12 @@ TEST_RUNNER_SHOT_DIR="$out/shots" xcodebuild test \
 grep -E 'Test Case|error:|XCTAssert|Executed' "$out/xcodebuild.log" | tail -20
 
 xcrun simctl io "$udid" screenshot "$out/shots/99-end.png" || true
+# Why the app stopped, if it crashed: its crash reports and its last system log lines.
+for report in "$HOME"/Library/Logs/DiagnosticReports/ios_demo*; do
+    [ -e "$report" ] && cp "$report" "$out/crash-$(basename "$report").txt"
+done
+xcrun simctl spawn "$udid" log show --last 30m --style compact \
+    --predicate 'process == "ios_demo"' 2>/dev/null | tail -300 > "$out/system-log.txt" || true
 data=$(xcrun simctl get_app_container "$udid" "$bundle" data)
 cp "$data/tmp/ios_demo.log" "$out/" || true
 cat "$out/ios_demo.log" || true
@@ -78,13 +84,18 @@ check() {
 check "1e safe area counts the keyboard" '^chat safe area: top [0-9.]+ bottom [1-9][0-9]{2}'
 check "1b autocorrection: helo became hello or help" '^composer "[Hh]el(lo|p) '
 check "1b suggestion bar: teh became the" '^composer "[Hh]el(lo|p|o) the '
-check "1c long press selected the word" '^composer "wonderful afternoon tea" at 0:(9 from 0:0|0 from 0:9)$'
+check "1c double tap selected the word" '^composer "wonderful afternoon tea" at 0:(9 from 0:0|0 from 0:9)$'
 check "1c the end handle extended the selection" '^composer "wonderful afternoon tea" at 0:(1[0-9]|2[0-3]) from 0:0$'
 check "1c menu: select all" '^composer "wonderful afternoon tea" at 0:(23 from 0:0|0 from 0:23)$'
 check "1c menu: copy, then paste over a word" '^composer "wonderful afternoon tea afternoon tea"'
 check "1c menu: cut" '^composer " afternoon tea afternoon tea"'
 check "1d paste from another app" '^chat pasted " from another app"'
 check "1d cut" '^chat copied "[Hh]el(lo|p|o) the +from another app"'
+check "1d system menu paste of another app's text" '^composer "[^"]*from_the_runner'
+check "1c UIKit's text interaction is on" 'text interaction on'
+check "1d the edit menu's paste" '^.*paste Some'
+if grep -q '^PASS' "$out/shots/menu-paste.txt" 2>/dev/null; then result=PASS; else result=FAIL; status=1; fi
+echo "$result 1d no Allow Paste prompt from the system menu: $(cat "$out/shots/menu-paste.txt" 2>/dev/null)" | tee -a "$out/checks.txt"
 check "1a Japanese composition committed" '^composer "[^"]*(日本|にほん)'
 copied=$(grep '^chat copied ' "$log" | tail -1 | sed 's/^chat copied "\(.*\)"$/\1/')
 host=$(xcrun simctl pbpaste "$udid" || true)

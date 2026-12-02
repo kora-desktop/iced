@@ -23,6 +23,11 @@ use crate::core::time::{Duration, Instant};
 use crate::core::touch::{self, Finger};
 use crate::core::{Color, Event, Pixels, Point, Rectangle, Shadow, Shell, Size, Vector};
 
+/// Whether the platform selects text itself, with its own handles, magnifier and edit
+/// menu: iOS, through the text's layout given to the input method. A focused field then
+/// leaves taps and long presses to it, and shows no handles or menu of its own.
+pub const SYSTEM: bool = cfg!(target_os = "ios");
+
 /// How long a finger must stay still to select the word under it.
 pub const LONG_PRESS: Duration = Duration::from_millis(500);
 
@@ -199,7 +204,7 @@ impl Touch {
                 finger,
                 from,
                 since,
-            } if now >= since + LONG_PRESS => {
+            } if !SYSTEM && now >= since + LONG_PRESS => {
                 self.phase = Phase::Selecting {
                     finger,
                     from,
@@ -275,7 +280,7 @@ impl Touch {
                 finger: f, from, ..
             } if f == finger => {
                 // A tap: the caret goes there, with its handle.
-                self.handles = true;
+                self.handles = !SYSTEM;
                 self.menu = false;
                 Outcome::Click(from)
             }
