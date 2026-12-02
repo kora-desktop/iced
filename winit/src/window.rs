@@ -71,7 +71,7 @@ where
                 raw: window,
                 state,
                 exit_on_close_request,
-                surface,
+                surface: Some(surface),
                 surface_version,
                 surface_error_at: None,
                 renderer,
@@ -170,7 +170,8 @@ where
     pub state: State<P>,
     pub exit_on_close_request: bool,
     pub mouse_interaction: mouse::Interaction,
-    pub surface: C::Surface,
+    /// `None` while the app is suspended: Android destroys the native window then.
+    pub surface: Option<C::Surface>,
     pub surface_version: u64,
     pub surface_error_at: Option<Instant>,
     pub renderer: P::Renderer,
@@ -329,8 +330,6 @@ where
         if self.ime_surrounding != surrounding {
             #[cfg(all(target_os = "linux", feature = "wayland"))]
             {
-                use winit::platform::wayland::WindowExtWayland;
-
                 self.raw.set_ime_surrounding_text(
                     surrounding
                         .as_ref()

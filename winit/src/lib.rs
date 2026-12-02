@@ -323,6 +323,11 @@ where
         receiver: mpsc::UnboundedReceiver<Control>,
         error: Option<Error>,
         system_theme: Option<oneshot::Sender<theme::Mode>>,
+        /// Whether the platform has a native window to draw into. Android has none
+        /// before the first `resumed` and after `suspended`.
+        resumed: bool,
+        /// Window requests held until `resumed`.
+        deferred: Vec<Control>,
 
         #[cfg(target_arch = "wasm32")]
         canvas: Option<web_sys::HtmlCanvasElement>,
@@ -336,6 +341,8 @@ where
         receiver: control_receiver,
         error: None,
         system_theme: Some(system_theme_sender),
+        resumed: !cfg!(target_os = "android"),
+        deferred: Vec::new(),
 
         #[cfg(target_arch = "wasm32")]
         canvas: None,
@@ -355,6 +362,23 @@ where
                         .map(conversion::theme_mode)
                         .unwrap_or_default(),
                 );
+            }
+
+            self.resumed = true;
+            self.process_event(
+                event_loop,
+                Event::EventLoopAwakened(winit::event::Event::Resumed),
+            );
+        }
+
+        fn suspended(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
+            self.process_event(
+                event_loop,
+                Event::EventLoopAwakened(winit::event::Event::Suspended),
+            );
+
+            if cfg!(target_os = "android") {
+                self.resumed = false;
             }
         }
 
@@ -517,6 +541,14 @@ where
     where
         F: Future<Output = ()>,
     {
+        fn next_control(&mut self) -> Option<Control> {
+            if self.resumed && !self.deferred.is_empty() {
+                return Some(self.deferred.remove(0));
+            }
+
+            self.receiver.try_recv().ok()
+        }
+
         fn process_event(
             &mut self,
             event_loop: &winit::event_loop::ActiveEventLoop,
@@ -539,8 +571,11 @@ where
                 let poll = task::Poll::<()>::Pending;
 
                 match poll {
-                    task::Poll::Pending => match self.receiver.try_recv() {
-                        Ok(control) => match control {
+                    task::Poll::Pending => match self.next_control() {
+                        Some(control) => match control {
+                            control @ Control::CreateWindow { .. } if !self.resumed => {
+                                self.deferred.push(control);
+                            }
                             Control::ChangeFlow(flow) => {
                                 use winit::event_loop::ControlFlow;
 
@@ -1388,6 +1423,30 @@ async fn run_instance<P>(
                             window.request_frame();
                         }
                     }
+                    event::Event::Suspended => {
+                        for (_id, window) in window_manager.iter_mut() {
+                            window.surface = None;
+                        }
+                    }
+                    event::Event::Resumed => {
+                        let Some(compositor) = compositor.as_mut() else {
+                            continue;
+                        };
+
+                        for (_id, window) in window_manager.iter_mut() {
+                            if window.surface.is_none() {
+                                let size = window.state.physical_size();
+
+                                window.surface = Some(compositor.create_surface(
+                                    window.raw.clone(),
+                                    size.width,
+                                    size.height,
+                                ));
+                                window.surface_version = window.state.surface_version();
+                                window.request_frame();
+                            }
+                        }
+                    }
                     event::Event::NewEvents(event::StartCause::ResumeTimeReached { .. }) => {
                         let now = Instant::now();
 
@@ -1458,6 +1517,10 @@ async fn run_instance<P>(
                             continue;
                         };
 
+                        if window.surface.is_none() {
+                            continue;
+                        }
+
                         #[cfg(all(feature = "automation", target_os = "linux"))]
                         {
                             window.redraw_requested_at = None;
@@ -1504,11 +1567,13 @@ async fn run_instance<P>(
                             // maximize/unmaximize transitions (e.g. F11).
                             let configure_result =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    current_compositor.configure_surface(
-                                        &mut window.surface,
-                                        physical_size.width,
-                                        physical_size.height,
-                                    );
+                                    if let Some(surface) = window.surface.as_mut() {
+                                        current_compositor.configure_surface(
+                                            surface,
+                                            physical_size.width,
+                                            physical_size.height,
+                                        );
+                                    }
                                 }));
 
                             if let Err(e) = configure_result {
@@ -1868,10 +1933,14 @@ async fn run_instance<P>(
 
                         window.draw_preedit();
 
+                        let Some(surface) = window.surface.as_mut() else {
+                            continue;
+                        };
+
                         let present_span = debug::present(id);
                         match current_compositor.present(
                             &mut window.renderer,
-                            &mut window.surface,
+                            surface,
                             window.state.viewport(),
                             window.state.background_color(),
                             || window.raw.pre_present_notify(),
@@ -2045,18 +2114,20 @@ async fn run_instance<P>(
                                         let recovered = std::panic::catch_unwind(
                                             std::panic::AssertUnwindSafe(|| {
                                                 if error == compositor::SurfaceError::Outdated {
-                                                    current_compositor.configure_surface(
-                                                        &mut window.surface,
-                                                        physical_size.width,
-                                                        physical_size.height,
-                                                    );
-                                                } else {
-                                                    window.surface = current_compositor
-                                                        .create_surface(
-                                                            window.raw.clone(),
+                                                    if let Some(surface) = window.surface.as_mut() {
+                                                        current_compositor.configure_surface(
+                                                            surface,
                                                             physical_size.width,
                                                             physical_size.height,
                                                         );
+                                                    }
+                                                } else {
+                                                    window.surface =
+                                                        Some(current_compositor.create_surface(
+                                                            window.raw.clone(),
+                                                            physical_size.width,
+                                                            physical_size.height,
+                                                        ));
                                                 }
                                             }),
                                         );
