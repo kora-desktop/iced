@@ -8,8 +8,8 @@
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::core::time::{Duration, Instant, SystemTime};
 use crate::graphics;
 
 struct Log {
@@ -25,7 +25,7 @@ fn log() -> Option<&'static Mutex<Log>> {
         let path = std::env::var_os("ICED_FRAME_LOG")?;
         let mut file = std::fs::File::create(&path).ok()?;
         let wall = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+            .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |d| d.as_micros());
         let mut buffer = String::new();
         let _ = writeln!(buffer, "# wall_us_at_zero {wall}");
