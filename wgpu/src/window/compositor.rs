@@ -56,7 +56,8 @@ impl Compositor {
             unix,
             any(feature = "wayland", feature = "x11"),
             not(target_os = "macos"),
-            not(target_os = "redox")
+            not(target_os = "redox"),
+            not(target_os = "android")
         ))]
         let scanout_ids = compatible_window
             .as_ref()
@@ -66,7 +67,8 @@ impl Compositor {
             unix,
             any(feature = "wayland", feature = "x11"),
             not(target_os = "macos"),
-            not(target_os = "redox")
+            not(target_os = "redox"),
+            not(target_os = "android")
         )))]
         let scanout_ids: Option<(u16, u16)> = None;
 
@@ -137,7 +139,8 @@ impl Compositor {
             unix,
             any(feature = "wayland", feature = "x11"),
             not(target_os = "macos"),
-            not(target_os = "redox")
+            not(target_os = "redox"),
+            not(target_os = "android")
         ))]
         let preferred = match scanout_ids {
             // An explicit preference is the caller overriding us; leave it alone.
@@ -161,7 +164,8 @@ impl Compositor {
             unix,
             any(feature = "wayland", feature = "x11"),
             not(target_os = "macos"),
-            not(target_os = "redox")
+            not(target_os = "redox"),
+            not(target_os = "android")
         )))]
         let preferred: Option<wgpu::Adapter> = None;
 
