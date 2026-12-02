@@ -71,6 +71,7 @@ for _ in $(seq 60); do
 done
 note "load average before launch: $(adb shell cat /proc/loadavg | tr -d '\r')"
 adb logcat -c
+adb logcat -G 16M > /dev/null 2>&1
 adb install -r "$apk" > /dev/null || { note "FAIL install"; exit 1; }
 
 note "launch"
@@ -167,6 +168,45 @@ adb shell input text 'again'
 adb shell input keyevent KEYCODE_ENTER
 check "Enter sent the draft" "wait_logged 'sent: ' 2"
 shot keyboard-sent-by-enter
+
+note "type a phrase with key events, as adb and hardware keyboards do: every character arrives"
+adb shell input text 'from%sa%sphone'
+adb shell input keyevent KEYCODE_ENTER
+check "key events typed the phrase intact" "wait_logged 'sent: \"from a phone\"'"
+shot keyboard-phrase-keys
+note "type a phrase on the keyboard's own keys, word by word"
+row2=$((keys_top + keys_h * 400 / 1000))
+# LatinIME's letter rows: ten keys, nine keys offset by half a key, then seven between
+# the shift and backspace keys.
+tap_letter() {
+    for row in qwertyuiop asdfghjkl zxcvbnm; do
+        i=$(expr index "$row" "$1")
+        [ "$i" -gt 0 ] || continue
+        case $row in
+            q*) adb shell input tap $((width * (2 * i - 1) / 20)) "$row1" ;;
+            a*) adb shell input tap $((width * (2 * i) / 20)) "$row2" ;;
+            z*) adb shell input tap $((width * (2 * i + 2) / 20)) "$row3" ;;
+        esac
+        sleep 0.3
+        return
+    done
+}
+tap_word() {
+    word=$1
+    while [ -n "$word" ]; do
+        rest=${word#?}
+        tap_letter "${word%"$rest"}"
+        word=$rest
+    done
+}
+tap_word hello
+adb shell input tap $((width / 2)) "$row4"; sleep 0.3
+tap_word world
+sleep 1
+adb shell input tap $((width * 92 / 100)) "$row4"
+check "the keyboard's keys typed the phrase intact" "wait_logged 'sent: \"hello world\"'"
+shot keyboard-phrase-ime
+adb logcat -d -s GameTextInput:V iced:V > "$out/logcat-text.txt"
 
 note "tap outside the input: the soft keyboard closes"
 tap 200 30
