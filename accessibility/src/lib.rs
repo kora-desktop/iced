@@ -1025,7 +1025,7 @@ impl Operation for TreeBuilder {
 
     fn scrollable(
         &mut self,
-        _id: Option<&widget::Id>,
+        id: Option<&widget::Id>,
         bounds: Rectangle,
         content_bounds: Rectangle,
         translation: Vector,
@@ -1033,18 +1033,40 @@ impl Operation for TreeBuilder {
     ) {
         // Where the scrollable shows its content, before its own scroll
         // moves the coordinates.
-        let viewport = self
+        let viewport = self.adjusted_bounds(bounds);
+
+        // iced's scrollable describes itself with a node before it reports
+        // here; a custom one may report only here, so it gets its node now.
+        let described = self
             .current_accessible
-            .and_then(|id| self.node_map.get(&id))
-            .map(|(_, adjusted)| *adjusted);
-        if let Some(viewport) = viewport {
-            self.clip = Some(match self.clip {
-                Some(outer) => outer
-                    .intersection(&viewport)
-                    .unwrap_or(Rectangle::new(viewport.position(), Size::ZERO)),
-                None => viewport,
-            });
+            .and_then(|node_id| self.node_map.get(&node_id))
+            .is_some_and(|(wid, node_bounds)| *node_bounds == viewport && wid.as_ref() == id);
+        if !described {
+            self.current_accessible = None;
+            if !self.clipped_out(viewport) {
+                let node_id = self.alloc_id(id);
+                let mut node = Node::new(Role::ScrollView);
+                node.set_bounds(to_accesskit_rect(viewport));
+                let parent = self.current_parent();
+                self.add_child(parent, node_id);
+                self.nodes.push((node_id, node));
+                let _ = self.node_map.insert(node_id, (id.cloned(), viewport));
+                self.current_accessible = Some(node_id);
+            }
         }
+
+        // With no node on screen, nothing inside is either.
+        let visible = if self.current_accessible.is_some() {
+            viewport
+        } else {
+            Rectangle::new(viewport.position(), Size::ZERO)
+        };
+        self.clip = Some(match self.clip {
+            Some(outer) => outer
+                .intersection(&visible)
+                .unwrap_or(Rectangle::new(visible.position(), Size::ZERO)),
+            None => visible,
+        });
 
         self.scroll_offset += translation;
 
@@ -1078,7 +1100,7 @@ impl Operation for TreeBuilder {
             scrollbar
                 .set_max_numeric_value((content_bounds.height - bounds.height).max(0.0) as f64);
             scrollbar.set_controls(vec![parent_id]);
-            let adjusted = viewport.unwrap_or(bounds);
+            let adjusted = viewport;
             let sb_bounds = Rectangle {
                 x: adjusted.x + adjusted.width - SCROLLBAR_WIDTH,
                 y: adjusted.y,
@@ -2392,12 +2414,23 @@ mod tests {
         let scroll_translation = Vector::new(0.0, 50.0);
 
         // Set up a scrollable context so scroll_offset is non-zero
-        builder.scrollable(None, UNIT, UNIT, scroll_translation, &mut MockScrollable);
+        let viewport = Rectangle {
+            height: 400.0,
+            ..UNIT
+        };
+        let child = Rectangle { y: 100.0, ..UNIT };
+        builder.scrollable(
+            None,
+            viewport,
+            viewport,
+            scroll_translation,
+            &mut MockScrollable,
+        );
 
         // accessible() stores adjusted bounds in node_map
         builder.accessible(
             None,
-            UNIT,
+            child,
             &Accessible {
                 role: IcedRole::Button,
                 ..Accessible::default()
@@ -2405,18 +2438,19 @@ mod tests {
         );
 
         // container() with the same raw bounds and id should be a no-op
-        builder.container(None, UNIT);
+        builder.container(None, child);
 
         let tree = builder.build();
 
-        // Only root + the one accessible node -- no duplicate container
+        // Only root + the scroll view + the one accessible node -- no
+        // duplicate container
         assert_eq!(
             tree.update.nodes.len(),
-            2,
+            3,
             "container() should be a no-op when accessible() already \
              created a node with the same adjusted bounds"
         );
-        assert_eq!(tree.update.nodes[1].1.role(), Role::Button);
+        assert_eq!(tree.update.nodes[2].1.role(), Role::Button);
     }
 
     #[test]
@@ -2970,5 +3004,67 @@ mod tests {
                 .any(|(_, node)| node.value() == Some("hidden child")),
             "text inside a hidden row is hidden"
         );
+    }
+
+    #[test]
+    fn a_scrollable_that_reports_only_scrollable_clips_and_gets_a_node() {
+        let mut builder = TreeBuilder::new("Test Window");
+        let viewport = Rectangle {
+            x: 0.0,
+            y: 100.0,
+            width: 400.0,
+            height: 200.0,
+        };
+        let content = Rectangle {
+            height: 1200.0,
+            ..viewport
+        };
+        let row = |y: f32| Rectangle {
+            x: 0.0,
+            y,
+            width: 400.0,
+            height: 80.0,
+        };
+        let button = |label: &'static str| Accessible {
+            role: IcedRole::Button,
+            label: Some(label),
+            ..Accessible::default()
+        };
+
+        // No node of its own first, as a custom scrollable reports.
+        builder.accessible(None, UNIT, &Accessible::default());
+        builder.traverse(&mut |op| {
+            op.scrollable(
+                None,
+                viewport,
+                content,
+                Vector::new(0.0, 500.0),
+                &mut MockScrollable,
+            );
+            op.traverse(&mut |op| {
+                op.accessible(None, row(100.0), &button("above"));
+                op.accessible(None, row(650.0), &button("shown"));
+                op.accessible(None, row(1200.0), &button("below"));
+            });
+        });
+
+        let tree = builder.build();
+        let labels: Vec<_> = tree
+            .update
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.label())
+            .filter(|label| *label != "Test Window")
+            .collect();
+        assert_eq!(labels, ["shown"]);
+
+        let scroll_view = tree
+            .update
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::ScrollView)
+            .expect("the scrollable has a node");
+        assert!(scroll_view.1.clips_children());
+        assert_eq!(scroll_view.1.scroll_y(), Some(500.0));
     }
 }
