@@ -7,7 +7,7 @@ use iced::widget::{button, column, container, row, text, text_input};
 use iced::window;
 use iced::{
     Center, Color, Element, Fill, Font, Padding, Point, Rectangle, Renderer, Size, Subscription,
-    Task, Theme,
+    Task, Theme, Vector,
 };
 
 use std::collections::BTreeMap;
@@ -51,12 +51,12 @@ fn system_property(name: &str) -> Option<String> {
 pub fn run() -> iced::Result {
     iced::application(Phone::default, Phone::update, Phone::view)
         .subscription(Phone::subscription)
-        .style(|_state, theme| iced::theme::Style {
+        .style(|_state: &Phone, theme: &Theme| iced::theme::Style {
             // Clear to transparent, so the video layer shows through.
             background_color: Color::TRANSPARENT,
             text_color: theme.palette().text,
         })
-        .theme(|_| Theme::Dark)
+        .theme(Theme::Dark)
         .run()
 }
 
@@ -135,7 +135,7 @@ impl Phone {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let panel = |content| {
+        fn panel<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
             container(content)
                 .padding(12)
                 .width(Fill)
@@ -144,7 +144,8 @@ impl Phone {
                     border: iced::border::rounded(12),
                     ..container::Style::default()
                 })
-        };
+                .into()
+        }
 
         let status = text!(
             "{:.0}×{:.0} · safe area top {:.0} bottom {:.0} left {:.0} right {:.0}",
@@ -226,7 +227,7 @@ impl canvas::Program<Message> for Pad<'_> {
                 if !bounds.contains(position) && !self.0.fingers.contains_key(&id.0) {
                     return None;
                 }
-                Message::Finger(id.0, Some(position - bounds.position().into_vector()))
+                Message::Finger(id.0, Some(position - Vector::new(bounds.x, bounds.y)))
             }
             Event::Touch(
                 touch::Event::FingerLifted { id, .. } | touch::Event::FingerLost { id, .. },
