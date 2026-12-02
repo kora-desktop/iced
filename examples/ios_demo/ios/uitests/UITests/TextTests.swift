@@ -52,9 +52,12 @@ final class TextTests: XCTestCase {
     func type(_ text: String) {
         for character in text {
             let label = character == " " ? "space" : String(character)
-            if let key = key([label]) {
+            // With shift on, the letter keys are labeled in capitals. typeText would send
+            // a hardware key instead, and the keyboard stops following the word.
+            if let key = key([label, label.uppercased()]) {
                 tapMiddle(key)
             } else {
+                print("no key \(label) on the keyboard; typing it as a hardware key")
                 app.typeText(String(character))
             }
             usleep(300_000)
