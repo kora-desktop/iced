@@ -200,6 +200,25 @@ pub enum Event {
     /// Right before this event, an empty [`Self::Preedit`] event will be issued.
     Commit(String),
 
+    /// Notifies when the text around the cursor should be deleted: `before` bytes before it
+    /// and `after` bytes after it, in the [`Surrounding`] text of the input. Input methods
+    /// send it to correct a word, followed by a [`Self::Commit`] of the replacement.
+    DeleteSurrounding {
+        /// Bytes to delete before the cursor.
+        before: usize,
+        /// Bytes to delete after the cursor.
+        after: usize,
+    },
+
+    /// Notifies when the input method moved the cursor or changed the selection, as byte
+    /// offsets in the [`Surrounding`] text of the input.
+    Select {
+        /// Where the cursor goes.
+        cursor: usize,
+        /// The other end of the selection; `cursor` when nothing is selected.
+        anchor: usize,
+    },
+
     /// Notifies when the IME was disabled.
     ///
     /// After receiving this event you won't get any more [`Preedit`][Self::Preedit] or

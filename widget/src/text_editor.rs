@@ -985,6 +985,22 @@ where
                     Ime::Commit(text) => {
                         shell.publish(on_edit(Action::Edit(Edit::Paste(Arc::new(text)))));
                     }
+                    Ime::DeleteSurrounding { before, after } => {
+                        shell.publish(on_edit(Action::Edit(Edit::DeleteSurrounding {
+                            before,
+                            after,
+                        })));
+                    }
+                    Ime::Select { cursor, anchor } => {
+                        // The surrounding text is the cursor's line.
+                        let line = self.content.0.borrow().editor.cursor().position.line;
+                        let at = |column| text::editor::Position { line, column };
+
+                        shell.publish(on_edit(Action::SelectRange {
+                            cursor: at(cursor),
+                            anchor: at(anchor),
+                        }));
+                    }
                 },
                 Update::Binding(binding) => {
                     fn apply_binding<H: text::Highlighter, R: text::Renderer, Message>(
@@ -1519,6 +1535,14 @@ enum Ime {
         selection: Option<ops::Range<usize>>,
     },
     Commit(String),
+    DeleteSurrounding {
+        before: usize,
+        after: usize,
+    },
+    Select {
+        cursor: usize,
+        anchor: usize,
+    },
 }
 
 impl<Message> Update<Message> {
@@ -1620,6 +1644,20 @@ impl<Message> Update<Message> {
                 }
                 input_method::Event::Commit(content) if state.focus.is_some() => {
                     Some(Update::InputMethod(Ime::Commit(content.clone())))
+                }
+                input_method::Event::DeleteSurrounding { before, after }
+                    if state.focus.is_some() =>
+                {
+                    Some(Update::InputMethod(Ime::DeleteSurrounding {
+                        before: *before,
+                        after: *after,
+                    }))
+                }
+                input_method::Event::Select { cursor, anchor } if state.focus.is_some() => {
+                    Some(Update::InputMethod(Ime::Select {
+                        cursor: *cursor,
+                        anchor: *anchor,
+                    }))
                 }
                 _ => None,
             },

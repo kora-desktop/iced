@@ -108,6 +108,14 @@ pub enum Action {
     },
     /// Focus the [`Editor`].
     Focus,
+    /// Put the cursor at `cursor` and select up to `anchor`; nothing is selected when the two
+    /// are equal. Columns are bytes, clamped to the line.
+    SelectRange {
+        /// Where the cursor goes.
+        cursor: Position,
+        /// The other end of the selection.
+        anchor: Position,
+    },
 }
 
 impl Action {
@@ -134,6 +142,14 @@ pub enum Edit {
     Backspace,
     /// Delete the next character.
     Delete,
+    /// Delete `before` bytes before the cursor and `after` bytes after it, within its line, as
+    /// an input method asks to. Does nothing while text is selected.
+    DeleteSurrounding {
+        /// Bytes before the cursor.
+        before: usize,
+        /// Bytes after the cursor.
+        after: usize,
+    },
     /// Undo the last change.
     Undo,
     /// Redo the last undone change.

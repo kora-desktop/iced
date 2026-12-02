@@ -9,7 +9,7 @@ impl Default for Clipboard {
     }
 }
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 mod platform {
     use super::*;
 
@@ -327,7 +327,7 @@ mod platform {
 }
 
 /// The one representation a clipboard without MIME offers keeps.
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 #[derive(Debug, PartialEq)]
 enum Fallback {
     Html {
@@ -339,7 +339,7 @@ enum Fallback {
     Png(crate::core::Bytes),
 }
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 fn fallback(formats: &[Format]) -> Result<Fallback, Error> {
     let find = |mime: &str| formats.iter().find(|format| format.mime == mime);
     let utf8 = |format: &Format| {
@@ -375,7 +375,7 @@ fn fallback(formats: &[Format]) -> Result<Fallback, Error> {
 }
 
 #[cfg(all(
-    not(any(target_arch = "wasm32", target_os = "android")),
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")),
     feature = "image"
 ))]
 fn decode_png(png: crate::core::Bytes) -> Result<image::RgbaImage, Error> {
@@ -385,7 +385,7 @@ fn decode_png(png: crate::core::Bytes) -> Result<image::RgbaImage, Error> {
 }
 
 #[cfg(all(
-    not(any(target_arch = "wasm32", target_os = "android")),
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")),
     feature = "image"
 ))]
 fn encode_png(width: usize, height: usize, rgba: Vec<u8>) -> Result<crate::core::Bytes, Error> {
@@ -508,7 +508,7 @@ mod data_control {
     }
 }
 
-#[cfg(all(test, not(any(target_arch = "wasm32", target_os = "android"))))]
+#[cfg(all(test, not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))))]
 mod tests {
     use super::*;
 
@@ -596,8 +596,200 @@ mod tests {
     }
 }
 
-// TODO: Wasm and Android support
-#[cfg(any(target_arch = "wasm32", target_os = "android"))]
+// Phones share plain text through the system clipboard.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+mod platform {
+    use super::*;
+
+    /// A buffer for short-term storage and transfer within and between
+    /// applications.
+    pub struct Clipboard;
+
+    impl Clipboard {
+        /// Creates a new [`Clipboard`] for the given window.
+        pub fn new() -> Self {
+            Self
+        }
+
+        /// Reads the current content of the [`Clipboard`]; phones offer text only.
+        pub fn read(&self, kind: Kind, callback: impl FnOnce(Result<Content, Error>)) {
+            callback(match kind {
+                Kind::Text => system::read().map(Content::Text),
+                _ => Err(Error::ContentNotAvailable),
+            });
+        }
+
+        /// Phones have no primary selection.
+        pub fn read_primary(&self, callback: impl FnOnce(Result<String, Error>)) {
+            callback(Err(Error::ContentNotAvailable));
+        }
+
+        /// Phones have no primary selection.
+        pub fn write_primary(&mut self, _text: String, callback: impl FnOnce(Result<(), Error>)) {
+            callback(Err(Error::ClipboardUnavailable));
+        }
+
+        /// Writes the text of the given contents to the [`Clipboard`].
+        pub fn write(&mut self, content: Content, callback: impl FnOnce(Result<(), Error>)) {
+            let text = match content {
+                Content::Text(text) | Content::Html(text) => Some(text),
+                Content::Formats(formats) => formats
+                    .iter()
+                    .find(|format| format.mime.starts_with("text/plain"))
+                    .and_then(|format| String::from_utf8(format.data.to_vec()).ok()),
+                _ => None,
+            };
+
+            callback(match text {
+                Some(text) => system::write(&text),
+                None => Err(Error::ContentNotAvailable),
+            });
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    mod system {
+        use super::Error;
+
+        use objc2::rc::Retained;
+        use objc2::runtime::AnyObject;
+        use objc2::{class, msg_send, msg_send_id};
+        use objc2_foundation::NSString;
+
+        fn pasteboard() -> Result<Retained<AnyObject>, Error> {
+            let pasteboard: Option<Retained<AnyObject>> =
+                unsafe { msg_send_id![class!(UIPasteboard), generalPasteboard] };
+
+            pasteboard.ok_or(Error::ClipboardUnavailable)
+        }
+
+        pub fn read() -> Result<String, Error> {
+            let pasteboard = pasteboard()?;
+            let text: Option<Retained<NSString>> = unsafe { msg_send_id![&pasteboard, string] };
+
+            text.map(|text| text.to_string())
+                .ok_or(Error::ContentNotAvailable)
+        }
+
+        pub fn write(text: &str) -> Result<(), Error> {
+            let pasteboard = pasteboard()?;
+            let text = NSString::from_str(text);
+            let _: () = unsafe { msg_send![&pasteboard, setString: &*text] };
+
+            Ok(())
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    mod system {
+        use super::Error;
+
+        use jni::objects::{JObject, JString, JValue};
+        use jni::{AttachGuard, JavaVM};
+
+        /// Runs `f` with the app's `ClipboardManager` and `Context` on an attached thread.
+        fn with_clipboard<T>(
+            f: impl FnOnce(&mut AttachGuard<'_>, &JObject<'_>, &JObject<'_>) -> jni::errors::Result<T>,
+        ) -> Result<T, Error> {
+            let context = ndk_context::android_context();
+            let vm = unsafe { JavaVM::from_raw(context.vm().cast()) }
+                .map_err(|_| Error::ClipboardUnavailable)?;
+            let mut env = vm
+                .attach_current_thread()
+                .map_err(|_| Error::ClipboardUnavailable)?;
+            let activity = unsafe { JObject::from_raw(context.context().cast()) };
+
+            let result = (|| {
+                let name = env.new_string("clipboard")?;
+                let manager = env
+                    .call_method(
+                        &activity,
+                        "getSystemService",
+                        "(Ljava/lang/String;)Ljava/lang/Object;",
+                        &[JValue::Object(&name)],
+                    )?
+                    .l()?;
+
+                f(&mut env, &manager, &activity)
+            })();
+
+            // An exception left pending would abort the next JNI call.
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+
+            result.map_err(|_| Error::ClipboardUnavailable)
+        }
+
+        pub fn read() -> Result<String, Error> {
+            let text = with_clipboard(|env, manager, activity| {
+                let clip = env
+                    .call_method(manager, "getPrimaryClip", "()Landroid/content/ClipData;", &[])?
+                    .l()?;
+                if clip.is_null() {
+                    return Ok(None);
+                }
+
+                let item = env
+                    .call_method(
+                        &clip,
+                        "getItemAt",
+                        "(I)Landroid/content/ClipData$Item;",
+                        &[JValue::Int(0)],
+                    )?
+                    .l()?;
+                let text = env
+                    .call_method(
+                        &item,
+                        "coerceToText",
+                        "(Landroid/content/Context;)Ljava/lang/CharSequence;",
+                        &[JValue::Object(activity)],
+                    )?
+                    .l()?;
+                if text.is_null() {
+                    return Ok(None);
+                }
+
+                let text = env
+                    .call_method(&text, "toString", "()Ljava/lang/String;", &[])?
+                    .l()?;
+                let text = JString::from(text);
+                let text: String = env.get_string(&text)?.into();
+
+                Ok(Some(text))
+            })?;
+
+            text.ok_or(Error::ContentNotAvailable)
+        }
+
+        pub fn write(text: &str) -> Result<(), Error> {
+            with_clipboard(|env, manager, _activity| {
+                let label = env.new_string("text")?;
+                let text = env.new_string(text)?;
+                let clip = env
+                    .call_static_method(
+                        "android/content/ClipData",
+                        "newPlainText",
+                        "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;",
+                        &[JValue::Object(&label), JValue::Object(&text)],
+                    )?
+                    .l()?;
+
+                env.call_method(
+                    manager,
+                    "setPrimaryClip",
+                    "(Landroid/content/ClipData;)V",
+                    &[JValue::Object(&clip)],
+                )?;
+
+                Ok(())
+            })
+        }
+    }
+}
+
+// TODO: Wasm support
+#[cfg(target_arch = "wasm32")]
 mod platform {
     use super::*;
 
