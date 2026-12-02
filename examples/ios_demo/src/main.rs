@@ -5,6 +5,7 @@
 //! It runs on the desktop too, without the video. `ios/simulator.sh` builds it
 //! for the iOS simulator.
 mod chat;
+mod frame_rate;
 mod h264;
 #[cfg(target_os = "ios")]
 mod ios;
@@ -36,15 +37,24 @@ pub fn main() -> iced::Result {
     #[cfg(target_os = "ios")]
     ios::log_panics();
 
+    fn log(line: &str) {
+        println!("ios_demo: {line}");
+        #[cfg(target_os = "ios")]
+        ios::log(line);
+    }
+
     // The UI test launches the chat screen with this argument.
     if std::env::args().any(|argument| argument == "--chat") {
         #[cfg(target_os = "ios")]
-        ios::log_text_input();
-        return chat::run(|line| {
-            println!("ios_demo: {line}");
-            #[cfg(target_os = "ios")]
-            ios::log(line);
-        });
+        ios::log_winit();
+        return chat::run(log);
+    }
+
+    // `simulator.sh` checks the frame rate with this argument.
+    if std::env::args().any(|argument| argument == "--frame-rate") {
+        #[cfg(target_os = "ios")]
+        ios::log_winit();
+        return frame_rate::run(log);
     }
 
     iced::application(Demo::new, Demo::update, Demo::view)
