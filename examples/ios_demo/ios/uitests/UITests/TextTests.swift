@@ -69,10 +69,10 @@ final class TextTests: XCTestCase {
     }
 
     // The tools row at the top of the screen, under the status bar.
-    func copy() { point(52, 87).tap() }
-    func cut() { point(148, 87).tap() }
-    func paste() { point(244, 87).tap() }
-    func send() { point(340, 87).tap() }
+    func tapCopy() { point(52, 87).tap() }
+    func tapCut() { point(148, 87).tap() }
+    func tapPaste() { point(244, 87).tap() }
+    func tapSend() { point(340, 87).tap() }
 
     override func setUp() {
         continueAfterFailure = true
@@ -119,19 +119,19 @@ final class TextTests: XCTestCase {
 
         // 1d: text another app copied pastes into the composer.
         UIPasteboard.general.string = " from another app"
-        paste()
+        tapPaste()
         allowPaste()
         sleep(1)
         shot("24-pasted-from-another-app")
 
         // 1d: cut empties the composer onto the clipboard, paste brings it back.
-        cut()
+        tapCut()
         sleep(1)
         shot("25-cut")
-        paste()
+        tapPaste()
         sleep(1)
         shot("26-pasted-back")
-        send()
+        tapSend()
         sleep(1)
 
         // 1a: the Japanese Romaji keyboard composes "nihon", converts and commits it.
@@ -176,9 +176,9 @@ final class TextTests: XCTestCase {
         shot("32-portrait-keyboard")
 
         // Leaves the Japanese text on the clipboard for simulator.sh to read from the host.
-        copy()
+        tapCopy()
         sleep(1)
-        send()
+        tapSend()
         sleep(1)
         shot("33-sent")
     }
