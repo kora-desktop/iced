@@ -344,7 +344,12 @@ adb shell ime list -a -s > "$out/input-methods.txt"
 adb shell ime enable rs.iced.testime/.TestIme > /dev/null
 adb shell ime set rs.iced.testime/.TestIme > /dev/null
 sleep 2
-ime --es op clip-set --es text "' from another app'"
+# The test keyboard takes a moment to start after it is picked.
+for _ in 1 2 3; do
+    ime --es op clip-set --es text "' from another app'"
+    [ "$(ime_logged 'clip-set ok')" -ge 1 ] && break
+    sleep 2
+done
 check "1d the other app wrote the clipboard" "[ \$(ime_logged 'clip-set ok') -ge 1 ]"
 tool 2
 check "1d paste from another app" "wait_logged 'chat pasted \" from another app\"'"
@@ -381,6 +386,7 @@ tool 3
 
 note "1c: a long press selects a word, a handle extends it, the menu edits it"
 check "the composer sent before 1c" "wait_logged 'chat sent \"日本 I saw the cat\"'"
+composer
 ime --es op commit --es text "'wonderful afternoon tea'"
 check "1c text to select" "wait_logged 'composer \"wonderful afternoon tea\" at 0:23'"
 # The composer's line, inside the safe area: 8 px of screen padding, 10 of the editor's,

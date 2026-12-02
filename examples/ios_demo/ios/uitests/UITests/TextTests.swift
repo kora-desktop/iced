@@ -133,6 +133,39 @@ final class TextTests: XCTestCase {
         tapSend()
         sleep(1)
 
+        // 1c: a long press selects a word, its end handle extends the selection, and the
+        // menu selects all, pastes over a word and cuts one. With the keyboard up the
+        // composer's line runs from y 477 to 498, its text from x 18; the menu sits 8 above
+        // it, 40 tall: Cut, Copy, Paste and Select All, about 50, 60, 62 and 94 wide from x 8.
+        point(196, 790).tap()
+        sleep(2)
+        type("wonderful afternoon tea")
+        sleep(1)
+        point(40, 487).press(forDuration: 1.2)
+        sleep(1)
+        shot("34-word-selected")
+        point(94, 504).press(forDuration: 0.3, thenDragTo: point(190, 504))
+        sleep(1)
+        shot("35-handle-dragged")
+        point(227, 449).tap()
+        sleep(1)
+        shot("36-select-all")
+        point(88, 449).tap()
+        sleep(1)
+        point(40, 487).press(forDuration: 1.2)
+        sleep(1)
+        point(149, 449).tap()
+        allowPaste()
+        sleep(1)
+        shot("37-pasted-over-word")
+        point(40, 487).press(forDuration: 1.2)
+        sleep(1)
+        point(33, 449).tap()
+        sleep(1)
+        shot("38-cut-word")
+        tapSend()
+        sleep(1)
+
         // 1a: the Japanese Romaji keyboard composes "nihon", converts and commits it.
         // The tools took the focus, so the keyboard is down again.
         point(196, 790).tap()
