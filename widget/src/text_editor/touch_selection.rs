@@ -87,6 +87,8 @@ pub enum Outcome {
     Drag(Point),
     /// Scroll the text down by this many pixels; negative scrolls up.
     Scroll(f32),
+    /// A tap outside the editor: let go of the focus.
+    Unfocus,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -111,6 +113,9 @@ enum Phase {
     },
     /// Moved before the long press: the text scrolls.
     Scrolling { finger: Finger, last: Point },
+    /// Down outside the editor: a tap there unfocuses it, a drag (a scroll of
+    /// something else) keeps the focus and the selection.
+    Outside { finger: Finger, from: Point },
 }
 
 /// The gestures of one text editor's fingers.
@@ -156,6 +161,11 @@ impl Touch {
             since: now,
         };
         now + LONG_PRESS
+    }
+
+    /// A finger went down outside the editor, at `at`.
+    pub fn press_outside(&mut self, finger: Finger, at: Point) {
+        self.phase = Phase::Outside { finger, from: at };
     }
 
     /// A finger went down on `handle`, which points at `target` in the text.
@@ -205,6 +215,12 @@ impl Touch {
                 Outcome::Scroll(scroll)
             }
             Phase::Selecting { finger: f } if *f == finger => Outcome::Drag(at),
+            Phase::Outside { finger: f, from } if *f == finger => {
+                if from.distance(at) >= SLOP {
+                    self.phase = Phase::Idle;
+                }
+                Outcome::None
+            }
             Phase::Dragging {
                 finger: f,
                 handle,
@@ -254,6 +270,7 @@ impl Touch {
                 Outcome::None
             }
             Phase::Scrolling { finger: f, .. } if f == finger => Outcome::None,
+            Phase::Outside { finger: f, .. } if f == finger => Outcome::Unfocus,
             _ => return Outcome::None,
         };
         self.phase = Phase::Idle;
@@ -267,7 +284,8 @@ impl Touch {
             Phase::Pressed { finger: f, .. }
             | Phase::Selecting { finger: f }
             | Phase::Dragging { finger: f, .. }
-            | Phase::Scrolling { finger: f, .. } => f == finger,
+            | Phase::Scrolling { finger: f, .. }
+            | Phase::Outside { finger: f, .. } => f == finger,
         };
         if owned {
             self.phase = Phase::Idle;
@@ -404,6 +422,16 @@ mod tests {
         assert_eq!(touch.tick(now + LONG_PRESS * 2), Outcome::None);
         assert_eq!(touch.lifted(F), Outcome::None);
         assert!(!touch.has_handles());
+    }
+
+    #[test]
+    fn a_tap_outside_unfocuses_and_a_scroll_outside_does_not() {
+        let mut touch = Touch::default();
+        touch.press_outside(F, Point::new(0.0, -300.0));
+        assert_eq!(touch.lifted(F), Outcome::Unfocus);
+        touch.press_outside(F, Point::new(0.0, -300.0));
+        assert_eq!(touch.moved(F, Point::new(0.0, -200.0)), Outcome::None);
+        assert_eq!(touch.lifted(F), Outcome::None);
     }
 
     #[test]
