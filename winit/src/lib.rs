@@ -174,6 +174,9 @@ where
         use winit::platform::android::EventLoopBuilderExtAndroid;
 
         let app = android::take_app().expect("call `android::set_app` before running on Android");
+        // The event loop keeps the app, and with it the activity's reference.
+        #[cfg(feature = "a11y")]
+        a11y::set_android_activity(app.activity_as_ptr());
         let _ = event_loop.with_android_app(app);
     }
 
@@ -2483,15 +2486,27 @@ async fn run_instance<P>(
                         }
 
                         // An announcement that arrived alone is still published.
+                        // A screen reader that just connected wakes an idle loop
+                        // with nothing else to do; it still needs the tree.
                         #[cfg(feature = "a11y")]
-                        let announced = !pending_announcements.is_empty();
+                        for (_, window) in window_manager.iter_mut() {
+                            if let Some(adapter) = &window.adapter
+                                && adapter.take_activated()
+                            {
+                                log::info!("a11y: sending the full tree");
+                                a11y_tree_dirty = true;
+                            }
+                        }
+
+                        #[cfg(feature = "a11y")]
+                        let a11y_pending = !pending_announcements.is_empty() || a11y_tree_dirty;
                         #[cfg(not(feature = "a11y"))]
-                        let announced = false;
+                        let a11y_pending = false;
 
                         if events.is_empty()
                             && messages.is_empty()
                             && window_manager.is_idle()
-                            && !announced
+                            && !a11y_pending
                         {
                             continue;
                         }
@@ -2816,15 +2831,6 @@ async fn run_instance<P>(
                             }
 
                             #[cfg(feature = "a11y")]
-                            {
-                                a11y_tree_dirty = true;
-                            }
-                        }
-
-                        #[cfg(feature = "a11y")]
-                        for (_, window) in window_manager.iter_mut() {
-                            if let Some(adapter) = &window.adapter
-                                && adapter.take_activated()
                             {
                                 a11y_tree_dirty = true;
                             }

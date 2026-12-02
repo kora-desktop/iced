@@ -17,6 +17,14 @@ mod spoken;
 pub use focus::Focus;
 pub use spoken::Spoken;
 
+/// Names the Android activity whose view TalkBack explores, as the JNI
+/// global reference `AndroidApp::activity_as_ptr` gives. Call it before
+/// creating an [`Adapter`]; the reference must outlive the adapters.
+#[cfg(target_os = "android")]
+pub fn set_android_activity(activity: *mut std::ffi::c_void) {
+    platform::set_activity(activity);
+}
+
 use crate::core::widget::operation::accessible::{
     Accessible, Live as IcedLive, Orientation as IcedOrientation, Role as IcedRole,
     Value as IcedValue,
@@ -62,6 +70,7 @@ struct IcedActivationHandler {
 
 impl ActivationHandler for IcedActivationHandler {
     fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
+        log::info!("a11y: assistive technology connected to {:?}", self.title);
         self.active.store(true, Ordering::Release);
         self.activated.store(true, Ordering::Release);
 
@@ -293,6 +302,20 @@ mod platform {
     use accesskit_android::jni::JavaVM;
     use accesskit_android::jni::objects::{JObject, JValueGen};
 
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicPtr, Ordering};
+
+    static ACTIVITY: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+    /// Names the activity whose view TalkBack explores: a JNI global
+    /// reference the shell keeps alive while its windows exist.
+    ///
+    /// `ndk_context` holds the application, not the activity, so the shell
+    /// passes the activity it runs in.
+    pub fn set_activity(activity: *mut c_void) {
+        ACTIVITY.store(activity, Ordering::Release);
+    }
+
     pub struct Adapter(InjectingAdapter);
 
     impl Adapter {
@@ -304,13 +327,19 @@ mod platform {
             action: impl 'static + ActionHandler + Send,
             _deactivation: impl 'static + DeactivationHandler,
         ) -> Option<Self> {
+            let activity = ACTIVITY.load(Ordering::Acquire);
+            if activity.is_null() {
+                log::warn!("a11y: no activity set; call `set_android_activity` first");
+                return None;
+            }
             let context = ndk_context::android_context();
             // SAFETY: android-activity fills the context with the process's
-            // VM and the running activity before the app's main runs.
+            // VM before the app's main runs.
             let vm = unsafe { JavaVM::from_raw(context.vm().cast()) }.ok()?;
             // Attached for good: the adapter posts its updates from this thread too.
             let mut env = vm.attach_current_thread_permanently().ok()?;
-            let activity = unsafe { JObject::from_raw(context.context().cast()) };
+            // SAFETY: `set_activity` was given a live global reference.
+            let activity = unsafe { JObject::from_raw(activity.cast()) };
             let view = env
                 .get_field(
                     &activity,
@@ -320,9 +349,12 @@ mod platform {
                 .and_then(JValueGen::l);
 
             match view {
-                Ok(view) if !view.is_null() => Some(Self(InjectingAdapter::new(
-                    &mut env, &view, activation, action,
-                ))),
+                Ok(view) if !view.is_null() => {
+                    log::info!("a11y: TalkBack bridge on the GameActivity surface view");
+                    Some(Self(InjectingAdapter::new(
+                        &mut env, &view, activation, action,
+                    )))
+                }
                 Ok(_) | Err(_) => {
                     let _ = env.exception_clear();
                     log::warn!("a11y: the activity has no GameActivity surface view");
@@ -360,8 +392,10 @@ mod platform {
         ) -> Option<Self> {
             let handle = window?.window_handle().ok()?;
             let RawWindowHandle::UiKit(handle) = handle.as_raw() else {
+                log::warn!("a11y: the window has no UIView; VoiceOver sees nothing");
                 return None;
             };
+            log::info!("a11y: VoiceOver bridge on the window's UIView");
             // SAFETY: the handle names the window's live view, and iced
             // creates the adapter on the main thread that owns it.
             Some(Self(unsafe {
