@@ -240,19 +240,37 @@ impl editor::Editor for Editor {
             }
         };
 
-        let selection = match editor.selection() {
-            cosmic_text::Selection::None => None,
-            cosmic_text::Selection::Normal(cursor)
-            | cosmic_text::Selection::Line(cursor)
-            | cosmic_text::Selection::Word(cursor) => Some(Position {
-                line: cursor.line,
-                column: cursor.index,
-            }),
+        let to_position = |cursor: cosmic_text::Cursor| Position {
+            line: cursor.line,
+            column: cursor.index,
         };
 
-        Cursor {
-            position,
-            selection,
+        match editor.selection() {
+            cosmic_text::Selection::None => Cursor {
+                position,
+                selection: None,
+            },
+            cosmic_text::Selection::Normal(anchor) => Cursor {
+                position,
+                selection: Some(to_position(anchor)),
+            },
+            // A word or line selection covers whole words or lines around its two
+            // cursors; report those bounds, with the cursor at the end it moves.
+            cosmic_text::Selection::Line(anchor) | cosmic_text::Selection::Word(anchor) => {
+                let Some((start, end)) = editor.selection_bounds() else {
+                    return Cursor {
+                        position,
+                        selection: None,
+                    };
+                };
+                let (start, end) = (to_position(start), to_position(end));
+                let backward = (position.line, position.column) < (anchor.line, anchor.index);
+
+                Cursor {
+                    position: if backward { start } else { end },
+                    selection: Some(if backward { end } else { start }),
+                }
+            }
         }
     }
 
@@ -382,6 +400,32 @@ impl editor::Editor for Editor {
                         Edit::Delete => {
                             editor.action(font_system.raw(), cosmic_text::Action::Delete);
                         }
+                        Edit::DeleteSurrounding { before, after } => {
+                            if editor.selection_bounds().is_none() {
+                                let cursor = editor.cursor();
+                                let text = buffer_from_editor(editor)
+                                    .lines
+                                    .get(cursor.line)
+                                    .map(|line| line.text().to_owned())
+                                    .unwrap_or_default();
+                                let (start, end) =
+                                    surrounding_range(&text, cursor.index, before, after);
+
+                                if start < end {
+                                    editor.set_selection(cosmic_text::Selection::Normal(
+                                        cosmic_text::Cursor {
+                                            index: start,
+                                            ..cursor
+                                        },
+                                    ));
+                                    editor.set_cursor(cosmic_text::Cursor {
+                                        index: end,
+                                        ..cursor
+                                    });
+                                    editor.action(font_system.raw(), cosmic_text::Action::Delete);
+                                }
+                            }
+                        }
                         Edit::Undo => {
                             editor.action(font_system.raw(), cosmic_text::Action::Undo);
                         }
@@ -409,6 +453,30 @@ impl editor::Editor for Editor {
                 }
 
                 // Mouse events
+                Action::SelectRange { cursor, anchor } => {
+                    let to_cursor = |position: Position| {
+                        let buffer = buffer_from_editor(editor);
+                        let line = position.line.min(buffer.lines.len().saturating_sub(1));
+                        let text = buffer
+                            .lines
+                            .get(line)
+                            .map(cosmic_text::BufferLine::text)
+                            .unwrap_or("");
+                        let mut index = position.column.min(text.len());
+                        while !text.is_char_boundary(index) {
+                            index -= 1;
+                        }
+                        cosmic_text::Cursor::new(line, index)
+                    };
+                    let (cursor, anchor) = (to_cursor(cursor), to_cursor(anchor));
+
+                    editor.set_cursor(cursor);
+                    editor.set_selection(if anchor == cursor {
+                        cosmic_text::Selection::None
+                    } else {
+                        cosmic_text::Selection::Normal(anchor)
+                    });
+                }
                 Action::Click(position) => {
                     editor.action(
                         font_system.raw(),
@@ -1109,6 +1177,21 @@ fn advance(cursor: cosmic_text::Cursor, text: &str) -> cosmic_text::Cursor {
     }
 }
 
+/// The byte range `before` bytes before `index` to `after` bytes after it, widened to char
+/// boundaries and kept inside `text`.
+fn surrounding_range(text: &str, index: usize, before: usize, after: usize) -> (usize, usize) {
+    let index = index.min(text.len());
+    let mut start = index.saturating_sub(before);
+    while !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = index.saturating_add(after).min(text.len());
+    while !text.is_char_boundary(end) {
+        end += 1;
+    }
+    (start, end)
+}
+
 fn buffer_from_editor<'a, 'b>(editor: &'a impl cosmic_text::Edit<'b>) -> &'a cosmic_text::Buffer
 where
     'b: 'a,
@@ -1162,6 +1245,21 @@ mod tests {
 
     fn scroll(editor: &Editor) -> f32 {
         editor.buffer().scroll().vertical
+    }
+
+    #[test]
+    fn a_word_selection_reports_the_word_it_covers() {
+        let mut editor = Editor::with_text("wonderful afternoon tea");
+
+        editor.perform(Action::Move(Motion::DocumentStart));
+        editor.perform(Action::Move(Motion::Right));
+        editor.perform(Action::Move(Motion::Right));
+        editor.perform(Action::SelectWord);
+
+        let cursor = editor.cursor();
+        assert_eq!((cursor.position.line, cursor.position.column), (0, 9));
+        assert_eq!(cursor.selection.map(|anchor| anchor.column), Some(0));
+        assert_eq!(editor.copy().as_deref(), Some("wonderful"));
     }
 
     #[test]

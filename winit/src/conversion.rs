@@ -300,9 +300,15 @@ pub fn window_event(
                 input_method::Event::Preedit(content, size.map(|(start, end)| start..end))
             }
             Ime::Commit(content) => input_method::Event::Commit(content),
+            Ime::DeleteSurrounding {
+                before_bytes,
+                after_bytes,
+            } => input_method::Event::DeleteSurrounding {
+                before: before_bytes,
+                after: after_bytes,
+            },
+            Ime::Select { cursor, anchor } => input_method::Event::Select { cursor, anchor },
             Ime::Disabled => input_method::Event::Closed,
-            // Text-editing support for these lands with the mobile text work (iced#107).
-            Ime::DeleteSurrounding { .. } | Ime::Select { .. } => return None,
         })),
         WindowEvent::Focused(focused) => Some(Event::Window(if focused {
             window::Event::Focused
@@ -1224,11 +1230,10 @@ pub fn ime_purpose(purpose: input_method::Purpose) -> winit::window::ImePurpose 
 }
 
 /// Converts the text around an input method's cursor from `iced` to `winit`.
-#[cfg(all(target_os = "linux", feature = "wayland"))]
 pub fn ime_surrounding_text(
     surrounding: &input_method::Surrounding,
-) -> winit::platform::wayland::ImeSurroundingText {
-    winit::platform::wayland::ImeSurroundingText {
+) -> winit::window::ImeSurroundingText {
+    winit::window::ImeSurroundingText {
         text: surrounding.text.clone(),
         cursor: surrounding.cursor,
         anchor: surrounding.anchor,
