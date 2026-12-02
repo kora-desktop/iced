@@ -1,5 +1,5 @@
 use crate::time::Instant;
-use crate::{Point, Size};
+use crate::{Padding, Point, Size};
 
 use std::path::PathBuf;
 
@@ -43,6 +43,12 @@ pub enum Event {
 
     /// A window changed its scale factor.
     Rescaled(f32),
+
+    /// The edges of the window that system bars, display cutouts or an on-screen keyboard
+    /// cover changed. Content inside this padding stays visible.
+    ///
+    /// Only reported on Android.
+    SafeAreaChanged(Padding),
 
     /// A window redraw was requested.
     ///
