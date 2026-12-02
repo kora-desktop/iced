@@ -9,7 +9,7 @@ impl Default for Clipboard {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 mod platform {
     use super::*;
 
@@ -327,7 +327,7 @@ mod platform {
 }
 
 /// The one representation a clipboard without MIME offers keeps.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 #[derive(Debug, PartialEq)]
 enum Fallback {
     Html {
@@ -339,7 +339,7 @@ enum Fallback {
     Png(crate::core::Bytes),
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 fn fallback(formats: &[Format]) -> Result<Fallback, Error> {
     let find = |mime: &str| formats.iter().find(|format| format.mime == mime);
     let utf8 = |format: &Format| {
@@ -374,14 +374,20 @@ fn fallback(formats: &[Format]) -> Result<Fallback, Error> {
     Err(Error::ContentNotAvailable)
 }
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "image"))]
+#[cfg(all(
+    not(any(target_arch = "wasm32", target_os = "android")),
+    feature = "image"
+))]
 fn decode_png(png: crate::core::Bytes) -> Result<image::RgbaImage, Error> {
     image::load_from_memory_with_format(&png, image::ImageFormat::Png)
         .map(image::DynamicImage::into_rgba8)
         .map_err(|_| Error::ConversionFailure)
 }
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "image"))]
+#[cfg(all(
+    not(any(target_arch = "wasm32", target_os = "android")),
+    feature = "image"
+))]
 fn encode_png(width: usize, height: usize, rgba: Vec<u8>) -> Result<crate::core::Bytes, Error> {
     let image = image::RgbaImage::from_raw(width as u32, height as u32, rgba)
         .ok_or(Error::ConversionFailure)?;
@@ -502,7 +508,7 @@ mod data_control {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(any(target_arch = "wasm32", target_os = "android"))))]
 mod tests {
     use super::*;
 
@@ -590,8 +596,8 @@ mod tests {
     }
 }
 
-// TODO: Wasm support
-#[cfg(target_arch = "wasm32")]
+// TODO: Wasm and Android support
+#[cfg(any(target_arch = "wasm32", target_os = "android"))]
 mod platform {
     use super::*;
 
