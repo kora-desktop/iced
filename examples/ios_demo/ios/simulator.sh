@@ -23,13 +23,17 @@ cp "target/$target/release/ios_demo" "$app/"
 cp examples/ios_demo/ios/Info.plist "$app/"
 codesign --force --sign - "$app"
 
-udid=$(xcrun simctl list devices available -j | DEVICE="$device" python3 -c '
+# The simulator named $1, or else the last iPhone whose name contains $2.
+simulator() {
+    xcrun simctl list devices available -j | DEVICE="$1" KIND="$2" python3 -c '
 import json, os, sys
 devices = [d for runtime, ds in json.load(sys.stdin)["devices"].items() if "iOS" in runtime for d in ds]
 named = [d for d in devices if d["name"] == os.environ["DEVICE"]]
-phones = [d for d in devices if d["name"].startswith("iPhone")]
+phones = [d for d in devices if d["name"].startswith("iPhone") and os.environ["KIND"] in d["name"]]
 print((named or phones)[-1]["udid"])
-')
+'
+}
+udid=$(simulator "$device" "")
 echo "Simulator: $udid"
 
 # The software keyboard only comes up with no hardware keyboard attached.
@@ -108,5 +112,41 @@ else
     echo "FAIL 1d copy reaches other apps (copied '$copied')" | tee -a "$out/checks.txt"
     status=1
 fi
+
+# Redraws come from the display link at the screen's maximum rate, on a
+# ProMotion phone, which goes above 60 Hz only because Info.plist sets
+# CADisableMinimumFrameDurationOnPhone.
+xcrun simctl shutdown "$udid" || true
+udid=$(simulator "${PRO_DEVICE:-iPhone 16 Pro}" Pro)
+echo "Frame rate simulator: $udid"
+xcrun simctl boot "$udid" 2>/dev/null || true
+xcrun simctl bootstatus "$udid" -b
+xcrun simctl install "$udid" "$app"
+xcrun simctl launch --terminate-running-process "$udid" "$bundle" --frame-rate
+# Two seconds of warm-up, one counted, and the display link pauses after.
+sleep 8
+data=$(xcrun simctl get_app_container "$udid" "$bundle" data)
+cp "$data/tmp/ios_demo.log" "$out/frame-rate.log" || true
+xcrun simctl terminate "$udid" "$bundle" || true
+xcrun simctl shutdown "$udid" || true
+cat "$out/frame-rate.log" || true
+if awk '
+    /^display link: preferredFrameRateRange / {
+        max = $NF + 0; range = ($4 + 0 == max && $6 + 0 == max && $8 + 0 == max)
+    }
+    /^display link: preferredFramesPerSecond / { max = $NF + 0; range = ($4 + 0 == max) }
+    # The longest run of vsyncs is the one that drove the counted redraws.
+    /^display link: paused after / { if ($5 + 0 > most) { most = $5 + 0; vsyncs = $5 / $8 } }
+    /^frame rate: / { frames = $3 / $6 }
+    END {
+        printf "screen maximum %s Hz, display link %.1f Hz, redraws %.1f Hz\n", max, vsyncs, frames
+        exit !(max >= 60 && range && vsyncs >= 0.9 * max && frames >= 0.9 * max)
+    }' "$out/frame-rate.log" > "$out/frame-rate.txt"; then
+    result=PASS
+else
+    result=FAIL
+    status=1
+fi
+echo "$result 3a the display link paces redraws at the screen's maximum rate: $(cat "$out/frame-rate.txt")" | tee -a "$out/checks.txt"
 
 exit "$status"
