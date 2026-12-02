@@ -11,10 +11,17 @@
 //! in the text's own space, as [`Action::Click`] takes them.
 //!
 //! [`Action::Click`]: crate::text_editor::Action::Click
+use crate::core::alignment;
+use crate::core::border;
+use crate::core::layout::{self, Layout};
+use crate::core::mouse;
+use crate::core::overlay;
+use crate::core::renderer;
 use crate::core::text::editor::Selection;
+use crate::core::text::{self, LineHeight, Text, Wrapping};
 use crate::core::time::{Duration, Instant};
-use crate::core::touch::Finger;
-use crate::core::{Point, Rectangle, Vector};
+use crate::core::touch::{self, Finger};
+use crate::core::{Color, Event, Pixels, Point, Rectangle, Shadow, Shell, Size, Vector};
 
 /// How long a finger must stay still to select the word under it.
 pub const LONG_PRESS: Duration = Duration::from_millis(500);
@@ -365,6 +372,387 @@ pub fn menu_bounds(
         selection.y + selection.height + HANDLE_RADIUS * 2.0 + gap
     };
     Rectangle::new(Point::new(x, y), size)
+}
+
+/// What the handles and the menu ask of the text they serve.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Request {
+    /// Put the caret at a point of the text.
+    Click(Point),
+    /// Move the selection's moving end to a point of the text.
+    Drag(Point),
+    /// Select all of the text.
+    SelectAll,
+    /// Copy the selection, then delete it.
+    Cut,
+    /// Copy the selection.
+    Copy,
+    /// Read the clipboard and paste it over the selection.
+    Paste,
+}
+
+/// The text a selection [`Overlay`] serves: a text editor or a text input.
+pub(crate) trait Target<Message> {
+    /// The gestures' state.
+    fn touch(&self) -> &Touch;
+
+    /// The gestures' state, to change.
+    fn touch_mut(&mut self) -> &mut Touch;
+
+    /// The caret or the selection, in the text's own space.
+    fn selection(&self) -> Selection;
+
+    /// Does what the handles or the menu ask.
+    fn request(&mut self, request: Request, shell: &mut Shell<'_, Message>);
+}
+
+/// The selection handles and the floating menu, drawn above everything.
+pub(crate) struct Overlay<'a, Message, Theme, Renderer>
+where
+    Renderer: text::Renderer,
+{
+    /// The text served.
+    pub target: Box<dyn Target<Message> + 'a>,
+    /// The accent of the handles and the color of the text, for the theme.
+    pub colors: Box<dyn Fn(&Theme) -> (Color, Color) + 'a>,
+    /// Where the text's own space starts on the screen.
+    pub origin: Vector,
+    /// The visible part of the text, on the screen.
+    pub clip: Rectangle,
+    /// The height of a line of the text.
+    pub line_height: f32,
+    /// The menu's font.
+    pub font: Renderer::Font,
+}
+
+impl<Message, Theme, Renderer> Overlay<'_, Message, Theme, Renderer>
+where
+    Renderer: text::Renderer,
+{
+    const MENU_TEXT_SIZE: f32 = 14.0;
+    const MENU_PADDING: f32 = if cfg!(target_os = "ios") { 12.0 } else { 16.0 };
+    const MENU_HEIGHT: f32 = if cfg!(target_os = "ios") { 40.0 } else { 48.0 };
+    const MENU_GAP: f32 = 8.0;
+
+    /// The visible handles and the screen points they point at.
+    fn handles(&self) -> Vec<(Handle, Point)> {
+        let visible = self.clip.expand(1.0);
+
+        handles(&self.target.selection(), self.line_height)
+            .into_iter()
+            .map(|(handle, at)| (handle, at + self.origin))
+            .filter(|(_, at)| visible.contains(*at))
+            .collect()
+    }
+
+    /// The menu's entries and where each one is, inside `screen`.
+    fn menu(&self, renderer: &Renderer, screen: Rectangle) -> Vec<(Item, Rectangle)> {
+        use crate::core::text::Paragraph as _;
+
+        if !self.target.touch().has_menu() {
+            return Vec::new();
+        }
+
+        let (area, is_range) = match self.target.selection() {
+            Selection::Range(ranges) => {
+                let area = ranges
+                    .iter()
+                    .map(|range| *range + self.origin)
+                    .reduce(|a, b| a.union(&b));
+                (area, true)
+            }
+            Selection::Caret(caret) => (
+                Some(Rectangle::new(
+                    caret + self.origin,
+                    Size::new(1.0, self.line_height),
+                )),
+                false,
+            ),
+        };
+        let Some(area) = area.and_then(|area| area.intersection(&self.clip.expand(1.0))) else {
+            return Vec::new();
+        };
+
+        let widths: Vec<_> = Item::offered(is_range)
+            .iter()
+            .map(|item| {
+                let label = Renderer::Paragraph::with_text(Text {
+                    content: item.label(),
+                    bounds: Size::INFINITE,
+                    size: Pixels(Self::MENU_TEXT_SIZE),
+                    line_height: LineHeight::default(),
+                    font: self.font,
+                    align_x: text::Alignment::Default,
+                    align_y: alignment::Vertical::Top,
+                    shaping: text::Shaping::Advanced,
+                    wrapping: Wrapping::None,
+                    ellipsis: text::Ellipsis::None,
+                    hint_factor: renderer.scale_factor(),
+                    letter_spacing: None,
+                });
+                (*item, label.min_width().ceil() + Self::MENU_PADDING * 2.0)
+            })
+            .collect();
+
+        let size = Size::new(
+            widths.iter().map(|(_, width)| width).sum(),
+            Self::MENU_HEIGHT,
+        );
+        let bounds = menu_bounds(area, size, screen, Self::MENU_GAP);
+
+        let mut x = bounds.x;
+        widths
+            .into_iter()
+            .map(|(item, width)| {
+                let entry =
+                    Rectangle::new(Point::new(x, bounds.y), Size::new(width, bounds.height));
+                x += width;
+                (item, entry)
+            })
+            .collect()
+    }
+
+    fn choose(&mut self, item: Item, shell: &mut Shell<'_, Message>) {
+        let request = match item {
+            Item::Cut => Request::Cut,
+            Item::Copy => Request::Copy,
+            Item::Paste => Request::Paste,
+            Item::SelectAll => Request::SelectAll,
+        };
+        self.target.request(request, shell);
+
+        if item != Item::SelectAll {
+            self.target.touch_mut().hide();
+        }
+    }
+
+    /// Makes the end under `handle` the one that moves, the other one the anchor.
+    fn grab(&mut self, handle: Handle, shell: &mut Shell<'_, Message>) {
+        let Selection::Range(ranges) = self.target.selection() else {
+            return;
+        };
+        let (Some(first), Some(last)) = (ranges.first(), ranges.last()) else {
+            return;
+        };
+        let start = Point::new(first.x, first.center_y());
+        let end = Point::new(last.x + last.width, last.center_y());
+        let (anchor, moving) = match handle {
+            Handle::Start => (end, start),
+            Handle::End | Handle::Caret => (start, end),
+        };
+        self.target.request(Request::Click(anchor), shell);
+        self.target.request(Request::Drag(moving), shell);
+    }
+}
+
+impl<Message, Theme, Renderer> overlay::Overlay<Message, Theme, Renderer>
+    for Overlay<'_, Message, Theme, Renderer>
+where
+    Renderer: text::Renderer,
+{
+    fn layout(&mut self, _renderer: &Renderer, bounds: Size) -> layout::Node {
+        layout::Node::new(bounds)
+    }
+
+    fn draw(
+        &self,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+    ) {
+        let (accent, text_color) = (self.colors)(theme);
+        let accent = Color { a: 1.0, ..accent };
+
+        for (handle, at) in self.handles() {
+            draw_handle(renderer, handle, at, self.line_height, accent);
+        }
+
+        let entries = self.menu(renderer, layout.bounds());
+        let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
+            return;
+        };
+        let menu = Rectangle::new(
+            first.1.position(),
+            Size::new(last.1.x + last.1.width - first.1.x, first.1.height),
+        );
+
+        // Light text means a dark theme, so a dark menu.
+        let is_dark = text_color.relative_luminance() > 0.5;
+        let (background, foreground) = if is_dark {
+            (Color::from_rgb8(0x30, 0x30, 0x33), Color::WHITE)
+        } else {
+            (Color::WHITE, Color::from_rgb8(0x1C, 0x1B, 0x1F))
+        };
+
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds: menu,
+                border: border::rounded(if cfg!(target_os = "ios") { 10.0 } else { 8.0 }),
+                shadow: Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.3),
+                    offset: Vector::new(0.0, 2.0),
+                    blur_radius: 8.0,
+                    ..Shadow::default()
+                },
+                ..renderer::Quad::default()
+            },
+            background,
+        );
+
+        for (index, (item, entry)) in entries.iter().enumerate() {
+            if index > 0 && cfg!(target_os = "ios") {
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle::new(
+                            Point::new(entry.x, entry.y + 8.0),
+                            Size::new(1.0, entry.height - 16.0),
+                        ),
+                        ..renderer::Quad::default()
+                    },
+                    Color {
+                        a: 0.3,
+                        ..foreground
+                    },
+                );
+            }
+
+            renderer.fill_text(
+                Text {
+                    content: item.label().to_owned(),
+                    bounds: entry.size(),
+                    size: Pixels(Self::MENU_TEXT_SIZE),
+                    line_height: LineHeight::default(),
+                    font: self.font,
+                    align_x: text::Alignment::Center,
+                    align_y: alignment::Vertical::Center,
+                    shaping: text::Shaping::Advanced,
+                    wrapping: Wrapping::None,
+                    ellipsis: text::Ellipsis::None,
+                    hint_factor: renderer.scale_factor(),
+                    letter_spacing: None,
+                },
+                entry.center(),
+                foreground,
+                menu,
+            );
+        }
+    }
+
+    fn update(
+        &mut self,
+        event: &Event,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        renderer: &Renderer,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        let Event::Touch(event) = event else {
+            return;
+        };
+        let origin = self.origin;
+
+        match *event {
+            touch::Event::FingerPressed { id, position } => {
+                let chosen = self
+                    .menu(renderer, layout.bounds())
+                    .into_iter()
+                    .find(|(_, entry)| entry.contains(position));
+
+                if let Some((item, _)) = chosen {
+                    self.choose(item, shell);
+                } else if let Some((handle, at)) = hit(&self.handles(), position, self.line_height)
+                {
+                    // A handle carries the text in the middle of its line.
+                    let target = at - Vector::new(0.0, self.line_height / 2.0);
+                    self.target.touch_mut().press_handle(
+                        id,
+                        handle,
+                        position - origin,
+                        target - origin,
+                    );
+                    self.grab(handle, shell);
+                } else {
+                    return;
+                }
+            }
+            touch::Event::FingerMoved { id, position } if self.target.touch().is_dragging(id) => {
+                match self.target.touch_mut().moved(id, position - origin) {
+                    Outcome::Drag(at) => self.target.request(Request::Drag(at), shell),
+                    Outcome::Click(at) => self.target.request(Request::Click(at), shell),
+                    _ => {}
+                }
+            }
+            touch::Event::FingerLifted { id, .. } if self.target.touch().is_dragging(id) => {
+                let _ = self.target.touch_mut().lifted(id);
+            }
+            touch::Event::FingerLost { id, .. } if self.target.touch().is_dragging(id) => {
+                self.target.touch_mut().lost(id);
+            }
+            _ => return,
+        }
+
+        shell.capture_event();
+        shell.request_redraw();
+    }
+}
+
+/// Draws a selection handle pointing at `at`, the bottom of a line, in the
+/// platform's shape: a teardrop on Android, a bar with a dot on iOS.
+fn draw_handle<Renderer: renderer::Renderer>(
+    renderer: &mut Renderer,
+    handle: Handle,
+    at: Point,
+    line_height: f32,
+    color: Color,
+) {
+    let r = HANDLE_RADIUS;
+    let knob = knob(handle, at, line_height);
+    let circle = |radius: f32| renderer::Quad {
+        bounds: Rectangle::new(
+            Point::new(knob.x - radius, knob.y - radius),
+            Size::new(radius * 2.0, radius * 2.0),
+        ),
+        border: border::rounded(radius),
+        ..renderer::Quad::default()
+    };
+
+    if cfg!(target_os = "ios") {
+        if handle == Handle::Caret {
+            return;
+        }
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds: Rectangle::new(
+                    Point::new(at.x - 1.0, at.y - line_height),
+                    Size::new(2.0, line_height),
+                ),
+                ..renderer::Quad::default()
+            },
+            color,
+        );
+        renderer.fill_quad(circle(r * 0.6), color);
+        return;
+    }
+
+    renderer.fill_quad(circle(r), color);
+    // The pointed corner of the teardrop, toward the text.
+    let corner = match handle {
+        Handle::Start => Rectangle::new(Point::new(knob.x, knob.y - r), Size::new(r, r)),
+        Handle::End => Rectangle::new(Point::new(knob.x - r, knob.y - r), Size::new(r, r)),
+        Handle::Caret => Rectangle::new(
+            Point::new(knob.x - r * 0.5, at.y),
+            Size::new(r, knob.y - at.y),
+        ),
+    };
+    renderer.fill_quad(
+        renderer::Quad {
+            bounds: corner,
+            ..renderer::Quad::default()
+        },
+        color,
+    );
 }
 
 #[cfg(test)]
