@@ -450,6 +450,12 @@ wait_clip() {
     return 1
 }
 check "1c menu: copy" "wait_clip 'wonderful afternoon tea'"
+# Android 13 and later show what was copied in a card over the bottom left corner,
+# where the composer is, for about 6 s; a touch on it keeps it up.
+for _ in $(seq 15); do
+    adb shell dumpsys window windows | grep -q ClipboardOverlay || break
+    sleep 1
+done
 hold 40 $((line_top + 10))
 tap 169 $menu_y
 check "1c menu: paste over a word" "wait_logged 'composer \"wonderful afternoon tea afternoon tea\"'"
