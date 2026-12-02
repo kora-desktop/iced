@@ -193,6 +193,17 @@ pub fn font_system() -> &'static RwLock<FontSystem> {
             #[cfg(target_os = "android")]
             android::name_generic_families(raw.db_mut());
 
+            // fontdb looks in no folder on iOS, and its default families are
+            // not installed there.
+            #[cfg(target_os = "ios")]
+            {
+                let database = raw.db_mut();
+                database.load_fonts_dir("/System/Library/Fonts");
+                database.set_sans_serif_family("Helvetica");
+                database.set_serif_family("Times New Roman");
+                database.set_monospace_family("Menlo");
+            }
+
             raw
         } else {
             let mut database = cosmic_text::fontdb::Database::new();
