@@ -51,7 +51,7 @@ jobs:
         sudo apt-get install -y -qq ffmpeg
     # The example brings GameActivity, which winit needs on Android.
     - name: Lint the accessibility bridge on Android
-      run: ANDROID_NDK_HOME="$ANDROID_NDK_ROOT" cargo ndk -t x86_64 clippy -p iced_accessibility -p iced_winit -p iced_android --features iced_winit/a11y --no-deps -- -D warnings
+      run: ANDROID_NDK_HOME="$ANDROID_NDK_ROOT" cargo ndk -t x86_64 clippy -p iced_accessibility -p iced_winit -p android --features iced_winit/a11y --no-deps -- -D warnings
     - name: Build the APK
       run: ANDROID_NDK_HOME="$ANDROID_NDK_ROOT" sh examples/android/build.sh x86_64 arm64-v8a armeabi-v7a
     - name: Enable KVM
