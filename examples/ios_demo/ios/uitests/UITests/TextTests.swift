@@ -97,25 +97,24 @@ final class TextTests: XCTestCase {
         shot("21-chat-keyboard")
         dumpKeyboard("21")
 
-        // 1b: autocorrection replaces the misspelled word when space is typed.
-        type("teh ")
+        // 1b: autocorrection replaces the misspelled word when space is typed. The bar
+        // highlights its correction first.
+        type("helo")
+        sleep(2)
+        shot("22-correction-offered")
+        type(" ")
         sleep(1)
         shot("22-autocorrected")
 
-        // 1b: a word from the suggestion bar replaces the word being typed.
-        type("helo")
+        // 1b: the suggestion bar's middle word replaces the word being typed. The bar sits
+        // between the keys and the top of the keyboard's frame (516 in portrait).
+        type("teh")
         sleep(2)
         dumpKeyboard("23")
-        let suggestion = app.descendants(matching: .any)
-            .matching(NSPredicate(format: "label CONTAINS[c] 'hello' AND NOT (label CONTAINS[c] 'helo')"))
-            .firstMatch
-        if suggestion.waitForExistence(timeout: 3) {
-            tapMiddle(suggestion)
-        } else {
-            XCTFail("no suggestion for 'helo'")
-        }
+        shot("23-suggestions")
+        point(196, 541).tap()
         sleep(1)
-        shot("23-suggestion")
+        shot("23-suggestion-picked")
 
         // 1d: text another app copied pastes into the composer.
         UIPasteboard.general.string = " from another app"

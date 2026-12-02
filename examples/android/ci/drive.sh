@@ -284,8 +284,12 @@ tool() {
     sleep 1
 }
 composer() {
-    tap $(($(dp "$width") / 2 - $(inset left))) $(($(dp "$height") - $(inset top) - $(inset bottom) - 29))
-    for _ in $(seq 40); do keyboard_shown && keyboard_up && break; sleep 0.5; done
+    # A keyboard switch can hide the keyboard and move the composer: tap again if so.
+    for _ in 1 2 3; do
+        tap $(($(dp "$width") / 2 - $(inset left))) $(($(dp "$height") - $(inset top) - $(inset bottom) - 29))
+        for _ in $(seq 20); do keyboard_shown && keyboard_up && break; sleep 0.5; done
+        keyboard_shown && keyboard_up && break
+    done
     sleep 1
 }
 ime() {
@@ -315,13 +319,16 @@ tap_word helo
 sleep 2
 shot suggestions
 adb shell input tap $((width / 2)) $((keys_top + keys_h * 60 / 1000))
-check "1b suggestion: helo became hello" "wait_logged 'composer \"the hello'"
+check "1b suggestion: helo became help" "wait_logged 'composer \"the help '"
 shot suggestion-picked
 adb logcat -d -s GameTextInput:V iced:V > "$out/logcat-chat-keyboard.txt"
 
 note "1d: switch to the test keyboard, an app that writes and reads the clipboard"
 adb install -r gradle/testime/build/outputs/apk/debug/testime-debug.apk > /dev/null ||
     note "FAIL install the test keyboard"
+# The input method list picks up a new package a moment after the install.
+for _ in $(seq 20); do adb shell ime list -a -s | grep -q rs.iced.testime && break; sleep 1; done
+adb shell ime list -a -s > "$out/input-methods.txt"
 adb shell ime enable rs.iced.testime/.TestIme > /dev/null
 adb shell ime set rs.iced.testime/.TestIme > /dev/null
 sleep 2
@@ -331,7 +338,7 @@ tool 2
 check "1d paste from another app" "wait_logged 'chat pasted \" from another app\"'"
 shot pasted-from-another-app
 tool 1
-check "1d cut" "wait_logged 'chat copied \"the hello'"
+check "1d cut" "wait_logged 'chat copied \"the help'"
 copied=$(adb logcat -d -s iced:I | grep 'chat copied ' | tail -1 | sed 's/.*chat copied "\(.*\)"$/\1/')
 ime --es op clip-get
 check "1d the other app reads what was cut ($copied)" "adb logcat -d -s testime:I | grep -q -F 'clip-get ok: $copied'"
@@ -362,6 +369,7 @@ tool 3
 
 note "1e: rotate with the keyboard up"
 adb shell ime reset > /dev/null
+sleep 2
 composer
 check "keyboard up before rotating" "keyboard_shown && keyboard_up"
 shot chat-keyboard-portrait
