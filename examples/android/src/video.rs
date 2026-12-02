@@ -91,9 +91,13 @@ pub fn start(app: &AndroidApp) {
 /// Moves the layer onto the current native window. Android gives the app a new window
 /// after every resume, and the old layer goes with the old window.
 pub fn follow_window() {
-    let mut layer = LAYER.lock().unwrap();
-    let Some(layer) = layer.as_mut() else { return };
+    if let Some(layer) = LAYER.lock().unwrap().as_mut() {
+        attach(layer);
+    }
+}
 
+/// Every frame checks the window too: a resume at the same size sends iced no event.
+fn attach(layer: &mut Layer) {
     let window = layer.app.native_window();
     if window.as_ref().map(|w| w.ptr()) == layer.window.as_ref().map(|w| w.ptr()) {
         return;
@@ -133,6 +137,7 @@ unsafe extern "C" fn on_image(_context: *mut c_void, reader: *mut sys::AImageRea
         return;
     };
 
+    attach(layer);
     if !layer.control.is_null() {
         if let Some(window) = &layer.window {
             let (width, height) = (window.width(), window.height());
