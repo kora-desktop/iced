@@ -516,7 +516,11 @@ where
                 input_method::Purpose::Normal
             },
             preedit: state.preedit.as_ref().map(input_method::Preedit::as_ref),
-            surrounding: (!self.is_secure).then(|| surrounding(value, &state.cursor)),
+            surrounding: (!self.is_secure).then(|| input_method::Surrounding {
+                layout: touch_selection::SYSTEM
+                    .then(|| text_layout(state, value, text_bounds, alignment_offset)),
+                ..surrounding(value, &state.cursor)
+            }),
         }
     }
 
@@ -818,6 +822,8 @@ where
                 shell.request_redraw();
                 return;
             }
+            // The platform places the caret in a focused field.
+            Outcome::Click(_) if touch_selection::SYSTEM && state.is_focused.is_some() => return,
             Outcome::Click(at) => {
                 let position = index(state, at);
                 touch_focus(state);
@@ -2493,6 +2499,53 @@ fn surrounding(value: &Value, cursor: &Cursor) -> input_method::Surrounding {
         text: value.to_string(),
         cursor: value.byte_offset(caret),
         anchor: value.byte_offset(anchor),
+        layout: None,
+    }
+}
+
+/// Where each char of `value` is drawn in `text_bounds`, for platforms that select text
+/// themselves. A grapheme's box is its first char's; the others get an empty box after it.
+fn text_layout<P: text::Paragraph>(
+    state: &State<P>,
+    value: &Value,
+    text_bounds: Rectangle,
+    alignment_offset: f32,
+) -> input_method::TextLayout {
+    let paragraph = state.value.raw();
+    let scroll = offset(text_bounds, value, state);
+    let x = |index| {
+        let position = paragraph
+            .grapheme_position(0, index)
+            .map_or(paragraph.min_width(), |position| position.x);
+
+        text_bounds.x + position - scroll + alignment_offset
+    };
+    let rectangle = |x, width| {
+        Rectangle::new(
+            Point::new(x, text_bounds.y),
+            Size::new(width, text_bounds.height),
+        )
+    };
+
+    let text = value.to_string();
+    let mut boxes = Vec::new();
+    let mut count = 0;
+
+    for (index, grapheme) in
+        unicode_segmentation::UnicodeSegmentation::graphemes(text.as_str(), true).enumerate()
+    {
+        let (left, right) = (x(index), x(index + 1));
+
+        boxes.push(rectangle(left, right - left));
+        boxes.extend(grapheme.chars().skip(1).map(|_| rectangle(right, 0.0)));
+        count = index + 1;
+    }
+
+    boxes.push(rectangle(x(count), 0.0));
+
+    input_method::TextLayout {
+        area: text_bounds,
+        boxes,
     }
 }
 

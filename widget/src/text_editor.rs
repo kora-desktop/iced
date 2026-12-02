@@ -403,6 +403,12 @@ where
                 shell.request_redraw();
                 return;
             }
+            // The platform places the caret in a focused editor.
+            touch_selection::Outcome::Click(_)
+                if touch_selection::SYSTEM && state.focus.is_some() =>
+            {
+                return;
+            }
             touch_selection::Outcome::Click(at) => {
                 state.focus = Some(Focus::now());
                 shell.publish(on_edit(Action::Click(at)));
@@ -574,9 +580,87 @@ where
             cursor: Rectangle::new(position, Size::new(1.0, f32::from(line_height))),
             purpose: input_method::Purpose::Normal,
             preedit: state.preedit.as_ref().map(input_method::Preedit::as_ref),
-            surrounding: surrounding(&internal.editor),
+            surrounding: if touch_selection::SYSTEM {
+                whole_surrounding(&internal.editor, text_bounds)
+            } else {
+                surrounding(&internal.editor)
+            },
         }
     }
+}
+
+/// All the text of `editor`, its lines joined by `\n`, with where it is drawn when its
+/// text starts at the top left of `text_bounds`; for platforms that select text themselves.
+fn whole_surrounding(
+    editor: &impl text::Editor,
+    text_bounds: Rectangle,
+) -> Option<input_method::Surrounding> {
+    let text::editor::Cursor {
+        position,
+        selection,
+    } = editor.cursor();
+
+    let mut text = String::new();
+    let (mut cursor, mut anchor) = (0, None);
+
+    for index in 0..editor.line_count() {
+        let line = editor.line(index)?;
+
+        if index > 0 {
+            text.push('\n');
+        }
+
+        let start = text.len();
+        let byte = |at: text::editor::Position| start + at.column.min(line.text.len());
+
+        if index == position.line {
+            cursor = byte(position);
+        }
+        if let Some(selection) = selection.filter(|selection| selection.line == index) {
+            anchor = Some(byte(selection));
+        }
+
+        text.push_str(&line.text);
+    }
+
+    let anchor = anchor.unwrap_or(cursor);
+    let offset = text_bounds.position() - Point::ORIGIN;
+    let mut boxes = editor.char_boxes();
+
+    for char_box in &mut boxes {
+        *char_box = *char_box + offset;
+    }
+
+    let layout = (boxes.len() == text.chars().count() + 1).then_some(input_method::TextLayout {
+        area: text_bounds,
+        boxes,
+    });
+
+    Some(input_method::Surrounding {
+        text,
+        cursor,
+        anchor,
+        layout,
+    })
+}
+
+/// The position of byte `offset` of the editor's text, its lines joined by `\n`.
+fn position_at_byte(editor: &impl text::Editor, mut offset: usize) -> text::editor::Position {
+    let mut line = 0;
+
+    while let Some(text) = editor.line(line).map(|line| line.text.len()) {
+        if offset <= text || line + 1 == editor.line_count() {
+            return text::editor::Position {
+                line,
+                column: offset.min(text),
+            };
+        }
+
+        offset -= text + 1;
+        line += 1;
+    }
+
+    text::editor::Position { line: 0, column: 0 }
 }
 
 /// The line holding the cursor of `editor`, with the selection cut to it.
@@ -598,6 +682,7 @@ fn surrounding(editor: &impl text::Editor) -> Option<input_method::Surrounding> 
         text,
         cursor,
         anchor,
+        layout: None,
     })
 }
 
@@ -1114,14 +1199,22 @@ where
                         })));
                     }
                     Ime::Select { cursor, anchor } => {
-                        // The surrounding text is the cursor's line.
-                        let line = self.content.0.borrow().editor.cursor().position.line;
-                        let at = |column| text::editor::Position { line, column };
+                        let editor = &self.content.0.borrow().editor;
 
-                        shell.publish(on_edit(Action::SelectRange {
-                            cursor: at(cursor),
-                            anchor: at(anchor),
-                        }));
+                        // The surrounding text is all of it, or the cursor's line.
+                        let (cursor, anchor) = if touch_selection::SYSTEM {
+                            (
+                                position_at_byte(editor, cursor),
+                                position_at_byte(editor, anchor),
+                            )
+                        } else {
+                            let line = editor.cursor().position.line;
+                            let at = |column| text::editor::Position { line, column };
+
+                            (at(cursor), at(anchor))
+                        };
+
+                        shell.publish(on_edit(Action::SelectRange { cursor, anchor }));
                     }
                 },
                 Update::Binding(binding) => {
@@ -2076,7 +2169,39 @@ mod tests {
             text: text.to_owned(),
             cursor,
             anchor,
+            layout: None,
         })
+    }
+
+    #[test]
+    fn a_platform_that_selects_is_told_all_the_text_and_where_each_char_is() {
+        let mut editor = Editor::with_text("Dear Sam,\nFind\ncafé");
+        editor.move_to(Cursor {
+            position: at(2, 5),
+            selection: Some(at(0, 5)),
+        });
+
+        let surrounding = whole_surrounding(
+            &editor,
+            Rectangle::new(Point::new(10.0, 20.0), Size::new(100.0, 50.0)),
+        )
+        .expect("surrounding text");
+
+        assert_eq!(surrounding.text, "Dear Sam,\nFind\ncafé");
+        assert_eq!(surrounding.cursor, 20);
+        assert_eq!(surrounding.anchor, 5);
+        assert_eq!(position_at_byte(&editor, 20), at(2, 5));
+        assert_eq!(position_at_byte(&editor, 5), at(0, 5));
+        assert_eq!(position_at_byte(&editor, 14), at(1, 4));
+        assert_eq!(position_at_byte(&editor, 15), at(2, 0));
+        assert_eq!(position_at_byte(&editor, 99), at(2, 5));
+
+        // Laid out or not, there is a box for each char and one for the end, from the text's
+        // top left.
+        if let Some(layout) = surrounding.layout {
+            assert_eq!(layout.boxes.len(), surrounding.text.chars().count() + 1);
+            assert!(layout.boxes.iter().all(|b| b.x >= 10.0 && b.y >= 20.0));
+        }
     }
 
     #[test]

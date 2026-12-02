@@ -9,7 +9,7 @@ use crate::core::special_action;
 use crate::core::theme;
 use crate::core::touch;
 use crate::core::window;
-use crate::core::{Event, Point, Size};
+use crate::core::{Event, Point, Rectangle, Size};
 
 /// Converts some [`window::Settings`] into some `WindowAttributes` from `winit`.
 pub fn window_attributes(
@@ -1237,6 +1237,19 @@ pub fn ime_surrounding_text(
         text: surrounding.text.clone(),
         cursor: surrounding.cursor,
         anchor: surrounding.anchor,
+    }
+}
+
+/// Converts where an input draws its text from `iced` to `winit`.
+pub fn ime_text_layout(layout: &input_method::TextLayout) -> winit::window::ImeTextLayout {
+    let rect = |rectangle: &Rectangle| winit::window::ImeRect {
+        position: winit::dpi::LogicalPosition::new(rectangle.x, rectangle.y).into(),
+        size: winit::dpi::LogicalSize::new(rectangle.width, rectangle.height).into(),
+    };
+
+    winit::window::ImeTextLayout {
+        area: rect(&layout.area),
+        boxes: layout.boxes.iter().map(rect).collect(),
     }
 }
 

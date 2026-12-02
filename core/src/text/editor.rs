@@ -38,6 +38,14 @@ pub trait Editor: Sized + Default {
         None
     }
 
+    /// Returns the box of each `char` of the text, with its lines joined by `\n`,
+    /// followed by the caret after the last one, relative to the top left of the
+    /// [`Editor`]. A line break's box is the caret at the end of its line, and a char
+    /// that is not laid out gets an empty box. Empty when unknown.
+    fn char_boxes(&self) -> Vec<Rectangle> {
+        Vec::new()
+    }
+
     /// Performs an [`Action`] on the [`Editor`].
     fn perform(&mut self, action: Action);
 
