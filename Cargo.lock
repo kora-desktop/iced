@@ -1555,7 +1555,7 @@ dependencies = [
 [[package]]
 name = "dpi"
 version = "0.1.1"
-source = "git+https://github.com/kora-desktop/winit.git?rev=03e3e2e9324696afb3cd468e36b14d401934c886#03e3e2e9324696afb3cd468e36b14d401934c886"
+source = "git+https://github.com/kora-desktop/winit.git?rev=721c1778256de76a2d1eed009442756bb86a73c9#721c1778256de76a2d1eed009442756bb86a73c9"
 
 [[package]]
 name = "dtor"
@@ -8095,7 +8095,7 @@ checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
 [[package]]
 name = "winit"
 version = "0.30.12"
-source = "git+https://github.com/kora-desktop/winit.git?rev=03e3e2e9324696afb3cd468e36b14d401934c886#03e3e2e9324696afb3cd468e36b14d401934c886"
+source = "git+https://github.com/kora-desktop/winit.git?rev=721c1778256de76a2d1eed009442756bb86a73c9#721c1778256de76a2d1eed009442756bb86a73c9"
 dependencies = [
  "ahash",
  "android-activity",
@@ -8110,6 +8110,7 @@ dependencies = [
  "core-graphics",
  "cursor-icon",
  "dpi",
+ "jni",
  "js-sys",
  "libc",
  "memmap2",
