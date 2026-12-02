@@ -65,6 +65,12 @@ TEST_RUNNER_SHOT_DIR="$out/shots" xcodebuild test \
 grep -E 'Test Case|error:|XCTAssert|Executed' "$out/xcodebuild.log" | tail -20
 
 xcrun simctl io "$udid" screenshot "$out/shots/99-end.png" || true
+# Why the app stopped, if it crashed: its crash reports and its last system log lines.
+for report in "$HOME"/Library/Logs/DiagnosticReports/ios_demo*; do
+    [ -e "$report" ] && cp "$report" "$out/crash-$(basename "$report").txt"
+done
+xcrun simctl spawn "$udid" log show --last 30m --style compact \
+    --predicate 'process == "ios_demo"' 2>/dev/null | tail -300 > "$out/system-log.txt" || true
 data=$(xcrun simctl get_app_container "$udid" "$bundle" data)
 cp "$data/tmp/ios_demo.log" "$out/" || true
 cat "$out/ios_demo.log" || true
