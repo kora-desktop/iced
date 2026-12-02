@@ -54,6 +54,16 @@ pad_y=360
 # A cold emulator often shows "Pixel Launcher isn't responding" over everything.
 adb shell settings put global hide_error_dialogs 1
 adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS > /dev/null
+# sendevent writes to /dev/input, which needs root; restarting adbd now keeps it away from the app.
+adb root > /dev/null; sleep 3; adb wait-for-device
+# Right after boot the emulator's CPU is saturated and a starting app can miss the 5 s input
+# deadline; with error dialogs hidden, Android then kills it. Wait for the load to settle.
+for _ in $(seq 60); do
+    load=$(adb shell cat /proc/loadavg | awk '{print int($1)}')
+    [ "${load:-99}" -lt 4 ] && break
+    sleep 5
+done
+note "load average before launch: $(adb shell cat /proc/loadavg | tr -d '\r')"
 adb logcat -c
 adb install -r "$apk" > /dev/null || { note "FAIL install"; exit 1; }
 
@@ -83,8 +93,6 @@ swipe 60 $pad_y 320 $((pad_y + 220)) 1500
 shot drag-after
 
 note "two fingers on the touch pad"
-# sendevent writes to /dev/input, which needs root on the emulator.
-adb root > /dev/null; sleep 3; adb wait-for-device
 dev=$(adb shell getevent -pl | tr -d '\r' |
     awk '/^add device/ {d = $NF} /ABS_MT_POSITION_X/ {print d; exit}')
 max_x=$(adb shell getevent -pl "$dev" | tr -d '\r' | awk '/ABS_MT_POSITION_X/ {for (i = 1; i <= NF; i++) if ($i == "max") print $(i + 1)}' | tr -d ',')
@@ -192,6 +200,7 @@ check "app running on GLES" running
 shot gles
 adb shell setprop debug.iced.backend "''"
 
+check "no ANR in the app" "! adb logcat -d | grep -q 'ANR in rs.iced.android'"
 adb logcat -d > "$out/logcat.txt"
 adb logcat -d -s iced:V RustStdoutStderr:V AndroidRuntime:E DEBUG:V > "$out/logcat-app.txt"
 note "done, failed=$failed"
