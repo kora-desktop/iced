@@ -41,6 +41,18 @@ swipe() {
     adb shell input swipe "$(px "$(($(inset left) + $1))")" "$(px "$(($(inset top) + $2))")" \
         "$(px "$(($(inset left) + $3))")" "$(px "$(($(inset top) + $4))")" "$5"
 }
+# areas: how many safe areas the app logged so far.
+areas() { adb logcat -d -s iced:I | grep -c 'safe area:'; }
+# wait_bottom_after N MIN: waits up to 20 s for a safe area logged after the first N whose
+# bottom is above MIN; the emulator's app thread lags seconds behind a rotation.
+wait_bottom_after() {
+    for _ in $(seq 40); do
+        adb logcat -d -s iced:I | grep 'safe area:' | tail -n "+$(($1 + 1))" |
+            sed 's/.*bottom \([0-9]*\).*/\1/' | awk -v m="$2" '$1 > m {f = 1} END {exit !f}' && return 0
+        sleep 0.5
+    done
+    return 1
+}
 keyboard_shown() { adb shell dumpsys input_method | grep -q 'mInputShown=true'; }
 # The emulator runs the app slowly: wait until it logs a line, up to 20 s.
 logged() { adb logcat -d -s iced:I | grep -c -F "$1"; }
@@ -373,15 +385,17 @@ sleep 2
 composer
 check "keyboard up before rotating" "keyboard_shown && keyboard_up"
 shot chat-keyboard-portrait
+before=$(areas)
 adb shell settings put system accelerometer_rotation 0
 adb shell settings put system user_rotation 1
-sleep 4
+check "keyboard counted in landscape" "wait_bottom_after $before 100"
 check "app running in landscape with the keyboard" running
-check "keyboard counted in landscape" "[ \$(inset bottom) -gt 100 ]"
+sleep 1
 shot chat-keyboard-landscape
+before=$(areas)
 adb shell settings put system user_rotation 0
-sleep 4
-check "keyboard counted back in portrait" "[ \$(inset bottom) -gt 100 ]"
+check "keyboard counted back in portrait" "wait_bottom_after $before 100"
+sleep 1
 shot chat-keyboard-portrait-again
 adb logcat -d -s testime:I iced:I > "$out/logcat-chat.txt"
 adb shell setprop debug.iced.screen "''"
