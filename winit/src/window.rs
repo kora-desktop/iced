@@ -75,6 +75,7 @@ where
                 surface_version,
                 surface_error_at: None,
                 safe_area: crate::core::Padding::ZERO,
+                occluded: false,
                 renderer,
                 mouse_interaction: mouse::Interaction::None,
                 redraw_at: None,
@@ -177,6 +178,8 @@ where
     pub surface_error_at: Option<Instant>,
     /// The last safe area the program was told about, in logical pixels.
     pub safe_area: crate::core::Padding,
+    /// Whether the window is hidden; iOS stops an app that draws then.
+    pub occluded: bool,
     pub renderer: P::Renderer,
     pub redraw_at: Option<Instant>,
     /// When a frame was last asked for and not yet drawn, for the automation door.
