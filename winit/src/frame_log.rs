@@ -32,7 +32,7 @@ fn log() -> Option<&'static Mutex<Log>> {
         let _ = writeln!(buffer, "# start_us event_us draw_us present_us update_us view_us build_us acquire_us record_us swap_us");
         // A writer of its own, so a burst of frames ends up in the file without the draw
         // having to wait for the disk.
-        std::thread::spawn(move || loop {
+        let _ = std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_millis(400));
             let Some(log) = LOG.get().and_then(Option::as_ref) else {
                 continue;
