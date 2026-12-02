@@ -62,6 +62,11 @@ launch 6
 check "app running after launch" running
 check "window size logged" "adb logcat -d -s iced:I | grep -q 'window: '"
 check "safe area logged" "adb logcat -d -s iced:I | grep -q 'safe area: '"
+if ! adb logcat -d -s iced:I | grep -q 'window: '; then
+    # No window yet: save where every thread of the app is waiting.
+    adb root > /dev/null; sleep 2
+    adb shell debuggerd -b "$(adb shell pidof $app | tr -d '\r')" > "$out/stuck-threads.txt" 2>&1
+fi
 check "video decoding" "adb logcat -d -s iced:I | grep -q 'video: decoding'"
 check "video layer attached" "adb logcat -d -s iced:I | grep -q 'video: layer on window'"
 shot launch
