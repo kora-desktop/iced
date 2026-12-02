@@ -394,9 +394,10 @@ check "1c text to select" "wait_logged 'composer \"wonderful afternoon tea\" at 
 # Cut, Copy, Paste and Select all, about 58, 68, 70 and 96 px wide.
 line_top=$(($(dp "$height") - $(inset top) - $(inset bottom) - 8 - 41 + 10))
 menu_y=$((line_top - 32))
+# The emulator delivers a hold in bursts seconds late, so it holds well past the long press.
 hold() {
     adb shell input swipe "$(px "$(($(inset left) + $1))")" "$(px "$(($(inset top) + $2))")" \
-        "$(px "$(($(inset left) + $1))")" "$(px "$(($(inset top) + $2))")" 1500
+        "$(px "$(($(inset left) + $1))")" "$(px "$(($(inset top) + $2))")" 4000
     sleep 2
 }
 wait_logged_re() {
