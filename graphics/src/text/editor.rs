@@ -240,19 +240,37 @@ impl editor::Editor for Editor {
             }
         };
 
-        let selection = match editor.selection() {
-            cosmic_text::Selection::None => None,
-            cosmic_text::Selection::Normal(cursor)
-            | cosmic_text::Selection::Line(cursor)
-            | cosmic_text::Selection::Word(cursor) => Some(Position {
-                line: cursor.line,
-                column: cursor.index,
-            }),
+        let to_position = |cursor: cosmic_text::Cursor| Position {
+            line: cursor.line,
+            column: cursor.index,
         };
 
-        Cursor {
-            position,
-            selection,
+        match editor.selection() {
+            cosmic_text::Selection::None => Cursor {
+                position,
+                selection: None,
+            },
+            cosmic_text::Selection::Normal(anchor) => Cursor {
+                position,
+                selection: Some(to_position(anchor)),
+            },
+            // A word or line selection covers whole words or lines around its two
+            // cursors; report those bounds, with the cursor at the end it moves.
+            cosmic_text::Selection::Line(anchor) | cosmic_text::Selection::Word(anchor) => {
+                let Some((start, end)) = editor.selection_bounds() else {
+                    return Cursor {
+                        position,
+                        selection: None,
+                    };
+                };
+                let (start, end) = (to_position(start), to_position(end));
+                let backward = (position.line, position.column) < (anchor.line, anchor.index);
+
+                Cursor {
+                    position: if backward { start } else { end },
+                    selection: Some(if backward { end } else { start }),
+                }
+            }
         }
     }
 
@@ -1227,6 +1245,21 @@ mod tests {
 
     fn scroll(editor: &Editor) -> f32 {
         editor.buffer().scroll().vertical
+    }
+
+    #[test]
+    fn a_word_selection_reports_the_word_it_covers() {
+        let mut editor = Editor::with_text("wonderful afternoon tea");
+
+        editor.perform(Action::Move(Motion::DocumentStart));
+        editor.perform(Action::Move(Motion::Right));
+        editor.perform(Action::Move(Motion::Right));
+        editor.perform(Action::SelectWord);
+
+        let cursor = editor.cursor();
+        assert_eq!((cursor.position.line, cursor.position.column), (0, 9));
+        assert_eq!(cursor.selection.map(|anchor| anchor.column), Some(0));
+        assert_eq!(editor.copy().as_deref(), Some("wonderful"));
     }
 
     #[test]
