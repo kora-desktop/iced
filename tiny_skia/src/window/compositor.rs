@@ -61,8 +61,8 @@ impl crate::graphics::Compositor for Compositor {
         let mut window = softbuffer::Surface::new(&self.context, Box::new(window.clone()) as _)
             .expect("Create softbuffer surface for window");
 
-        // The pixels already carry premultiplied alpha, as wgpu presents them. Only Wayland
-        // can show it; elsewhere the alpha byte stays ignored.
+        // The pixels already carry premultiplied alpha, as wgpu presents them. Wayland and
+        // Android show it; elsewhere the alpha byte stays ignored.
         let alpha = softbuffer::AlphaMode::Premultiplied;
         if window.supports_alpha_mode(alpha) {
             window
