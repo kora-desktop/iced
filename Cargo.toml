@@ -241,8 +241,8 @@ sha2 = "0.10"
 sipper = "0.1"
 smol = "2"
 smol_str = "0.2"
-# Wayland surfaces present premultiplied ARGB8888 (playtron-os/softbuffer#1).
-softbuffer = { git = "https://github.com/playtron-os/softbuffer.git", rev = "32e21d75208525b1bcd57d130e6bf8a8e67aba76", default-features = false }
+# Wayland and Android surfaces present premultiplied alpha (playtron-os/softbuffer#1).
+softbuffer = { git = "https://github.com/playtron-os/softbuffer.git", rev = "97fcabe4e2a1301ef992932dd8686abb510a635f", default-features = false }
 sysinfo = "0.33"
 thiserror = "2"
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
@@ -257,7 +257,7 @@ web-sys = "0.3.69"
 web-time = "1.1"
 wgpu = { git = "https://github.com/playtron-os/wgpu.git", rev = "1b9a82c33", default-features = false, features = ["std", "wgsl"] }
 #winit = { path = "../winit", default-features = false, features = ["rwh_06"] }
-winit = { git = "https://github.com/playtron-os/winit.git", rev = "0a65945c6137ad92066b4cf34f6b2a9c644f9747", default-features = false, features = ["rwh_06"] }
+winit = { git = "https://github.com/playtron-os/winit.git", rev = "f5fcbdbc56b1eef1e0b2e5e819af904ca80c8ce0", default-features = false, features = ["rwh_06"] }
 wl-clipboard-rs = "0.9"
 
 [workspace.lints.rust]
