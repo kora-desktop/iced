@@ -1399,7 +1399,7 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 [[package]]
 name = "cryoglyph"
 version = "0.1.0"
-source = "git+https://github.com/kora-desktop/cryoglyph.git?rev=de8223cb30a5ea90c4e2dc250b09570c8a07cd75#de8223cb30a5ea90c4e2dc250b09570c8a07cd75"
+source = "git+https://github.com/kora-desktop/cryoglyph.git?rev=c79472c827ce1f92e8dfd3c74a29b0eefa2b97db#c79472c827ce1f92e8dfd3c74a29b0eefa2b97db"
 dependencies = [
  "cosmic-text",
  "etagere",
