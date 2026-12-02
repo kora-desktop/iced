@@ -3,7 +3,7 @@ package rs.iced.android;
 import android.graphics.PixelFormat;
 import android.os.Bundle;
 
-import com.google.androidgames.gameactivity.GameActivity;
+import com.google.androidgamesdk.GameActivity;
 
 public class MainActivity extends GameActivity {
     @Override
