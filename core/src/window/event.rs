@@ -47,7 +47,7 @@ pub enum Event {
     /// The edges of the window that system bars, display cutouts or an on-screen keyboard
     /// cover changed. Content inside this padding stays visible.
     ///
-    /// Only reported on Android.
+    /// Only reported on Android and iOS.
     SafeAreaChanged(Padding),
 
     /// A window redraw was requested.
