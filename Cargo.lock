@@ -1399,7 +1399,7 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 [[package]]
 name = "cryoglyph"
 version = "0.1.0"
-source = "git+https://github.com/playtron-os/cryoglyph.git?rev=82a2fb272a0ce15043e0bf5ceaed43a3e7a36084#82a2fb272a0ce15043e0bf5ceaed43a3e7a36084"
+source = "git+https://github.com/playtron-os/cryoglyph.git?rev=02a5fd3fed1a22a11b64374057c8eaf6a1076e1d#02a5fd3fed1a22a11b64374057c8eaf6a1076e1d"
 dependencies = [
  "cosmic-text",
  "etagere",
