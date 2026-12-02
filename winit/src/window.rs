@@ -344,17 +344,12 @@ where
         let surrounding = surrounding.filter(|_| purpose != input_method::Purpose::Secure);
 
         if self.ime_surrounding != surrounding {
-            #[cfg(all(target_os = "linux", feature = "wayland"))]
-            {
-                use winit::platform::wayland::WindowExtWayland;
-
-                self.raw.set_ime_surrounding_text(
-                    surrounding
-                        .as_ref()
-                        .map(conversion::ime_surrounding_text)
-                        .as_ref(),
-                );
-            }
+            self.raw.set_ime_surrounding_text(
+                surrounding
+                    .as_ref()
+                    .map(conversion::ime_surrounding_text)
+                    .as_ref(),
+            );
 
             self.ime_surrounding = surrounding;
         }

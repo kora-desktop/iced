@@ -1603,6 +1603,61 @@ where
                         update_cache(state, &self.value);
                     }
                 }
+                input_method::Event::DeleteSurrounding { before, after } => {
+                    let state = state::<Renderer>(tree);
+
+                    if let Some(focus) = &mut state.is_focused {
+                        let Some(on_input) = &self.on_input else {
+                            return;
+                        };
+                        if state.cursor.selection(&self.value).is_some() {
+                            return;
+                        }
+
+                        let caret = state.cursor.end(&self.value);
+                        let byte = self.value.byte_offset(caret);
+                        let start = index_at_byte(&self.value, byte.saturating_sub(*before), false);
+                        let end = index_at_byte(&self.value, byte.saturating_add(*after), true);
+                        if start == end {
+                            return;
+                        }
+
+                        commit_pending_impl(
+                            &mut state.pending_entry,
+                            &mut state.pending_edit_kind,
+                            &mut state.undo_stack,
+                        );
+                        state.undo_stack.push(HistoryEntry {
+                            value: self.value.clone(),
+                            cursor: state.cursor,
+                        });
+                        state.redo_stack.clear();
+
+                        state.cursor.select_range(start, end);
+                        let mut editor = Editor::new(&mut self.value, &mut state.cursor);
+                        editor.delete();
+
+                        focus.updated_at = Instant::now();
+                        let message = (on_input)(editor.contents());
+                        shell.publish(message);
+                        shell.capture_event();
+
+                        update_cache(state, &self.value);
+                    }
+                }
+                input_method::Event::Select { cursor, anchor } => {
+                    let state = state::<Renderer>(tree);
+
+                    if let Some(focus) = &mut state.is_focused {
+                        let cursor = index_at_byte(&self.value, *cursor, false);
+                        let anchor = index_at_byte(&self.value, *anchor, false);
+
+                        state.cursor.select_range(anchor, cursor);
+                        focus.updated_at = Instant::now();
+                        shell.capture_event();
+                        shell.request_redraw();
+                    }
+                }
             },
             Event::Window(window::Event::Unfocused) => {
                 let state = state::<Renderer>(tree);
@@ -2052,6 +2107,17 @@ fn offset<P: text::Paragraph>(text_bounds: Rectangle, value: &Value, state: &Sta
 
 /// The text of `value`, with the byte offsets of the caret and of the
 /// selection's other end.
+/// The grapheme index at a byte offset of `value`, rounded down, or up when `up`.
+fn index_at_byte(value: &Value, byte: usize, up: bool) -> usize {
+    let after = (0..=value.len()).find(|&index| value.byte_offset(index) >= byte);
+
+    match after {
+        Some(index) if up || value.byte_offset(index) == byte => index,
+        Some(index) => index.saturating_sub(1),
+        None => value.len(),
+    }
+}
+
 fn surrounding(value: &Value, cursor: &Cursor) -> input_method::Surrounding {
     let (caret, anchor) = match cursor.state(value) {
         cursor::State::Index(index) => (index, index),
