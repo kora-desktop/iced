@@ -75,7 +75,7 @@ check() {
     if grep -qE "$2" "$log"; then result=PASS; else result=FAIL; status=1; fi
     echo "$result $1" | tee -a "$out/checks.txt"
 }
-check "1e safe area counts the keyboard" '^chat safe area [0-9.]+ [0-9.]+ [1-9][0-9]{2}'
+check "1e safe area counts the keyboard" '^chat safe area: top [0-9.]+ bottom [1-9][0-9]{2}'
 check "1b autocorrection: teh became the" '^composer "the '
 check "1b suggestion bar: helo became hello" '^composer "the hello'
 check "1d paste from another app" '^chat pasted " from another app"'
