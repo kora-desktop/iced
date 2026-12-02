@@ -439,7 +439,11 @@ impl editor::Editor for Editor {
                     let to_cursor = |position: Position| {
                         let buffer = buffer_from_editor(editor);
                         let line = position.line.min(buffer.lines.len().saturating_sub(1));
-                        let text = buffer.lines.get(line).map(|line| line.text()).unwrap_or("");
+                        let text = buffer
+                            .lines
+                            .get(line)
+                            .map(cosmic_text::BufferLine::text)
+                            .unwrap_or("");
                         let mut index = position.column.min(text.len());
                         while !text.is_char_boundary(index) {
                             index -= 1;
