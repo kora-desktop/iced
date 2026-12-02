@@ -532,10 +532,8 @@ where
     }
 }
 
-#[cfg(target_os = "android")]
+/// The part of the window that system UI leaves uncovered; zero where winit reports none.
 fn safe_area(window: &winit::window::Window, scale_factor: f32) -> crate::core::Padding {
-    use winit::platform::android::WindowExtAndroid;
-
     let insets = window.safe_area();
 
     crate::core::Padding {
@@ -544,9 +542,4 @@ fn safe_area(window: &winit::window::Window, scale_factor: f32) -> crate::core::
         bottom: insets.bottom as f32 / scale_factor,
         left: insets.left as f32 / scale_factor,
     }
-}
-
-#[cfg(not(target_os = "android"))]
-fn safe_area(_window: &winit::window::Window, _scale_factor: f32) -> crate::core::Padding {
-    crate::core::Padding::ZERO
 }
