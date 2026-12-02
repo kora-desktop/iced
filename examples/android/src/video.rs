@@ -110,7 +110,8 @@ pub fn follow_window() {
 unsafe extern "C" fn on_image(_context: *mut c_void, reader: *mut sys::AImageReader) {
     let mut image = null_mut();
     // SAFETY: the reader outlives its listener.
-    if unsafe { sys::AImageReader_acquireLatestImage(reader, &mut image) } != 0 || image.is_null() {
+    if unsafe { sys::AImageReader_acquireLatestImage(reader, &mut image) }.0 != 0 || image.is_null()
+    {
         return;
     }
 
@@ -145,7 +146,7 @@ fn present(
 ) {
     let mut buffer = null_mut();
     // SAFETY: valid image; the buffer stays owned by the image.
-    if unsafe { sys::AImage_getHardwareBuffer(image, &mut buffer) } != 0 || buffer.is_null() {
+    if unsafe { sys::AImage_getHardwareBuffer(image, &mut buffer) }.0 != 0 || buffer.is_null() {
         return;
     }
 
@@ -195,7 +196,7 @@ fn decode(app: AndroidApp) -> Result<(), String> {
         }
 
         let extractor = sys::AMediaExtractor_new();
-        if sys::AMediaExtractor_setDataSourceFd(extractor, fd, start, length) != 0 {
+        if sys::AMediaExtractor_setDataSourceFd(extractor, fd, start, length).0 != 0 {
             return Err("cannot read clip.mp4".into());
         }
 
@@ -226,7 +227,8 @@ fn decode(app: AndroidApp) -> Result<(), String> {
             USAGE_GPU_SAMPLED | USAGE_COMPOSER_OVERLAY,
             6,
             &mut reader,
-        ) != 0
+        )
+        .0 != 0
         {
             return Err("cannot make an image reader".into());
         }
@@ -251,8 +253,8 @@ fn decode(app: AndroidApp) -> Result<(), String> {
         if codec.is_null() {
             return Err(format!("no decoder for {mime:?}"));
         }
-        if sys::AMediaCodec_configure(codec, format, output, null_mut(), 0) != 0
-            || sys::AMediaCodec_start(codec) != 0
+        if sys::AMediaCodec_configure(codec, format, output, null_mut(), 0).0 != 0
+            || sys::AMediaCodec_start(codec).0 != 0
         {
             return Err(format!("cannot start the {mime:?} decoder"));
         }
