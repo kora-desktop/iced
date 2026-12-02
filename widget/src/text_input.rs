@@ -778,7 +778,13 @@ where
             touch::Event::FingerLifted { id, .. } => {
                 let held = state.touch.tick(Instant::now());
                 self.apply_touch(tree, held, shell);
-                self::state::<Renderer>(tree).touch.lifted(id)
+                let touch = &mut self::state::<Renderer>(tree).touch;
+                let outcome = touch.lifted(id);
+                // Lifting after a long press opens the menu, which no other event draws.
+                if touch.has_menu() {
+                    shell.request_redraw();
+                }
+                outcome
             }
             touch::Event::FingerLost { id, .. } => {
                 state.touch.lost(id);
