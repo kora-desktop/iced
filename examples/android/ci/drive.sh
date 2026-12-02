@@ -126,8 +126,12 @@ sleep 1
 
 note "focus the text input: the soft keyboard opens"
 tap $input_x $input_y
-sleep 3
-check "soft keyboard shown" keyboard_shown
+# A slow emulator takes seconds to slide the keyboard in; key taps before that reach the app
+# and unfocus the input. Wait until the app's safe area makes room for it.
+keyboard_up() { [ "$(inset bottom)" -gt 100 ]; }
+for _ in $(seq 40); do keyboard_shown && keyboard_up && break; sleep 0.5; done
+sleep 1
+check "soft keyboard shown" "keyboard_shown && keyboard_up"
 shot keyboard-open
 
 note "type on the keyboard's own keys: the IME composes, then commits"
