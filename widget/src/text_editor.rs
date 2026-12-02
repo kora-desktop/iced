@@ -363,8 +363,17 @@ where
                 }
                 touch_selection::Outcome::None
             }
-            touch::Event::FingerMoved { id, position } => state.touch.moved(id, position - origin),
-            touch::Event::FingerLifted { id, .. } => state.touch.lifted(id),
+            touch::Event::FingerMoved { id, position } => {
+                // A finger held past the long press selects even if no redraw came.
+                let held = state.touch.tick(Instant::now());
+                self.apply_touch(state, held, renderer, shell);
+                state.touch.moved(id, position - origin)
+            }
+            touch::Event::FingerLifted { id, .. } => {
+                let held = state.touch.tick(Instant::now());
+                self.apply_touch(state, held, renderer, shell);
+                state.touch.lifted(id)
+            }
             touch::Event::FingerLost { id, .. } => {
                 state.touch.lost(id);
                 touch_selection::Outcome::None
