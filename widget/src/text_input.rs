@@ -1109,9 +1109,20 @@ where
     ) {
         let state = tree.state.downcast_mut::<State<Renderer::Paragraph>>();
 
+        // What an input method is composing is drawn at the cursor but not
+        // in the value yet; a screen reader reads both.
         let value = if !self.is_secure {
-            let text = self.value.to_string();
-            Some(text)
+            let mut value = self.value.clone();
+
+            if let Some(preedit) = state.preedit.as_ref().filter(|p| !p.content.is_empty()) {
+                let at = match state.cursor.state(&value) {
+                    cursor::State::Index(index) => index,
+                    cursor::State::Selection { start, end } => start.min(end),
+                };
+                value.insert_many(at, Value::new(&preedit.content));
+            }
+
+            Some(value.to_string())
         } else {
             None
         };
