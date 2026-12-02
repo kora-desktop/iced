@@ -13,7 +13,8 @@ n=0
 failed=0
 
 # Every adb call gets a deadline, so a stuck step shows in the log instead of hanging the job.
-adb() { timeout 120 command adb "$@"; }
+adb_bin=$(command -v adb)
+adb() { timeout 120 "$adb_bin" "$@"; }
 note() { echo "== $*"; echo "== $*" >> "$out/steps.txt"; }
 shot() {
     n=$((n + 1))
