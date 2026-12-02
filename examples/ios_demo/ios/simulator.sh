@@ -94,6 +94,8 @@ check "1d cut" '^chat copied "[Hh]el(lo|p|o) the +from another app"'
 check "1d system menu paste of another app's text" '^composer "[^"]*from_the_runner'
 check "1c UIKit's text interaction is on" 'text interaction on'
 check "1d the edit menu's paste" '^.*paste Some'
+if grep -q '^PASS' "$out/shots/select-all-handles.txt" 2>/dev/null; then result=PASS; else result=FAIL; status=1; fi
+echo "$result 1c UIKit's highlight covers all the text after Select All: $(cat "$out/shots/select-all-handles.txt" 2>/dev/null)" | tee -a "$out/checks.txt"
 if grep -q '^PASS' "$out/shots/menu-paste.txt" 2>/dev/null; then result=PASS; else result=FAIL; status=1; fi
 echo "$result 1d no Allow Paste prompt from the system menu: $(cat "$out/shots/menu-paste.txt" 2>/dev/null)" | tee -a "$out/checks.txt"
 check "1a Japanese composition committed" '^composer "[^"]*(日本|にほん)'
