@@ -70,6 +70,7 @@ fi
 check "video decoding" "adb logcat -d -s iced:I | grep -q 'video: decoding'"
 check "video layer attached" "adb logcat -d -s iced:I | grep -q 'video: layer on window'"
 shot launch
+adb logcat -d > "$out/logcat-launch.txt"
 adb shell dumpsys SurfaceFlinger --list > "$out/surfaceflinger-layers.txt"
 
 note "tap the button three times"
@@ -82,6 +83,8 @@ swipe 60 $pad_y 320 $((pad_y + 220)) 1500
 shot drag-after
 
 note "two fingers on the touch pad"
+# sendevent writes to /dev/input, which needs root on the emulator.
+adb root > /dev/null; sleep 3; adb wait-for-device
 dev=$(adb shell getevent -pl | tr -d '\r' |
     awk '/^add device/ {d = $NF} /ABS_MT_POSITION_X/ {print d; exit}')
 max_x=$(adb shell getevent -pl "$dev" | tr -d '\r' | awk '/ABS_MT_POSITION_X/ {for (i = 1; i <= NF; i++) if ($i == "max") print $(i + 1)}' | tr -d ',')
@@ -113,28 +116,37 @@ sleep 3
 check "soft keyboard shown" keyboard_shown
 shot keyboard-open
 
-note "type on the keyboard's keys"
-# The keyboard's own key taps reach the app as IME commits and compositions.
-keys_y=$(adb shell dumpsys window InputMethod | tr -d '\r' | grep -m1 -o 'mFrame=\[[0-9]*,[0-9]*\]' | sed 's/.*,//;s/]//')
-note "keyboard top at ${keys_y:-unknown} px"
-if [ -n "${keys_y:-}" ]; then
-    # The QWERTY row sits about a third of the way down the keyboard on LatinIME.
-    row=$(( keys_y + (height - keys_y) * 32 / 100 ))
-    key() { adb shell input tap $(( width * (2 * $1 + 1) / 20 )) $row; sleep 0.4; }
-    key 5; key 2; key 8; key 8; key 8  # y e o o o -> "yeooo"
-    sleep 1
-    shot keyboard-keys-composing
-fi
-note "type with key events, delete two characters, send"
-adb shell input text ' iced'
+note "type on the keyboard's own keys: the IME composes, then commits"
+# The keyboard covers the bottom inset. On the emulator's LatinIME the letter rows start
+# about a fifth of the way down it, and the action key sits bottom right.
+keys_top=$((height - $(px "$(inset bottom)")))
+keys_h=$((height - keys_top))
+note "keyboard from y=$keys_top px, $keys_h px tall"
+row1=$((keys_top + keys_h * 225 / 1000))
+row3=$((keys_top + keys_h * 576 / 1000))
+row4=$((keys_top + keys_h * 752 / 1000))
+key() { adb shell input tap $((width * (2 * $1 + 1) / 20)) "$row1"; sleep 0.5; }
+key 4; key 5; key 9; key 2  # t y p e
+sleep 1
+shot keyboard-composing
+note "the keyboard's backspace twice"
+adb shell input tap $((width * 958 / 1000)) "$row3"; sleep 0.5
+adb shell input tap $((width * 958 / 1000)) "$row3"; sleep 1
+shot keyboard-ime-backspace
+note "type with key events, delete one with a key event"
+adb shell input text 'd%siced'
+adb shell input keyevent KEYCODE_DEL
 sleep 1
 shot keyboard-typed
-adb shell input keyevent KEYCODE_DEL KEYCODE_DEL
+note "the keyboard's action key sends"
+adb shell input tap $((width * 92 / 100)) "$row4"
 sleep 1
-shot keyboard-backspace
+shot keyboard-sent-by-action
+note "Enter as a key event sends too"
+adb shell input text 'again'
 adb shell input keyevent KEYCODE_ENTER
 sleep 1
-shot keyboard-sent
+shot keyboard-sent-by-enter
 
 note "tap outside the input: the soft keyboard closes"
 tap 200 30
