@@ -1196,7 +1196,7 @@ async fn run_instance<P>(
                 #[cfg(feature = "a11y")]
                 {
                     let wake = std::sync::Mutex::new(proxy.clone());
-                    window.adapter = Some(a11y::Adapter::new(
+                    window.adapter = Some(a11y::Adapter::for_window(
                         id,
                         window.state.title(),
                         Arc::new(move || {
@@ -1204,6 +1204,7 @@ async fn run_instance<P>(
                                 proxy.send_action(Action::Tick);
                             }
                         }),
+                        window.raw.as_ref(),
                     ));
                     a11y_focus.window_opened();
                     a11y_tree_dirty = true;
@@ -2862,7 +2863,8 @@ async fn run_instance<P>(
                                     && let Some(ref mut adapter) = window.adapter
                                     && adapter.is_active()
                                 {
-                                    let mut builder = a11y::TreeBuilder::new(window.state.title());
+                                    let mut builder = a11y::TreeBuilder::new(window.state.title())
+                                        .with_scale_factor(window.state.scale_factor());
                                     ui.operate(&window.renderer, &mut builder);
                                     let mut tree = builder.build();
                                     a11y_spoken.attach(*id, &mut tree.update);
