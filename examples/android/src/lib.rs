@@ -20,7 +20,13 @@ mod video;
 fn android_main(app: iced::android::AndroidApp) {
     android_logger::init_once(
         android_logger::Config::default()
-            .with_max_level(log::LevelFilter::Info)
+            .with_max_level(log::LevelFilter::Debug)
+            // winit's Android backend logs what the soft keyboard sends and what it made of it.
+            .with_filter(
+                android_logger::FilterBuilder::new()
+                    .parse("info,winit::platform_impl::android=debug")
+                    .build(),
+            )
             .with_tag("iced"),
     );
 
