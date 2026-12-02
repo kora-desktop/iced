@@ -1,0 +1,41 @@
+# XcodeGen spec for the UI test that drives the demo in the simulator:
+# `xcodegen generate` writes DemoUITests.xcodeproj. The Runner app only hosts
+# the test; the test drives the demo by its bundle identifier.
+name: DemoUITests
+options:
+  bundleIdPrefix: rs.iced
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: "-"
+    DEVELOPMENT_TEAM: ""
+    GENERATE_INFOPLIST_FILE: YES
+    SWIFT_VERSION: "5.0"
+targets:
+  Runner:
+    type: application
+    platform: iOS
+    sources: [Runner]
+    settings:
+      base:
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+  UITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies:
+      - target: Runner
+    settings:
+      base:
+        TEST_TARGET_NAME: Runner
+        SWIFT_OBJC_BRIDGING_HEADER: UITests/UITests-Bridging-Header.h
+schemes:
+  UITests:
+    build:
+      targets:
+        Runner: all
+        UITests: [test]
+    test:
+      targets: [UITests]

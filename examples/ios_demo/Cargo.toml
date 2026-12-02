@@ -1,0 +1,13 @@
+[package]
+name = "ios_demo"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+# No Wayland or X11, which do not build for iOS.
+iced = { path = "../..", default-features = false, features = ["wgpu", "crisp", "hinting", "web-colors", "thread-pool", "canvas", "tokio"] }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2 = "0.6"
+tokio = { workspace = true, features = ["time"] }
