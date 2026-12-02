@@ -1,7 +1,8 @@
 #!/bin/sh
 # Builds the APK: the Rust library with cargo-ndk, a test clip with ffmpeg, then Gradle.
 # Needs the Android SDK and NDK (ANDROID_HOME, ANDROID_NDK_HOME), cargo-ndk, ffmpeg,
-# Gradle and a JDK 17. ABIs default to x86_64 for the emulator; add arm64-v8a for phones.
+# Gradle and a JDK 17. ABIs default to x86_64 for the emulator; add arm64-v8a and
+# armeabi-v7a for phones.
 set -eu
 cd "$(dirname "$0")"
 abis=${*:-x86_64}

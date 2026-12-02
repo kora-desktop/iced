@@ -29,7 +29,7 @@ jobs:
     - uses: hecrj/setup-rust-action@v2
       with:
         rust-version: 1.95.0
-        targets: x86_64-linux-android, aarch64-linux-android
+        targets: x86_64-linux-android, aarch64-linux-android, armv7-linux-androideabi
     - uses: Swatinem/rust-cache@v2
       with:
         key: android
@@ -48,7 +48,7 @@ jobs:
         sudo apt-get -qq update
         sudo apt-get install -y -qq ffmpeg
     - name: Build the APK
-      run: ANDROID_NDK_HOME="$ANDROID_NDK_ROOT" sh examples/android/build.sh x86_64 arm64-v8a
+      run: ANDROID_NDK_HOME="$ANDROID_NDK_ROOT" sh examples/android/build.sh x86_64 arm64-v8a armeabi-v7a
     - name: Enable KVM
       run: |
         echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
