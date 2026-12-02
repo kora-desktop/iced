@@ -390,13 +390,20 @@ impl editor::Editor for Editor {
                                     .get(cursor.line)
                                     .map(|line| line.text().to_owned())
                                     .unwrap_or_default();
-                                let (start, end) = surrounding_range(&text, cursor.index, before, after);
+                                let (start, end) =
+                                    surrounding_range(&text, cursor.index, before, after);
 
                                 if start < end {
                                     editor.set_selection(cosmic_text::Selection::Normal(
-                                        cosmic_text::Cursor { index: start, ..cursor },
+                                        cosmic_text::Cursor {
+                                            index: start,
+                                            ..cursor
+                                        },
                                     ));
-                                    editor.set_cursor(cosmic_text::Cursor { index: end, ..cursor });
+                                    editor.set_cursor(cosmic_text::Cursor {
+                                        index: end,
+                                        ..cursor
+                                    });
                                     editor.action(font_system.raw(), cosmic_text::Action::Delete);
                                 }
                             }

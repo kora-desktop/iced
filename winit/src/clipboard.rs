@@ -508,7 +508,10 @@ mod data_control {
     }
 }
 
-#[cfg(all(test, not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))))]
+#[cfg(all(
+    test,
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
 mod tests {
     use super::*;
 
@@ -635,7 +638,7 @@ mod platform {
                 Content::Text(text) | Content::Html(text) => Some(text),
                 Content::Formats(formats) => formats
                     .iter()
-                    .find(|format| format.mime.starts_with("text/plain"))
+                    .find(|format: &&Format| format.mime.starts_with("text/plain"))
                     .and_then(|format| String::from_utf8(format.data.to_vec()).ok()),
                 _ => None,
             };
@@ -648,6 +651,7 @@ mod platform {
     }
 
     #[cfg(target_os = "ios")]
+    #[allow(unsafe_code)]
     mod system {
         use super::Error;
 
@@ -681,6 +685,7 @@ mod platform {
     }
 
     #[cfg(target_os = "android")]
+    #[allow(unsafe_code)]
     mod system {
         use super::Error;
 
@@ -724,7 +729,12 @@ mod platform {
         pub fn read() -> Result<String, Error> {
             let text = with_clipboard(|env, manager, activity| {
                 let clip = env
-                    .call_method(manager, "getPrimaryClip", "()Landroid/content/ClipData;", &[])?
+                    .call_method(
+                        manager,
+                        "getPrimaryClip",
+                        "()Landroid/content/ClipData;",
+                        &[],
+                    )?
                     .l()?;
                 if clip.is_null() {
                     return Ok(None);
