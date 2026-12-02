@@ -323,6 +323,9 @@ row2=$((keys_top + keys_h * 400 / 1000))
 row3=$((keys_top + keys_h * 576 / 1000))
 row4=$((keys_top + keys_h * 752 / 1000))
 tap_word teh
+# LatinIME picks its correction a moment after the last letter; a space before that keeps
+# the word as typed, and the emulator runs seconds behind.
+sleep 3
 adb shell input tap $((width / 2)) "$row4"
 check "1b autocorrection: teh became the" "wait_logged 'composer \"the '"
 shot autocorrected
@@ -424,9 +427,13 @@ sleep 2
 check "1c selection survives a scroll of the thread" "[ \$(logged 'composer ') -eq $composers ] && keyboard_shown"
 shot 1c-after-scroll
 tap 100 $menu_y
-ime --es op clip-get
 clip_is() { adb logcat -d -s testime:I | grep 'clip-get' | tail -1 | grep -q -x ".*clip-get ok: $1"; }
-check "1c menu: copy" "clip_is 'wonderful afternoon tea'"
+# The copy reaches the clipboard once the lagging app thread takes the tap.
+wait_clip() {
+    for _ in $(seq 10); do ime --es op clip-get; clip_is "$1" && return 0; sleep 1; done
+    return 1
+}
+check "1c menu: copy" "wait_clip 'wonderful afternoon tea'"
 hold 40 $((line_top + 10))
 tap 169 $menu_y
 check "1c menu: paste over a word" "wait_logged 'composer \"wonderful afternoon tea afternoon tea\"'"
@@ -434,8 +441,7 @@ shot 1c-menu-paste
 hold 40 $((line_top + 10))
 tap 37 $menu_y
 check "1c menu: cut" "wait_logged 'composer \" afternoon tea afternoon tea\"'"
-ime --es op clip-get
-check "1c the cut word is on the clipboard" "clip_is wonderful"
+check "1c the cut word is on the clipboard" "wait_clip wonderful"
 shot 1c-menu-cut
 tool 3
 

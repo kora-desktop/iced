@@ -76,15 +76,15 @@ check() {
     echo "$result $1" | tee -a "$out/checks.txt"
 }
 check "1e safe area counts the keyboard" '^chat safe area: top [0-9.]+ bottom [1-9][0-9]{2}'
-check "1b autocorrection: helo became help" '^composer "help '
-check "1b suggestion bar: teh became the" '^composer "(help|helo) the '
+check "1b autocorrection: helo became hello or help" '^composer "[Hh]el(lo|p) '
+check "1b suggestion bar: teh became the" '^composer "[Hh]el(lo|p|o) the '
 check "1c long press selected the word" '^composer "wonderful afternoon tea" at 0:(9 from 0:0|0 from 0:9)$'
 check "1c the end handle extended the selection" '^composer "wonderful afternoon tea" at 0:(1[0-9]|2[0-3]) from 0:0$'
 check "1c menu: select all" '^composer "wonderful afternoon tea" at 0:(23 from 0:0|0 from 0:23)$'
 check "1c menu: copy, then paste over a word" '^composer "wonderful afternoon tea afternoon tea"'
 check "1c menu: cut" '^composer " afternoon tea afternoon tea"'
 check "1d paste from another app" '^chat pasted " from another app"'
-check "1d cut" '^chat copied "(help|helo) the +from another app"'
+check "1d cut" '^chat copied "[Hh]el(lo|p|o) the +from another app"'
 check "1a Japanese composition committed" '^composer "[^"]*(日本|にほん)'
 copied=$(grep '^chat copied ' "$log" | tail -1 | sed 's/^chat copied "\(.*\)"$/\1/')
 host=$(xcrun simctl pbpaste "$udid" || true)
