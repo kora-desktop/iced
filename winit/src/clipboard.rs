@@ -790,7 +790,8 @@ mod platform {
                     "setPrimaryClip",
                     "(Landroid/content/ClipData;)V",
                     &[JValue::Object(&clip)],
-                )?;
+                )?
+                .v()?;
 
                 Ok(())
             })
