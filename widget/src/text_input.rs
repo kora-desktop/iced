@@ -820,20 +820,33 @@ where
             Outcome::SelectWord(at) => {
                 let position = index(state, at);
                 touch_focus(state);
-                if self.is_secure {
-                    state.cursor.select_all(&self.value);
+                state.touch_word = if self.is_secure {
+                    (0, self.value.len())
                 } else {
-                    state.cursor.select_range(
+                    (
                         self.value.previous_start_of_word(position),
                         self.value.next_end_of_word(position),
-                    );
-                }
-            }
-            Outcome::Drag(at) => {
-                let position = index(state, at);
+                    )
+                };
                 state
                     .cursor
-                    .select_range(state.cursor.start(&self.value), position);
+                    .select_range(state.touch_word.0, state.touch_word.1);
+            }
+            // Only a long press drags here; the handles drag in the overlay.
+            Outcome::Drag(at) => {
+                let position = index(state, at);
+                let (start, end) = state.touch_word;
+                if self.is_secure {
+                    state.cursor.select_all(&self.value);
+                } else if position < start {
+                    state
+                        .cursor
+                        .select_range(end, self.value.previous_start_of_word(position));
+                } else {
+                    state
+                        .cursor
+                        .select_range(start, self.value.next_end_of_word(position).max(end));
+                }
             }
         }
 
@@ -2221,6 +2234,8 @@ pub struct State<P: text::Paragraph> {
     touch: touch_selection::Touch,
     /// Whether the clipboard read under way is the touch menu's paste.
     touch_paste: bool,
+    /// The word a long press selected: dragging on extends by whole words.
+    touch_word: (usize, usize),
     /// The previous status before the last border color transition (for animation).
     previous_status: Option<Status>,
     /// When the last border status transition started.
