@@ -200,6 +200,31 @@ final class TextTests: XCTestCase {
         sleep(1)
         shot("34-word-selected")
         save("34-tree.txt", Data(app.debugDescription.utf8))
+
+        // Select All from the word's menu: UIKit moves its own highlight and handles to the
+        // whole text, from x 18 to about 186. They stay on the word (x 86) if UIKit is not
+        // told, as on a device.
+        var selectedAll = menu("Select All")
+        if !selectedAll {
+            point(40, 487).tap()
+            sleep(1)
+            selectedAll = menu("Select All")
+        }
+        sleep(1)
+        shot("34-select-all-from-word")
+        let leading = app.otherElements["com.apple.text.grabber.leading"]
+        let trailing = app.otherElements["com.apple.text.grabber.trailing"]
+        let handlesFound = leading.waitForExistence(timeout: 2) && trailing.waitForExistence(timeout: 2)
+        let handles = handlesFound ? "leading \(leading.frame.minX) trailing \(trailing.frame.minX)" : "no handles"
+        let coversAll = selectedAll && handlesFound && leading.frame.minX < 30 && trailing.frame.minX > 150
+        save("select-all-handles.txt", Data("\(coversAll ? "PASS" : "FAIL") select all: \(handles)\n".utf8))
+        save("34-select-all-tree.txt", Data(app.debugDescription.utf8))
+        XCTAssertTrue(coversAll, "the highlight does not cover all the text after Select All: \(handles)")
+        // A tap past the text drops the selection; the double tap selects the word again.
+        point(300, 487).tap()
+        sleep(1)
+        point(40, 487).doubleTap()
+        sleep(1)
         point(88, 505).press(forDuration: 0.3, thenDragTo: point(190, 504))
         sleep(1)
         shot("35-handle-dragged")
