@@ -166,7 +166,9 @@ impl Phone {
         );
 
         let tap = row![
-            button(text("Tap").size(18)).padding([12, 28]).on_press(Message::Tapped),
+            button(text("Tap").size(18))
+                .padding([12, 28])
+                .on_press(Message::Tapped),
             text!("{} taps · {} fingers down", self.taps, self.fingers.len()).size(16),
         ]
         .spacing(16)
