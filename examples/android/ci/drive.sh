@@ -166,7 +166,7 @@ shot keyboard-sent-by-action
 note "Enter as a key event sends too"
 adb shell input text 'again'
 adb shell input keyevent KEYCODE_ENTER
-check "Enter sent the draft" "wait_logged 'sent: ' 2"
+check "Enter sent the draft intact" "wait_logged 'sent: \"again\"'"
 shot keyboard-sent-by-enter
 
 note "type a phrase with key events, as adb and hardware keyboards do: every character arrives"
