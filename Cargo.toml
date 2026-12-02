@@ -201,8 +201,10 @@ iced_wgpu = { version = "0.15.0-dev", path = "wgpu", default-features = false }
 iced_widget = { version = "0.15.0-dev", path = "widget" }
 iced_winit = { version = "0.15.0-dev", path = "winit", default-features = false }
 
-accesskit = { git = "https://github.com/kora-desktop/accesskit", rev = "f76c3b3d4f2719d82a9b3629521ced012bdb59b8" }
-accesskit_unix = { git = "https://github.com/kora-desktop/accesskit", rev = "f76c3b3d4f2719d82a9b3629521ced012bdb59b8" }
+accesskit = { git = "https://github.com/kora-desktop/accesskit", rev = "4783fda58274c2678deb418b8413ac28f430dc21" }
+accesskit_unix = { git = "https://github.com/kora-desktop/accesskit", rev = "4783fda58274c2678deb418b8413ac28f430dc21" }
+accesskit_android = { git = "https://github.com/kora-desktop/accesskit", rev = "4783fda58274c2678deb418b8413ac28f430dc21", features = ["embedded-dex"] }
+accesskit_ios = { git = "https://github.com/kora-desktop/accesskit", rev = "4783fda58274c2678deb418b8413ac28f430dc21" }
 arboard = { version = "3.6", default-features = false }
 bincode = "1.3"
 bitflags = "2.0"
@@ -257,7 +259,7 @@ web-sys = "0.3.69"
 web-time = "1.1"
 wgpu = { git = "https://github.com/playtron-os/wgpu.git", rev = "e63c2e486", default-features = false, features = ["std", "wgsl"] }
 #winit = { path = "../winit", default-features = false, features = ["rwh_06"] }
-winit = { git = "https://github.com/playtron-os/winit.git", rev = "941add70d8bf2c8c73552cfc40d3b9c96b4e99e4", default-features = false, features = ["rwh_06"] }
+winit = { git = "https://github.com/playtron-os/winit.git", rev = "6815837e2cdcfb89a06be889f7fa1dbadcf25866", default-features = false, features = ["rwh_06"] }
 wl-clipboard-rs = "0.9"
 
 [workspace.lints.rust]
