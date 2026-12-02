@@ -108,8 +108,14 @@ enum Phase {
         from: Point,
         since: Instant,
     },
-    /// Held long enough: the word is selected and moving extends it.
-    Selecting { finger: Finger },
+    /// Held long enough: the word is selected and moving extends it, once the
+    /// finger has left `from`: a finger held still jitters and would select
+    /// letter by letter.
+    Selecting {
+        finger: Finger,
+        from: Point,
+        moved: bool,
+    },
     /// Carrying a handle; `offset` goes from the finger to the text it points at.
     Dragging {
         finger: Finger,
@@ -194,7 +200,11 @@ impl Touch {
                 from,
                 since,
             } if now >= since + LONG_PRESS => {
-                self.phase = Phase::Selecting { finger };
+                self.phase = Phase::Selecting {
+                    finger,
+                    from,
+                    moved: false,
+                };
                 self.handles = true;
                 self.menu = false;
                 Outcome::SelectWord(from)
@@ -221,7 +231,17 @@ impl Touch {
                 *last = at;
                 Outcome::Scroll(scroll)
             }
-            Phase::Selecting { finger: f } if *f == finger => Outcome::Drag(at),
+            Phase::Selecting {
+                finger: f,
+                from,
+                moved,
+            } if *f == finger => {
+                if !*moved && from.distance(at) < SLOP {
+                    return Outcome::None;
+                }
+                *moved = true;
+                Outcome::Drag(at)
+            }
             Phase::Outside { finger: f, from } if *f == finger => {
                 if from.distance(at) >= SLOP {
                     self.phase = Phase::Idle;
@@ -259,7 +279,7 @@ impl Touch {
                 self.menu = false;
                 Outcome::Click(from)
             }
-            Phase::Selecting { finger: f } if f == finger => {
+            Phase::Selecting { finger: f, .. } if f == finger => {
                 self.menu = true;
                 Outcome::None
             }
@@ -289,7 +309,7 @@ impl Touch {
         let owned = match self.phase {
             Phase::Idle => false,
             Phase::Pressed { finger: f, .. }
-            | Phase::Selecting { finger: f }
+            | Phase::Selecting { finger: f, .. }
             | Phase::Dragging { finger: f, .. }
             | Phase::Scrolling { finger: f, .. }
             | Phase::Outside { finger: f, .. } => f == finger,
@@ -792,6 +812,23 @@ mod tests {
         assert!(!touch.has_menu());
         assert_eq!(touch.lifted(F), Outcome::None);
         assert!(touch.has_menu());
+    }
+
+    #[test]
+    fn a_finger_held_still_after_a_long_press_keeps_the_word() {
+        let (mut touch, now) = pressed(Point::new(10.0, 5.0));
+        let _ = touch.tick(now + LONG_PRESS);
+        assert_eq!(touch.moved(F, Point::new(12.0, 6.0)), Outcome::None);
+        assert_eq!(touch.moved(F, Point::new(9.0, 3.0)), Outcome::None);
+        assert_eq!(
+            touch.moved(F, Point::new(20.0, 5.0)),
+            Outcome::Drag(Point::new(20.0, 5.0))
+        );
+        // Past the threshold, it follows the finger even back near the start.
+        assert_eq!(
+            touch.moved(F, Point::new(11.0, 5.0)),
+            Outcome::Drag(Point::new(11.0, 5.0))
+        );
     }
 
     #[test]
