@@ -184,7 +184,16 @@ pub fn font_system() -> &'static RwLock<FontSystem> {
         let system_fonts = SYSTEM_FONTS.load(Ordering::SeqCst);
 
         let raw = if system_fonts {
-            cosmic_text::FontSystem::new_with_fonts(built_in)
+            #[cfg(target_os = "android")]
+            let built_in = built_in.into_iter().chain(android::system_fonts());
+
+            #[allow(unused_mut)]
+            let mut raw = cosmic_text::FontSystem::new_with_fonts(built_in);
+
+            #[cfg(target_os = "android")]
+            android::name_generic_families(raw.db_mut());
+
+            raw
         } else {
             let mut database = cosmic_text::fontdb::Database::new();
 
@@ -246,6 +255,27 @@ fn bundled_only(mut database: cosmic_text::fontdb::Database) -> cosmic_text::Fon
     database.set_serif_family("DejaVu Serif");
 
     cosmic_text::FontSystem::new_with_locale_and_db(String::from("en-US"), database)
+}
+
+/// fontdb finds no system fonts on Android, and the generic families it names by default
+/// are not there.
+#[cfg(target_os = "android")]
+mod android {
+    use cosmic_text::fontdb::{Database, Source};
+
+    pub fn system_fonts() -> impl Iterator<Item = Source> {
+        ["/system/fonts", "/product/fonts"]
+            .into_iter()
+            .filter_map(|dir| std::fs::read_dir(dir).ok())
+            .flatten()
+            .filter_map(|entry| Some(Source::File(entry.ok()?.path())))
+    }
+
+    pub fn name_generic_families(database: &mut Database) {
+        database.set_sans_serif_family("Roboto");
+        database.set_serif_family("Noto Serif");
+        database.set_monospace_family("Droid Sans Mono");
+    }
 }
 
 /// A set of system fonts.
