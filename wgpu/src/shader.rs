@@ -26,7 +26,7 @@ impl Prepared {
             match bincode::deserialize::<naga::Module>(self.naga) {
                 Ok(module) => return wgpu::ShaderSource::Naga(Cow::Owned(module)),
                 Err(error) => {
-                    log::warn!("{_label}: parsing WGSL, the built module is unreadable: {error}")
+                    log::warn!("{_label}: parsing WGSL, the built module is unreadable: {error}");
                 }
             }
         }
