@@ -522,10 +522,17 @@ mod early {
                     Shell::new(Late(Arc::clone(&shell))),
                 ))
                 .and_then(Result::ok)
-                .map(|engine| Ready {
-                    format,
-                    engine,
-                    shell,
+                .map(|engine| {
+                    let warm = engine.clone();
+                    let _ = std::thread::Builder::new()
+                        .name(String::from("iced_wgpu warm"))
+                        .spawn(move || warm.warm_up());
+
+                    Ready {
+                        format,
+                        engine,
+                        shell,
+                    }
                 });
                 Some((instance, adapter, engine))
             });
