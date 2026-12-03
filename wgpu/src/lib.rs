@@ -138,7 +138,7 @@ fn compositor<'a>(engine: &'a Engine, viewport: &'a Viewport) -> group::Composit
     group::Compositor {
         device: &engine.device,
         format: engine.format,
-        pipeline: &engine.cached_draw_pipeline,
+        pipeline: engine.cached_draw_pipeline(),
         viewport,
     }
 }
@@ -459,7 +459,7 @@ impl Renderer {
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             });
-            self.engine.blur_pipeline.blit_full(
+            self.engine.blur_pipeline().blit_full(
                 &self.engine.device,
                 &mut encoder,
                 &view,
@@ -1232,7 +1232,7 @@ impl Renderer {
             .create_view(&wgpu::TextureViewDescriptor::default());
 
         if copy_background_to_target {
-            self.engine.blur_pipeline.blit_full(
+            self.engine.blur_pipeline().blit_full(
                 &self.engine.device,
                 encoder,
                 &source,
@@ -1246,7 +1246,7 @@ impl Renderer {
             physical_size,
             self.engine.format,
         );
-        self.engine.blur_pipeline.render(
+        self.engine.blur_pipeline().render(
             &self.engine.device,
             encoder,
             &source,
@@ -1315,7 +1315,7 @@ impl Renderer {
                 }
             }
 
-            self.engine.blur_pipeline.blit_full(
+            self.engine.blur_pipeline().blit_full(
                 &self.engine.device,
                 encoder,
                 &source,
@@ -1328,7 +1328,7 @@ impl Renderer {
                     physical_size,
                     self.engine.format,
                 );
-                self.engine.blur_pipeline.render(
+                self.engine.blur_pipeline().render(
                     &self.engine.device,
                     encoder,
                     &source,
@@ -1367,7 +1367,7 @@ impl Renderer {
                 .get_scene_copy_texture()
                 .unwrap()
                 .create_view(&wgpu::TextureViewDescriptor::default());
-            self.engine.blur_pipeline.blit_full(
+            self.engine.blur_pipeline().blit_full(
                 &self.engine.device,
                 encoder,
                 &composite,
@@ -1391,7 +1391,7 @@ impl Renderer {
                 &rendered_layers,
             );
         }
-        self.engine.blur_pipeline.blit_full(
+        self.engine.blur_pipeline().blit_full(
             &self.engine.device,
             encoder,
             &final_scene,
@@ -1447,7 +1447,7 @@ impl Renderer {
 
         match regions.as_slice() {
             [] => {
-                self.engine.blur_pipeline.blit_full(
+                self.engine.blur_pipeline().blit_full(
                     &self.engine.device,
                     encoder,
                     &scene_view,
@@ -2133,7 +2133,7 @@ impl Renderer {
         // Composite the offscreen texture back to the main target with gradient fade
         {
             let offscreen_view = self.gradient_fade.texture_view().unwrap();
-            self.engine.gradient_fade_pipeline.render(
+            self.engine.gradient_fade_pipeline().render(
                 &self.engine.device,
                 encoder,
                 offscreen_view,
@@ -2352,7 +2352,7 @@ impl Renderer {
 
             let offscreen_view = self.cached_scale_state.texture_view().unwrap();
             let intermediate = self.cached_scale_state.blur_intermediate_view();
-            self.engine.cached_scale_pipeline.render(
+            self.engine.cached_scale_pipeline().render(
                 &self.engine.device,
                 encoder,
                 offscreen_view,
@@ -2373,7 +2373,7 @@ impl Renderer {
         viewport: &Viewport,
     ) {
         if let Some(texture_view) = self.cached_draw_state.texture_view(composite.key) {
-            self.engine.cached_draw_pipeline.render(
+            self.engine.cached_draw_pipeline().render(
                 &self.engine.device,
                 encoder,
                 texture_view,
