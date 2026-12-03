@@ -1,6 +1,7 @@
 use crate::blur;
 use crate::cached_draw;
 use crate::cached_scale;
+use crate::debug::trace;
 use crate::gradient_fade;
 use crate::graphics::{Antialiasing, Shell};
 use crate::health::Health;
@@ -47,15 +48,21 @@ impl Engine {
         Self {
             format,
 
-            quad_pipeline: quad::Pipeline::new(&device, format),
-            text_pipeline: text::Pipeline::new(&device, &queue, format),
-            triangle_pipeline: triangle::Pipeline::new(&device, format, antialiasing),
+            quad_pipeline: trace::with("quad pipeline", || quad::Pipeline::new(&device, format)),
+            text_pipeline: trace::with("text pipeline", || {
+                text::Pipeline::new(&device, &queue, format)
+            }),
+            triangle_pipeline: trace::with("triangle pipeline", || {
+                triangle::Pipeline::new(&device, format, antialiasing)
+            }),
 
             #[cfg(any(feature = "image", feature = "svg"))]
             image_pipeline: {
                 let backend = _adapter.get_info().backend;
 
-                crate::image::Pipeline::new(&device, format, backend)
+                trace::with("image pipeline", || {
+                    crate::image::Pipeline::new(&device, format, backend)
+                })
             },
 
             gradient_fade_pipeline: Arc::default(),
@@ -77,23 +84,35 @@ impl Engine {
     // on a phone's GL driver every pipeline costs milliseconds at start-up.
 
     pub(crate) fn gradient_fade_pipeline(&self) -> &gradient_fade::Pipeline {
-        self.gradient_fade_pipeline
-            .get_or_init(|| gradient_fade::Pipeline::new(&self.device, self.format))
+        self.gradient_fade_pipeline.get_or_init(|| {
+            trace::with("gradient fade pipeline", || {
+                gradient_fade::Pipeline::new(&self.device, self.format)
+            })
+        })
     }
 
     pub(crate) fn cached_scale_pipeline(&self) -> &cached_scale::Pipeline {
-        self.cached_scale_pipeline
-            .get_or_init(|| cached_scale::Pipeline::new(&self.device, self.format))
+        self.cached_scale_pipeline.get_or_init(|| {
+            trace::with("cached scale pipeline", || {
+                cached_scale::Pipeline::new(&self.device, self.format)
+            })
+        })
     }
 
     pub(crate) fn cached_draw_pipeline(&self) -> &cached_draw::Pipeline {
-        self.cached_draw_pipeline
-            .get_or_init(|| cached_draw::Pipeline::new(&self.device, self.format))
+        self.cached_draw_pipeline.get_or_init(|| {
+            trace::with("cached draw pipeline", || {
+                cached_draw::Pipeline::new(&self.device, self.format)
+            })
+        })
     }
 
     pub(crate) fn blur_pipeline(&self) -> &blur::Pipeline {
-        self.blur_pipeline
-            .get_or_init(|| blur::Pipeline::new(&self.device, self.format))
+        self.blur_pipeline.get_or_init(|| {
+            trace::with("blur pipeline", || {
+                blur::Pipeline::new(&self.device, self.format)
+            })
+        })
     }
 
     #[cfg(any(feature = "image", feature = "svg"))]

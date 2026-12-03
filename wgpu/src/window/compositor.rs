@@ -425,7 +425,9 @@ async fn open(
                 ]
                 .map(|filter| device.push_error_scope(filter));
 
-                let engine = Engine::new(adapter, device, queue, format, antialiasing, shell);
+                let engine = crate::debug::trace::with("iced_wgpu engine", || {
+                    Engine::new(adapter, device, queue, format, antialiasing, shell)
+                });
 
                 let mut failures = Vec::new();
 
@@ -500,13 +502,19 @@ mod early {
         let thread = std::thread::Builder::new()
             .name(String::from("iced_wgpu early"))
             .spawn(move || {
-                let instance = ready(super::new_instance(settings.backends))?;
+                let _thread = crate::debug::trace::section("iced_wgpu early");
+                let instance = crate::debug::trace::with("wgpu instance", || {
+                    ready(super::new_instance(settings.backends))
+                })?;
                 let options = wgpu::RequestAdapterOptions {
                     power_preference: super::power_preference(),
                     compatible_surface: None,
                     force_fallback_adapter: false,
                 };
-                let adapter = ready(instance.request_adapter(&options))?.ok()?;
+                let adapter = crate::debug::trace::with("wgpu adapter", || {
+                    ready(instance.request_adapter(&options))
+                })?
+                .ok()?;
                 // The format a window surface is picked in on Android, which a window checks
                 // before it takes the engine.
                 let format = if crate::graphics::color::GAMMA_CORRECTION {
@@ -526,7 +534,9 @@ mod early {
                     let warm = engine.clone();
                     let _ = std::thread::Builder::new()
                         .name(String::from("iced_wgpu warm"))
-                        .spawn(move || warm.warm_up());
+                        .spawn(move || {
+                            crate::debug::trace::with("iced_wgpu warm", || warm.warm_up())
+                        });
 
                     Ready {
                         format,
@@ -544,7 +554,9 @@ mod early {
     /// The early instance, adapter and engine, when they were made for these `settings`.
     pub fn take(settings: &Settings) -> Option<Gpu> {
         let (started, thread) = EARLY.lock().ok()?.take()?;
-        let gpu = thread.join().ok().flatten()?;
+        let gpu = crate::debug::trace::with("wait for early GPU", || thread.join())
+            .ok()
+            .flatten()?;
         (started.backends == settings.backends && started.antialiasing == settings.antialiasing)
             .then_some(gpu)
     }
@@ -717,6 +729,7 @@ impl graphics::Compositor for Compositor {
     }
 
     fn create_renderer(&self) -> Self::Renderer {
+        let _section = crate::debug::trace::section("create renderer");
         let renderer = Renderer::new(
             self.engine.clone(),
             self.settings.default_font,

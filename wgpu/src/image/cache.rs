@@ -683,7 +683,9 @@ mod worker {
                     Job::Load {
                         handle,
                         is_allocation,
-                    } => match crate::graphics::image::load(&handle) {
+                    } => match crate::debug::trace::with("image decode", || {
+                        crate::graphics::image::load(&handle)
+                    }) {
                         Ok(image) => {
                             let size = Size::new(image.width(), image.height());
 
@@ -742,7 +744,8 @@ mod worker {
         ) {
             let Size { width, height } = uploaded;
 
-            self.uploads.wait();
+            crate::debug::trace::with("image upload held", || self.uploads.wait());
+            let _section = crate::debug::trace::section("image upload");
 
             let mut encoder = self
                 .device
