@@ -45,6 +45,7 @@ impl Atlas {
         size: u32,
     ) -> Self {
         let size = size.min(MAX_SIZE);
+        let _section = crate::debug::trace::section("image atlas");
 
         let layers = match backend {
             // On the GL backend we start with 2 layers, to help wgpu figure

@@ -7,6 +7,8 @@ use crate::futures::Subscription;
 
 pub use internal::Span;
 
+pub mod trace;
+
 #[derive(Debug, Clone, Copy)]
 pub struct Metadata {
     pub name: &'static str,
@@ -355,53 +357,58 @@ mod internal {
     pub fn layers_rendered(_amount: impl FnOnce() -> usize) {}
 
     pub fn boot() -> Span {
-        Span
+        Span::new("boot")
     }
 
     pub fn update(_message: &impl std::fmt::Debug) -> Span {
-        Span
+        Span::new("update")
     }
 
     pub fn view(_window: window::Id) -> Span {
-        Span
+        Span::new("view")
     }
 
     pub fn layout(_window: window::Id) -> Span {
-        Span
+        Span::new("layout")
     }
 
     pub fn interact(_window: window::Id) -> Span {
-        Span
+        Span::new("interact")
     }
 
     pub fn draw(_window: window::Id) -> Span {
-        Span
+        Span::new("draw")
     }
 
     pub fn prepare(_primitive: Primitive) -> Span {
-        Span
+        Span::new("prepare")
     }
 
     pub fn render(_primitive: Primitive) -> Span {
-        Span
+        Span::new("render")
     }
 
     pub fn present(_window: window::Id) -> Span {
-        Span
+        Span::new("present")
     }
 
-    pub fn time(_name: impl Into<String>) -> Span {
-        Span
+    pub fn time(name: impl Into<String>) -> Span {
+        Span(crate::trace::section(&name.into()))
     }
 
     pub fn commands() -> Subscription<Command> {
         Subscription::none()
     }
 
+    /// Without the debugger, a span is still a section of the system trace.
     #[derive(Debug)]
-    pub struct Span;
+    pub struct Span(crate::trace::Section);
 
     impl Span {
+        fn new(name: &str) -> Self {
+            Self(crate::trace::section(name))
+        }
+
         pub fn finish(self) {}
     }
 }
