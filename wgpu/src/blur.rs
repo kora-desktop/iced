@@ -8,7 +8,6 @@
 
 use crate::core::{Rectangle, Size};
 use crate::graphics::Viewport;
-use std::borrow::Cow;
 use wgpu::util::DeviceExt;
 
 /// Configuration for a backdrop blur effect.
@@ -371,10 +370,7 @@ impl Pipeline {
             immediate_size: 0,
         });
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("iced_wgpu.blur.shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("shader/blur.wgsl"))),
-        });
+        let shader = crate::shader::BLUR.create(device, "iced_wgpu.blur.shader");
 
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("iced_wgpu.blur.pipeline"),

@@ -41,6 +41,7 @@ mod engine;
 mod group;
 mod quad;
 mod raster;
+mod shader;
 mod text;
 mod triangle;
 

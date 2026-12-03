@@ -12,7 +12,6 @@
 
 use crate::core::{Rectangle, Size};
 use crate::graphics::Viewport;
-use std::borrow::Cow;
 use wgpu::util::DeviceExt;
 
 /// Direction of the gradient fade effect.
@@ -172,12 +171,7 @@ impl Pipeline {
             immediate_size: 0,
         });
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("iced_wgpu.gradient_fade.shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!(
-                "shader/gradient_fade.wgsl"
-            ))),
-        });
+        let shader = crate::shader::GRADIENT_FADE.create(device, "iced_wgpu.gradient_fade.shader");
 
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("iced_wgpu.gradient_fade.pipeline"),
