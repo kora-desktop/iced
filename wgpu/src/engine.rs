@@ -92,6 +92,13 @@ impl Engine {
             .get_or_init(|| blur::Pipeline::new(&self.device, self.format))
     }
 
+    /// Builds the lazy pipelines a first screen usually draws, so it does not wait on them.
+    #[cfg(target_os = "android")]
+    pub(crate) fn warm(&self) {
+        let _ = self.gradient_fade_pipeline();
+        let _ = self.blur_pipeline();
+    }
+
     #[cfg(any(feature = "image", feature = "svg"))]
     pub fn create_image_cache(&self) -> crate::image::Cache {
         self.image_pipeline
