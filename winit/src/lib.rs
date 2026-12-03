@@ -1097,6 +1097,7 @@ async fn run_instance<P>(
 
     // Loaded before any window, so the first layout can start before the compositor exists.
     {
+        let _section = debug::trace::section("default fonts");
         let mut font_system = graphics::text::font_system()
             .write()
             .expect("Write to font system");

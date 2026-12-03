@@ -382,6 +382,18 @@ impl Renderer {
         submission
     }
 
+    /// Holds this renderer's image uploads until [`open_image_uploads`](Self::open_image_uploads);
+    /// its worker keeps decoding meanwhile.
+    pub(crate) fn hold_image_uploads(&self) {
+        #[cfg(any(feature = "svg", feature = "image"))]
+        self.image_cache.borrow().hold_uploads();
+    }
+
+    pub(crate) fn open_image_uploads(&self) {
+        #[cfg(any(feature = "svg", feature = "image"))]
+        self.image_cache.borrow().open_uploads();
+    }
+
     /// Renders the current surface to an offscreen buffer.
     ///
     /// Returns RGBA bytes of the texture data.
@@ -398,6 +410,8 @@ impl Renderer {
         background_color: Color,
         frame_usage: wgpu::TextureUsages,
     ) -> Vec<u8> {
+        self.open_image_uploads();
+
         #[derive(Clone, Copy, Debug)]
         struct BufferDimensions {
             width: u32,
