@@ -130,15 +130,17 @@ impl Compositor {
 
         log::info!("{settings:#?}");
 
+        // Listing the adapters creates each one, which on Android's GL is a second
+        // EGL start-up (over 100 ms on a slow phone), so only when debugging.
         #[cfg(not(target_arch = "wasm32"))]
-        if log::max_level() >= log::LevelFilter::Info {
+        if log::log_enabled!(log::Level::Debug) {
             let available_adapters: Vec<_> = instance
                 .enumerate_adapters(settings.backends)
                 .await
                 .iter()
                 .map(wgpu::Adapter::get_info)
                 .collect();
-            log::info!("Available adapters: {available_adapters:#?}");
+            log::debug!("Available adapters: {available_adapters:#?}");
         }
 
         #[allow(unsafe_code)]
