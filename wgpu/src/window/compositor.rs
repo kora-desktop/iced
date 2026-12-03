@@ -400,6 +400,8 @@ async fn open(
         required_features |= wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
     }
 
+    required_features |= crate::pipeline_cache::feature(adapter);
+
     let mut errors = Vec::new();
 
     for required_limits in limits {
@@ -425,6 +427,8 @@ async fn open(
                 ]
                 .map(|filter| device.push_error_scope(filter));
 
+                crate::pipeline_cache::open(adapter, &device);
+
                 let engine = Engine::new(adapter, device, queue, format, antialiasing, shell);
 
                 let mut failures = Vec::new();
@@ -445,6 +449,8 @@ async fn open(
                         reason: failures.join("; "),
                     });
                 }
+
+                crate::pipeline_cache::save(&engine.device);
 
                 return Ok(engine);
             }
