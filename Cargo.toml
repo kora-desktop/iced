@@ -212,7 +212,7 @@ bytemuck = { version = "1.0", features = ["derive"] }
 bytes = "1.6"
 cargo-hot = { version = "0.1", package = "cargo-hot-protocol" }
 cosmic-text = { git = "https://github.com/playtron-os/cosmic-text.git", rev = "0796c0a071fb37cb6489cd9e75b6ecd7be76236c", features = ["shape-run-cache", "kern-fast-path"] }
-cryoglyph = { git = "https://github.com/playtron-os/cryoglyph.git", rev = "02a5fd3fed1a22a11b64374057c8eaf6a1076e1d" }
+cryoglyph = { git = "https://github.com/playtron-os/cryoglyph.git", rev = "20ef406eb06191a25e1bcbdf06fa99467ce3e4ef" }
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 glam = "0.25"
 guillotiere = "0.6"
@@ -223,7 +223,7 @@ kamadak-exif = "0.6"
 kurbo = "0.10"
 lilt = "0.8"
 log = "0.4"
-naga = { git = "https://github.com/playtron-os/wgpu.git", rev = "edb663b828e280780ad97179c07ade9b175a542a", features = ["serialize", "deserialize"] }
+naga = { git = "https://github.com/playtron-os/wgpu.git", rev = "534b36038c8b8e971fcbb1a29310637f67efac97", features = ["serialize", "deserialize"] }
 lyon = "1.0"
 lyon_path = "1.0"
 mundy = { version = "0.2", default-features = false }
@@ -258,7 +258,7 @@ wasm-bindgen-futures = "0.4"
 wasmtimer = "0.4.2"
 web-sys = "0.3.69"
 web-time = "1.1"
-wgpu = { git = "https://github.com/playtron-os/wgpu.git", rev = "edb663b828e280780ad97179c07ade9b175a542a", default-features = false, features = ["std", "wgsl"] }
+wgpu = { git = "https://github.com/playtron-os/wgpu.git", rev = "534b36038c8b8e971fcbb1a29310637f67efac97", default-features = false, features = ["std", "wgsl"] }
 #winit = { path = "../winit", default-features = false, features = ["rwh_06"] }
 winit = { git = "https://github.com/playtron-os/winit.git", rev = "99ada35511c18d879a3b61dc307e4bfc85f4b54b", default-features = false, features = ["rwh_06"] }
 wl-clipboard-rs = "0.9"
