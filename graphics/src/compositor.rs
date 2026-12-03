@@ -27,6 +27,10 @@ pub trait Compositor: Sized {
         Self::with_backend(settings, display, compatible_window, shell, None)
     }
 
+    /// Starts setting up the device before the first window exists, for [`Self::new`] to
+    /// pick up. Does nothing unless the compositor gains from it.
+    fn prepare(_settings: Settings) {}
+
     /// Creates a new [`Compositor`] with a backend preference.
     ///
     /// If the backend does not match the preference, it will return
