@@ -393,6 +393,12 @@ where
         }
     }
 
+    fn layout_renderer(settings: graphics::Settings) -> Option<Self::Renderer> {
+        A::layout_renderer(settings)
+            .map(Renderer::Primary)
+            .or_else(|| B::layout_renderer(settings).map(Renderer::Secondary))
+    }
+
     async fn with_backend(
         settings: graphics::Settings,
         display: impl compositor::Display + Clone,

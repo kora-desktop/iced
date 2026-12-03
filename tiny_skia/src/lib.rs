@@ -56,6 +56,8 @@ pub struct Renderer {
     backdrop_layers: Vec<bool>,
     /// The scale factor last hinted, so text lays out for the pixels it lands on.
     scale_factor: Option<f32>,
+    /// Lays out only: images are not decoded to measure them.
+    layout_only: bool,
 }
 
 impl Renderer {
@@ -70,6 +72,17 @@ impl Renderer {
             pending_backdrop: false,
             backdrop_layers: Vec::new(),
             scale_factor: None,
+            layout_only: false,
+        }
+    }
+
+    /// A renderer that lays out but does not draw. Raster images measure as not loaded yet,
+    /// as a renderer that decodes them in the background reports them, so laying out never
+    /// waits on a decode.
+    pub fn for_layout(default_font: Font, default_text_size: Pixels) -> Self {
+        Self {
+            layout_only: true,
+            ..Self::new(default_font, default_text_size)
         }
     }
 
@@ -882,6 +895,10 @@ impl core::image::Renderer for Renderer {
     }
 
     fn measure_image(&self, handle: &Self::Handle) -> Option<crate::core::Size<u32>> {
+        if self.layout_only {
+            return None;
+        }
+
         self.engine.raster_pipeline.dimensions(handle)
     }
 
