@@ -97,6 +97,8 @@ impl Engine {
     pub(crate) fn warm(&self) {
         let _ = self.gradient_fade_pipeline();
         let _ = self.blur_pipeline();
+
+        crate::pipeline_cache::save(&self.device);
     }
 
     #[cfg(any(feature = "image", feature = "svg"))]
