@@ -212,19 +212,37 @@ where
 
         let state = state.downcast_mut::<State<Key>>();
 
-        tree::diff_children_custom_with_search(
-            children,
-            &self.children,
-            |tree, child| child.as_widget().diff(tree),
-            |index| {
-                self.keys.get(index).or_else(|| self.keys.last()).copied()
-                    != Some(state.keys[index])
-            },
-            |child| Tree::new(child.as_widget()),
-        );
+        // Each child takes the state its key had, wherever it moved: a window sliding
+        // over a long list keeps the shaped text of every row it still shows.
+        if state.keys != self.keys || children.len() != self.children.len() {
+            let mut old: Vec<Option<Tree>> =
+                std::mem::take(children).into_iter().map(Some).collect();
 
-        if state.keys != self.keys {
+            *children = self
+                .keys
+                .iter()
+                .zip(&self.children)
+                .map(|(key, child)| {
+                    state
+                        .keys
+                        .iter()
+                        .zip(old.iter_mut())
+                        .find(|(old_key, tree)| *old_key == key && tree.is_some())
+                        .and_then(|(_, tree)| tree.take())
+                        .unwrap_or_else(|| Tree::new(child.as_widget()))
+                })
+                .collect();
+
+            if old.iter().any(Option::is_some) {
+                // A focused widget may be among the children dropped.
+                crate::core::widget::operation::focusable::mark_focus_dirty();
+            }
+
             state.keys.clone_from(&self.keys);
+        }
+
+        for (tree, child) in children.iter_mut().zip(&self.children) {
+            child.as_widget().diff(tree);
         }
     }
 
@@ -334,11 +352,17 @@ where
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
+        // Like `Column`, skip the children outside the viewport.
+        if !layout.bounds().intersects(viewport) {
+            return;
+        }
+
         for ((child, state), layout) in self
             .children
             .iter()
             .zip(&tree.children)
             .zip(layout.children())
+            .filter(|(_, layout)| layout.bounds().intersects(viewport))
         {
             child
                 .as_widget()
