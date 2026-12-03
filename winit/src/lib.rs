@@ -1095,6 +1095,17 @@ async fn run_instance<P>(
 
     log::info!("System theme: {system_theme:?}");
 
+    // Loaded before any window, so the first layout can start before the compositor exists.
+    {
+        let mut font_system = graphics::text::font_system()
+            .write()
+            .expect("Write to font system");
+
+        for font in default_fonts {
+            font_system.load_font(font);
+        }
+    }
+
     'next_event: loop {
         // Empty the queue if possible
         let event = if let Ok(event) = event_receiver.try_recv() {
@@ -1115,32 +1126,51 @@ async fn run_instance<P>(
                 make_visible,
                 on_open,
             } => {
+                // The first window's interface is laid out before the compositor exists, while
+                // a device started by `Compositor::prepare` is still setting up.
+                let mut early_interface = None;
+
                 if compositor.is_none() {
+                    if let Some(mut renderer) =
+                        <P::Renderer as compositor::Default>::Compositor::layout_renderer(
+                            graphics_settings,
+                        )
+                    {
+                        let physical_size = window.inner_size();
+                        let viewport = graphics::Viewport::with_physical_size(
+                            Size::new(physical_size.width, physical_size.height),
+                            window.scale_factor() as f32 * program.scale_factor(id),
+                        );
+
+                        #[cfg(feature = "hinting")]
+                        renderer.hint(viewport.scale_factor());
+
+                        early_interface = Some(build_user_interface(
+                            &program,
+                            user_interface::Cache::default(),
+                            &mut renderer,
+                            viewport.logical_size(),
+                            id,
+                        ));
+                    }
+
                     let (compositor_sender, compositor_receiver) = oneshot::channel();
 
                     let create_compositor = {
                         let window = window.clone();
                         let display_handle = display_handle.clone();
                         let proxy = proxy.clone();
-                        let default_fonts = default_fonts.clone();
 
                         async move {
                             let shell = Shell::new(proxy.clone());
 
-                            let mut compositor =
-                                <P::Renderer as compositor::Default>::Compositor::new(
-                                    graphics_settings,
-                                    display_handle,
-                                    window,
-                                    shell,
-                                )
-                                .await;
-
-                            if let Ok(compositor) = &mut compositor {
-                                for font in default_fonts {
-                                    compositor.load_font(font.clone());
-                                }
-                            }
+                            let compositor = <P::Renderer as compositor::Default>::Compositor::new(
+                                graphics_settings,
+                                display_handle,
+                                window,
+                                shell,
+                            )
+                            .await;
 
                             compositor_sender
                                 .send(compositor)
@@ -1232,16 +1262,20 @@ async fn run_instance<P>(
                 #[cfg(feature = "hinting")]
                 window.renderer.hint(window.state.scale_factor());
 
-                let _ = user_interfaces.insert(
-                    id,
-                    build_user_interface(
+                // Laying out again with the window's renderer keeps the shaped text, so it
+                // costs little next to the first layout.
+                let user_interface = match early_interface {
+                    Some(interface) => interface.relayout(logical_size, &mut window.renderer),
+                    None => build_user_interface(
                         &program,
                         user_interface::Cache::default(),
                         &mut window.renderer,
                         logical_size,
                         id,
                     ),
-                );
+                };
+
+                let _ = user_interfaces.insert(id, user_interface);
                 let _ = ui_caches.insert(id, user_interface::Cache::default());
 
                 if make_visible {

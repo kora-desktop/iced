@@ -31,6 +31,13 @@ pub trait Compositor: Sized {
     /// pick up. Does nothing unless the compositor gains from it.
     fn prepare(_settings: Settings) {}
 
+    /// A renderer that lays out but never draws, available before any compositor exists, so
+    /// the first frame can be laid out while [`Self::new`] sets up the device. Lay out again
+    /// with the window's own renderer before drawing.
+    fn layout_renderer(_settings: Settings) -> Option<Self::Renderer> {
+        None
+    }
+
     /// Creates a new [`Compositor`] with a backend preference.
     ///
     /// If the backend does not match the preference, it will return

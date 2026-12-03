@@ -48,6 +48,15 @@ impl crate::graphics::Compositor for Compositor {
         }
     }
 
+    fn layout_renderer(settings: graphics::Settings) -> Option<Self::Renderer> {
+        let settings = Settings::from(settings);
+
+        Some(Renderer::for_layout(
+            settings.default_font,
+            settings.default_text_size,
+        ))
+    }
+
     fn create_renderer(&self) -> Self::Renderer {
         Renderer::new(self.settings.default_font, self.settings.default_text_size)
     }
