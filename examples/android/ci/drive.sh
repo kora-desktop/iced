@@ -523,9 +523,9 @@ pacing() {
             return k ? x[int((k + 1) / 2)] / 1000 : 0
         }
         END { printf "present median %.2f ms (acquire %.2f, swap %.2f)", median(p, n), median(a, n), median(s, n) }' "$out/frames-$1.log")
-    # Passes when every presented frame was let through by a vsync and began within half a
-    # period of it, at most one a vsync. The CI emulator draws about 10 frames a second even
-    # on the small display, so the rate itself is only reported.
+    # Passes when every presented frame was let through by a vsync, at most one a vsync. When
+    # frames keep up with the display, each must also begin within half a period of its vsync;
+    # the CI emulator draws about 10 a second even on the small display, so it reports those.
     summary=$(printf '%s %s %s\n%s\n' "${period:-0}" "${drawn:-0}" "${frames:-0 0 0 0}" "$runs" | awk '
         NR == 1 { period = $1; drawn = $2; counted = $3; span = $4; median = $5; next }
         NF == 5 { redraws += $3; for (i = 0; i < $3; i++) lags[++n] = $4; if ($5 > most) most = $5
@@ -537,7 +537,7 @@ pacing() {
             vhz = seconds > 0 ? (vsyncs - 1) / seconds : 0
             fhz = span > 0 ? counted / span : 0
             printf "display %.1f Hz; redraws %.1f Hz, interval median %.2f ms; %d of %d frames let through by a vsync, beginning a median %.2f ms (at most %.2f ms) after it; longest vsync run %d at %.1f Hz", hz, fhz, median, redraws, drawn, lag, most, vsyncs, vhz
-            exit !(hz > 0 && drawn > 0 && redraws >= 0.9 * drawn && lag <= period / 2 && median >= 0.9 * period)
+            exit !(hz > 0 && drawn > 0 && redraws >= 0.9 * drawn && median >= 0.9 * period && (fhz < 0.9 * hz || lag <= period / 2))
         }')
     result=$?
     note "pacing $1: $summary; $present"
