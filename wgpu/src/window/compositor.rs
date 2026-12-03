@@ -9,10 +9,13 @@ use crate::{Engine, Renderer};
 
 /// Frames queued ahead of the display. On iOS the compositor keeps a presented
 /// drawable a vsync longer than the display does, so with the two drawables of a
-/// latency of 1 every `nextDrawable` waits a whole vsync and frames halve.
-#[cfg(target_os = "ios")]
+/// latency of 1 every `nextDrawable` waits a whole vsync and frames halve. Android's
+/// SurfaceFlinger frees a buffer only once the next one is on screen, so a frame
+/// started on vsync needs a third image too. winit starts frames on vsync there, so
+/// the extra image does not let frames queue up.
+#[cfg(any(target_os = "ios", target_os = "android"))]
 const MAX_FRAME_LATENCY: u32 = 2;
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 const MAX_FRAME_LATENCY: u32 = 1;
 
 /// A window graphics backend for iced powered by `wgpu`.
