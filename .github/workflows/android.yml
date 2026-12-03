@@ -8,6 +8,16 @@ on:
       - 'accessibility/**'
       - 'core/**'
       - 'winit/**'
+      - 'src/**'
+      - 'futures/**'
+      - 'graphics/**'
+      - 'renderer/**'
+      - 'runtime/**'
+      - 'program/**'
+      - 'widget/**'
+      - 'wgpu/**'
+      - 'tiny_skia/**'
+      - 'debug/**'
       - 'examples/android/**'
   pull_request:
     paths:
@@ -17,6 +27,16 @@ on:
       - 'accessibility/**'
       - 'core/**'
       - 'winit/**'
+      - 'src/**'
+      - 'futures/**'
+      - 'graphics/**'
+      - 'renderer/**'
+      - 'runtime/**'
+      - 'program/**'
+      - 'widget/**'
+      - 'wgpu/**'
+      - 'tiny_skia/**'
+      - 'debug/**'
       - 'examples/android/**'
   workflow_dispatch:
 concurrency:
