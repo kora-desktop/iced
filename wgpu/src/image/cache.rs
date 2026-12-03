@@ -297,6 +297,18 @@ impl Cache {
             .map(|entry| (entry, self.atlas.bind_group()))
     }
 
+    /// Makes the worker only decode until [`open_uploads`](Self::open_uploads),
+    /// so its uploads don't hold the GL context while a window's first frame is drawn.
+    pub fn hold_uploads(&self) {
+        #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
+        self.worker.uploads.set(false);
+    }
+
+    pub fn open_uploads(&self) {
+        #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
+        self.worker.uploads.set(true);
+    }
+
     pub fn trim(&mut self) {
         #[cfg(feature = "image")]
         {
@@ -485,15 +497,48 @@ mod worker {
     use crate::image::atlas::{self, Atlas};
     use crate::image::raster;
 
-    use std::sync::Arc;
     use std::sync::mpsc;
+    use std::sync::{Arc, Condvar, Mutex};
     use std::thread;
+    use std::time::Duration;
+
+    /// Longest an upload is held, for a renderer whose frames never reach a surface.
+    const UPLOAD_HOLD: Duration = Duration::from_secs(1);
+
+    pub struct Gate {
+        open: Mutex<bool>,
+        opened: Condvar,
+    }
+
+    impl Gate {
+        pub fn set(&self, open: bool) {
+            let mut state = self
+                .open
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *state = open;
+            if open {
+                self.opened.notify_all();
+            }
+        }
+
+        fn wait(&self) {
+            let open = self
+                .open
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = self
+                .opened
+                .wait_timeout_while(open, UPLOAD_HOLD, |open| !*open);
+        }
+    }
 
     pub struct Worker {
         jobs: mpsc::SyncSender<Job>,
         quit: mpsc::SyncSender<()>,
         work: mpsc::Receiver<Work>,
         handle: Option<std::thread::JoinHandle<()>>,
+        pub uploads: Arc<Gate>,
     }
 
     impl Worker {
@@ -507,6 +552,10 @@ mod worker {
             let (jobs_sender, jobs_receiver) = mpsc::sync_channel(1_000);
             let (quit_sender, quit_receiver) = mpsc::sync_channel(1);
             let (work_sender, work_receiver) = mpsc::sync_channel(1_000);
+            let uploads = Arc::new(Gate {
+                open: Mutex::new(true),
+                opened: Condvar::new(),
+            });
 
             let instance = Instance {
                 device: device.clone(),
@@ -518,6 +567,7 @@ mod worker {
                 jobs: jobs_receiver,
                 output: work_sender,
                 quit: quit_receiver,
+                uploads: uploads.clone(),
             };
 
             let handle = thread::spawn(move || instance.run());
@@ -527,6 +577,7 @@ mod worker {
                 quit: quit_sender,
                 work: work_receiver,
                 handle: Some(handle),
+                uploads,
             }
         }
 
@@ -565,6 +616,7 @@ mod worker {
         }
 
         pub fn quit(&mut self) {
+            self.uploads.set(true);
             let _ = self.quit.try_send(());
             let _ = self.jobs.send(Job::Quit);
             let _ = self.handle.take().map(thread::JoinHandle::join);
@@ -581,6 +633,7 @@ mod worker {
         jobs: mpsc::Receiver<Job>,
         output: mpsc::SyncSender<Work>,
         quit: mpsc::Receiver<()>,
+        uploads: Arc<Gate>,
     }
 
     #[derive(Debug)]
@@ -688,6 +741,8 @@ mod worker {
             callback: fn(&Shell),
         ) {
             let Size { width, height } = uploaded;
+
+            self.uploads.wait();
 
             let mut encoder = self
                 .device
