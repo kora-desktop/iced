@@ -40,6 +40,7 @@ mod color;
 mod engine;
 mod group;
 mod quad;
+mod raster;
 mod text;
 mod triangle;
 
@@ -133,6 +134,9 @@ pub struct Renderer {
     blur_cache: blur::TextureCache,
 
     staging_belt: wgpu::util::StagingBelt,
+    /// The belt's chunks went out with a frame the raster thread submits, and are recalled
+    /// once it has.
+    recall_belt: bool,
 }
 
 /// What composites an opacity group onto the target below it.
@@ -225,6 +229,7 @@ impl Renderer {
                 engine.device.clone(),
                 buffer::MAX_WRITE_SIZE as u64,
             ),
+            recall_belt: false,
 
             engine,
         }
@@ -240,6 +245,8 @@ impl Renderer {
     /// Blur and opacity group textures and upload chunks are allocated again by
     /// the frames that need them.
     pub fn release_memory(&mut self) {
+        self.engine.raster.wait();
+        self.recall_belt = false;
         self.blur_cache = blur::TextureCache::new();
         self.group_pool = group::Pool::default();
         self.staging_belt =
@@ -285,6 +292,13 @@ impl Renderer {
         target_texture: Option<&wgpu::Texture>,
         viewport: &Viewport,
     ) -> wgpu::CommandEncoder {
+        // Writes to the queue now would go out with the frame in flight.
+        self.engine.raster.wait();
+
+        if std::mem::take(&mut self.recall_belt) {
+            self.staging_belt.recall();
+        }
+
         let mut encoder =
             self.engine
                 .device
@@ -372,12 +386,28 @@ impl Renderer {
         frame_texture: &wgpu::Texture,
         viewport: &Viewport,
     ) -> wgpu::SubmissionIndex {
+        let commands = self.encode(clear_color, frame, frame_texture, viewport);
+
+        let submission = self.engine.queue.submit([commands]);
+        self.staging_belt.recall();
+        self.recall_belt = false;
+        submission
+    }
+
+    /// Encodes a frame into `frame`, for whoever submits it. The staging belt is recalled
+    /// before the next frame is drawn, which must come after that submit.
+    pub(crate) fn encode(
+        &mut self,
+        clear_color: Option<Color>,
+        frame: &wgpu::TextureView,
+        frame_texture: &wgpu::Texture,
+        viewport: &Viewport,
+    ) -> wgpu::CommandBuffer {
         let encoder = self.draw(clear_color, frame, Some(frame_texture), viewport);
 
         self.staging_belt.finish();
-        let submission = self.engine.queue.submit([encoder.finish()]);
-        self.staging_belt.recall();
-        submission
+        self.recall_belt = true;
+        encoder.finish()
     }
 
     /// Renders the current surface to an offscreen buffer.

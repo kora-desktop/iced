@@ -30,6 +30,33 @@ pub struct Compositor {
     settings: Settings,
 }
 
+/// A window's surface. Dropping it waits for the frame the raster thread may still be
+/// presenting into it: Android destroys the native window once the app lets go of it.
+pub struct Surface {
+    surface: wgpu::Surface<'static>,
+    raster: std::sync::Arc<crate::raster::Raster>,
+}
+
+impl std::ops::Deref for Surface {
+    type Target = wgpu::Surface<'static>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.surface
+    }
+}
+
+impl std::ops::DerefMut for Surface {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.surface
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        self.raster.wait();
+    }
+}
+
 /// A compositor error.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum Error {
@@ -571,6 +598,24 @@ pub fn present(
     let health = std::sync::Arc::clone(renderer.health());
     health.exit_if_lost();
 
+    // The frame in flight goes first: a GL surface has one texture, and our writes to the
+    // queue would otherwise go out with it.
+    let raster = std::sync::Arc::clone(&renderer.engine.raster);
+    let wait_start = std::time::Instant::now();
+    raster.wait();
+    let waited = wait_start.elapsed();
+
+    match raster.take_failure() {
+        Some(crate::raster::Failure::OutOfMemory) => {
+            renderer.release_memory();
+            return Err(compositor::SurfaceError::OutOfMemory);
+        }
+        Some(crate::raster::Failure::Outdated) => {
+            return Err(compositor::SurfaceError::Outdated);
+        }
+        None => {}
+    }
+
     let out_of_memory = health.out_of_memory_count();
     let ran_out = || health.out_of_memory_count() != out_of_memory;
 
@@ -580,13 +625,46 @@ pub fn present(
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let acquire_start = std::time::Instant::now();
         let acquired = surface.get_current_texture();
-        crate::graphics::frame_stats::set(0, acquire_start.elapsed());
+        crate::graphics::frame_stats::set(0, waited + acquire_start.elapsed());
         match acquired {
             Ok(frame) => {
                 let view = &frame
                     .texture
                     .create_view(&wgpu::TextureViewDescriptor::default());
                 let record_start = std::time::Instant::now();
+
+                if crate::raster::enabled() {
+                    let commands =
+                        renderer.encode(Some(background_color), view, &frame.texture, viewport);
+
+                    crate::graphics::frame_stats::set(1, record_start.elapsed());
+
+                    if ran_out() {
+                        return Err(compositor::SurfaceError::OutOfMemory);
+                    }
+
+                    on_pre_present();
+
+                    let frame = crate::raster::Frame {
+                        queue: renderer.engine.queue.clone(),
+                        commands,
+                        texture: frame,
+                        health: std::sync::Arc::clone(&health),
+                    };
+
+                    return match raster.submit(frame) {
+                        Ok(()) => Ok(()),
+                        Err(frame) => match crate::raster::present(frame) {
+                            Some(crate::raster::Failure::OutOfMemory) => {
+                                Err(compositor::SurfaceError::OutOfMemory)
+                            }
+                            Some(crate::raster::Failure::Outdated) => {
+                                Err(compositor::SurfaceError::Outdated)
+                            }
+                            None => Ok(()),
+                        },
+                    };
+                }
 
                 // Use present_with_texture to enable backdrop blur effects
                 let _submission = renderer.present_with_texture(
@@ -653,7 +731,7 @@ pub fn present(
 
 impl graphics::Compositor for Compositor {
     type Renderer = Renderer;
-    type Surface = wgpu::Surface<'static>;
+    type Surface = Surface;
 
     fn prepare(_settings: graphics::Settings) {
         #[cfg(target_os = "android")]
@@ -722,7 +800,7 @@ impl graphics::Compositor for Compositor {
         width: u32,
         height: u32,
     ) -> Self::Surface {
-        let mut surface = match self.instance.create_surface(window.clone()) {
+        let surface = match self.instance.create_surface(window.clone()) {
             Ok(s) => s,
             Err(e) => {
                 // On Wayland, create_surface can fail with a broken pipe
@@ -739,6 +817,11 @@ impl graphics::Compositor for Compositor {
             }
         };
 
+        let mut surface = Surface {
+            surface,
+            raster: std::sync::Arc::clone(&self.engine.raster),
+        };
+
         if width > 0 && height > 0 {
             self.configure_surface(&mut surface, width, height);
         }
@@ -747,6 +830,9 @@ impl graphics::Compositor for Compositor {
     }
 
     fn configure_surface(&mut self, surface: &mut Self::Surface, width: u32, height: u32) {
+        // A resize must not reconfigure the surface under the frame being presented.
+        surface.raster.wait();
+
         // Always need RENDER_ATTACHMENT; request COPY_SRC for backdrop blur only if supported
         let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
 
