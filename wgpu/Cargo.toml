@@ -63,6 +63,16 @@ lyon.optional = true
 resvg.workspace = true
 resvg.optional = true
 
+# The renderer ships its shaders parsed at build time (see build.rs).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+bincode.workspace = true
+naga.workspace = true
+wgpu = { workspace = true, features = ["naga-ir"] }
+
+[build-dependencies]
+bincode.workspace = true
+naga = { workspace = true, features = ["wgsl-in"] }
+
 [target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "redox"), not(target_os = "android")))'.dependencies]
 raw-window-handle = { version = "0.6", optional = true }
 rustix = { version = "0.38", features = ["fs"], optional = true }

@@ -40,6 +40,7 @@ mod color;
 mod engine;
 mod group;
 mod quad;
+mod shader;
 mod text;
 mod triangle;
 

@@ -693,16 +693,8 @@ mod solid {
                 immediate_size: 0,
             });
 
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("iced_wgpu.triangle.solid.shader"),
-                source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(concat!(
-                    include_str!("shader/triangle.wgsl"),
-                    "\n",
-                    include_str!("shader/triangle/solid.wgsl"),
-                    "\n",
-                    include_str!("shader/color.wgsl"),
-                ))),
-            });
+            let shader =
+                crate::shader::TRIANGLE_SOLID.create(device, "iced_wgpu.triangle.solid.shader");
 
             let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("iced_wgpu::triangle::solid pipeline"),
@@ -825,18 +817,8 @@ mod gradient {
                 immediate_size: 0,
             });
 
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("iced_wgpu.triangle.gradient.shader"),
-                source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(concat!(
-                    include_str!("shader/triangle.wgsl"),
-                    "\n",
-                    include_str!("shader/triangle/gradient.wgsl"),
-                    "\n",
-                    include_str!("shader/color.wgsl"),
-                    "\n",
-                    include_str!("shader/color/linear_rgb.wgsl")
-                ))),
-            });
+            let shader = crate::shader::TRIANGLE_GRADIENT
+                .create(device, "iced_wgpu.triangle.gradient.shader");
 
             let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("iced_wgpu.triangle.gradient.pipeline"),

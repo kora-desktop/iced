@@ -18,7 +18,6 @@
 use crate::core::{Rectangle, Size};
 use crate::graphics::Viewport;
 use crate::graphics::stretch::Stretch;
-use std::borrow::Cow;
 use std::collections::HashMap;
 use wgpu::util::DeviceExt;
 
@@ -132,12 +131,7 @@ impl Pipeline {
             immediate_size: 0,
         });
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("iced_wgpu.cached_draw.shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!(
-                "shader/cached_draw.wgsl"
-            ))),
-        });
+        let shader = crate::shader::CACHED_DRAW.create(device, "iced_wgpu.cached_draw.shader");
 
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("iced_wgpu.cached_draw.pipeline"),
