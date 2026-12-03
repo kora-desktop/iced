@@ -31,7 +31,9 @@ pub use settings::Settings;
 pub use geometry::Geometry;
 
 use crate::core::renderer;
-use crate::core::{Background, Color, Font, Pixels, Point, Rectangle, Size, Transformation};
+use crate::core::{
+    Background, Color, Font, Pixels, Point, Rectangle, Size, Transformation, Vector,
+};
 use crate::engine::Engine;
 use crate::graphics::Viewport;
 use crate::graphics::compositor;
@@ -119,9 +121,12 @@ impl Renderer {
         let scale_factor = viewport.scale_factor();
         self.layers.flush();
 
-        // A partial redraw can sample last frame's foreground through the blur.
+        // A partial redraw can sample last frame's foreground through the blur,
+        // and a stretch samples its content from elsewhere in its bounds.
         let full = [Rectangle::with_size(viewport.logical_size())];
-        let damage = if self.layers.iter().any(|layer| layer.backdrop.is_some()) {
+        let damage = if self.groups.stretches()
+            || self.layers.iter().any(|layer| layer.backdrop.is_some())
+        {
             &full[..]
         } else {
             damage
@@ -213,9 +218,15 @@ impl Renderer {
                     let (below, above) = pixmaps.split_at_mut(depth);
                     let source = above[0].as_ref();
                     if depth == 0 {
-                        composite(pixels, source, area, region.opacity);
+                        composite_region(pixels, source, area, &region, scale_factor);
                     } else {
-                        composite(&mut below[depth - 1].as_mut(), source, area, region.opacity);
+                        composite_region(
+                            &mut below[depth - 1].as_mut(),
+                            source,
+                            area,
+                            &region,
+                            scale_factor,
+                        );
                     }
                 }
             }
@@ -361,6 +372,10 @@ fn group_area(
         .iter()
         .filter_map(Layer::content_bounds)
         .reduce(|a, b| a.union(&b))?;
+    // A stretch can draw its content anywhere in its bounds.
+    let content = region
+        .stretch
+        .map_or(content, |stretch| content.union(&stretch.bounds));
     let area = (content * scale_factor)
         .expand(1.0)
         .intersection(&damage_bounds)?
@@ -419,6 +434,112 @@ fn composite(
         tiny_skia::Transform::identity(),
         None,
     );
+}
+
+/// Draws `area` of a finished group over the target, faded or stretched.
+fn composite_region(
+    pixels: &mut tiny_skia::PixmapMut<'_>,
+    group: tiny_skia::PixmapRef<'_>,
+    area: tiny_skia::Rect,
+    region: &graphics::opacity::Region,
+    scale_factor: f32,
+) {
+    match &region.stretch {
+        Some(stretch) => composite_stretched(pixels, group, area, stretch, scale_factor),
+        None => composite(pixels, group, area, region.opacity),
+    }
+}
+
+/// Draws `area` of a finished group over the target, each pixel inside the
+/// stretch's bounds sampling the group where the stretch maps it.
+fn composite_stretched(
+    pixels: &mut tiny_skia::PixmapMut<'_>,
+    group: tiny_skia::PixmapRef<'_>,
+    area: tiny_skia::Rect,
+    stretch: &graphics::stretch::Stretch,
+    scale_factor: f32,
+) {
+    let width = group.width() as usize;
+    let height = group.height() as usize;
+    if pixels.width() as usize != width || pixels.height() as usize != height {
+        return;
+    }
+
+    let bounds = stretch.bounds * scale_factor;
+    let columns = taps(
+        area.left() as usize,
+        (area.right() as usize).min(width),
+        (bounds.x, bounds.x + bounds.width),
+        width,
+        |x| stretch.source_x(x, scale_factor),
+    );
+    let rows = taps(
+        area.top() as usize,
+        (area.bottom() as usize).min(height),
+        (bounds.y, bounds.y + bounds.height),
+        height,
+        |y| stretch.source_y(y, scale_factor),
+    );
+
+    let source = group.data();
+    let target = pixels.data_mut();
+
+    for &(y, row) in &rows {
+        for &(x, column) in &columns {
+            let mut color = [0.0_f32; 4];
+            for (line, weight_y) in [(row.0, 1.0 - row.2), (row.1, row.2)] {
+                for (pixel, weight_x) in [(column.0, 1.0 - column.2), (column.1, column.2)] {
+                    let weight = weight_x * weight_y;
+                    if weight <= 0.0 {
+                        continue;
+                    }
+                    let at = (line * width + pixel) * 4;
+                    for (sum, value) in color.iter_mut().zip(&source[at..at + 4]) {
+                        *sum += f32::from(*value) * weight;
+                    }
+                }
+            }
+            if color[3] <= 0.0 {
+                continue;
+            }
+
+            // Premultiplied source over.
+            let keep = 1.0 - color[3] / 255.0;
+            let at = (y * width + x) * 4;
+            for (out, sum) in target[at..at + 4].iter_mut().zip(color) {
+                *out = (sum + f32::from(*out) * keep).round().min(255.0) as u8;
+            }
+        }
+    }
+}
+
+/// For each pixel from `start` to `end` on one axis, the two pixels it
+/// samples and how far it is from the first to the second. Pixels inside
+/// `bounds` sample within it, as Android clamps its snapshot of the content.
+fn taps(
+    start: usize,
+    end: usize,
+    bounds: (f32, f32),
+    size: usize,
+    source: impl Fn(f32) -> f32,
+) -> Vec<(usize, (usize, usize, f32))> {
+    let edge = size.saturating_sub(1) as f32;
+    let first = bounds.0.floor().clamp(0.0, edge);
+    let last = (bounds.1.ceil() - 1.0).clamp(first, edge);
+
+    (start..end)
+        .map(|pixel| {
+            let center = pixel as f32 + 0.5;
+            let at = source(center);
+            if at == center {
+                return (pixel, (pixel, pixel, 0.0));
+            }
+            let at = (at - 0.5).clamp(first, last);
+            let before = at.floor();
+            let after = (before + 1.0).min(last);
+            (pixel, (before as usize, after as usize, at - before))
+        })
+        .collect()
 }
 
 /// Applies opacity to a background and quad border, returning the modified values.
@@ -552,11 +673,32 @@ impl core::Renderer for Renderer {
                     let end = region.end.min(layers.len());
                     for layer in &mut layers[region.start.min(end)..end] {
                         layer.group_opacity *= region.opacity;
+                        if layer.group_stretch.is_none() {
+                            layer.group_stretch = region.stretch;
+                        }
                     }
                 }
                 self.layers.split();
             }
         }
+    }
+
+    fn start_stretch(&mut self, bounds: Rectangle, intensity: Vector) {
+        let stretch = graphics::stretch::Stretch {
+            bounds: bounds * self.layers.transformation(),
+            intensity,
+        };
+        match self.groups.start_stretch(stretch) {
+            graphics::opacity::Start::Pass => {}
+            graphics::opacity::Start::Composite => {
+                self.layers.split();
+                self.groups.open(self.layers.active_count() - 1);
+            }
+        }
+    }
+
+    fn end_stretch(&mut self) {
+        self.end_opacity();
     }
 
     // Gradient fade in tiny_skia falls back to rendering content at full opacity.

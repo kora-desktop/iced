@@ -1,5 +1,6 @@
 //! Composited opacity groups: drawn into a texture of their own, then
-//! composited once at the group's opacity (see [`crate::graphics::opacity`]).
+//! composited once at the group's opacity, or through its stretch (see
+//! [`crate::graphics::opacity`]).
 use crate::cached_draw;
 use crate::core::{Rectangle, Size};
 use crate::graphics::Viewport;
@@ -152,13 +153,14 @@ impl Pass {
                 break;
             };
 
-            compositor.pipeline.render(
+            compositor.pipeline.render_stretched(
                 compositor.device,
                 encoder,
                 &view,
                 self.target(),
                 Rectangle::with_size(compositor.viewport.logical_size()),
                 region.opacity,
+                region.stretch,
                 compositor.viewport,
             );
             pool.release();

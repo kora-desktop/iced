@@ -121,6 +121,31 @@ pub trait Renderer {
         self.end_opacity();
     }
 
+    /// Starts recording a stretch: Android 12's overscroll effect.
+    ///
+    /// All primitives drawn until [`end_stretch`](Self::end_stretch) is called
+    /// are rendered to an offscreen texture, then composited distorted within
+    /// `bounds`: the content nearest the pulled edge stretches most, and that
+    /// edge stays in place.
+    ///
+    /// `intensity` is the stretch on each axis, as Android's
+    /// `RenderNode.stretch` takes it: positive stretches from the left or top
+    /// edge, negative from the right or bottom edge, and zero leaves the axis
+    /// alone. Renderers that cannot draw offscreen draw the content unchanged.
+    fn start_stretch(&mut self, _bounds: Rectangle, _intensity: Vector) {}
+
+    /// Ends recording the current stretch.
+    fn end_stretch(&mut self) {}
+
+    /// Draws the primitives recorded in the given closure stretched.
+    ///
+    /// See [`start_stretch`](Self::start_stretch).
+    fn with_stretch(&mut self, bounds: Rectangle, intensity: Vector, f: impl FnOnce(&mut Self)) {
+        self.start_stretch(bounds, intensity);
+        f(self);
+        self.end_stretch();
+    }
+
     /// Starts recording a gradient fade effect.
     ///
     /// All primitives drawn until [`end_gradient_fade`](Self::end_gradient_fade) is called

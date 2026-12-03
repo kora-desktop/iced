@@ -4,6 +4,7 @@ use crate::core::renderer;
 use crate::core::svg;
 use crate::core::{
     self, Background, Color, Font, Image, Pixels, Point, Rectangle, Size, Svg, Transformation,
+    Vector,
 };
 use crate::graphics::compositor;
 use crate::graphics::mesh;
@@ -72,6 +73,14 @@ where
 
     fn end_opacity(&mut self) {
         delegate!(self, renderer, renderer.end_opacity());
+    }
+
+    fn start_stretch(&mut self, bounds: Rectangle, intensity: Vector) {
+        delegate!(self, renderer, renderer.start_stretch(bounds, intensity));
+    }
+
+    fn end_stretch(&mut self) {
+        delegate!(self, renderer, renderer.end_stretch());
     }
 
     fn start_gradient_fade(
