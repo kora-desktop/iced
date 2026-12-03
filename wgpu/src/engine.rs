@@ -28,6 +28,7 @@ pub struct Engine {
     blur_pipeline: Arc<OnceLock<blur::Pipeline>>,
     pub(crate) primitive_storage: Arc<RwLock<primitive::Storage>>,
     pub(crate) health: Arc<Health>,
+    pub(crate) raster: Arc<crate::raster::Raster>,
     _shell: Shell,
 }
 
@@ -62,6 +63,7 @@ impl Engine {
             blur_pipeline: Arc::default(),
             primitive_storage: Arc::new(RwLock::new(primitive::Storage::default())),
             health,
+            raster: Arc::default(),
 
             device,
             queue,
