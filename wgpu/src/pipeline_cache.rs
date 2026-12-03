@@ -10,8 +10,11 @@ static CACHE: Mutex<Option<(wgpu::Device, wgpu::PipelineCache, PathBuf)>> = Mute
 static SAVING: Mutex<()> = Mutex::new(());
 
 /// The feature to request from `adapter` for a cache.
+///
+/// Only GL keeps one: the Android emulator's Vulkan crashes with a pipeline cache.
 pub fn feature(adapter: &wgpu::Adapter) -> wgpu::Features {
     if disk_cache::directory().is_some()
+        && adapter.get_info().backend == wgpu::Backend::Gl
         && adapter.features().contains(wgpu::Features::PIPELINE_CACHE)
     {
         wgpu::Features::PIPELINE_CACHE
