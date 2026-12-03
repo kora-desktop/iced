@@ -550,14 +550,6 @@ mod early {
                         shell,
                     }
                 });
-                // The window takes the engine as soon as this thread ends, and the first frame
-                // would otherwise build these pipelines on the main thread.
-                if let Some(ready) = &engine {
-                    let engine = ready.engine.clone();
-                    let _ = std::thread::Builder::new()
-                        .name(String::from("iced_wgpu warm"))
-                        .spawn(move || engine.warm());
-                }
                 Some((instance, adapter, engine))
             });
         if let Ok(thread) = thread {
