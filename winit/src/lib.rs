@@ -184,6 +184,7 @@ where
     let event_loop = event_loop.build().expect("Create event loop");
 
     let graphics_settings = settings.clone().into();
+    <P::Renderer as compositor::Default>::Compositor::prepare(graphics_settings);
     let display_handle = event_loop.owned_display_handle();
 
     let (proxy, worker) = Proxy::new(event_loop.create_proxy());
