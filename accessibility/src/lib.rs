@@ -61,6 +61,9 @@ const ROOT_ID: NodeId = NodeId(0);
 /// Width in logical pixels assumed for scrollbar AT nodes.
 const SCROLLBAR_WIDTH: f32 = 8.0;
 
+/// How far from an edge a scroll view still counts as being at it, in logical pixels.
+const SCROLL_EDGE: f32 = 0.5;
+
 struct IcedActivationHandler {
     active: Arc<AtomicBool>,
     activated: Arc<AtomicBool>,
@@ -491,6 +494,38 @@ pub fn synthetic_arrow_key(center: Point, key: keyboard::key::Named) -> [Event; 
             modifiers: keyboard::Modifiers::empty(),
         }),
     ]
+}
+
+/// Produces the synthetic events of a wheel turn of `delta` at `center`. A positive `y`
+/// shows what is above, a positive `x` what is to the left, as a wheel does.
+pub fn synthetic_scroll(center: Point, delta: Vector) -> [Event; 2] {
+    [
+        Event::Mouse(mouse::Event::CursorMoved { position: center }),
+        Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Pixels {
+                x: delta.x,
+                y: delta.y,
+            },
+        }),
+    ]
+}
+
+/// The wheel turn that carries out a scroll `request` on a view with these `bounds`: three
+/// quarters of a page, so some context stays, or a quarter of one for an item. `None` for any
+/// other action.
+pub fn scroll_request_delta(request: &ActionRequest, bounds: Rectangle) -> Option<Vector> {
+    let unit = match request.data {
+        Some(accesskit::ActionData::ScrollUnit(accesskit::ScrollUnit::Item)) => 0.25,
+        _ => 0.75,
+    };
+    let (x, y) = match request.action {
+        accesskit::Action::ScrollUp => (0.0, bounds.height * unit),
+        accesskit::Action::ScrollDown => (0.0, -bounds.height * unit),
+        accesskit::Action::ScrollLeft => (bounds.width * unit, 0.0),
+        accesskit::Action::ScrollRight => (-bounds.width * unit, 0.0),
+        _ => return None,
+    };
+    Some(Vector::new(x, y))
 }
 
 /// Produces a synthetic CursorMoved event to `center`.
@@ -1080,6 +1115,24 @@ impl Operation for TreeBuilder {
             parent_node.set_scroll_x(translation.x as f64);
             parent_node.set_scroll_x_min(0.0);
             parent_node.set_scroll_x_max((content_bounds.width - bounds.width).max(0.0) as f64);
+
+            // A screen reader scrolls with these: TalkBack and VoiceOver ask for
+            // the next page when a swipe runs out of what the view shows. A
+            // direction is offered only while there is more to reveal that way.
+            let max_x = (content_bounds.width - bounds.width).max(0.0);
+            let max_y = (content_bounds.height - bounds.height).max(0.0);
+            if translation.y > SCROLL_EDGE {
+                parent_node.add_action(accesskit::Action::ScrollUp);
+            }
+            if translation.y < max_y - SCROLL_EDGE {
+                parent_node.add_action(accesskit::Action::ScrollDown);
+            }
+            if translation.x > SCROLL_EDGE {
+                parent_node.add_action(accesskit::Action::ScrollLeft);
+            }
+            if translation.x < max_x - SCROLL_EDGE {
+                parent_node.add_action(accesskit::Action::ScrollRight);
+            }
         }
 
         // Create a ScrollBar child node when content overflows and
@@ -3066,5 +3119,95 @@ mod tests {
             .expect("the scrollable has a node");
         assert!(scroll_view.1.clips_children());
         assert_eq!(scroll_view.1.scroll_y(), Some(500.0));
+    }
+
+    /// The scroll actions of a view 200 high over 1200 of content, scrolled by `y`.
+    fn scroll_actions_at(y: f32) -> Vec<accesskit::Action> {
+        let mut builder = TreeBuilder::new("Test Window");
+        let viewport = Rectangle {
+            x: 0.0,
+            y: 0.0,
+            width: 400.0,
+            height: 200.0,
+        };
+        let content = Rectangle {
+            height: 1200.0,
+            ..viewport
+        };
+        builder.accessible(None, UNIT, &Accessible::default());
+        builder.traverse(&mut |op| {
+            op.scrollable(
+                None,
+                viewport,
+                content,
+                Vector::new(0.0, y),
+                &mut MockScrollable,
+            );
+        });
+        let tree = builder.build();
+        let (_, node) = tree
+            .update
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::ScrollView)
+            .expect("the scrollable has a node");
+        [
+            accesskit::Action::ScrollUp,
+            accesskit::Action::ScrollDown,
+            accesskit::Action::ScrollLeft,
+            accesskit::Action::ScrollRight,
+        ]
+        .into_iter()
+        .filter(|action| node.supports_action(*action))
+        .collect()
+    }
+
+    #[test]
+    fn a_scroll_view_offers_the_directions_it_can_still_move() {
+        use accesskit::Action::{ScrollDown, ScrollUp};
+
+        assert_eq!(scroll_actions_at(0.0), [ScrollDown], "at the top");
+        assert_eq!(scroll_actions_at(500.0), [ScrollUp, ScrollDown], "between");
+        assert_eq!(scroll_actions_at(1000.0), [ScrollUp], "at the end");
+    }
+
+    #[test]
+    fn a_scroll_request_becomes_a_wheel_turn_over_the_view() {
+        let view = Rectangle {
+            x: 0.0,
+            y: 0.0,
+            width: 400.0,
+            height: 200.0,
+        };
+        let request = |action, data| ActionRequest {
+            action,
+            target_tree: TreeId::ROOT,
+            target_node: NodeId(1),
+            data,
+        };
+        let page = Some(accesskit::ActionData::ScrollUnit(
+            accesskit::ScrollUnit::Page,
+        ));
+        let item = Some(accesskit::ActionData::ScrollUnit(
+            accesskit::ScrollUnit::Item,
+        ));
+
+        // Revealing what is below turns the wheel the way a mouse does for it.
+        assert_eq!(
+            scroll_request_delta(&request(accesskit::Action::ScrollDown, page), view),
+            Some(Vector::new(0.0, -150.0))
+        );
+        assert_eq!(
+            scroll_request_delta(&request(accesskit::Action::ScrollUp, None), view),
+            Some(Vector::new(0.0, 150.0))
+        );
+        assert_eq!(
+            scroll_request_delta(&request(accesskit::Action::ScrollRight, item), view),
+            Some(Vector::new(-100.0, 0.0))
+        );
+        assert_eq!(
+            scroll_request_delta(&request(accesskit::Action::Click, None), view),
+            None
+        );
     }
 }
