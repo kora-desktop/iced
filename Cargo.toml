@@ -223,6 +223,7 @@ kamadak-exif = "0.6"
 kurbo = "0.10"
 lilt = "0.8"
 log = "0.4"
+naga = { git = "https://github.com/playtron-os/wgpu.git", rev = "edb663b828e280780ad97179c07ade9b175a542a", features = ["serialize", "deserialize"] }
 lyon = "1.0"
 lyon_path = "1.0"
 mundy = { version = "0.2", default-features = false }

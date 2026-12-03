@@ -68,18 +68,7 @@ impl Pipeline {
             immediate_size: 0,
         });
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("iced_wgpu.quad.solid.shader"),
-            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(concat!(
-                include_str!("../shader/color.wgsl"),
-                "\n",
-                include_str!("../shader/quad.wgsl"),
-                "\n",
-                include_str!("../shader/vertex.wgsl"),
-                "\n",
-                include_str!("../shader/quad/solid.wgsl"),
-            ))),
-        });
+        let shader = crate::shader::QUAD_SOLID.create(device, "iced_wgpu.quad.solid.shader");
 
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("iced_wgpu.quad.solid.pipeline"),

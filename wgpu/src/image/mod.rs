@@ -98,16 +98,7 @@ impl Pipeline {
             immediate_size: 0,
         });
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("iced_wgpu image shader"),
-            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(concat!(
-                include_str!("../shader/vertex.wgsl"),
-                "\n",
-                include_str!("../shader/color.wgsl"),
-                "\n",
-                include_str!("../shader/image.wgsl"),
-            ))),
-        });
+        let shader = crate::shader::IMAGE.create(device, "iced_wgpu image shader");
 
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("iced_wgpu::image pipeline"),

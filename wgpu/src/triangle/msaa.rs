@@ -65,12 +65,7 @@ impl Pipeline {
             immediate_size: 0,
         });
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("iced_wgpu triangle blit_shader"),
-            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!(
-                "../shader/blit.wgsl"
-            ))),
-        });
+        let shader = crate::shader::BLIT.create(device, "iced_wgpu triangle blit_shader");
 
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("iced_wgpu::triangle::msaa pipeline"),
