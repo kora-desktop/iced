@@ -9,7 +9,7 @@ use crate::quad;
 use crate::text;
 use crate::triangle;
 
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 #[derive(Clone)]
 pub struct Engine {
@@ -22,10 +22,10 @@ pub struct Engine {
     pub(crate) triangle_pipeline: triangle::Pipeline,
     #[cfg(any(feature = "image", feature = "svg"))]
     pub(crate) image_pipeline: crate::image::Pipeline,
-    pub(crate) gradient_fade_pipeline: gradient_fade::Pipeline,
-    pub(crate) cached_scale_pipeline: cached_scale::Pipeline,
-    pub(crate) cached_draw_pipeline: cached_draw::Pipeline,
-    pub(crate) blur_pipeline: blur::Pipeline,
+    gradient_fade_pipeline: Arc<OnceLock<gradient_fade::Pipeline>>,
+    cached_scale_pipeline: Arc<OnceLock<cached_scale::Pipeline>>,
+    cached_draw_pipeline: Arc<OnceLock<cached_draw::Pipeline>>,
+    blur_pipeline: Arc<OnceLock<blur::Pipeline>>,
     pub(crate) primitive_storage: Arc<RwLock<primitive::Storage>>,
     pub(crate) health: Arc<Health>,
     _shell: Shell,
@@ -56,10 +56,10 @@ impl Engine {
                 crate::image::Pipeline::new(&device, format, backend)
             },
 
-            gradient_fade_pipeline: gradient_fade::Pipeline::new(&device, format),
-            cached_scale_pipeline: cached_scale::Pipeline::new(&device, format),
-            cached_draw_pipeline: cached_draw::Pipeline::new(&device, format),
-            blur_pipeline: blur::Pipeline::new(&device, format),
+            gradient_fade_pipeline: Arc::default(),
+            cached_scale_pipeline: Arc::default(),
+            cached_draw_pipeline: Arc::default(),
+            blur_pipeline: Arc::default(),
             primitive_storage: Arc::new(RwLock::new(primitive::Storage::default())),
             health,
 
@@ -67,6 +67,29 @@ impl Engine {
             queue,
             _shell: shell,
         }
+    }
+
+    // Each pipeline below compiles its shaders on first use: most screens draw none of them, and
+    // on a phone's GL driver every pipeline costs milliseconds at start-up.
+
+    pub(crate) fn gradient_fade_pipeline(&self) -> &gradient_fade::Pipeline {
+        self.gradient_fade_pipeline
+            .get_or_init(|| gradient_fade::Pipeline::new(&self.device, self.format))
+    }
+
+    pub(crate) fn cached_scale_pipeline(&self) -> &cached_scale::Pipeline {
+        self.cached_scale_pipeline
+            .get_or_init(|| cached_scale::Pipeline::new(&self.device, self.format))
+    }
+
+    pub(crate) fn cached_draw_pipeline(&self) -> &cached_draw::Pipeline {
+        self.cached_draw_pipeline
+            .get_or_init(|| cached_draw::Pipeline::new(&self.device, self.format))
+    }
+
+    pub(crate) fn blur_pipeline(&self) -> &blur::Pipeline {
+        self.blur_pipeline
+            .get_or_init(|| blur::Pipeline::new(&self.device, self.format))
     }
 
     #[cfg(any(feature = "image", feature = "svg"))]
