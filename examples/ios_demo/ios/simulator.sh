@@ -122,31 +122,46 @@ echo "Frame rate simulator: $udid"
 xcrun simctl boot "$udid" 2>/dev/null || true
 xcrun simctl bootstatus "$udid" -b
 xcrun simctl install "$udid" "$app"
-xcrun simctl launch --terminate-running-process "$udid" "$bundle" --frame-rate
-# Two seconds of warm-up, one counted, and the display link pauses after.
-sleep 8
-data=$(xcrun simctl get_app_container "$udid" "$bundle" data)
-cp "$data/tmp/ios_demo.log" "$out/frame-rate.log" || true
-xcrun simctl terminate "$udid" "$bundle" || true
-xcrun simctl shutdown "$udid" || true
-cat "$out/frame-rate.log" || true
-if awk '
-    /^display link: preferredFrameRateRange / {
-        max = $NF + 0; range = ($4 + 0 == max && $6 + 0 == max && $8 + 0 == max)
-    }
-    /^display link: preferredFramesPerSecond / { max = $NF + 0; range = ($4 + 0 == max) }
-    # The longest run of vsyncs is the one that drove the counted redraws.
-    /^display link: paused after / { if ($5 + 0 > most) { most = $5 + 0; vsyncs = $5 / $8 } }
-    /^frame rate: / { frames = $3 / $6 }
-    END {
-        printf "screen maximum %s Hz, display link %.1f Hz, redraws %.1f Hz\n", max, vsyncs, frames
-        exit !(max >= 60 && range && vsyncs >= 0.9 * max && frames >= 0.9 * max)
-    }' "$out/frame-rate.log" > "$out/frame-rate.txt"; then
+
+# frame_rate SUFFIX: one measurement, in files named after SUFFIX. The app redraws for three
+# seconds to warm up and counts three more; the display link pauses after. Passes when the
+# link is set to the screen's maximum and both it and the redraws ran at 80% of it or more.
+# A loaded runner stalls for a moment now and then (50 Hz of 60 seen in a one second count);
+# a 30 Hz link, or redraws not driven by the link, stays well under that.
+frame_rate() {
+    data=$(xcrun simctl get_app_container "$udid" "$bundle" data)
+    rm -f "$data/tmp/ios_demo.log"
+    xcrun simctl launch --terminate-running-process "$udid" "$bundle" --frame-rate
+    # The count comes after about six seconds; a slow runner gets up to a minute.
+    for _ in $(seq 60); do
+        grep -q '^frame rate: ' "$data/tmp/ios_demo.log" 2>/dev/null && break
+        sleep 1
+    done
+    sleep 2
+    cp "$data/tmp/ios_demo.log" "$out/frame-rate$1.log" || true
+    xcrun simctl terminate "$udid" "$bundle" || true
+    cat "$out/frame-rate$1.log" || true
+    awk '
+        /^display link: preferredFrameRateRange / {
+            max = $NF + 0; range = ($4 + 0 == max && $6 + 0 == max && $8 + 0 == max)
+        }
+        /^display link: preferredFramesPerSecond / { max = $NF + 0; range = ($4 + 0 == max) }
+        # The longest run of vsyncs is the one that drove the counted redraws.
+        /^display link: paused after / { if ($5 + 0 > most) { most = $5 + 0; vsyncs = $5 / $8 } }
+        /^frame rate: / { frames = $3 / $6 }
+        END {
+            printf "screen maximum %s Hz, display link %.1f Hz, redraws %.1f Hz\n", max, vsyncs, frames
+            exit !(max >= 60 && range && vsyncs >= 0.8 * max && frames >= 0.8 * max)
+        }' "$out/frame-rate$1.log" > "$out/frame-rate$1.txt"
+}
+if frame_rate ""; then
     result=PASS
 else
-    result=FAIL
-    status=1
+    echo "Frame rate: $(cat "$out/frame-rate.txt"); measuring once more before failing."
+    if frame_rate "-retry"; then result=PASS; else result=FAIL; status=1; fi
+    cp "$out/frame-rate-retry.txt" "$out/frame-rate.txt"
 fi
+xcrun simctl shutdown "$udid" || true
 echo "$result 3a the display link paces redraws at the screen's maximum rate: $(cat "$out/frame-rate.txt")" | tee -a "$out/checks.txt"
 
 exit "$status"
