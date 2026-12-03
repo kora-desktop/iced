@@ -15,7 +15,6 @@
 
 use crate::core::{Rectangle, Size};
 use crate::graphics::Viewport;
-use std::borrow::Cow;
 use wgpu::util::DeviceExt;
 
 /// A cached scale region with layer indices and transform parameters.
@@ -141,12 +140,7 @@ impl Pipeline {
             immediate_size: 0,
         });
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("iced_wgpu.cached_scale.shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!(
-                "shader/cached_scale.wgsl"
-            ))),
-        });
+        let shader = crate::shader::CACHED_SCALE.create(device, "iced_wgpu.cached_scale.shader");
 
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("iced_wgpu.cached_scale.pipeline"),

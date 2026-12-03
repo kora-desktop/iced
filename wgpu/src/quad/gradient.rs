@@ -74,27 +74,8 @@ impl Pipeline {
             immediate_size: 0,
         });
 
-        // Use WebGL-compatible shader on WASM (fewer inter-stage varyings)
-        #[cfg(target_arch = "wasm32")]
-        let gradient_shader = include_str!("../shader/quad/gradient_webgl.wgsl");
-
-        #[cfg(not(target_arch = "wasm32"))]
-        let gradient_shader = include_str!("../shader/quad/gradient.wgsl");
-
-        // Create the shader with the right gradient file
-        let shader_source = format!(
-            "{}\n{}\n{}\n{}\n{}",
-            include_str!("../shader/quad.wgsl"),
-            include_str!("../shader/vertex.wgsl"),
-            gradient_shader,
-            include_str!("../shader/color.wgsl"),
-            include_str!("../shader/color/linear_rgb.wgsl"),
-        );
-
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("iced_wgpu.quad.gradient.shader"),
-            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Owned(shader_source)),
-        });
+        // On the web this is the WebGL variant, with fewer inter-stage varyings (see build.rs).
+        let shader = crate::shader::QUAD_GRADIENT.create(device, "iced_wgpu.quad.gradient.shader");
 
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("iced_wgpu.quad.gradient.pipeline"),

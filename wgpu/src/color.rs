@@ -1,5 +1,3 @@
-use std::borrow::Cow;
-
 use wgpu::util::DeviceExt;
 
 pub fn convert(
@@ -94,10 +92,7 @@ pub fn convert(
         immediate_size: 0,
     });
 
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("iced_wgpu.offscreen.blit.shader"),
-        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("shader/blit.wgsl"))),
-    });
+    let shader = crate::shader::BLIT.create(device, "iced_wgpu.offscreen.blit.shader");
 
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("iced_wgpu.offscreen.blit.pipeline"),
