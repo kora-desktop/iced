@@ -44,12 +44,24 @@ impl Shared {
     }
 }
 
-/// The raster thread of an engine, started by its first frame.
+/// Whether the raster thread runs.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+enum Thread {
+    /// Not started: the first frame is presented inline, so launch waits for no thread.
+    #[default]
+    Idle,
+    Running(std::sync::mpsc::Sender<Frame>),
+    /// It could not start, or it died: frames are presented inline.
+    Inline,
+}
+
+/// The raster thread of an engine, started once its first frame is on screen.
 #[derive(Default)]
 pub(crate) struct Raster {
     shared: Arc<Shared>,
     #[cfg(not(target_arch = "wasm32"))]
-    frames: Mutex<Option<std::sync::mpsc::Sender<Frame>>>,
+    thread: Mutex<Thread>,
 }
 
 impl Raster {
@@ -71,7 +83,20 @@ impl Raster {
         self.shared.lock().failure.take()
     }
 
-    /// Hands `frame` to the raster thread, or gives it back when there is none.
+    /// Whether frames go to the raster thread.
+    pub fn running(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            matches!(*self.lock_thread(), Thread::Running(_))
+        }
+    }
+
+    /// Hands `frame` to the raster thread, or gives it back when it does not run.
     pub fn submit(&self, frame: Frame) -> Result<(), Frame> {
         #[cfg(target_arch = "wasm32")]
         {
@@ -80,13 +105,9 @@ impl Raster {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let mut frames = self.frames.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut thread = self.lock_thread();
 
-            if frames.is_none() {
-                *frames = self.start();
-            }
-
-            let Some(sender) = frames.as_ref() else {
+            let Thread::Running(sender) = &*thread else {
                 return Err(frame);
             };
 
@@ -95,38 +116,52 @@ impl Raster {
 
             sender.send(frame).map_err(|error| {
                 self.shared.lock().busy = false;
-                *frames = None;
+                *thread = Thread::Inline;
                 error.0
             })
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    fn start(&self) -> Option<std::sync::mpsc::Sender<Frame>> {
-        let (sender, receiver) = std::sync::mpsc::channel::<Frame>();
-        let shared = Arc::clone(&self.shared);
+    /// Starts the raster thread, once. Call it after the first frame is presented.
+    pub fn start(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut thread = self.lock_thread();
 
-        let spawned = std::thread::Builder::new()
-            .name(String::from("iced_wgpu raster"))
-            .spawn(move || {
-                for frame in receiver {
-                    // Frees the program's thread even if presenting panics past its guard.
-                    let mut done = Done {
-                        shared: &shared,
-                        failure: Some(Failure::Outdated),
-                    };
-
-                    done.failure = present(frame);
-                }
-            });
-
-        match spawned {
-            Ok(_) => Some(sender),
-            Err(error) => {
-                log::warn!("No raster thread, presenting inline: {error}");
-                None
+            if !matches!(*thread, Thread::Idle) {
+                return;
             }
+
+            let (sender, receiver) = std::sync::mpsc::channel::<Frame>();
+            let shared = Arc::clone(&self.shared);
+
+            let spawned = std::thread::Builder::new()
+                .name(String::from("iced_wgpu raster"))
+                .spawn(move || {
+                    for frame in receiver {
+                        // Frees the program's thread even if presenting panics past its guard.
+                        let mut done = Done {
+                            shared: &shared,
+                            failure: Some(Failure::Outdated),
+                        };
+
+                        done.failure = present(frame);
+                    }
+                });
+
+            *thread = match spawned {
+                Ok(_) => Thread::Running(sender),
+                Err(error) => {
+                    log::warn!("No raster thread, presenting inline: {error}");
+                    Thread::Inline
+                }
+            };
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn lock_thread(&self) -> MutexGuard<'_, Thread> {
+        self.thread.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

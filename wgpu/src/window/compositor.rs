@@ -641,7 +641,7 @@ pub fn present(
                     .create_view(&wgpu::TextureViewDescriptor::default());
                 let record_start = std::time::Instant::now();
 
-                if crate::raster::enabled() {
+                if raster.running() {
                     let commands =
                         renderer.encode(Some(background_color), view, &frame.texture, viewport);
 
@@ -696,6 +696,11 @@ pub fn present(
                 let swap_start = std::time::Instant::now();
                 frame.present();
                 crate::graphics::frame_stats::set(2, swap_start.elapsed());
+
+                // Started only now, so the first frame waits for no thread.
+                if crate::raster::enabled() {
+                    raster.start();
+                }
 
                 Ok(())
             }
