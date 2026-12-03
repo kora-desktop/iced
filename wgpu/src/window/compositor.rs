@@ -108,16 +108,15 @@ impl Compositor {
         } else {
             false
         };
-        let instance = wgpu::util::new_instance_with_webgpu_detection(&wgpu::InstanceDescriptor {
-            backends: settings.backends,
-            flags: if cfg!(feature = "strict-assertions") {
-                wgpu::InstanceFlags::debugging()
-            } else {
-                wgpu::InstanceFlags::empty()
-            },
-            ..Default::default()
-        })
-        .await;
+        #[cfg(target_os = "android")]
+        let early = early::take(settings.backends);
+        #[cfg(not(target_os = "android"))]
+        let early: Option<(wgpu::Instance, wgpu::Adapter)> = None;
+
+        let (instance, early_adapter) = match early {
+            Some((instance, adapter)) => (instance, Some(adapter)),
+            None => (new_instance(settings.backends).await, None),
+        };
 
         // The loader has read it by now; leave the environment as we found it.
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "redox")))]
@@ -149,8 +148,7 @@ impl Compositor {
             .and_then(|window| instance.create_surface(window).ok());
 
         let adapter_options = wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::from_env()
-                .unwrap_or(wgpu::PowerPreference::HighPerformance),
+            power_preference: power_preference(),
             compatible_surface: compatible_surface.as_ref(),
             force_fallback_adapter: false,
         };
@@ -191,7 +189,13 @@ impl Compositor {
         )))]
         let preferred: Option<wgpu::Adapter> = None;
 
-        let adapter = match preferred {
+        let early_adapter = early_adapter.filter(|adapter| {
+            compatible_surface
+                .as_ref()
+                .is_none_or(|surface| adapter.is_surface_supported(surface))
+        });
+
+        let adapter = match preferred.or(early_adapter) {
             Some(adapter) => adapter,
             None => instance
                 .request_adapter(&adapter_options)
@@ -402,6 +406,76 @@ impl Compositor {
     }
 }
 
+async fn new_instance(backends: wgpu::Backends) -> wgpu::Instance {
+    wgpu::util::new_instance_with_webgpu_detection(&wgpu::InstanceDescriptor {
+        backends,
+        flags: if cfg!(feature = "strict-assertions") {
+            wgpu::InstanceFlags::debugging()
+        } else {
+            wgpu::InstanceFlags::empty()
+        },
+        ..Default::default()
+    })
+    .await
+}
+
+fn power_preference() -> wgpu::PowerPreference {
+    wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::HighPerformance)
+}
+
+/// The instance and adapter, set up on a thread before the first window exists: Android takes
+/// a while to hand the app its window, and the GL driver as long again to start.
+#[cfg(target_os = "android")]
+mod early {
+    use std::pin::pin;
+    use std::sync::Mutex;
+    use std::task::{Context, Poll, Waker};
+    use std::thread::JoinHandle;
+
+    type Gpu = (wgpu::Instance, wgpu::Adapter);
+
+    static EARLY: Mutex<Option<(wgpu::Backends, JoinHandle<Option<Gpu>>)>> = Mutex::new(None);
+
+    pub fn start(backends: wgpu::Backends) {
+        let Ok(mut early) = EARLY.lock() else {
+            return;
+        };
+        if early.is_some() {
+            return;
+        }
+        let thread = std::thread::Builder::new()
+            .name(String::from("iced_wgpu early"))
+            .spawn(move || {
+                let instance = ready(super::new_instance(backends))?;
+                let options = wgpu::RequestAdapterOptions {
+                    power_preference: super::power_preference(),
+                    compatible_surface: None,
+                    force_fallback_adapter: false,
+                };
+                let adapter = ready(instance.request_adapter(&options))?.ok()?;
+                Some((instance, adapter))
+            });
+        if let Ok(thread) = thread {
+            *early = Some((backends, thread));
+        }
+    }
+
+    /// The early instance and adapter, when they were made for `backends`.
+    pub fn take(backends: wgpu::Backends) -> Option<Gpu> {
+        let (started, thread) = EARLY.lock().ok()?.take()?;
+        let gpu = thread.join().ok().flatten()?;
+        (started == backends).then_some(gpu)
+    }
+
+    /// Native wgpu resolves these futures at once; anything else is left to the window.
+    fn ready<F: Future>(future: F) -> Option<F::Output> {
+        match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(output) => Some(output),
+            Poll::Pending => None,
+        }
+    }
+}
+
 /// Creates a [`Compositor`] with the given [`Settings`] and window.
 pub async fn new<W: compositor::Window + Clone>(
     settings: Settings,
@@ -505,6 +579,17 @@ pub fn present(
 impl graphics::Compositor for Compositor {
     type Renderer = Renderer;
     type Surface = wgpu::Surface<'static>;
+
+    fn prepare(_settings: graphics::Settings) {
+        #[cfg(target_os = "android")]
+        {
+            let mut settings = Settings::from(_settings);
+            if let Some(backends) = wgpu::Backends::from_env() {
+                settings.backends = backends;
+            }
+            early::start(settings.backends);
+        }
+    }
 
     async fn with_backend(
         settings: graphics::Settings,

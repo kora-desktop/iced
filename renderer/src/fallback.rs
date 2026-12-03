@@ -386,6 +386,13 @@ where
     type Renderer = Renderer<A::Renderer, B::Renderer>;
     type Surface = Surface<A::Surface, B::Surface>;
 
+    fn prepare(settings: graphics::Settings) {
+        // Only the primary renderer gains, and only when nothing names another.
+        if std::env::var_os("ICED_BACKEND").is_none() {
+            A::prepare(settings);
+        }
+    }
+
     async fn with_backend(
         settings: graphics::Settings,
         display: impl compositor::Display + Clone,
