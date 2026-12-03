@@ -19,6 +19,9 @@ pub struct Layer {
     /// The opacity of the composited groups this layer is drawn in, multiplied;
     /// kept so damage tracking sees a group fade.
     pub group_opacity: f32,
+    /// The stretch of the innermost stretched group this layer is drawn in;
+    /// kept so damage tracking sees a stretch move or end.
+    pub group_stretch: Option<graphics::stretch::Stretch>,
     pub quads: Vec<(Quad, Background)>,
     pub primitives: Vec<Item<Primitive>>,
     pub images: Vec<Image>,
@@ -269,11 +272,15 @@ impl Layer {
             return vec![previous.bounds, current.bounds];
         }
 
-        if previous.group_opacity != current.group_opacity {
+        if previous.group_opacity != current.group_opacity
+            || previous.group_stretch != current.group_stretch
+        {
             return previous
                 .content_bounds()
                 .into_iter()
                 .chain(current.content_bounds())
+                .chain(previous.group_stretch.map(|stretch| stretch.bounds))
+                .chain(current.group_stretch.map(|stretch| stretch.bounds))
                 .collect();
         }
 
@@ -388,6 +395,7 @@ impl Default for Layer {
             bounds_radius: None,
             backdrop: None,
             group_opacity: 1.0,
+            group_stretch: None,
             quads: Vec::new(),
             primitives: Vec::new(),
             text: Vec::new(),
@@ -421,6 +429,7 @@ impl graphics::Layer for Layer {
 
         self.backdrop = None;
         self.group_opacity = 1.0;
+        self.group_stretch = None;
         self.quads.clear();
         self.primitives.clear();
         self.text.clear();
