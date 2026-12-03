@@ -59,7 +59,7 @@ fn android_main(app: iced::android::AndroidApp) {
     }
 
     // `setprop debug.iced.screen chat` opens the chat screen the text tests drive, and
-    // `frame-rate` redraws for a few seconds, logs the rate and keeps a frame log in `files`.
+    // `frame-rate` redraws for six seconds, logs the rate and keeps a frame log in `files`.
     let screen = system_property("debug.iced.screen");
     if screen.as_deref() == Some("frame-rate")
         && let Some(files) = app.internal_data_path()

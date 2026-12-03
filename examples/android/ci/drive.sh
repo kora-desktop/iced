@@ -490,7 +490,8 @@ adb shell setprop debug.iced.screen "''"
 
 # Frame pacing: winit's vsync thread lets one redraw through per display vsync, right after
 # it, so frames neither start late nor queue up behind a blocking swap. The frame-rate screen
-# redraws for three seconds and stops; winit then logs each run of vsyncs that drove it.
+# redraws for six seconds (three of warm-up, three counted) and stops; winit then logs each
+# run of vsyncs that drove it.
 # The CI emulator draws a full-size screen in software at about 5 frames a second, so the
 # display shrinks to 360x800 for these runs, and grows back after.
 num() { sed -n "s/.*$1.*/\\1/p" | tail -1; }
@@ -503,7 +504,8 @@ pacing() {
     # Only this run's lines; the log stays whole for the ANR check.
     since=$(($(adb logcat -d -s iced:V | wc -l) + 1))
     launch 4
-    for _ in $(seq 40); do adb logcat -d -s iced:V | tail -n "+$since" | grep -q 'frame rate:' && break; sleep 1; done
+    # About six seconds on a quiet machine; a loaded runner has taken over 40 without a line.
+    for _ in $(seq 90); do adb logcat -d -s iced:V | tail -n "+$since" | grep -q 'frame rate:' && break; sleep 1; done
     sleep 3
     adb logcat -d -s iced:V | tail -n "+$since" > "$out/pacing-$1.txt"
     adb shell run-as $app cat files/frames.log > "$out/frames-$1.log" 2>/dev/null
@@ -546,10 +548,12 @@ pacing() {
 adb shell wm size 360x800
 adb shell wm density 120
 sleep 3
-check "3a redraws follow the display's vsync" "pacing default"
+# A measurement that fails is taken once more, logged, before the check fails: a loaded
+# runner can leave one launch without a single frame, while a pacing regression fails both.
+check "3a redraws follow the display's vsync" 'pacing default || { note "pacing default failed; measuring once more"; pacing default-retry; }'
 pacing default-unpaced 0 || true
 adb shell setprop debug.iced.backend gl
-check "3a redraws follow the display's vsync on GLES" "pacing gl"
+check "3a redraws follow the display's vsync on GLES" 'pacing gl || { note "pacing gl failed; measuring once more"; pacing gl-retry; }'
 pacing gl-unpaced 0 || true
 adb shell setprop debug.iced.backend "''"
 adb shell wm size reset
