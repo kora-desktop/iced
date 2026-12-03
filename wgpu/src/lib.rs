@@ -82,7 +82,9 @@ pub use settings::Settings;
 pub use geometry::Geometry;
 
 use crate::core::renderer;
-use crate::core::{Background, Color, Font, Pixels, Point, Rectangle, Size, Transformation};
+use crate::core::{
+    Background, Color, Font, Pixels, Point, Rectangle, Size, Transformation, Vector,
+};
 use crate::graphics::mesh;
 use crate::graphics::text::{Editor, Paragraph};
 use crate::graphics::{Shell, Viewport};
@@ -2649,6 +2651,24 @@ impl core::Renderer for Renderer {
                 self.layers.split();
             }
         }
+    }
+
+    fn start_stretch(&mut self, bounds: Rectangle, intensity: Vector) {
+        let stretch = graphics::stretch::Stretch {
+            bounds: bounds * self.layers.transformation(),
+            intensity,
+        };
+        match self.groups.start_stretch(stretch) {
+            graphics::opacity::Start::Pass => {}
+            graphics::opacity::Start::Composite => {
+                self.layers.split();
+                self.groups.open(self.layers.active_count() - 1);
+            }
+        }
+    }
+
+    fn end_stretch(&mut self) {
+        self.end_opacity();
     }
 
     fn start_gradient_fade(
