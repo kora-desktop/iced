@@ -20,15 +20,20 @@ mod video;
 mod chat;
 
 #[cfg(target_os = "android")]
+#[path = "../../ios_demo/src/frame_rate.rs"]
+mod frame_rate;
+
+#[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 fn android_main(app: iced::android::AndroidApp) {
     android_logger::init_once(
         android_logger::Config::default()
             .with_max_level(log::LevelFilter::Debug)
-            // winit's Android backend logs what the soft keyboard sends and what it made of it.
+            // winit's Android backend logs what the soft keyboard sends and what it made of it,
+            // and how many vsyncs each run of redraws took.
             .with_filter(
                 android_logger::FilterBuilder::new()
-                    .parse("info,winit::platform_impl::android=debug")
+                    .parse("info,winit::platform_impl::android=debug,winit::android::vsync=debug")
                     .build(),
             )
             .with_tag("iced"),
@@ -53,14 +58,23 @@ fn android_main(app: iced::android::AndroidApp) {
         unsafe { std::env::set_var(variable, backend) };
     }
 
+    // `setprop debug.iced.screen chat` opens the chat screen the text tests drive, and
+    // `frame-rate` redraws for a few seconds, logs the rate and keeps a frame log in `files`.
+    let screen = system_property("debug.iced.screen");
+    if screen.as_deref() == Some("frame-rate")
+        && let Some(files) = app.internal_data_path()
+    {
+        // SAFETY: nothing else runs yet.
+        unsafe { std::env::set_var("ICED_FRAME_LOG", files.join("frames.log")) };
+    }
+
     video::start(&app);
     iced::android::set_app(app);
 
-    // `setprop debug.iced.screen chat` opens the chat screen the text tests drive.
-    let result = if system_property("debug.iced.screen").as_deref() == Some("chat") {
-        chat::run(|line| log::info!("{line}"))
-    } else {
-        run()
+    let result = match screen.as_deref() {
+        Some("chat") => chat::run(|line| log::info!("{line}")),
+        Some("frame-rate") => frame_rate::run(|line| log::info!("{line}")),
+        _ => run(),
     };
     if let Err(error) = result {
         log::error!("{error}");

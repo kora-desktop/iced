@@ -301,6 +301,52 @@ check "software renderer chosen" "wait_logged 'Falling back to the secondary ren
 shot software
 adb shell setprop debug.iced.backend "''"
 
+# Frame pacing: winit's vsync thread lets one redraw through per display vsync, right after
+# it, so frames neither start late nor queue up behind a blocking swap. The frame-rate screen
+# redraws for three seconds and stops; winit then logs the run of vsyncs that drove it.
+num() { sed -n "s/.*$1.*/\\1/p" | tail -1; }
+pacing() {
+    adb shell setprop debug.iced.screen frame-rate
+    adb shell am force-stop $app
+    adb shell run-as $app rm -f files/frames.log
+    adb logcat -c
+    launch 4
+    for _ in $(seq 40); do [ "$(logged 'paused after')" -gt 0 ] && [ "$(logged 'frame rate:')" -gt 0 ] && break; sleep 1; done
+    sleep 2
+    adb logcat -d -s iced:V > "$out/pacing-$1.txt"
+    adb shell run-as $app cat files/frames.log > "$out/frames-$1.log" 2>/dev/null
+    adb shell setprop debug.iced.screen "''"
+    log="$out/pacing-$1.txt"
+    period=$(num 'display refresh period \([0-9.]*\) ms' < "$log")
+    # The longest run of vsyncs is the one that drove the counted frames.
+    run=$(sed -n 's/.*paused after \([0-9]*\) vsyncs in \([0-9.]*\) s, \([0-9]*\) redraws; redraws began a median \([0-9.]*\) ms, at most \([0-9.]*\) ms.*/\1 \2 \3 \4 \5/p' "$log" | sort -n | tail -1)
+    frames=$(sed -n 's/.*frame rate: \([0-9]*\) frames in \([0-9.]*\) s, interval median \([0-9.]*\) ms, longest \([0-9.]*\) ms.*/\1 \2 \3 \4/p' "$log" | tail -1)
+    # Time spent presenting (columns: present, acquire and swap), median over the frames.
+    present=$(awk '!/^#/ && NF >= 10 { n++; p[n] = $4; a[n] = $8; s[n] = $10 }
+        function median(x, k, i, j, t) {
+            for (i = 2; i <= k; i++) { t = x[i]; for (j = i - 1; j > 0 && x[j] > t; j--) x[j + 1] = x[j]; x[j + 1] = t }
+            return k ? x[int((k + 1) / 2)] / 1000 : 0
+        }
+        END { printf "present median %.2f ms (acquire %.2f, swap %.2f) over %d frames", median(p, n), median(a, n), median(s, n), n }' "$out/frames-$1.log")
+    summary=$(echo "${period:-0} ${run:-0 0 0 0 0} ${frames:-0 0 0 0}" | awk '{
+        period = $1; vsyncs = $2; seconds = $3; redraws = $4; lag = $5; most = $6; frames = $7; span = $8; median = $9
+        hz = period > 0 ? 1000 / period : 0
+        vhz = seconds > 0 ? vsyncs / seconds : 0
+        fhz = span > 0 ? frames / span : 0
+        k = period > 0 ? int(median / period + 0.5) : 0
+        on_vsync = k >= 1 && (median - k * period) ^ 2 <= (0.1 * period) ^ 2
+        printf "display %.1f Hz, vsync callbacks %.1f Hz, redraws %.1f Hz (every %d vsync), %d of %d vsyncs drew; redraws began a median %.2f ms (at most %.2f ms) after their vsync\n", hz, vhz, fhz, k, redraws, vsyncs, lag, most
+        exit !(hz > 0 && vhz >= 0.9 * hz && on_vsync && lag <= period / 4)
+    }')
+    result=$?
+    note "pacing $1: $summary; $present"
+    return $result
+}
+check "3a redraws follow the display's vsync" "pacing default"
+adb shell setprop debug.iced.backend gl
+check "3a redraws follow the display's vsync on GLES" "pacing gl"
+adb shell setprop debug.iced.backend "''"
+
 # Gate G1 text items on the chat screen: a long thread above a multi-line composer.
 note "chat screen: long thread, composer at the bottom"
 adb shell setprop debug.iced.screen chat
