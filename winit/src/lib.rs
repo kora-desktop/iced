@@ -636,6 +636,34 @@ where
                                     window_attributes.with_canvas(self.canvas.take())
                                 };
 
+                                // The launcher's token tells the compositor where the app was
+                                // asked for, such as the screen whose panel was clicked. Only the
+                                // first window takes it, and children never inherit it.
+                                #[cfg(all(
+                                    any(feature = "x11", feature = "wayland"),
+                                    any(
+                                        target_os = "linux",
+                                        target_os = "dragonfly",
+                                        target_os = "freebsd",
+                                        target_os = "netbsd",
+                                        target_os = "openbsd",
+                                    )
+                                ))]
+                                let window_attributes = {
+                                    use winit::platform::startup_notify::{
+                                        EventLoopExtStartupNotify,
+                                        WindowAttributesExtStartupNotify,
+                                        reset_activation_token_env,
+                                    };
+                                    match event_loop.read_token_from_env() {
+                                        Some(token) => {
+                                            reset_activation_token_env();
+                                            window_attributes.with_activation_token(token)
+                                        }
+                                        None => window_attributes,
+                                    }
+                                };
+
                                 log::info!(
                                     "Window attributes for id `{id:#?}`: {window_attributes:#?}"
                                 );
