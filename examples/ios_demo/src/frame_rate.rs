@@ -1,4 +1,4 @@
-//! Redraws without pause and logs how many frames came in one second, so a
+//! Redraws without pause and logs how many frames came in a few seconds, so a
 //! test can compare it with the screen's maximum rate.
 use iced::widget::{center, text};
 use iced::window;
@@ -7,8 +7,8 @@ use iced::{Element, Subscription, Theme};
 use std::time::{Duration, Instant};
 
 /// How long to redraw before counting, so the launch does not skew the count.
-const WARM_UP: Duration = Duration::from_secs(2);
-const MEASURE: Duration = Duration::from_secs(1);
+const WARM_UP: Duration = Duration::from_secs(3);
+const MEASURE: Duration = Duration::from_secs(3);
 
 pub fn run(log: fn(&str)) -> iced::Result {
     iced::application(move || Meter::new(log), Meter::update, Meter::view)
@@ -45,7 +45,7 @@ impl Meter {
         }
     }
 
-    /// Logs the frames of the second just counted and stops redrawing.
+    /// Logs the frames of the window just counted and stops redrawing.
     fn report(&mut self) {
         let mut intervals: Vec<f64> = self
             .frames
