@@ -7,6 +7,8 @@ use crate::graphics::{self, Shell, Viewport};
 use crate::settings::{self, Settings};
 use crate::{Engine, Renderer};
 
+use std::sync::{Arc, OnceLock};
+
 /// Frames queued ahead of the display. On iOS the compositor keeps a presented
 /// drawable a vsync longer than the display does, so with the two drawables of a
 /// latency of 1 every `nextDrawable` waits a whole vsync and frames halve. Android's
@@ -109,13 +111,13 @@ impl Compositor {
             false
         };
         #[cfg(target_os = "android")]
-        let early = early::take(settings.backends);
+        let early = early::take(&settings);
         #[cfg(not(target_os = "android"))]
-        let early: Option<(wgpu::Instance, wgpu::Adapter)> = None;
+        let early: Option<(wgpu::Instance, wgpu::Adapter, Option<Ready>)> = None;
 
-        let (instance, early_adapter) = match early {
-            Some((instance, adapter)) => (instance, Some(adapter)),
-            None => (new_instance(settings.backends).await, None),
+        let (instance, early_adapter, mut ready) = match early {
+            Some((instance, adapter, ready)) => (instance, Some(adapter), ready),
+            None => (new_instance(settings.backends).await, None, None),
         };
 
         // The loader has read it by now; leave the environment as we found it.
@@ -194,6 +196,10 @@ impl Compositor {
                 .as_ref()
                 .is_none_or(|surface| adapter.is_surface_supported(surface))
         });
+        // The early engine belongs to the early adapter.
+        if early_adapter.is_none() || preferred.is_some() {
+            ready = None;
+        }
 
         let adapter = match preferred.or(early_adapter) {
             Some(adapter) => adapter,
@@ -299,111 +305,156 @@ impl Compositor {
 
         log::info!("Selected format: {format:?} with alpha mode: {alpha_mode:?}");
 
-        #[cfg(target_arch = "wasm32")]
-        let limits = [wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits())];
-
-        #[cfg(not(target_arch = "wasm32"))]
-        let limits = [wgpu::Limits::default(), wgpu::Limits::downlevel_defaults()];
-
-        let limits = limits.into_iter().map(|limits| wgpu::Limits {
-            max_bind_groups: 2,
-            max_non_sampler_bindings: 2048,
-            ..limits
-        });
-
-        // Request SHADER_F16 only if the adapter supports it (e.g., not available in WebGL2)
-        let mut required_features = if adapter.features().contains(wgpu::Features::SHADER_F16) {
-            wgpu::Features::SHADER_F16
-        } else {
-            wgpu::Features::empty()
+        // The engine built before the window, when it drew to the format this window takes.
+        let engine = match ready.filter(|ready| ready.format == format) {
+            Some(ready) => {
+                let _ = ready.shell.set(shell);
+                ready.engine
+            }
+            None => open(&adapter, format, settings.antialiasing, shell).await?,
         };
 
-        // Enable DMA-BUF import for zero-copy video rendering when available
-        if adapter
-            .features()
-            .contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF)
-        {
-            required_features |= wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
+        Ok(Compositor {
+            instance,
+            adapter,
+            format,
+            alpha_mode,
+            engine,
+            settings,
+        })
+    }
+}
+
+/// An engine made before its window existed, for the format it guessed the window takes.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+struct Ready {
+    format: wgpu::TextureFormat,
+    engine: Engine,
+    /// Where the engine's shell sends redraws once the window's own is known.
+    shell: Arc<OnceLock<Shell>>,
+}
+
+/// Forwards to the window's shell once there is one.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+struct Late(Arc<OnceLock<Shell>>);
+
+impl graphics::shell::Notifier for Late {
+    fn tick(&self) {
+        if let Some(shell) = self.0.get() {
+            shell.tick();
         }
+    }
 
-        // Enable 16-bit normalized texture formats for 10-bit HDR video (P010)
-        if adapter
-            .features()
-            .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
-        {
-            required_features |= wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
+    fn request_redraw(&self) {
+        if let Some(shell) = self.0.get() {
+            shell.request_redraw();
         }
+    }
 
-        let mut errors = Vec::new();
+    fn invalidate_layout(&self) {
+        if let Some(shell) = self.0.get() {
+            shell.invalidate_layout();
+        }
+    }
+}
 
-        for required_limits in limits {
-            let result = adapter
-                .request_device(&wgpu::DeviceDescriptor {
-                    label: Some("iced_wgpu::window::compositor device descriptor"),
-                    required_features,
-                    required_limits: required_limits.clone(),
-                    memory_hints: wgpu::MemoryHints::MemoryUsage,
-                    trace: wgpu::Trace::Off,
-                    experimental_features: wgpu::ExperimentalFeatures::disabled(),
-                })
-                .await;
+/// Opens a device on `adapter` and builds the engine's pipelines for `format`.
+async fn open(
+    adapter: &wgpu::Adapter,
+    format: wgpu::TextureFormat,
+    antialiasing: Option<graphics::Antialiasing>,
+    shell: Shell,
+) -> Result<Engine, Error> {
+    #[cfg(target_arch = "wasm32")]
+    let limits = [wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits())];
 
-            match result {
-                Ok((device, queue)) => {
-                    // Some drivers only fail once the pipelines are built: out of memory on
-                    // old PowerVR Vulkan, or a shader the GLES compiler rejects.
-                    let scopes = [
-                        wgpu::ErrorFilter::OutOfMemory,
-                        wgpu::ErrorFilter::Validation,
-                        wgpu::ErrorFilter::Internal,
-                    ]
-                    .map(|filter| device.push_error_scope(filter));
+    #[cfg(not(target_arch = "wasm32"))]
+    let limits = [wgpu::Limits::default(), wgpu::Limits::downlevel_defaults()];
 
-                    let engine = Engine::new(
-                        &adapter,
-                        device,
-                        queue,
-                        format,
-                        settings.antialiasing,
-                        shell,
-                    );
+    let limits = limits.into_iter().map(|limits| wgpu::Limits {
+        max_bind_groups: 2,
+        max_non_sampler_bindings: 2048,
+        ..limits
+    });
 
-                    let mut failures = Vec::new();
+    // Request SHADER_F16 only if the adapter supports it (e.g., not available in WebGL2)
+    let mut required_features = if adapter.features().contains(wgpu::Features::SHADER_F16) {
+        wgpu::Features::SHADER_F16
+    } else {
+        wgpu::Features::empty()
+    };
 
-                    for scope in scopes.into_iter().rev() {
-                        if let Some(error) = scope.pop().await {
-                            failures.push(error.to_string());
-                        }
+    // Enable DMA-BUF import for zero-copy video rendering when available
+    if adapter
+        .features()
+        .contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF)
+    {
+        required_features |= wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
+    }
+
+    // Enable 16-bit normalized texture formats for 10-bit HDR video (P010)
+    if adapter
+        .features()
+        .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+    {
+        required_features |= wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
+    }
+
+    let mut errors = Vec::new();
+
+    for required_limits in limits {
+        let result = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("iced_wgpu::window::compositor device descriptor"),
+                required_features,
+                required_limits: required_limits.clone(),
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                trace: wgpu::Trace::Off,
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            })
+            .await;
+
+        match result {
+            Ok((device, queue)) => {
+                // Some drivers only fail once the pipelines are built: out of memory on
+                // old PowerVR Vulkan, or a shader the GLES compiler rejects.
+                let scopes = [
+                    wgpu::ErrorFilter::OutOfMemory,
+                    wgpu::ErrorFilter::Validation,
+                    wgpu::ErrorFilter::Internal,
+                ]
+                .map(|filter| device.push_error_scope(filter));
+
+                let engine = Engine::new(adapter, device, queue, format, antialiasing, shell);
+
+                let mut failures = Vec::new();
+
+                for scope in scopes.into_iter().rev() {
+                    if let Some(error) = scope.pop().await {
+                        failures.push(error.to_string());
                     }
+                }
 
-                    if engine.health().is_lost() {
-                        failures.push(String::from("device lost"));
-                    }
+                if engine.health().is_lost() {
+                    failures.push(String::from("device lost"));
+                }
 
-                    if !failures.is_empty() {
-                        return Err(Error::PipelinesFailed {
-                            backend: adapter.get_info().backend,
-                            reason: failures.join("; "),
-                        });
-                    }
-
-                    return Ok(Compositor {
-                        instance,
-                        adapter,
-                        format,
-                        alpha_mode,
-                        engine,
-                        settings,
+                if !failures.is_empty() {
+                    return Err(Error::PipelinesFailed {
+                        backend: adapter.get_info().backend,
+                        reason: failures.join("; "),
                     });
                 }
-                Err(error) => {
-                    errors.push((required_limits, error));
-                }
+
+                return Ok(engine);
+            }
+            Err(error) => {
+                errors.push((required_limits, error));
             }
         }
-
-        Err(Error::RequestDeviceFailed(errors))
     }
+
+    Err(Error::RequestDeviceFailed(errors))
 }
 
 async fn new_instance(backends: wgpu::Backends) -> wgpu::Instance {
@@ -423,8 +474,9 @@ fn power_preference() -> wgpu::PowerPreference {
     wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::HighPerformance)
 }
 
-/// The instance and adapter, set up on a thread before the first window exists: Android takes
-/// a while to hand the app its window, and the GL driver as long again to start.
+/// The instance, adapter and engine, set up on a thread before the first window exists: Android
+/// takes a while to hand the app its window, and the GL driver as long again to start and to
+/// build the pipelines.
 #[cfg(target_os = "android")]
 mod early {
     use std::pin::pin;
@@ -432,11 +484,13 @@ mod early {
     use std::task::{Context, Poll, Waker};
     use std::thread::JoinHandle;
 
-    type Gpu = (wgpu::Instance, wgpu::Adapter);
+    use super::{Arc, Late, OnceLock, Ready, Settings, Shell};
 
-    static EARLY: Mutex<Option<(wgpu::Backends, JoinHandle<Option<Gpu>>)>> = Mutex::new(None);
+    type Gpu = (wgpu::Instance, wgpu::Adapter, Option<Ready>);
 
-    pub fn start(backends: wgpu::Backends) {
+    static EARLY: Mutex<Option<(Settings, JoinHandle<Option<Gpu>>)>> = Mutex::new(None);
+
+    pub fn start(settings: Settings) {
         let Ok(mut early) = EARLY.lock() else {
             return;
         };
@@ -446,25 +500,46 @@ mod early {
         let thread = std::thread::Builder::new()
             .name(String::from("iced_wgpu early"))
             .spawn(move || {
-                let instance = ready(super::new_instance(backends))?;
+                let instance = ready(super::new_instance(settings.backends))?;
                 let options = wgpu::RequestAdapterOptions {
                     power_preference: super::power_preference(),
                     compatible_surface: None,
                     force_fallback_adapter: false,
                 };
                 let adapter = ready(instance.request_adapter(&options))?.ok()?;
-                Some((instance, adapter))
+                // The format a window surface is picked in on Android, which a window checks
+                // before it takes the engine.
+                let format = if crate::graphics::color::GAMMA_CORRECTION {
+                    wgpu::TextureFormat::Rgba8UnormSrgb
+                } else {
+                    wgpu::TextureFormat::Rgba8Unorm
+                };
+                let shell = Arc::new(OnceLock::new());
+                let engine = ready(super::open(
+                    &adapter,
+                    format,
+                    settings.antialiasing,
+                    Shell::new(Late(Arc::clone(&shell))),
+                ))
+                .and_then(Result::ok)
+                .map(|engine| Ready {
+                    format,
+                    engine,
+                    shell,
+                });
+                Some((instance, adapter, engine))
             });
         if let Ok(thread) = thread {
-            *early = Some((backends, thread));
+            *early = Some((settings, thread));
         }
     }
 
-    /// The early instance and adapter, when they were made for `backends`.
-    pub fn take(backends: wgpu::Backends) -> Option<Gpu> {
+    /// The early instance, adapter and engine, when they were made for these `settings`.
+    pub fn take(settings: &Settings) -> Option<Gpu> {
         let (started, thread) = EARLY.lock().ok()?.take()?;
         let gpu = thread.join().ok().flatten()?;
-        (started == backends).then_some(gpu)
+        (started.backends == settings.backends && started.antialiasing == settings.antialiasing)
+            .then_some(gpu)
     }
 
     /// Native wgpu resolves these futures at once; anything else is left to the window.
@@ -587,7 +662,7 @@ impl graphics::Compositor for Compositor {
             if let Some(backends) = wgpu::Backends::from_env() {
                 settings.backends = backends;
             }
-            early::start(settings.backends);
+            early::start(settings);
         }
     }
 
