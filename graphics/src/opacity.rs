@@ -3,13 +3,16 @@
 //! A group fades its contents as one layer, the way CSS `opacity` does: the
 //! contents are drawn offscreen at full strength and composited once. So a
 //! faded label over a faded fill shows the label, not the fill through it.
+//! A group can also be composited through a [`Stretch`] instead.
 //!
 //! A group that holds a backdrop blur, or a layer drawn over one, cannot be
 //! drawn offscreen, because the blur reads the finished frame. Its contents
-//! are scaled one by one instead. Both renderers decide this here, so they
-//! draw the same picture.
+//! are scaled one by one instead, and a stretch is dropped. Both renderers
+//! decide this here, so they draw the same picture.
+use crate::stretch::Stretch;
 
-/// A group composited offscreen: its layers, end exclusive, and its opacity.
+/// A group composited offscreen: its layers, end exclusive, its opacity and
+/// its stretch.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Region {
     /// The first layer of the group.
@@ -18,6 +21,8 @@ pub struct Region {
     pub end: usize,
     /// The opacity the group is composited with.
     pub opacity: f32,
+    /// The stretch the group is composited through, if any.
+    pub stretch: Option<Stretch>,
 }
 
 /// What a renderer does when a group starts.
@@ -45,6 +50,7 @@ enum Open {
         start: usize,
         opacity: f32,
         backdrop: bool,
+        stretch: Option<Stretch>,
     },
 }
 
@@ -86,6 +92,24 @@ impl Groups {
             start: usize::MAX,
             opacity,
             backdrop: false,
+            stretch: None,
+        });
+
+        Start::Composite
+    }
+
+    /// Starts a group composited through `stretch`.
+    pub fn start_stretch(&mut self, stretch: Stretch) -> Start {
+        if stretch.is_empty() {
+            self.open.push(Open::Pass);
+            return Start::Pass;
+        }
+
+        self.open.push(Open::Composite {
+            start: usize::MAX,
+            opacity: 1.0,
+            backdrop: false,
+            stretch: Some(stretch),
         });
 
         Start::Composite
@@ -117,13 +141,14 @@ impl Groups {
             start,
             opacity,
             backdrop,
+            stretch,
         }) = self.open.pop()
         else {
             return None;
         };
 
         if backdrop {
-            return Some(Scaled {
+            return (opacity < 1.0).then_some(Scaled {
                 start,
                 end,
                 opacity,
@@ -135,6 +160,7 @@ impl Groups {
                 start,
                 end,
                 opacity,
+                stretch,
             });
         }
 
@@ -155,6 +181,11 @@ impl Groups {
     /// each nest.
     pub fn regions(&self) -> &[Region] {
         &self.regions
+    }
+
+    /// Whether any composited group is stretched.
+    pub fn stretches(&self) -> bool {
+        self.regions.iter().any(|region| region.stretch.is_some())
     }
 
     /// Whether any group refers to layer indices.
@@ -227,7 +258,8 @@ mod tests {
             &[Region {
                 start: 3,
                 end: 6,
-                opacity: 0.4
+                opacity: 0.4,
+                stretch: None
             }]
         );
     }
@@ -269,17 +301,52 @@ mod tests {
     }
 
     #[test]
+    fn a_stretch_is_composited_unless_it_holds_a_backdrop() {
+        use crate::core::{Point, Rectangle, Size, Vector};
+
+        let stretch = Stretch {
+            bounds: Rectangle::new(Point::ORIGIN, Size::new(100.0, 200.0)),
+            intensity: Vector::new(0.0, 0.02),
+        };
+        let mut groups = Groups::new();
+        assert_eq!(
+            groups.start_stretch(Stretch {
+                intensity: Vector::ZERO,
+                ..stretch
+            }),
+            Start::Pass
+        );
+        assert_eq!(groups.end(), End::Pass);
+        assert_eq!(groups.start_stretch(stretch), Start::Composite);
+        groups.open(1);
+        assert_eq!(groups.end(), End::Close);
+        assert_eq!(groups.close(3), None);
+        assert!(groups.stretches());
+        assert_eq!(groups.regions()[0].stretch, Some(stretch));
+
+        let mut groups = Groups::new();
+        assert_eq!(groups.start_stretch(stretch), Start::Composite);
+        groups.open(1);
+        groups.mark_backdrop();
+        assert_eq!(groups.end(), End::Close);
+        assert_eq!(groups.close(3), None);
+        assert!(!groups.stretches());
+    }
+
+    #[test]
     fn outer_groups_open_first_at_a_shared_layer() {
         let walk = Walk::new(&[
             Region {
                 start: 2,
                 end: 3,
                 opacity: 0.5,
+                stretch: None,
             },
             Region {
                 start: 2,
                 end: 5,
                 opacity: 0.5,
+                stretch: None,
             },
         ]);
         let ends: Vec<usize> = walk.opening(2).map(|region| region.end).collect();

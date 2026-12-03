@@ -25,6 +25,7 @@ pub mod layer;
 pub mod mesh;
 pub mod opacity;
 pub mod shell;
+pub mod stretch;
 pub mod text;
 
 #[cfg(feature = "geometry")]

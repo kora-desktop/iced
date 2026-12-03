@@ -17,6 +17,7 @@
 
 use crate::core::{Rectangle, Size};
 use crate::graphics::Viewport;
+use crate::graphics::stretch::Stretch;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use wgpu::util::DeviceExt;
@@ -53,8 +54,12 @@ pub struct CachedDrawComposite {
 struct CachedDrawUniforms {
     /// Bounds in normalized device coordinates (x, y, width, height).
     bounds: [f32; 4],
-    /// params.x = opacity, params.yzw = unused.
+    /// params.x = opacity, params.yz = one texel, normalized; params.w = unused.
     params: [f32; 4],
+    /// The stretched bounds, normalized (x, y, width, height).
+    stretch_bounds: [f32; 4],
+    /// stretch.xy = the stretch intensity on each axis; stretch.zw = unused.
+    stretch: [f32; 4],
 }
 
 /// A persistent cached texture entry.
@@ -183,6 +188,32 @@ impl Pipeline {
         opacity: f32,
         viewport: &Viewport,
     ) {
+        self.render_stretched(
+            device,
+            encoder,
+            source_texture,
+            target,
+            bounds,
+            opacity,
+            None,
+            viewport,
+        );
+    }
+
+    /// Composites a cached texture onto the target with the given opacity,
+    /// distorted by `stretch` within its bounds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_stretched(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        source_texture: &wgpu::TextureView,
+        target: &wgpu::TextureView,
+        bounds: Rectangle,
+        opacity: f32,
+        stretch: Option<Stretch>,
+        viewport: &Viewport,
+    ) {
         let physical_size = viewport.physical_size();
         let scale_factor = viewport.scale_factor();
 
@@ -194,9 +225,34 @@ impl Pipeline {
             bounds.height / physical_size.height as f32,
         ];
 
+        let normalize = |bounds: Rectangle| {
+            [
+                bounds.x / physical_size.width as f32,
+                bounds.y / physical_size.height as f32,
+                bounds.width / physical_size.width as f32,
+                bounds.height / physical_size.height as f32,
+            ]
+        };
+        let (stretch_bounds, intensity) =
+            stretch
+                .filter(|stretch| !stretch.is_empty())
+                .map_or(([0.0; 4], [0.0; 2]), |stretch| {
+                    (
+                        normalize(stretch.bounds * scale_factor),
+                        [stretch.intensity.x, stretch.intensity.y],
+                    )
+                });
+
         let uniforms = CachedDrawUniforms {
             bounds: normalized_bounds,
-            params: [opacity, 0.0, 0.0, 0.0],
+            params: [
+                opacity,
+                1.0 / physical_size.width.max(1) as f32,
+                1.0 / physical_size.height.max(1) as f32,
+                0.0,
+            ],
+            stretch_bounds,
+            stretch: [intensity[0], intensity[1], 0.0, 0.0],
         };
 
         let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -441,4 +497,25 @@ fn create_texture(
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn shader_parses_and_validates() {
+        use wgpu::naga::{front::wgsl, valid};
+
+        let source = include_str!("shader/cached_draw.wgsl");
+
+        let module = wgsl::parse_str(source).unwrap_or_else(|err| {
+            panic!(
+                "cached_draw.wgsl does not parse:\n{}",
+                err.emit_to_string(source)
+            )
+        });
+
+        let _ = valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty())
+            .validate(&module)
+            .unwrap_or_else(|err| panic!("cached_draw.wgsl does not validate: {err:?}"));
+    }
 }
