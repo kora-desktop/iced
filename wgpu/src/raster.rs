@@ -203,6 +203,7 @@ pub(crate) fn enabled() -> bool {
 }
 
 #[cfg(target_os = "android")]
+#[allow(unsafe_code)]
 fn property() -> Option<String> {
     use std::ffi::{CStr, c_char, c_int};
 
@@ -214,7 +215,6 @@ fn property() -> Option<String> {
     let mut value = [0 as c_char; 92];
 
     // SAFETY: the name is NUL-terminated and the buffer holds PROP_VALUE_MAX bytes.
-    #[allow(unsafe_code)]
     let length =
         unsafe { __system_property_get(c"debug.iced.raster".as_ptr(), value.as_mut_ptr()) };
 
@@ -223,7 +223,6 @@ fn property() -> Option<String> {
     }
 
     // SAFETY: the property call NUL-terminates what it wrote.
-    #[allow(unsafe_code)]
     let value = unsafe { CStr::from_ptr(value.as_ptr()) };
 
     Some(value.to_string_lossy().into_owned())
