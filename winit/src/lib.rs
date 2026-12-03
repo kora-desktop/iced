@@ -2481,6 +2481,26 @@ async fn run_instance<P>(
                                             }
                                         }
                                     }
+                                    a11y::accesskit::Action::ScrollUp
+                                    | a11y::accesskit::Action::ScrollDown
+                                    | a11y::accesskit::Action::ScrollLeft
+                                    | a11y::accesskit::Action::ScrollRight => {
+                                        // A wheel turn over the view, so the
+                                        // scrollable moves the way it does for
+                                        // a mouse.
+                                        if let Some(bounds) = bounds
+                                            && let Some(delta) = a11y::scroll_request_delta(
+                                                &a11y_action.request,
+                                                bounds,
+                                            )
+                                        {
+                                            let center = bounds.center();
+                                            window.state.set_cursor_position(center);
+                                            for event in a11y::synthetic_scroll(center, delta) {
+                                                events.push((id, event));
+                                            }
+                                        }
+                                    }
                                     other => {
                                         log::debug!("a11y: unhandled action {:?}", other);
                                     }
