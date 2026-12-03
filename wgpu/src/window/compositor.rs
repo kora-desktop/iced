@@ -610,6 +610,7 @@ pub fn present(
                 let swap_start = std::time::Instant::now();
                 frame.present();
                 crate::graphics::frame_stats::set(2, swap_start.elapsed());
+                renderer.open_image_uploads();
 
                 Ok(())
             }
@@ -709,11 +710,16 @@ impl graphics::Compositor for Compositor {
     }
 
     fn create_renderer(&self) -> Self::Renderer {
-        Renderer::new(
+        let renderer = Renderer::new(
             self.engine.clone(),
             self.settings.default_font,
             self.settings.default_text_size,
-        )
+        );
+
+        // Its first frame draws sooner when the image worker's uploads don't take the GL
+        // context meanwhile; `present` lets them go once that frame is on screen.
+        renderer.hold_image_uploads();
+        renderer
     }
 
     fn create_surface<W: compositor::Window + Clone>(
