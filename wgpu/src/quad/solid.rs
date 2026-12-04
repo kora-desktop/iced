@@ -94,11 +94,33 @@ impl Pipeline {
 
         let shader = crate::shader::QUAD_SOLID.create(device, "iced_wgpu.quad.solid.shader");
         let plain = build(device, format, &layout, &shader, "solid_fs_plain");
-        let fill = build_with(device, format, &layout, &shader, "solid_vs_split", "solid_fs_fill", false);
-        let fill_blended =
-            build_with(device, format, &layout, &shader, "solid_vs_split", "solid_fs_fill", true);
-        let edges =
-            build_with(device, format, &layout, &shader, "solid_vs_split", "solid_fs_plain", true);
+        let fill = build_with(
+            device,
+            format,
+            &layout,
+            &shader,
+            "solid_vs_split",
+            "solid_fs_fill",
+            false,
+        );
+        let fill_blended = build_with(
+            device,
+            format,
+            &layout,
+            &shader,
+            "solid_vs_split",
+            "solid_fs_fill",
+            true,
+        );
+        let edges = build_with(
+            device,
+            format,
+            &layout,
+            &shader,
+            "solid_vs_split",
+            "solid_fs_plain",
+            true,
+        );
 
         Self {
             plain,
@@ -207,7 +229,11 @@ impl Pipeline {
             let end = start + split_run(&solids[start..], scale);
             let instances = (offset + start) as u32..(offset + end) as u32;
 
-            let fill = if solids[start].is_opaque() { &self.fill } else { &self.fill_blended };
+            let fill = if solids[start].is_opaque() {
+                &self.fill
+            } else {
+                &self.fill_blended
+            };
             render_pass.set_pipeline(fill);
             render_pass.draw(48..54, instances.clone());
             render_pass.set_pipeline(&self.edges);
@@ -225,7 +251,11 @@ const SPLIT_RUN: usize = 64;
 /// all with the same opacity, and no edge cell on a later middle.
 fn split_run(solids: &[Solid], scale: f32) -> usize {
     let opaque = solids[0].is_opaque();
-    let cells: Vec<_> = solids.iter().take(SPLIT_RUN).map(|solid| solid.cells(scale)).collect();
+    let cells: Vec<_> = solids
+        .iter()
+        .take(SPLIT_RUN)
+        .map(|solid| solid.cells(scale))
+        .collect();
 
     for (next, (_, middle)) in cells.iter().enumerate().skip(1) {
         let middle = grow(*middle, 1.0);
@@ -270,7 +300,9 @@ impl Solid {
         let quad = &self.quad;
         let [x, y] = quad.position.map(|v| v * scale);
         let [width, height] = quad.size.map(|v| v * scale);
-        let radius = quad.border_radius.map(|r| r.min(quad.size[0].min(quad.size[1]) / 2.0) * scale);
+        let radius = quad
+            .border_radius
+            .map(|r| r.min(quad.size[0].min(quad.size[1]) / 2.0) * scale);
         let [top, right, bottom, left] = quad.border_widths.map(|w| w * scale);
         let [top_left, top_right, bottom_right, bottom_left] = radius;
 
@@ -292,7 +324,15 @@ fn build(
     shader: &wgpu::ShaderModule,
     fragment: &str,
 ) -> wgpu::RenderPipeline {
-    build_with(device, format, layout, shader, "solid_vs_main", fragment, true)
+    build_with(
+        device,
+        format,
+        layout,
+        shader,
+        "solid_vs_main",
+        fragment,
+        true,
+    )
 }
 
 /// A solid quad pipeline with the given entry points, blending or overwriting.
