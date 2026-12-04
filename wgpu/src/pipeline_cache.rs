@@ -6,8 +6,7 @@ use crate::graphics::disk_cache;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-/// The device, its cache, the file it is saved to, and whether that file was read.
-static CACHE: Mutex<Option<(wgpu::Device, wgpu::PipelineCache, PathBuf, bool)>> = Mutex::new(None);
+static CACHE: Mutex<Option<(wgpu::Device, wgpu::PipelineCache, PathBuf)>> = Mutex::new(None);
 static SAVING: Mutex<()> = Mutex::new(());
 
 /// The feature to request from `adapter` for a cache.
@@ -51,34 +50,21 @@ pub fn open(adapter: &wgpu::Adapter, device: &wgpu::Device) {
     };
 
     if let Ok(mut current) = CACHE.lock() {
-        *current = Some((device.clone(), cache, path, data.is_some()));
+        *current = Some((device.clone(), cache, path));
     }
 }
 
 /// The cache for pipelines of `device`.
 pub fn get(device: &wgpu::Device) -> Option<wgpu::PipelineCache> {
     let current = CACHE.lock().ok()?;
-    let (cached_device, cache, _, _) = current.as_ref()?;
+    let (cached_device, cache, _) = current.as_ref()?;
     (cached_device == device).then(|| cache.clone())
-}
-
-/// Whether pipelines of `device` start from compiled programs: true unless its cache began
-/// empty, as on the first launch, when every shader compiles in the driver.
-#[cfg(target_os = "android")]
-pub fn is_warm(device: &wgpu::Device) -> bool {
-    let Ok(current) = CACHE.lock() else {
-        return true;
-    };
-    match current.as_ref() {
-        Some((cached_device, _, _, read)) if cached_device == device => *read,
-        _ => true,
-    }
 }
 
 /// Writes the cache to disk on another thread, once the pipelines it should hold exist.
 pub fn save(device: &wgpu::Device) {
     let Some((cache, path)) = CACHE.lock().ok().and_then(|current| {
-        let (cached_device, cache, path, _) = current.as_ref()?;
+        let (cached_device, cache, path) = current.as_ref()?;
         (cached_device == device).then(|| (cache.clone(), path.clone()))
     }) else {
         return;
