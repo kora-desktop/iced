@@ -103,16 +103,16 @@ pub const CACHED_DRAW: &str = "cached draw";
 pub const CACHED_SCALE: &str = "cached scale";
 pub const BLUR: &str = "blur";
 
-/// Every pipeline built on first use, the likeliest to be drawn first.
+/// Every pipeline built on first use, the likeliest to be drawn first, then the cheapest.
 #[cfg(target_os = "android")]
 pub const LAZY: [&str; 7] = [
+    CACHED_DRAW,
+    BLUR,
     QUAD_GRADIENT,
     QUAD_FULL,
     TRIANGLE_GRADIENT,
-    CACHED_DRAW,
     CACHED_SCALE,
     GRADIENT_FADE,
-    BLUR,
 ];
 
 /// How many callers hold back the save [`built`] makes.
@@ -139,9 +139,23 @@ impl Drop for HeldSaves {
 static PRESENTED: AtomicBool = AtomicBool::new(false);
 static FIRST_FRAME: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
+std::thread_local! {
+    /// Whether this thread builds pipelines ahead, which draws nothing with them.
+    static AHEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `build` without noting the pipelines it builds as drawn with.
+#[cfg(target_os = "android")]
+pub fn ahead<T>(build: impl FnOnce() -> T) -> T {
+    AHEAD.with(|ahead| ahead.set(true));
+    let output = build();
+    AHEAD.with(|ahead| ahead.set(false));
+    output
+}
+
 /// Notes that the pipeline `name` is drawn with, which the first frame records in order.
 pub fn used(name: &'static str) {
-    if PRESENTED.load(Ordering::Relaxed) {
+    if PRESENTED.load(Ordering::Relaxed) || AHEAD.with(std::cell::Cell::get) {
         return;
     }
     if let Ok(mut first) = FIRST_FRAME.lock()
@@ -163,13 +177,13 @@ pub fn built(device: &wgpu::Device) {
     }
 }
 
-/// The pipelines the last launch's first frame drew with, in the order it first did.
+/// The pipelines the last launch's first frame drew with, in the order it first did, if a
+/// launch recorded them.
 #[cfg(target_os = "android")]
-pub fn first_frame() -> Vec<String> {
+pub fn first_frame() -> Option<Vec<String>> {
     disk_cache::directory()
         .and_then(|directory| std::fs::read_to_string(directory.join(FIRST_FRAME_FILE)).ok())
         .map(|text| text.lines().map(str::to_owned).collect())
-        .unwrap_or_default()
 }
 
 /// Writes the pipelines this launch's first frame drew with, for [`first_frame`].
