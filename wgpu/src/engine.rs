@@ -36,7 +36,7 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(
-        _adapter: &wgpu::Adapter,
+        adapter: &wgpu::Adapter,
         device: wgpu::Device,
         queue: wgpu::Queue,
         format: wgpu::TextureFormat,
@@ -44,10 +44,11 @@ impl Engine {
         shell: Shell,
     ) -> Self {
         let health = Health::watch(&device);
+        health.set_backend(adapter.get_info().backend);
 
         #[cfg(any(feature = "image", feature = "svg"))]
         let image = {
-            let backend = _adapter.get_info().backend;
+            let backend = adapter.get_info().backend;
             let device = &device;
 
             move || {

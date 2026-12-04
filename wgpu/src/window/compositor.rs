@@ -268,10 +268,20 @@ impl Compositor {
 
         let adapter = match preferred.or(early_adapter) {
             Some(adapter) => adapter,
-            None => instance
-                .request_adapter(&adapter_options)
+            None => {
+                let adapter = instance
+                    .request_adapter(&adapter_options)
+                    .await
+                    .map_err(|_error| Error::NoAdapterFound(format!("{adapter_options:?}")))?;
+
+                avoid_known_bad(
+                    &instance,
+                    adapter,
+                    settings.backends,
+                    compatible_surface.as_ref(),
+                )
                 .await
-                .map_err(|_error| Error::NoAdapterFound(format!("{adapter_options:?}")))?,
+            }
         };
 
         log::info!("Selected: {:#?}", adapter.get_info());
@@ -492,6 +502,60 @@ async fn new_instance(backends: wgpu::Backends) -> wgpu::Instance {
     .await
 }
 
+/// Whether `info` names a driver known to fail with iced's pipelines.
+///
+/// Like Flutter's Impeller, Vulkan on PowerVR GPUs older than the CXT series: building a
+/// pipeline runs out of memory there, which loses the device.
+fn known_bad(info: &wgpu::AdapterInfo) -> bool {
+    const IMAGINATION: u32 = 0x1010;
+
+    info.backend == wgpu::Backend::Vulkan
+        && info.vendor == IMAGINATION
+        && !["CXT", "DXT"]
+            .iter()
+            .any(|series| info.name.contains(series))
+}
+
+/// `adapter`, or the first adapter of another of the `backends` that can draw to `surface`
+/// when its driver is known to fail. Backends named in `WGPU_BACKEND` are taken as asked.
+async fn avoid_known_bad(
+    instance: &wgpu::Instance,
+    adapter: wgpu::Adapter,
+    backends: wgpu::Backends,
+    surface: Option<&wgpu::Surface<'_>>,
+) -> wgpu::Adapter {
+    let info = adapter.get_info();
+
+    if !known_bad(&info) || std::env::var_os("WGPU_BACKEND").is_some() {
+        return adapter;
+    }
+
+    let others = backends.difference(wgpu::Backends::from(info.backend));
+
+    if others.is_empty() {
+        return adapter;
+    }
+
+    let other = instance
+        .enumerate_adapters(others)
+        .await
+        .into_iter()
+        .find(|other| surface.is_none_or(|surface| other.is_surface_supported(surface)));
+
+    match other {
+        Some(other) => {
+            log::warn!(
+                "{} on {:?} is known to fail; drawing with {:?} instead",
+                info.name,
+                info.backend,
+                other.get_info().backend
+            );
+            other
+        }
+        None => adapter,
+    }
+}
+
 fn power_preference() -> wgpu::PowerPreference {
     wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::HighPerformance)
 }
@@ -588,8 +652,16 @@ mod early {
         };
         let adapter = crate::debug::trace::with("wgpu adapter", || {
             ready(instance.request_adapter(&options))
-        })?
-        .ok()?;
+                .and_then(Result::ok)
+                .and_then(|adapter| {
+                    ready(super::avoid_known_bad(
+                        &instance,
+                        adapter,
+                        settings.backends,
+                        None,
+                    ))
+                })
+        })?;
         // The format a window surface is picked in (RGBA on Android, BGRA on Metal), which a
         // window checks before it takes the engine.
         let format = match (
@@ -725,7 +797,11 @@ pub fn present(
     on_pre_present: impl FnOnce(),
 ) -> Result<(), compositor::SurfaceError> {
     let health = std::sync::Arc::clone(renderer.health());
-    health.exit_if_lost();
+
+    // The window's shell makes a new compositor once it sees the device is lost.
+    if health.is_lost() {
+        return Err(compositor::SurfaceError::Lost);
+    }
 
     // The frame in flight goes first: a GL surface has one texture, and our writes to the
     // queue would otherwise go out with it.
@@ -837,7 +913,9 @@ pub fn present(
         }
     }));
 
-    health.exit_if_lost();
+    if health.is_lost() {
+        return Err(compositor::SurfaceError::Lost);
+    }
 
     // Also catches an acquire that ran out, which wgpu then reports as `Other`.
     if ran_out() {
@@ -902,6 +980,12 @@ impl graphics::Compositor for Compositor {
 
                 if let Some(present_mode) = settings::present_mode_from_env() {
                     settings.present_mode = present_mode;
+                }
+
+                // A backend that lost a device gives way to the others, when there are any.
+                let usable = settings.backends.difference(crate::health::lost_backends());
+                if !usable.is_empty() {
+                    settings.backends = usable;
                 }
 
                 // A backend that cannot draw gives way to the next one, and the last
@@ -1019,6 +1103,10 @@ impl graphics::Compositor for Compositor {
             adapter: information.name,
             backend: format!("{:?}", information.backend),
         }
+    }
+
+    fn is_lost(&self) -> bool {
+        self.engine.health().is_lost()
     }
 
     fn present(
@@ -1196,5 +1284,59 @@ mod tests {
     fn a_new_size_configures_the_surface_again() {
         assert!(needs_configure(Some((1080, 2400)), (1080, 2200)));
         assert!(needs_configure(Some((1080, 2400)), (2400, 1080)));
+    }
+}
+
+#[cfg(test)]
+mod driver_tests {
+    use super::known_bad;
+
+    fn adapter(name: &str, vendor: u32, backend: wgpu::Backend) -> wgpu::AdapterInfo {
+        wgpu::AdapterInfo {
+            name: name.to_owned(),
+            vendor,
+            device: 0,
+            device_type: wgpu::DeviceType::IntegratedGpu,
+            device_pci_bus_id: String::new(),
+            driver: String::new(),
+            driver_info: String::new(),
+            backend,
+            subgroup_min_size: 0,
+            subgroup_max_size: 0,
+            transient_saves_memory: false,
+        }
+    }
+
+    #[test]
+    fn old_powervr_vulkan_is_known_bad() {
+        assert!(known_bad(&adapter(
+            "PowerVR Rogue GE8320",
+            0x1010,
+            wgpu::Backend::Vulkan
+        )));
+        assert!(known_bad(&adapter(
+            "PowerVR B-Series BXM-8-256",
+            0x1010,
+            wgpu::Backend::Vulkan
+        )));
+    }
+
+    #[test]
+    fn newer_powervr_and_other_backends_are_not() {
+        assert!(!known_bad(&adapter(
+            "PowerVR D-Series DXT-48-1536",
+            0x1010,
+            wgpu::Backend::Vulkan
+        )));
+        assert!(!known_bad(&adapter(
+            "PowerVR Rogue GE8320",
+            0x1010,
+            wgpu::Backend::Gl
+        )));
+        assert!(!known_bad(&adapter(
+            "Mali-G57",
+            0x13B5,
+            wgpu::Backend::Vulkan
+        )));
     }
 }
