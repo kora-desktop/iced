@@ -166,7 +166,7 @@ impl Compositor {
 
         let (instance, early_adapter, mut ready) = match early {
             Some((instance, adapter, ready)) => (instance, Some(adapter), ready),
-            None => (new_instance(settings.backends).await, None, None),
+            None => (instance_for(settings.backends).await, None, None),
         };
 
         // The surface belongs to the early instance and to the engine's device, and to the
@@ -489,6 +489,39 @@ async fn open(
     Err(Error::RequestDeviceFailed(errors))
 }
 
+/// The instance to pick an adapter from.
+///
+/// On Android, a Vulkan surface on a window keeps GL from drawing to it, so an instance with
+/// both cannot move from a Vulkan driver known to fail to GL. Vulkan is tried on its own first.
+async fn instance_for(backends: wgpu::Backends) -> wgpu::Instance {
+    #[cfg(target_os = "android")]
+    if backends.contains(wgpu::Backends::VULKAN)
+        && backends != wgpu::Backends::VULKAN
+        && std::env::var_os("WGPU_BACKEND").is_none()
+    {
+        let vulkan = new_instance(wgpu::Backends::VULKAN).await;
+        let options = wgpu::RequestAdapterOptions {
+            power_preference: power_preference(),
+            compatible_surface: None,
+            force_fallback_adapter: false,
+        };
+
+        if let Ok(adapter) = vulkan.request_adapter(&options).await {
+            let info = adapter.get_info();
+
+            if !known_bad(&info) {
+                return vulkan;
+            }
+
+            log::warn!("{} on Vulkan is known to fail; drawing with GL", info.name);
+
+            return new_instance(backends.difference(wgpu::Backends::VULKAN)).await;
+        }
+    }
+
+    new_instance(backends).await
+}
+
 async fn new_instance(backends: wgpu::Backends) -> wgpu::Instance {
     wgpu::util::new_instance_with_webgpu_detection(&wgpu::InstanceDescriptor {
         backends,
@@ -643,7 +676,7 @@ mod early {
     fn make(settings: Settings) -> Option<Gpu> {
         let _thread = crate::debug::trace::section("iced_wgpu early");
         let instance = crate::debug::trace::with("wgpu instance", || {
-            ready(super::new_instance(settings.backends))
+            ready(super::instance_for(settings.backends))
         })?;
         let options = wgpu::RequestAdapterOptions {
             power_preference: super::power_preference(),
