@@ -1123,6 +1123,10 @@ async fn run_instance<P>(
     let mut early_interface = None;
     let mut early_cache = None;
     let mut early_safe_area = None;
+    // On iOS a window shows once its first frame is presented, so the screen goes from the
+    // launch screen to the interface without an empty window between them.
+    #[cfg(target_os = "ios")]
+    let mut shown_after_first_frame = std::collections::HashSet::new();
 
     if let Some((id, metrics)) = early_window
         && early_renderer.is_some()
@@ -1350,6 +1354,12 @@ async fn run_instance<P>(
 
                 #[cfg(target_os = "ios")]
                 debug::trace::mark("before visible");
+                #[cfg(target_os = "ios")]
+                if make_visible {
+                    let _ = shown_after_first_frame.insert(id);
+                    window.raw.request_redraw();
+                }
+                #[cfg(not(target_os = "ios"))]
                 if make_visible {
                     window.raw.set_visible(true);
                 }
@@ -2079,13 +2089,22 @@ async fn run_instance<P>(
                         };
 
                         let present_span = debug::present(id);
-                        match current_compositor.present(
+                        let presented = current_compositor.present(
                             &mut window.renderer,
                             surface,
                             window.state.viewport(),
                             window.state.background_color(),
                             || window.raw.pre_present_notify(),
-                        ) {
+                        );
+
+                        // Shown even when the frame failed, so an error never leaves it hidden.
+                        #[cfg(target_os = "ios")]
+                        if shown_after_first_frame.remove(&id) {
+                            window.raw.set_visible(true);
+                            debug::trace::mark("shown");
+                        }
+
+                        match presented {
                             Ok(()) => {
                                 present_span.finish();
                                 #[cfg(target_os = "ios")]
