@@ -393,6 +393,12 @@ where
         }
     }
 
+    fn prepare_surface(window: impl compositor::Window + Clone, width: u32, height: u32) {
+        if std::env::var_os("ICED_BACKEND").is_none() {
+            A::prepare_surface(window, width, height);
+        }
+    }
+
     fn layout_renderer(settings: graphics::Settings) -> Option<Self::Renderer> {
         A::layout_renderer(settings)
             .map(Renderer::Primary)
