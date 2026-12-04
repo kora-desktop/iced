@@ -132,8 +132,12 @@ pub(crate) fn first_window_metrics() -> Option<crate::platform::WindowMetrics> {
 
     // An exception left pending would abort the next JNI call.
     if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_describe();
         let _ = env.exception_clear();
     }
 
-    metrics.ok().flatten()
+    metrics
+        .inspect_err(|error| log::warn!("No window metrics before the window: {error}"))
+        .ok()
+        .flatten()
 }
