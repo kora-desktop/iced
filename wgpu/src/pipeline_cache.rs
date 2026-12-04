@@ -104,7 +104,7 @@ pub const CACHED_SCALE: &str = "cached scale";
 pub const BLUR: &str = "blur";
 
 /// Every pipeline built on first use, the likeliest to be drawn first, then the cheapest.
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 pub const LAZY: [&str; 7] = [
     CACHED_DRAW,
     BLUR,
@@ -119,17 +119,17 @@ pub const LAZY: [&str; 7] = [
 static HELD: AtomicUsize = AtomicUsize::new(0);
 
 /// Holds back the save after each build until dropped, for one save after many builds.
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 pub fn hold_saves() -> HeldSaves {
     let _ = HELD.fetch_add(1, Ordering::Relaxed);
     HeldSaves(())
 }
 
 /// Returned by [`hold_saves`].
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 pub struct HeldSaves(());
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 impl Drop for HeldSaves {
     fn drop(&mut self) {
         let _ = HELD.fetch_sub(1, Ordering::Relaxed);
@@ -145,7 +145,7 @@ std::thread_local! {
 }
 
 /// Runs `build` without noting the pipelines it builds as drawn with.
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 pub fn ahead<T>(build: impl FnOnce() -> T) -> T {
     AHEAD.with(|ahead| ahead.set(true));
     let output = build();
@@ -179,7 +179,7 @@ pub fn built(device: &wgpu::Device) {
 
 /// The pipelines the last launch's first frame drew with, in the order it first did, if a
 /// launch recorded them.
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 pub fn first_frame() -> Option<Vec<String>> {
     disk_cache::directory()
         .and_then(|directory| std::fs::read_to_string(directory.join(FIRST_FRAME_FILE)).ok())
@@ -187,7 +187,7 @@ pub fn first_frame() -> Option<Vec<String>> {
 }
 
 /// Writes the pipelines this launch's first frame drew with, for [`first_frame`].
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 pub fn record_first_frame() {
     let Some(directory) = disk_cache::directory() else {
         return;
@@ -206,5 +206,5 @@ pub fn record_first_frame() {
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 const FIRST_FRAME_FILE: &str = "iced_wgpu-first-frame.txt";

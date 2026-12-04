@@ -281,7 +281,7 @@ impl Pipeline {
     }
 
     /// Builds the gradient pipeline ahead of its first use.
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     pub(crate) fn build_gradient(&self) {
         let _ = self.gradient.pipeline();
     }
