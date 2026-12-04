@@ -51,7 +51,9 @@ impl Engine {
         Self {
             format,
 
-            quad_pipeline: trace::with("quad pipeline", || quad::Pipeline::new(&device, format)),
+            quad_pipeline: trace::with("quad pipeline", || {
+                quad::Pipeline::new(&device, format, shell.clone())
+            }),
             text_pipeline: trace::with("text pipeline", || {
                 text::Pipeline::new(&device, &queue, format)
             }),
@@ -150,11 +152,10 @@ impl Engine {
     }
 
     /// Builds, ahead of the first window's first frame, the image cache its renderer takes
-    /// and the lazy pipelines the last launch's first frame drew with, in that order.
+    /// and the lazy pipelines the last launch's first frame drew with, in that order; then,
+    /// once a frame is presented, every other lazy pipeline.
     ///
-    /// No other pipeline is built ahead: on GL every build holds the one context, and without
-    /// compiled programs a quad gradient takes a phone over a second, during which no frame
-    /// or image upload can go. Each is built when first drawn.
+    /// On GL these compile on a context of their own, so frames and uploads go on meanwhile.
     #[cfg(target_os = "android")]
     pub(crate) fn warm_up(&self) {
         #[cfg(any(feature = "image", feature = "svg"))]
@@ -170,34 +171,47 @@ impl Engine {
         }
 
         for name in pipeline_cache::first_frame() {
-            match name.as_str() {
-                pipeline_cache::QUAD_FULL => {
-                    let _ = self.quad_pipeline.full();
-                }
-                pipeline_cache::QUAD_GRADIENT => {
-                    let _ = self.quad_pipeline.gradient();
-                }
-                pipeline_cache::TRIANGLE_GRADIENT => self.triangle_pipeline.build_gradient(),
-                pipeline_cache::GRADIENT_FADE => {
-                    let _ = self.gradient_fade_pipeline();
-                }
-                pipeline_cache::CACHED_DRAW => {
-                    let _ = self.cached_draw_pipeline();
-                }
-                pipeline_cache::CACHED_SCALE => {
-                    let _ = self.cached_scale_pipeline();
-                }
-                pipeline_cache::BLUR => {
-                    let _ = self.blur_pipeline();
-                }
-                _ => {}
-            }
+            self.build_lazy(&name);
         }
 
         trace::with("wait for first present", || self.presented.wait());
 
         pipeline_cache::record_first_frame();
+
+        trace::with("build other pipelines", || {
+            let _saving = pipeline_cache::hold_saves();
+            for name in pipeline_cache::LAZY {
+                self.build_lazy(name);
+            }
+        });
         pipeline_cache::save(&self.device);
+    }
+
+    /// Builds the lazy pipeline a launch recorded as `name`, unless it exists.
+    #[cfg(target_os = "android")]
+    fn build_lazy(&self, name: &str) {
+        match name {
+            pipeline_cache::QUAD_FULL => {
+                let _ = self.quad_pipeline.full();
+            }
+            pipeline_cache::QUAD_GRADIENT => {
+                let _ = self.quad_pipeline.gradient();
+            }
+            pipeline_cache::TRIANGLE_GRADIENT => self.triangle_pipeline.build_gradient(),
+            pipeline_cache::GRADIENT_FADE => {
+                let _ = self.gradient_fade_pipeline();
+            }
+            pipeline_cache::CACHED_DRAW => {
+                let _ = self.cached_draw_pipeline();
+            }
+            pipeline_cache::CACHED_SCALE => {
+                let _ = self.cached_scale_pipeline();
+            }
+            pipeline_cache::BLUR => {
+                let _ = self.blur_pipeline();
+            }
+            _ => {}
+        }
     }
 
     /// Tells [`warm_up`](Self::warm_up) a window presented a frame.
