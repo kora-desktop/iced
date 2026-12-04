@@ -8,6 +8,9 @@ pub use winit::platform::android::activity::{self, AndroidApp};
 
 static APP: Mutex<Option<AndroidApp>> = Mutex::new(None);
 
+/// The activity of the latest run, kept for the window manager query that runs before its window.
+static ACTIVITY: Mutex<Option<AndroidApp>> = Mutex::new(None);
+
 /// Hands the activity to the next program that runs.
 ///
 /// Android may start `android_main` again for a new activity in the same process, so each
@@ -20,6 +23,7 @@ pub fn set_app(app: AndroidApp) {
     {
         crate::graphics::disk_cache::set_directory(cache);
     }
+    *ACTIVITY.lock().expect("Lock Android activity") = Some(app.clone());
     *APP.lock().expect("Lock Android app") = Some(app);
 }
 
@@ -34,11 +38,15 @@ pub(crate) fn first_window_metrics() -> Option<crate::platform::WindowMetrics> {
     use jni::JavaVM;
     use jni::objects::{JObject, JValue};
 
+    // The activity itself: `ndk_context`'s context is the Application, which has no window
+    // manager of its own and whose metrics are not those of a window.
+    let app = ACTIVITY.lock().ok()?.clone()?;
     let context = ndk_context::android_context();
-    // SAFETY: android-activity sets the VM and activity before `android_main` runs.
+    // SAFETY: android-activity sets the VM before `android_main` runs, and keeps the activity
+    // object alive for as long as `app` is.
     let vm = unsafe { JavaVM::from_raw(context.vm().cast()) }.ok()?;
     let mut env = vm.attach_current_thread().ok()?;
-    let activity = unsafe { JObject::from_raw(context.context().cast()) };
+    let activity = unsafe { JObject::from_raw(app.activity_as_ptr().cast()) };
 
     let metrics = (|| -> jni::errors::Result<Option<crate::platform::WindowMetrics>> {
         let version = env
