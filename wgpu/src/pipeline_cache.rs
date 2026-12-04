@@ -5,8 +5,10 @@ use crate::graphics::disk_cache;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-static CACHE: Mutex<Option<(wgpu::Device, wgpu::PipelineCache, PathBuf)>> = Mutex::new(None);
+/// The device, its cache, the file it is saved to, and whether that file was read.
+static CACHE: Mutex<Option<(wgpu::Device, wgpu::PipelineCache, PathBuf, bool)>> = Mutex::new(None);
 static SAVING: Mutex<()> = Mutex::new(());
 
 /// The feature to request from `adapter` for a cache.
@@ -50,21 +52,21 @@ pub fn open(adapter: &wgpu::Adapter, device: &wgpu::Device) {
     };
 
     if let Ok(mut current) = CACHE.lock() {
-        *current = Some((device.clone(), cache, path));
+        *current = Some((device.clone(), cache, path, data.is_some()));
     }
 }
 
 /// The cache for pipelines of `device`.
 pub fn get(device: &wgpu::Device) -> Option<wgpu::PipelineCache> {
     let current = CACHE.lock().ok()?;
-    let (cached_device, cache, _) = current.as_ref()?;
+    let (cached_device, cache, _, _) = current.as_ref()?;
     (cached_device == device).then(|| cache.clone())
 }
 
 /// Writes the cache to disk on another thread, once the pipelines it should hold exist.
 pub fn save(device: &wgpu::Device) {
     let Some((cache, path)) = CACHE.lock().ok().and_then(|current| {
-        let (cached_device, cache, path) = current.as_ref()?;
+        let (cached_device, cache, path, _) = current.as_ref()?;
         (cached_device == device).then(|| (cache.clone(), path.clone()))
     }) else {
         return;
@@ -91,3 +93,71 @@ pub fn save(device: &wgpu::Device) {
             }
         });
 }
+
+// The pipelines built on first use, by the names a launch records.
+pub const QUAD_FULL: &str = "quad full";
+pub const QUAD_GRADIENT: &str = "quad gradient";
+pub const TRIANGLE_GRADIENT: &str = "triangle gradient";
+pub const GRADIENT_FADE: &str = "gradient fade";
+pub const CACHED_DRAW: &str = "cached draw";
+pub const CACHED_SCALE: &str = "cached scale";
+pub const BLUR: &str = "blur";
+
+static PRESENTED: AtomicBool = AtomicBool::new(false);
+static FIRST_FRAME: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+/// Notes that the pipeline `name` is drawn with, which the first frame records in order.
+pub fn used(name: &'static str) {
+    if PRESENTED.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(mut first) = FIRST_FRAME.lock()
+        && !first.contains(&name)
+    {
+        first.push(name);
+    }
+}
+
+/// Notes that a window presented a frame.
+pub fn presented() {
+    PRESENTED.store(true, Ordering::Relaxed);
+}
+
+/// Saves the cache when a pipeline was built after the first frame, so the next launch has it.
+pub fn built(device: &wgpu::Device) {
+    if PRESENTED.load(Ordering::Relaxed) {
+        save(device);
+    }
+}
+
+/// The pipelines the last launch's first frame drew with, in the order it first did.
+#[cfg(target_os = "android")]
+pub fn first_frame() -> Vec<String> {
+    disk_cache::directory()
+        .and_then(|directory| std::fs::read_to_string(directory.join(FIRST_FRAME_FILE)).ok())
+        .map(|text| text.lines().map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+/// Writes the pipelines this launch's first frame drew with, for [`first_frame`].
+#[cfg(target_os = "android")]
+pub fn record_first_frame() {
+    let Some(directory) = disk_cache::directory() else {
+        return;
+    };
+    let Ok(first) = FIRST_FRAME.lock() else {
+        return;
+    };
+    let text: String = first.iter().map(|name| format!("{name}\n")).collect();
+    drop(first);
+    let path = directory.join(FIRST_FRAME_FILE);
+    if std::fs::read_to_string(&path).is_ok_and(|old| old == text) {
+        return;
+    }
+    if let Err(error) = std::fs::write(&path, text) {
+        log::warn!("Saving the first frame's pipelines: {error}");
+    }
+}
+
+#[cfg(target_os = "android")]
+const FIRST_FRAME_FILE: &str = "iced_wgpu-first-frame.txt";

@@ -1161,6 +1161,17 @@ async fn run_instance<P>(
                 // The first window's interface is laid out before the compositor exists, while
                 // a device started by `Compositor::prepare` is still setting up.
                 if compositor.is_none() {
+                    // Its surface is made and configured on a thread meanwhile.
+                    {
+                        let size = window.inner_size();
+
+                        <P::Renderer as compositor::Default>::Compositor::prepare_surface(
+                            window.clone(),
+                            size.width,
+                            size.height,
+                        );
+                    }
+
                     if early_interface.is_some() {
                         // Laid out before the window existed.
                     } else if let Some(mut renderer) =
@@ -2383,9 +2394,18 @@ async fn run_instance<P>(
                                 &mut pending_announcements,
                             );
                         } else {
+                            let surface_version = window.state.surface_version();
+
                             if window.state.update(&program, &window.raw, &window_event) {
                                 window.request_frame();
                             }
+
+                            // A resize to the size it already has, as Android reports when only
+                            // the insets moved, tells the widgets nothing the safe area event
+                            // below does not.
+                            let resized_to_same_size =
+                                matches!(window_event, winit::event::WindowEvent::Resized(_))
+                                    && surface_version == window.state.surface_version();
 
                             if matches!(
                                 window_event,
@@ -2443,7 +2463,9 @@ async fn run_instance<P>(
                                 window_event,
                                 window.state.scale_factor(),
                                 window.state.modifiers(),
-                            ) {
+                            )
+                            .filter(|_| !resized_to_same_size)
+                            {
                                 events.push((id, event));
                             }
                         }
