@@ -821,6 +821,21 @@ pub async fn new<W: compositor::Window + Clone>(
     Compositor::request(settings, Some(compatible_window), shell).await
 }
 
+/// Reports a lost device: on Android to the window loop, which draws on with a new
+/// compositor, since nothing starts an app that exits again. Elsewhere the app exits for
+/// the session to restart it.
+fn lost(health: &crate::Health) -> Result<(), compositor::SurfaceError> {
+    if cfg!(target_os = "android") {
+        if health.is_lost() {
+            return Err(compositor::SurfaceError::Lost);
+        }
+    } else {
+        health.exit_if_lost();
+    }
+
+    Ok(())
+}
+
 /// Presents the given primitives with the given [`Compositor`].
 pub fn present(
     renderer: &mut Renderer,
@@ -830,11 +845,7 @@ pub fn present(
     on_pre_present: impl FnOnce(),
 ) -> Result<(), compositor::SurfaceError> {
     let health = std::sync::Arc::clone(renderer.health());
-
-    // The window's shell makes a new compositor once it sees the device is lost.
-    if health.is_lost() {
-        return Err(compositor::SurfaceError::Lost);
-    }
+    lost(&health)?;
 
     // The frame in flight goes first: a GL surface has one texture, and our writes to the
     // queue would otherwise go out with it.
@@ -946,9 +957,7 @@ pub fn present(
         }
     }));
 
-    if health.is_lost() {
-        return Err(compositor::SurfaceError::Lost);
-    }
+    lost(&health)?;
 
     // Also catches an acquire that ran out, which wgpu then reports as `Other`.
     if ran_out() {
@@ -1016,9 +1025,12 @@ impl graphics::Compositor for Compositor {
                 }
 
                 // A backend that lost a device gives way to the others, when there are any.
-                let usable = settings.backends.difference(crate::health::lost_backends());
-                if !usable.is_empty() {
-                    settings.backends = usable;
+                #[cfg(target_os = "android")]
+                {
+                    let usable = settings.backends.difference(crate::health::lost_backends());
+                    if !usable.is_empty() {
+                        settings.backends = usable;
+                    }
                 }
 
                 // A backend that cannot draw gives way to the next one, and the last
