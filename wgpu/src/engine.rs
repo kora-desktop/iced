@@ -354,7 +354,7 @@ fn build<'a, T>(
 /// Runs `a` and `b` at once on Android, where wgpu compiles each pipeline on a GL context of
 /// its own: a phone's driver takes hundreds of milliseconds for some.
 fn both<A: Send, B: Send>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B + Send) -> (A, B) {
-    if cfg!(target_os = "android") {
+    if cfg!(any(target_os = "android", target_os = "ios")) {
         std::thread::scope(|scope| {
             let b = scope.spawn(b);
             let a = a();
