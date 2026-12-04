@@ -114,7 +114,7 @@ impl Pipeline {
         range: Range<usize>,
         effects: bool,
     ) {
-        render_pass.set_pipeline(if effects { self.full() } else { &self.plain });
+        render_pass.set_pipeline(if effects { self.full() } else { self.full.get().unwrap_or(&self.plain) });
         render_pass.set_bind_group(0, constants, &[]);
         render_pass.set_vertex_buffer(0, layer.instances.slice(..));
 
