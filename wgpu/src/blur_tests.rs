@@ -23,6 +23,18 @@ fn renderer() -> Renderer {
 /// Black and white stripes, four pixels wide, with a blurred panel over the
 /// middle.
 fn draw(renderer: &mut Renderer) {
+    stripes(renderer);
+    renderer.draw_backdrop_blur(
+        Rectangle::new([16.0, 4.0].into(), Size::new(32.0, 24.0)),
+        8.0,
+        [0.0; 4],
+        1.0,
+        1.0,
+    );
+}
+
+/// Black and white stripes, four pixels wide.
+fn stripes(renderer: &mut Renderer) {
     for i in 0..WIDTH / 4 {
         renderer.fill_quad(
             Quad {
@@ -36,13 +48,6 @@ fn draw(renderer: &mut Renderer) {
             },
         );
     }
-    renderer.draw_backdrop_blur(
-        Rectangle::new([16.0, 4.0].into(), Size::new(32.0, 24.0)),
-        8.0,
-        [0.0; 4],
-        1.0,
-        1.0,
-    );
 }
 
 fn screenshot(frame_usage: wgpu::TextureUsages) -> Vec<u8> {
@@ -155,4 +160,47 @@ fn a_tint_under_two_blurred_surfaces_stays_under_them() {
         // The toast, above the tint, is not tinted either.
         assert_eq!(pixel(&with_toast, 8, 28), [0, 0, 255, 255], "{usage:?}");
     }
+}
+
+/// Stripes under a panel blurred 16 pixels wide, drawn with the backdrop halved
+/// or not.
+fn wide_blur(downsample: bool) -> Vec<u8> {
+    let mut renderer = renderer();
+    renderer.blur_downsample = downsample;
+    stripes(&mut renderer);
+    renderer.draw_backdrop_blur(
+        Rectangle::new([16.0, 4.0].into(), Size::new(32.0, 24.0)),
+        16.0,
+        [0.0; 4],
+        1.0,
+        1.0,
+    );
+    renderer.screenshot_from(
+        &Viewport::with_physical_size(Size::new(WIDTH, HEIGHT), 1.0),
+        Color::TRANSPARENT,
+        wgpu::TextureUsages::empty(),
+    )
+}
+
+/// A wide blur on a halved backdrop looks like the full-resolution one, and
+/// leaves everything outside its region alone.
+#[test]
+#[ignore = "draws on a GPU"]
+fn a_halved_wide_blur_matches_the_full_one() {
+    let full = wide_blur(false);
+    let halved = wide_blur(true);
+
+    for y in (6..26).step_by(4) {
+        for x in (18..46).step_by(3) {
+            let (a, b) = (pixel(&full, x, y), pixel(&halved, x, y));
+            for channel in 0..4 {
+                assert!(
+                    a[channel].abs_diff(b[channel]) <= 16,
+                    "{a:?} vs {b:?} at {x},{y}"
+                );
+            }
+        }
+    }
+    assert_eq!(pixel(&halved, 2, 16), pixel(&full, 2, 16));
+    assert_eq!(pixel(&halved, 6, 16), pixel(&full, 6, 16));
 }
