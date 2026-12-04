@@ -76,6 +76,14 @@ pub trait Compositor: Sized {
     /// Returns [`Information`] used by this [`Compositor`].
     fn information(&self) -> Information;
 
+    /// Whether the GPU device behind this [`Compositor`] was lost.
+    ///
+    /// Nothing it draws reaches the screen again: a new [`Compositor`] has to replace it,
+    /// with new renderers and surfaces.
+    fn is_lost(&self) -> bool {
+        false
+    }
+
     /// Loads a font from its bytes.
     fn load_font(&mut self, font: Cow<'static, [u8]>) {
         crate::text::font_system()

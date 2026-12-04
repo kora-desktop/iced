@@ -1076,6 +1076,9 @@ async fn run_instance<P>(
     let mut popup_cursor_position: FxHashMap<window::Id, core::Point> = FxHashMap::default();
 
     let mut compositor = None;
+    // How many compositors lost their device, so one that keeps losing it ends the app.
+    #[cfg(target_os = "android")]
+    let mut lost_devices = 0_u32;
     let mut events = Vec::new();
     let mut messages = Vec::new();
     let mut actions = 0;
@@ -1661,6 +1664,39 @@ async fn run_instance<P>(
                         event: event::WindowEvent::RedrawRequested,
                         ..
                     } => {
+                        // Android does not start an app that exits again, so the app draws on
+                        // with a new device. Elsewhere the device's loss exits for the session
+                        // to restart the app.
+                        #[cfg(target_os = "android")]
+                        if compositor.as_ref().is_some_and(Compositor::is_lost) {
+                            let lost = compositor.take();
+
+                            lost_devices += 1;
+
+                            let replaced = if lost_devices > 3 {
+                                Err(graphics::Error::BackendError(String::from(
+                                    "the GPU device keeps getting lost",
+                                )))
+                            } else {
+                                replace_lost_compositor(
+                                    lost,
+                                    &mut window_manager,
+                                    &mut runtime,
+                                    graphics_settings,
+                                    &display_handle,
+                                    &proxy,
+                                )
+                            };
+
+                            match replaced {
+                                Ok(new_compositor) => compositor = Some(new_compositor),
+                                Err(error) => {
+                                    let _ = control_sender.start_send(Control::Crash(error.into()));
+                                    continue;
+                                }
+                            }
+                        }
+
                         let Some(mut current_compositor) = compositor.as_mut() else {
                             continue;
                         };
@@ -2241,6 +2277,14 @@ async fn run_instance<P>(
                                 }
                             }
                             Err(error) => match error {
+                                // The next redraw replaces the compositor.
+                                _ if cfg!(target_os = "android")
+                                    && current_compositor.is_lost() =>
+                                {
+                                    present_span.finish();
+
+                                    window.request_frame();
+                                }
                                 compositor::SurfaceError::OutOfMemory => {
                                     present_span.finish();
 
@@ -3242,6 +3286,67 @@ fn destroy_popups<'a, P, C>(
             winit_popup_id: popup_id.0,
         });
     }
+}
+
+/// Replaces a compositor whose GPU device was lost, and the renderers and surfaces of every
+/// window, instead of leaving the app drawing nothing.
+///
+/// The new device avoids the backend that lost the old one, when there is another.
+#[cfg(target_os = "android")]
+fn replace_lost_compositor<P>(
+    lost: Option<<P::Renderer as compositor::Default>::Compositor>,
+    window_manager: &mut WindowManager<P, <P::Renderer as compositor::Default>::Compositor>,
+    runtime: &mut Runtime<P::Executor, Proxy<P::Message>, Action<P::Message>>,
+    graphics_settings: graphics::Settings,
+    display_handle: &winit::event_loop::OwnedDisplayHandle,
+    proxy: &Proxy<P::Message>,
+) -> Result<<P::Renderer as compositor::Default>::Compositor, graphics::Error>
+where
+    P: Program + 'static,
+    P::Theme: theme::Base,
+{
+    #[cfg(feature = "hinting")]
+    use crate::core::Renderer as _;
+
+    log::warn!("The GPU device was lost; drawing with a new one");
+
+    // A window takes one surface at a time, so the old ones go first.
+    for (_id, window) in window_manager.iter_mut() {
+        window.surface = None;
+    }
+    drop(lost);
+
+    let Some(compatible_window) = window_manager
+        .iter_mut()
+        .next()
+        .map(|(_id, window)| window.raw.clone())
+    else {
+        return Err(graphics::Error::List(Vec::new()));
+    };
+
+    let mut compositor =
+        runtime.block_on(<P::Renderer as compositor::Default>::Compositor::new(
+            graphics_settings,
+            display_handle.clone(),
+            compatible_window,
+            Shell::new(proxy.clone()),
+        ))?;
+
+    log::info!("Drawing with {:?}", compositor.information());
+
+    for (_id, window) in window_manager.iter_mut() {
+        let size = window.state.physical_size();
+
+        window.renderer = compositor.create_renderer();
+        #[cfg(feature = "hinting")]
+        window.renderer.hint(window.state.scale_factor());
+        window.surface =
+            Some(compositor.create_surface(window.raw.clone(), size.width, size.height));
+        window.surface_version = window.state.surface_version();
+        window.request_frame();
+    }
+
+    Ok(compositor)
 }
 
 fn run_action<'a, P, C>(

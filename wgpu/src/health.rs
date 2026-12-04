@@ -4,10 +4,18 @@
 //! then dump core when the GPU runs out of memory, so every device the
 //! [`Engine`](crate::Engine) gets reports here instead.
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// The exit status of an app whose GPU device was lost.
 pub const DEVICE_LOST_EXIT_CODE: i32 = 75;
+
+/// The backends a device was lost on in this process, as [`wgpu::Backends`] bits.
+static LOST_BACKENDS: AtomicU32 = AtomicU32::new(0);
+
+/// The backends a device was lost on in this process. New devices avoid them when they can.
+pub fn lost_backends() -> wgpu::Backends {
+    wgpu::Backends::from_bits_truncate(LOST_BACKENDS.load(Ordering::Acquire))
+}
 
 /// What went wrong on a device since it was created.
 #[derive(Debug, Default)]
@@ -16,6 +24,8 @@ pub struct Health {
     errors: AtomicU64,
     lost: AtomicBool,
     strict: AtomicBool,
+    /// The device's backend, as [`wgpu::Backends`] bits.
+    backend: AtomicU32,
 }
 
 impl Health {
@@ -32,6 +42,12 @@ impl Health {
         });
 
         health
+    }
+
+    /// Records the backend the device runs on, which a loss marks as lost.
+    pub fn set_backend(&self, backend: wgpu::Backend) {
+        self.backend
+            .store(wgpu::Backends::from(backend).bits(), Ordering::Release);
     }
 
     /// Counts and logs an error no error scope captured, without panicking.
@@ -73,6 +89,7 @@ impl Health {
 
         log::error!("GPU device lost: {message}");
         self.lost.store(true, Ordering::Release);
+        let _ = LOST_BACKENDS.fetch_or(self.backend.load(Ordering::Acquire), Ordering::AcqRel);
     }
 
     /// How many times the device has run out of memory.

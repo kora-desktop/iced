@@ -141,3 +141,15 @@ fn dropping_the_device_is_not_a_loss() {
 
     assert!(!health.is_lost());
 }
+
+#[test]
+fn a_loss_marks_its_backend_lost() {
+    let health = Health::default();
+    health.set_backend(wgpu::Backend::BrowserWebGpu);
+
+    health.record_loss(wgpu::DeviceLostReason::Destroyed, "dropped");
+    assert!(!crate::health::lost_backends().contains(wgpu::Backends::BROWSER_WEBGPU));
+
+    health.record_loss(wgpu::DeviceLostReason::Unknown, "reset");
+    assert!(crate::health::lost_backends().contains(wgpu::Backends::BROWSER_WEBGPU));
+}
