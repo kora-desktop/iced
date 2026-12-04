@@ -58,6 +58,8 @@ mod image;
 mod blur_tests;
 #[cfg(test)]
 mod health_tests;
+#[cfg(all(test, feature = "image", feature = "svg"))]
+mod image_order_tests;
 #[cfg(all(test, feature = "image"))]
 mod image_turn_tests;
 #[cfg(test)]
