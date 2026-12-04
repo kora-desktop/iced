@@ -5,6 +5,7 @@ use crate::debug::trace;
 use crate::gradient_fade;
 use crate::graphics::{Antialiasing, Shell};
 use crate::health::Health;
+use crate::pipeline_cache;
 use crate::primitive;
 use crate::quad;
 use crate::text;
@@ -88,34 +89,46 @@ impl Engine {
     // on a phone's GL driver every pipeline costs milliseconds at start-up.
 
     pub(crate) fn gradient_fade_pipeline(&self) -> &gradient_fade::Pipeline {
+        pipeline_cache::used(pipeline_cache::GRADIENT_FADE);
         self.gradient_fade_pipeline.get_or_init(|| {
-            trace::with("gradient fade pipeline", || {
+            let pipeline = trace::with("gradient fade pipeline", || {
                 gradient_fade::Pipeline::new(&self.device, self.format)
-            })
+            });
+            pipeline_cache::built(&self.device);
+            pipeline
         })
     }
 
     pub(crate) fn cached_scale_pipeline(&self) -> &cached_scale::Pipeline {
+        pipeline_cache::used(pipeline_cache::CACHED_SCALE);
         self.cached_scale_pipeline.get_or_init(|| {
-            trace::with("cached scale pipeline", || {
+            let pipeline = trace::with("cached scale pipeline", || {
                 cached_scale::Pipeline::new(&self.device, self.format)
-            })
+            });
+            pipeline_cache::built(&self.device);
+            pipeline
         })
     }
 
     pub(crate) fn cached_draw_pipeline(&self) -> &cached_draw::Pipeline {
+        pipeline_cache::used(pipeline_cache::CACHED_DRAW);
         self.cached_draw_pipeline.get_or_init(|| {
-            trace::with("cached draw pipeline", || {
+            let pipeline = trace::with("cached draw pipeline", || {
                 cached_draw::Pipeline::new(&self.device, self.format)
-            })
+            });
+            pipeline_cache::built(&self.device);
+            pipeline
         })
     }
 
     pub(crate) fn blur_pipeline(&self) -> &blur::Pipeline {
+        pipeline_cache::used(pipeline_cache::BLUR);
         self.blur_pipeline.get_or_init(|| {
-            trace::with("blur pipeline", || {
+            let pipeline = trace::with("blur pipeline", || {
                 blur::Pipeline::new(&self.device, self.format)
-            })
+            });
+            pipeline_cache::built(&self.device);
+            pipeline
         })
     }
 
@@ -137,11 +150,11 @@ impl Engine {
     }
 
     /// Builds, ahead of the first window's first frame, the image cache its renderer takes
-    /// and the pipelines otherwise built when first drawn.
+    /// and the lazy pipelines the last launch's first frame drew with, in that order.
     ///
-    /// On GL every call holds the one context. Without compiled programs (the first launch)
-    /// a pipeline takes 50-100 ms, so they wait for the first frame, which builds the ones it
-    /// draws with itself.
+    /// No other pipeline is built ahead: on GL every build holds the one context, and without
+    /// compiled programs a quad gradient takes a phone over a second, during which no frame
+    /// or image upload can go. Each is built when first drawn.
     #[cfg(target_os = "android")]
     pub(crate) fn warm_up(&self) {
         #[cfg(any(feature = "image", feature = "svg"))]
@@ -156,22 +169,40 @@ impl Engine {
             }
         }
 
-        if !crate::pipeline_cache::is_warm(&self.device) {
-            trace::with("wait for first present", || self.presented.wait());
+        for name in pipeline_cache::first_frame() {
+            match name.as_str() {
+                pipeline_cache::QUAD_FULL => {
+                    let _ = self.quad_pipeline.full();
+                }
+                pipeline_cache::QUAD_GRADIENT => {
+                    let _ = self.quad_pipeline.gradient();
+                }
+                pipeline_cache::TRIANGLE_GRADIENT => self.triangle_pipeline.build_gradient(),
+                pipeline_cache::GRADIENT_FADE => {
+                    let _ = self.gradient_fade_pipeline();
+                }
+                pipeline_cache::CACHED_DRAW => {
+                    let _ = self.cached_draw_pipeline();
+                }
+                pipeline_cache::CACHED_SCALE => {
+                    let _ = self.cached_scale_pipeline();
+                }
+                pipeline_cache::BLUR => {
+                    let _ = self.blur_pipeline();
+                }
+                _ => {}
+            }
         }
 
-        let _ = self.quad_pipeline.gradient();
-        self.triangle_pipeline.build_gradient();
-        let _ = self.gradient_fade_pipeline();
-        let _ = self.cached_draw_pipeline();
-        let _ = self.cached_scale_pipeline();
-        let _ = self.blur_pipeline();
+        trace::with("wait for first present", || self.presented.wait());
 
-        crate::pipeline_cache::save(&self.device);
+        pipeline_cache::record_first_frame();
+        pipeline_cache::save(&self.device);
     }
 
     /// Tells [`warm_up`](Self::warm_up) a window presented a frame.
     pub(crate) fn presented(&self) {
+        pipeline_cache::presented();
         self.presented.set();
     }
 
