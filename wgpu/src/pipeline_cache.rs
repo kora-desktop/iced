@@ -5,7 +5,7 @@ use crate::graphics::disk_cache;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// The device, its cache, the file it is saved to, and whether that file was read.
 static CACHE: Mutex<Option<(wgpu::Device, wgpu::PipelineCache, PathBuf, bool)>> = Mutex::new(None);
@@ -103,12 +103,59 @@ pub const CACHED_DRAW: &str = "cached draw";
 pub const CACHED_SCALE: &str = "cached scale";
 pub const BLUR: &str = "blur";
 
+/// Every pipeline built on first use, the likeliest to be drawn first, then the cheapest.
+#[cfg(target_os = "android")]
+pub const LAZY: [&str; 7] = [
+    CACHED_DRAW,
+    BLUR,
+    QUAD_GRADIENT,
+    QUAD_FULL,
+    TRIANGLE_GRADIENT,
+    CACHED_SCALE,
+    GRADIENT_FADE,
+];
+
+/// How many callers hold back the save [`built`] makes.
+static HELD: AtomicUsize = AtomicUsize::new(0);
+
+/// Holds back the save after each build until dropped, for one save after many builds.
+#[cfg(target_os = "android")]
+pub fn hold_saves() -> HeldSaves {
+    let _ = HELD.fetch_add(1, Ordering::Relaxed);
+    HeldSaves(())
+}
+
+/// Returned by [`hold_saves`].
+#[cfg(target_os = "android")]
+pub struct HeldSaves(());
+
+#[cfg(target_os = "android")]
+impl Drop for HeldSaves {
+    fn drop(&mut self) {
+        let _ = HELD.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 static PRESENTED: AtomicBool = AtomicBool::new(false);
 static FIRST_FRAME: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
+std::thread_local! {
+    /// Whether this thread builds pipelines ahead, which draws nothing with them.
+    static AHEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `build` without noting the pipelines it builds as drawn with.
+#[cfg(target_os = "android")]
+pub fn ahead<T>(build: impl FnOnce() -> T) -> T {
+    AHEAD.with(|ahead| ahead.set(true));
+    let output = build();
+    AHEAD.with(|ahead| ahead.set(false));
+    output
+}
+
 /// Notes that the pipeline `name` is drawn with, which the first frame records in order.
 pub fn used(name: &'static str) {
-    if PRESENTED.load(Ordering::Relaxed) {
+    if PRESENTED.load(Ordering::Relaxed) || AHEAD.with(std::cell::Cell::get) {
         return;
     }
     if let Ok(mut first) = FIRST_FRAME.lock()
@@ -125,18 +172,18 @@ pub fn presented() {
 
 /// Saves the cache when a pipeline was built after the first frame, so the next launch has it.
 pub fn built(device: &wgpu::Device) {
-    if PRESENTED.load(Ordering::Relaxed) {
+    if PRESENTED.load(Ordering::Relaxed) && HELD.load(Ordering::Relaxed) == 0 {
         save(device);
     }
 }
 
-/// The pipelines the last launch's first frame drew with, in the order it first did.
+/// The pipelines the last launch's first frame drew with, in the order it first did, if a
+/// launch recorded them.
 #[cfg(target_os = "android")]
-pub fn first_frame() -> Vec<String> {
+pub fn first_frame() -> Option<Vec<String>> {
     disk_cache::directory()
         .and_then(|directory| std::fs::read_to_string(directory.join(FIRST_FRAME_FILE)).ok())
         .map(|text| text.lines().map(str::to_owned).collect())
-        .unwrap_or_default()
 }
 
 /// Writes the pipelines this launch's first frame drew with, for [`first_frame`].

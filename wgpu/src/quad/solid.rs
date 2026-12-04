@@ -1,9 +1,11 @@
 use crate::Buffer;
-use crate::graphics::color;
+use crate::graphics::{Shell, color};
 use crate::quad::{self, Quad};
 
 use bytemuck::{Pod, Zeroable};
 use std::ops::Range;
+#[cfg(target_os = "android")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// A quad filled with a solid color.
@@ -58,6 +60,11 @@ impl Layer {
 pub struct Pipeline {
     plain: wgpu::RenderPipeline,
     full: Arc<OnceLock<wgpu::RenderPipeline>>,
+    /// Whether a thread was started to build `full`.
+    #[cfg(target_os = "android")]
+    building: Arc<AtomicBool>,
+    #[cfg(target_os = "android")]
+    shell: Shell,
     device: wgpu::Device,
     format: wgpu::TextureFormat,
     layout: wgpu::PipelineLayout,
@@ -69,6 +76,7 @@ impl Pipeline {
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         constants_layout: &wgpu::BindGroupLayout,
+        #[cfg_attr(not(target_os = "android"), allow(unused_variables))] shell: Shell,
     ) -> Self {
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("iced_wgpu.quad.solid.pipeline"),
@@ -82,6 +90,10 @@ impl Pipeline {
         Self {
             plain,
             full: Arc::default(),
+            #[cfg(target_os = "android")]
+            building: Arc::default(),
+            #[cfg(target_os = "android")]
+            shell,
             device: device.clone(),
             format,
             layout,
@@ -106,6 +118,35 @@ impl Pipeline {
         })
     }
 
+    /// The pipeline that draws quads with a shadow or a dashed border.
+    ///
+    /// On a phone, it takes the GL driver up to a second to compile the first time. Until it is
+    /// built on another thread, such quads draw without their effect, and a redraw is requested
+    /// once it is ready.
+    #[cfg(target_os = "android")]
+    pub fn effects(&self) -> &wgpu::RenderPipeline {
+        crate::pipeline_cache::used(crate::pipeline_cache::QUAD_FULL);
+        if let Some(full) = self.full.get() {
+            return full;
+        }
+        if !self.building.swap(true, Ordering::AcqRel) {
+            let pipeline = self.clone();
+            let _ = std::thread::Builder::new()
+                .name(String::from("iced_wgpu quad effects"))
+                .spawn(move || {
+                    let _ = pipeline.full();
+                    pipeline.shell.request_redraw();
+                });
+        }
+        &self.plain
+    }
+
+    /// The pipeline for quads with a shadow or a dashed border.
+    #[cfg(not(target_os = "android"))]
+    pub fn effects(&self) -> &wgpu::RenderPipeline {
+        self.full()
+    }
+
     pub fn render<'a>(
         &'a self,
         render_pass: &mut wgpu::RenderPass<'a>,
@@ -114,7 +155,7 @@ impl Pipeline {
         range: Range<usize>,
         effects: bool,
     ) {
-        render_pass.set_pipeline(if effects { self.full() } else { &self.plain });
+        render_pass.set_pipeline(if effects { self.effects() } else { &self.plain });
         render_pass.set_bind_group(0, constants, &[]);
         render_pass.set_vertex_buffer(0, layer.instances.slice(..));
 

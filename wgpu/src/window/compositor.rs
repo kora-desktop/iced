@@ -541,6 +541,14 @@ mod early {
     static EARLY: Mutex<Option<(Settings, Arc<Slot>)>> = Mutex::new(None);
     static SURFACE: Mutex<Option<JoinHandle<Option<Prepared>>>> = Mutex::new(None);
 
+    /// Who to tell when the early thread ends.
+    enum Wake {
+        Pending(Option<Box<dyn FnOnce() + Send>>),
+        Done,
+    }
+
+    static WAKE: Mutex<Wake> = Mutex::new(Wake::Done);
+
     pub fn start(settings: Settings) {
         let Ok(mut early) = EARLY.lock() else {
             return;
@@ -552,6 +560,9 @@ mod early {
             gpu: Mutex::new(None),
             done: Condvar::new(),
         });
+        *WAKE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Wake::Pending(None);
         let thread = std::thread::Builder::new()
             .name(String::from("iced_wgpu early"))
             .spawn({
@@ -561,10 +572,37 @@ mod early {
                     // A thread that dies leaves its waiters with nothing, not waiting.
                     let gpu = std::panic::catch_unwind(|| make(settings)).ok().flatten();
                     slot.finish(gpu);
+                    let wake = std::mem::replace(
+                        &mut *WAKE
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner),
+                        Wake::Done,
+                    );
+                    if let Wake::Pending(Some(ready)) = wake {
+                        ready();
+                    }
                 }
             });
-        if thread.is_ok() {
-            *early = Some((settings, slot));
+        match thread {
+            Ok(_) => *early = Some((settings, slot)),
+            Err(_) => {
+                *WAKE
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Wake::Done
+            }
+        }
+    }
+
+    /// Calls `ready` when the early thread ends, or at once when none runs.
+    pub fn when_ready(ready: Box<dyn FnOnce() + Send>) {
+        let mut wake = WAKE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Wake::Pending(waiting) = &mut *wake {
+            *waiting = Some(ready);
+        } else {
+            drop(wake);
+            ready();
         }
     }
 
@@ -864,6 +902,14 @@ impl graphics::Compositor for Compositor {
             }
             early::start(settings);
         }
+    }
+
+    fn when_prepared(ready: Box<dyn FnOnce() + Send>) {
+        #[cfg(target_os = "android")]
+        early::when_ready(ready);
+
+        #[cfg(not(target_os = "android"))]
+        ready();
     }
 
     fn prepare_surface(_window: impl compositor::Window + Clone, _width: u32, _height: u32) {

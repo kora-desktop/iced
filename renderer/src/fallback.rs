@@ -393,6 +393,20 @@ where
         }
     }
 
+    fn when_prepared(ready: Box<dyn FnOnce() + Send>) {
+        if std::env::var_os("ICED_BACKEND").is_none() {
+            A::when_prepared(ready);
+        } else {
+            ready();
+        }
+    }
+
+    fn cpu_first_frame(settings: graphics::Settings) -> Option<Self> {
+        A::cpu_first_frame(settings)
+            .map(Self::Primary)
+            .or_else(|| B::cpu_first_frame(settings).map(Self::Secondary))
+    }
+
     fn prepare_surface(window: impl compositor::Window + Clone, width: u32, height: u32) {
         if std::env::var_os("ICED_BACKEND").is_none() {
             A::prepare_surface(window, width, height);

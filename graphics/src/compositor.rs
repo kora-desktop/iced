@@ -31,6 +31,22 @@ pub trait Compositor: Sized {
     /// pick up. Does nothing unless the compositor gains from it.
     fn prepare(_settings: Settings) {}
 
+    /// Calls `ready` once the device [`Self::prepare`] started is set up, so [`Self::new`]
+    /// no longer waits for it. Calls it at once when there is nothing to wait for.
+    fn when_prepared(ready: Box<dyn FnOnce() + Send>) {
+        ready();
+    }
+
+    /// A compositor that draws on the CPU into a layer of its own under the window's GPU
+    /// surface, to show the first frames while [`Self::new`] sets up the device. The GPU
+    /// frame covers the layer as it appears. `None` where the platform has no such layer.
+    fn cpu_first_frame(_settings: Settings) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
     /// A renderer that lays out but never draws, available before any compositor exists, so
     /// the first frame can be laid out while [`Self::new`] sets up the device. Lay out again
     /// with the window's own renderer before drawing.
