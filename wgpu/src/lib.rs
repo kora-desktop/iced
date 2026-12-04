@@ -133,6 +133,8 @@ pub struct Renderer {
     blur_state: blur::State,
     /// Backdrop blur texture cache
     blur_cache: blur::TextureCache,
+    /// Whether wide blurs run on a halved backdrop (see [`blur::levels`]).
+    blur_downsample: bool,
 
     staging_belt: wgpu::util::StagingBelt,
 }
@@ -219,6 +221,8 @@ impl Renderer {
 
             blur_state: blur::State::new(),
             blur_cache: blur::TextureCache::new(),
+            // Only where a full-resolution blur was measured too slow: a phone's GL driver.
+            blur_downsample: cfg!(target_os = "android"),
 
             // TODO: Resize belt smartly (?)
             // It would be great if the `StagingBelt` API exposed methods
@@ -1233,6 +1237,15 @@ impl Renderer {
         });
     }
 
+    /// How many times the backdrop of `blur` is halved before it is blurred.
+    fn blur_levels(&self, blur: &blur::BackdropBlur, viewport: &Viewport) -> usize {
+        if self.blur_downsample {
+            blur::levels(blur.radius * viewport.scale_factor())
+        } else {
+            0
+        }
+    }
+
     fn render_single_backdrop_blur(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -1259,16 +1272,18 @@ impl Renderer {
             );
         }
 
-        let intermediate = self.blur_cache.get_intermediate(
+        let levels = self.blur_levels(&region.blur, viewport);
+        let scratch = self.blur_cache.scratch(
             &self.engine.device,
             physical_size,
             self.engine.format,
+            levels,
         );
         self.engine.blur_pipeline().render(
             &self.engine.device,
             encoder,
             &source,
-            intermediate,
+            scratch,
             target,
             &region.blur,
             viewport,
@@ -1341,16 +1356,18 @@ impl Renderer {
                 physical_size,
             );
             {
-                let intermediate = self.blur_cache.get_intermediate(
+                let levels = self.blur_levels(&region.blur, viewport);
+                let scratch = self.blur_cache.scratch(
                     &self.engine.device,
                     physical_size,
                     self.engine.format,
+                    levels,
                 );
                 self.engine.blur_pipeline().render(
                     &self.engine.device,
                     encoder,
                     &source,
-                    intermediate,
+                    scratch,
                     &destination,
                     &region.blur,
                     viewport,
@@ -1432,12 +1449,10 @@ impl Renderer {
     ) {
         let physical_size = viewport.physical_size();
 
-        // Ensure textures exist
-        let _ = self.blur_cache.get_blur_textures(
-            &self.engine.device,
-            physical_size,
-            self.engine.format,
-        );
+        // The scratch textures are made per region, as large as its blur needs.
+        let _ =
+            self.blur_cache
+                .get_scene_copy(&self.engine.device, physical_size, self.engine.format);
 
         // Get a view from the scene_copy texture for rendering to
         let scene_copy_view = self
