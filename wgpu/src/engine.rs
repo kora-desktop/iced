@@ -175,7 +175,7 @@ impl Engine {
     /// lazy pipeline is built at once.
     ///
     /// On GL these compile on a context of their own, so frames and uploads go on meanwhile.
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     pub(crate) fn warm_up(&self) {
         #[cfg(any(feature = "image", feature = "svg"))]
         {
@@ -223,7 +223,7 @@ impl Engine {
     }
 
     /// Builds the lazy pipeline a launch recorded as `name`, unless it exists.
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     fn build_lazy(&self, name: &str) {
         match name {
             pipeline_cache::QUAD_FULL => {
@@ -243,7 +243,10 @@ impl Engine {
         self.presented.set();
     }
 
-    #[cfg(all(target_os = "android", any(feature = "image", feature = "svg")))]
+    #[cfg(all(
+        any(target_os = "android", target_os = "ios"),
+        any(feature = "image", feature = "svg")
+    ))]
     fn create_spare_image_cache(&self) -> crate::image::Cache {
         self.image_pipeline
             .create_cache(&self.device, &self.queue, &self._shell)
@@ -315,7 +318,7 @@ impl Lazy {
     }
 
     /// Builds the pipeline a launch recorded as `name`, if it is one of these.
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     fn build(&self, name: &str, device: &wgpu::Device, format: wgpu::TextureFormat) {
         match name {
             pipeline_cache::GRADIENT_FADE => {
@@ -374,7 +377,7 @@ struct Presented {
 
 impl Presented {
     /// How long [`wait`](Self::wait) waits for a window that never presents.
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     const LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
     fn set(&self) {
@@ -385,7 +388,7 @@ impl Presented {
         }
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     fn wait(&self) {
         let done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
         let _ = self
