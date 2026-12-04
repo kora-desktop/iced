@@ -223,7 +223,7 @@ kamadak-exif = "0.6"
 kurbo = "0.10"
 lilt = "0.8"
 log = "0.4"
-naga = { git = "https://github.com/playtron-os/wgpu.git", rev = "05bb38c0b2fd1fc8b969d1b48497916cc12c60a9", features = ["serialize", "deserialize"] }
+naga = { git = "https://github.com/playtron-os/wgpu.git", rev = "d33cbdba6ff603d91a783701781d5b20575a448a", features = ["serialize", "deserialize"] }
 lyon = "1.0"
 lyon_path = "1.0"
 mundy = { version = "0.2", default-features = false }
@@ -258,7 +258,7 @@ wasm-bindgen-futures = "0.4"
 wasmtimer = "0.4.2"
 web-sys = "0.3.69"
 web-time = "1.1"
-wgpu = { git = "https://github.com/playtron-os/wgpu.git", rev = "05bb38c0b2fd1fc8b969d1b48497916cc12c60a9", default-features = false, features = ["std", "wgsl"] }
+wgpu = { git = "https://github.com/playtron-os/wgpu.git", rev = "d33cbdba6ff603d91a783701781d5b20575a448a", default-features = false, features = ["std", "wgsl"] }
 #winit = { path = "../winit", default-features = false, features = ["rwh_06"] }
 winit = { git = "https://github.com/playtron-os/winit.git", rev = "99ada35511c18d879a3b61dc307e4bfc85f4b54b", default-features = false, features = ["rwh_06"] }
 wl-clipboard-rs = "0.9"
