@@ -10,7 +10,7 @@ use crate::quad;
 use crate::text;
 use crate::triangle;
 
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock};
 
 #[derive(Clone)]
 pub struct Engine {
@@ -27,6 +27,7 @@ pub struct Engine {
     cached_scale_pipeline: Arc<OnceLock<cached_scale::Pipeline>>,
     cached_draw_pipeline: Arc<OnceLock<cached_draw::Pipeline>>,
     blur_pipeline: Arc<OnceLock<blur::Pipeline>>,
+    presented: Arc<Presented>,
     #[cfg(any(feature = "image", feature = "svg"))]
     spare_image_cache: Arc<Mutex<SpareImageCache>>,
     pub(crate) primitive_storage: Arc<RwLock<primitive::Storage>>,
@@ -70,6 +71,7 @@ impl Engine {
             cached_scale_pipeline: Arc::default(),
             cached_draw_pipeline: Arc::default(),
             blur_pipeline: Arc::default(),
+            presented: Arc::default(),
             #[cfg(any(feature = "image", feature = "svg"))]
             spare_image_cache: Arc::default(),
             primitive_storage: Arc::new(RwLock::new(primitive::Storage::default())),
@@ -136,6 +138,10 @@ impl Engine {
 
     /// Builds, ahead of the first window's first frame, the image cache its renderer takes
     /// and the pipelines otherwise built when first drawn.
+    ///
+    /// On GL every call holds the one context. Without compiled programs (the first launch)
+    /// a pipeline takes 50-100 ms, so they wait for the first frame, which builds the ones it
+    /// draws with itself.
     #[cfg(target_os = "android")]
     pub(crate) fn warm_up(&self) {
         #[cfg(any(feature = "image", feature = "svg"))]
@@ -150,12 +156,23 @@ impl Engine {
             }
         }
 
+        if !crate::pipeline_cache::is_warm(&self.device) {
+            trace::with("wait for first present", || self.presented.wait());
+        }
+
+        let _ = self.quad_pipeline.gradient();
+        self.triangle_pipeline.build_gradient();
         let _ = self.gradient_fade_pipeline();
         let _ = self.cached_draw_pipeline();
         let _ = self.cached_scale_pipeline();
         let _ = self.blur_pipeline();
 
         crate::pipeline_cache::save(&self.device);
+    }
+
+    /// Tells [`warm_up`](Self::warm_up) a window presented a frame.
+    pub(crate) fn presented(&self) {
+        self.presented.set();
     }
 
     #[cfg(all(target_os = "android", any(feature = "image", feature = "svg")))]
@@ -176,6 +193,35 @@ impl Engine {
             .write()
             .expect("primitive storage should be writable")
             .trim();
+    }
+}
+
+/// Whether a window presented a frame with this engine.
+#[derive(Default)]
+struct Presented {
+    done: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Presented {
+    /// How long [`wait`](Self::wait) waits for a window that never presents.
+    #[cfg(target_os = "android")]
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+    fn set(&self) {
+        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        if !*done {
+            *done = true;
+            self.changed.notify_all();
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn wait(&self) {
+        let done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = self
+            .changed
+            .wait_timeout_while(done, Self::LIMIT, |done| !*done);
     }
 }
 

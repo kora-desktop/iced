@@ -11,6 +11,7 @@ use crate::graphics::color;
 use bytemuck::{Pod, Zeroable};
 
 use std::mem;
+use std::sync::{Arc, OnceLock};
 
 const INITIAL_INSTANCES: usize = 2_000;
 
@@ -84,8 +85,12 @@ pub struct Quad {
 #[derive(Debug, Clone)]
 pub struct Pipeline {
     solid: solid::Pipeline,
-    gradient: gradient::Pipeline,
+    /// Built when a gradient is first drawn: its shader is the costliest to compile, and most
+    /// first frames have none.
+    gradient: Arc<OnceLock<gradient::Pipeline>>,
     constant_layout: wgpu::BindGroupLayout,
+    device: wgpu::Device,
+    format: wgpu::TextureFormat,
 }
 
 #[derive(Default)]
@@ -113,6 +118,10 @@ impl State {
         if self.layers.len() <= self.prepare_layer {
             self.layers
                 .push(Layer::new(device, &pipeline.constant_layout));
+        }
+
+        if !quads.gradients.is_empty() {
+            let _ = pipeline.gradient();
         }
 
         let layer = &mut self.layers[self.prepare_layer];
@@ -148,7 +157,7 @@ impl State {
                         solid_offset += count;
                     }
                     Kind::Gradient => {
-                        pipeline.gradient.render(
+                        pipeline.gradient().render(
                             render_pass,
                             &layer.constants,
                             &layer.gradient,
@@ -188,9 +197,19 @@ impl Pipeline {
 
         Self {
             solid: solid::Pipeline::new(device, format, &constant_layout),
-            gradient: gradient::Pipeline::new(device, format, &constant_layout),
+            gradient: Arc::default(),
             constant_layout,
+            device: device.clone(),
+            format,
         }
+    }
+
+    pub(crate) fn gradient(&self) -> &gradient::Pipeline {
+        self.gradient.get_or_init(|| {
+            crate::debug::trace::with("quad gradient pipeline", || {
+                gradient::Pipeline::new(&self.device, self.format, &self.constant_layout)
+            })
+        })
     }
 }
 
