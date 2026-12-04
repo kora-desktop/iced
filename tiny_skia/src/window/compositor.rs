@@ -3,21 +3,32 @@ use crate::graphics::compositor::{self, Information};
 use crate::graphics::damage;
 use crate::graphics::error::{self, Error};
 use crate::graphics::{self, Shell, Viewport};
+use crate::window::layer;
 use crate::{Layer, Renderer, Settings};
 
 use std::collections::VecDeque;
 use std::num::NonZeroU32;
 
 pub struct Compositor {
-    context: softbuffer::Context<Box<dyn compositor::Display>>,
+    /// `None` when it draws into a [`layer::Layer`] while the GPU starts.
+    context: Option<softbuffer::Context<Box<dyn compositor::Display>>>,
     settings: Settings,
 }
 
 pub struct Surface {
-    window: softbuffer::Surface<Box<dyn compositor::Display>, Box<dyn compositor::Window>>,
+    target: Target,
     clip_mask: tiny_skia::Mask,
     frames: VecDeque<Frame>,
     max_age: u8,
+}
+
+enum Target {
+    Window(softbuffer::Surface<Box<dyn compositor::Display>, Box<dyn compositor::Window>>),
+    /// The frame stays in `pixels`, so only what changed draws again.
+    Layer {
+        layer: Option<layer::Layer>,
+        pixels: Vec<u32>,
+    },
 }
 
 #[derive(Clone)]
@@ -57,7 +68,23 @@ impl crate::graphics::Compositor for Compositor {
         ))
     }
 
+    fn cpu_first_frame(settings: graphics::Settings) -> Option<Self> {
+        layer::SUPPORTED.then(|| Compositor {
+            context: None,
+            settings: settings.into(),
+        })
+    }
+
     fn create_renderer(&self) -> Self::Renderer {
+        // Images load in the background on the GPU's first frames, so these leave them out
+        // too rather than decode them in the way.
+        if self.context.is_none() {
+            return Renderer::for_layout(
+                self.settings.default_font,
+                self.settings.default_text_size,
+            );
+        }
+
         Renderer::new(self.settings.default_font, self.settings.default_text_size)
     }
 
@@ -67,7 +94,25 @@ impl crate::graphics::Compositor for Compositor {
         width: u32,
         height: u32,
     ) -> Self::Surface {
-        let mut window = softbuffer::Surface::new(&self.context, Box::new(window.clone()) as _)
+        let Some(context) = &self.context else {
+            let layer = layer::Layer::new(&window);
+            if layer.is_none() {
+                log::warn!("No layer for the CPU first frame; the GPU draws the first one");
+            }
+
+            return Surface {
+                target: Target::Layer {
+                    layer,
+                    pixels: Vec::new(),
+                },
+                clip_mask: tiny_skia::Mask::new(width.max(1), height.max(1))
+                    .expect("Create clip mask"),
+                frames: VecDeque::new(),
+                max_age: 0,
+            };
+        };
+
+        let mut window = softbuffer::Surface::new(context, Box::new(window.clone()) as _)
             .expect("Create softbuffer surface for window");
 
         // The pixels already carry premultiplied alpha, as wgpu presents them. Wayland and
@@ -80,7 +125,7 @@ impl crate::graphics::Compositor for Compositor {
         }
 
         let mut surface = Surface {
-            window,
+            target: Target::Window(window),
             clip_mask: tiny_skia::Mask::new(1, 1).expect("Create clip mask"),
             frames: VecDeque::new(),
             max_age: 0,
@@ -94,13 +139,14 @@ impl crate::graphics::Compositor for Compositor {
     }
 
     fn configure_surface(&mut self, surface: &mut Self::Surface, width: u32, height: u32) {
-        surface
-            .window
-            .resize(
-                NonZeroU32::new(width).expect("Non-zero width"),
-                NonZeroU32::new(height).expect("Non-zero height"),
-            )
-            .expect("Resize surface");
+        if let Target::Window(window) = &mut surface.target {
+            window
+                .resize(
+                    NonZeroU32::new(width).expect("Non-zero width"),
+                    NonZeroU32::new(height).expect("Non-zero height"),
+                )
+                .expect("Resize surface");
+        }
 
         surface.clip_mask = tiny_skia::Mask::new(width, height).expect("Create clip mask");
         surface.frames.clear();
@@ -145,7 +191,10 @@ pub fn new(settings: Settings, display: impl compositor::Display) -> Compositor 
     let context =
         softbuffer::Context::new(Box::new(display) as _).expect("Create softbuffer context");
 
-    Compositor { context, settings }
+    Compositor {
+        context: Some(context),
+        settings,
+    }
 }
 
 pub fn present(
@@ -155,24 +204,85 @@ pub fn present(
     background: Color,
     on_pre_present: impl FnOnce(),
 ) -> Result<(), compositor::SurfaceError> {
+    let Surface {
+        target,
+        clip_mask,
+        frames,
+        max_age,
+    } = surface;
+
+    match target {
+        Target::Window(window) => {
+            let acquire_start = std::time::Instant::now();
+            let mut buffer = window
+                .buffer_mut()
+                .map_err(|_| compositor::SurfaceError::Lost)?;
+            crate::graphics::frame_stats::set(0, acquire_start.elapsed());
+            let record_start = std::time::Instant::now();
+
+            let age = buffer.age();
+            draw(
+                renderer,
+                &mut buffer,
+                age,
+                clip_mask,
+                frames,
+                max_age,
+                viewport,
+                background,
+            );
+
+            crate::graphics::frame_stats::set(1, record_start.elapsed());
+            on_pre_present();
+            let swap_start = std::time::Instant::now();
+            let presented = buffer.present().map_err(|_| compositor::SurfaceError::Lost);
+            crate::graphics::frame_stats::set(2, swap_start.elapsed());
+            presented
+        }
+        Target::Layer { layer, pixels } => {
+            let size = viewport.physical_size();
+            let length = size.width as usize * size.height as usize;
+
+            if pixels.len() != length {
+                pixels.clear();
+                pixels.resize(length, 0);
+                frames.clear();
+            }
+
+            let age = u8::from(!frames.is_empty());
+            draw(
+                renderer, pixels, age, clip_mask, frames, max_age, viewport, background,
+            );
+
+            on_pre_present();
+            if let Some(layer) = layer {
+                layer.present(pixels, size.width, size.height);
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Draws what changed since the frame `age` frames back into `buffer`.
+#[allow(clippy::too_many_arguments)]
+fn draw(
+    renderer: &mut Renderer,
+    buffer: &mut [u32],
+    age: u8,
+    clip_mask: &mut tiny_skia::Mask,
+    frames: &mut VecDeque<Frame>,
+    max_age: &mut u8,
+    viewport: &Viewport,
+    background: Color,
+) {
     let physical_size = viewport.physical_size();
 
-    let acquire_start = std::time::Instant::now();
-    let mut buffer = surface
-        .window
-        .buffer_mut()
-        .map_err(|_| compositor::SurfaceError::Lost)?;
-    crate::graphics::frame_stats::set(0, acquire_start.elapsed());
-    let record_start = std::time::Instant::now();
-
     let last_frame = {
-        let age = buffer.age();
-
-        surface.max_age = surface.max_age.max(age);
-        surface.frames.truncate(surface.max_age as usize);
+        *max_age = (*max_age).max(age);
+        frames.truncate(*max_age as usize);
 
         if age > 0 {
-            surface.frames.get(age as usize - 1)
+            frames.get(age as usize - 1)
         } else {
             None
         }
@@ -193,10 +303,10 @@ pub fn present(
 
     if damage.is_empty() {
         if let Some(last_frame) = last_frame {
-            surface.frames.push_front(last_frame.clone());
+            frames.push_front(last_frame.clone());
         }
     } else {
-        surface.frames.push_front(Frame {
+        frames.push_front(Frame {
             background,
             layers: renderer.layers().to_vec(),
         });
@@ -204,27 +314,14 @@ pub fn present(
         let damage = damage::group(damage, Rectangle::with_size(viewport.logical_size()));
 
         let mut pixels = tiny_skia::PixmapMut::from_bytes(
-            bytemuck::cast_slice_mut(&mut buffer),
+            bytemuck::cast_slice_mut(buffer),
             physical_size.width,
             physical_size.height,
         )
         .expect("Create pixel map");
 
-        renderer.draw(
-            &mut pixels,
-            &mut surface.clip_mask,
-            viewport,
-            &damage,
-            background,
-        );
+        renderer.draw(&mut pixels, clip_mask, viewport, &damage, background);
     }
-
-    crate::graphics::frame_stats::set(1, record_start.elapsed());
-    on_pre_present();
-    let swap_start = std::time::Instant::now();
-    let presented = buffer.present().map_err(|_| compositor::SurfaceError::Lost);
-    crate::graphics::frame_stats::set(2, swap_start.elapsed());
-    presented
 }
 
 pub fn screenshot(

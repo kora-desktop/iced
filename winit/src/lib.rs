@@ -35,6 +35,7 @@ pub mod conversion;
 #[cfg_attr(docsrs, doc(cfg(feature = "a11y")))]
 pub use iced_accessibility as a11y;
 
+mod cpu_first_frame;
 mod error;
 mod frame_log;
 mod proxy;
@@ -1045,6 +1046,9 @@ async fn run_instance<P>(
     let mut popup_cursor_position: FxHashMap<window::Id, core::Point> = FxHashMap::default();
 
     let mut compositor = None;
+    let mut cpu_first_frame: Option<
+        cpu_first_frame::Handoff<<P::Renderer as compositor::Default>::Compositor>,
+    > = None;
     let mut events = Vec::new();
     let mut messages = Vec::new();
     let mut actions = 0;
@@ -1108,6 +1112,79 @@ async fn run_instance<P>(
     }
 
     'next_event: loop {
+        // The CPU has shown the first frame and the GPU is set up: the windows move over,
+        // and the GPU's first frame covers the CPU's.
+        let switch_with = if cpu_first_frame
+            .as_ref()
+            .is_some_and(cpu_first_frame::Handoff::should_switch)
+        {
+            window_manager
+                .iter_mut()
+                .next()
+                .map(|(_, window)| window.raw.clone())
+        } else {
+            None
+        };
+
+        if let Some(first) = switch_with {
+            let _section = debug::trace::section("GPU takes over");
+            let gpu = runtime.block_on(<P::Renderer as compositor::Default>::Compositor::new(
+                graphics_settings,
+                display_handle.clone(),
+                first,
+                Shell::new(proxy.clone()),
+            ));
+
+            match gpu {
+                Ok(mut gpu) => {
+                    let mut surfaces = Vec::new();
+
+                    for (id, window) in window_manager.iter_mut() {
+                        if let Some(surface) = window.surface.take() {
+                            surfaces.push(surface);
+
+                            let size = window.state.physical_size();
+                            window.surface = Some(gpu.create_surface(
+                                window.raw.clone(),
+                                size.width,
+                                size.height,
+                            ));
+                            window.surface_version = window.state.surface_version();
+                        }
+
+                        window.renderer = gpu.create_renderer();
+
+                        #[cfg(feature = "hinting")]
+                        window.renderer.hint(window.state.scale_factor());
+
+                        let interface: Option<
+                            UserInterface<'_, P::Message, P::Theme, P::Renderer>,
+                        > = user_interfaces.remove(&id);
+
+                        if let Some(interface) = interface {
+                            let _ = user_interfaces.insert(
+                                id,
+                                interface
+                                    .relayout(window.state.logical_size(), &mut window.renderer),
+                            );
+                        }
+
+                        window.request_frame();
+                    }
+
+                    if let (Some(cpu), Some(handoff)) =
+                        (compositor.replace(gpu), cpu_first_frame.as_mut())
+                    {
+                        handoff.retire(cpu, surfaces);
+                    }
+                }
+                Err(error) => {
+                    let _ = control_sender.start_send(Control::Crash(error.into()));
+                    cpu_first_frame = None;
+                }
+            }
+        }
+
         // Empty the queue if possible
         let event = if let Ok(event) = event_receiver.try_recv() {
             Some(event)
@@ -1130,6 +1207,22 @@ async fn run_instance<P>(
                 // The first window's interface is laid out before the compositor exists, while
                 // a device started by `Compositor::prepare` is still setting up.
                 let mut early_interface = None;
+
+                // On phones, the CPU can draw the first frame while the GPU sets up.
+                if compositor.is_none()
+                    && cpu_first_frame::enabled()
+                    && let Some(cpu) =
+                        <P::Renderer as compositor::Default>::Compositor::cpu_first_frame(
+                            graphics_settings,
+                        )
+                {
+                    let proxy = proxy.clone();
+
+                    cpu_first_frame = Some(cpu_first_frame::Handoff::new(move || {
+                        proxy.send_action(Action::Tick);
+                    }));
+                    compositor = Some(cpu);
+                }
 
                 if compositor.is_none() {
                     if let Some(mut renderer) =
@@ -2014,6 +2107,14 @@ async fn run_instance<P>(
                         ) {
                             Ok(()) => {
                                 present_span.finish();
+
+                                if cpu_first_frame
+                                    .as_mut()
+                                    .is_some_and(cpu_first_frame::Handoff::presented)
+                                {
+                                    cpu_first_frame = None;
+                                }
+
                                 frame_log::frame(
                                     frame_start,
                                     frame_events,

@@ -492,6 +492,14 @@ mod early {
 
     static EARLY: Mutex<Option<(Settings, JoinHandle<Option<Gpu>>)>> = Mutex::new(None);
 
+    /// Who to tell when the early thread ends.
+    enum Wake {
+        Pending(Option<Box<dyn FnOnce() + Send>>),
+        Done,
+    }
+
+    static WAKE: Mutex<Wake> = Mutex::new(Wake::Done);
+
     pub fn start(settings: Settings) {
         let Ok(mut early) = EARLY.lock() else {
             return;
@@ -499,64 +507,97 @@ mod early {
         if early.is_some() {
             return;
         }
+        *WAKE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Wake::Pending(None);
         let thread = std::thread::Builder::new()
             .name(String::from("iced_wgpu early"))
             .spawn(move || {
-                let _thread = crate::debug::trace::section("iced_wgpu early");
-                let instance = crate::debug::trace::with("wgpu instance", || {
-                    ready(super::new_instance(settings.backends))
-                })?;
-                let options = wgpu::RequestAdapterOptions {
-                    power_preference: super::power_preference(),
-                    compatible_surface: None,
-                    force_fallback_adapter: false,
-                };
-                let adapter = crate::debug::trace::with("wgpu adapter", || {
-                    ready(instance.request_adapter(&options))
-                })?
-                .ok()?;
-                // The format a window surface is picked in on Android, which a window checks
-                // before it takes the engine.
-                let format = if crate::graphics::color::GAMMA_CORRECTION {
-                    wgpu::TextureFormat::Rgba8UnormSrgb
-                } else {
-                    wgpu::TextureFormat::Rgba8Unorm
-                };
-                let shell = Arc::new(OnceLock::new());
-                let engine = ready(super::open(
-                    &adapter,
-                    format,
-                    settings.antialiasing,
-                    Shell::new(Late(Arc::clone(&shell))),
-                ))
-                .and_then(Result::ok)
-                .map(|engine| {
-                    let warm = engine.clone();
-                    let _ = std::thread::Builder::new()
-                        .name(String::from("iced_wgpu warm"))
-                        .spawn(move || {
-                            crate::debug::trace::with("iced_wgpu warm", || warm.warm_up())
-                        });
-
-                    Ready {
-                        format,
-                        engine,
-                        shell,
-                    }
-                });
-                // The window takes the engine as soon as this thread ends, and the first frame
-                // would otherwise build these pipelines on the main thread.
-                if let Some(ready) = &engine {
-                    let engine = ready.engine.clone();
-                    let _ = std::thread::Builder::new()
-                        .name(String::from("iced_wgpu warm"))
-                        .spawn(move || engine.warm());
+                let gpu = build(settings);
+                let wake = std::mem::replace(
+                    &mut *WAKE
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    Wake::Done,
+                );
+                if let Wake::Pending(Some(ready)) = wake {
+                    ready();
                 }
-                Some((instance, adapter, engine))
+                gpu
             });
-        if let Ok(thread) = thread {
-            *early = Some((settings, thread));
+        match thread {
+            Ok(thread) => *early = Some((settings, thread)),
+            Err(_) => {
+                *WAKE
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Wake::Done
+            }
         }
+    }
+
+    /// Calls `ready` when the early thread ends, or at once when none runs.
+    pub fn when_ready(ready: Box<dyn FnOnce() + Send>) {
+        let mut wake = WAKE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Wake::Pending(waiting) = &mut *wake {
+            *waiting = Some(ready);
+        } else {
+            drop(wake);
+            ready();
+        }
+    }
+
+    fn build(settings: Settings) -> Option<Gpu> {
+        let _thread = crate::debug::trace::section("iced_wgpu early");
+        let instance = crate::debug::trace::with("wgpu instance", || {
+            ready(super::new_instance(settings.backends))
+        })?;
+        let options = wgpu::RequestAdapterOptions {
+            power_preference: super::power_preference(),
+            compatible_surface: None,
+            force_fallback_adapter: false,
+        };
+        let adapter = crate::debug::trace::with("wgpu adapter", || {
+            ready(instance.request_adapter(&options))
+        })?
+        .ok()?;
+        // The format a window surface is picked in on Android, which a window checks
+        // before it takes the engine.
+        let format = if crate::graphics::color::GAMMA_CORRECTION {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
+        let shell = Arc::new(OnceLock::new());
+        let engine = ready(super::open(
+            &adapter,
+            format,
+            settings.antialiasing,
+            Shell::new(Late(Arc::clone(&shell))),
+        ))
+        .and_then(Result::ok)
+        .map(|engine| {
+            let warm = engine.clone();
+            let _ = std::thread::Builder::new()
+                .name(String::from("iced_wgpu warm"))
+                .spawn(move || crate::debug::trace::with("iced_wgpu warm", || warm.warm_up()));
+
+            Ready {
+                format,
+                engine,
+                shell,
+            }
+        });
+        // The window takes the engine as soon as this thread ends, and the first frame
+        // would otherwise build these pipelines on the main thread.
+        if let Some(ready) = &engine {
+            let engine = ready.engine.clone();
+            let _ = std::thread::Builder::new()
+                .name(String::from("iced_wgpu warm"))
+                .spawn(move || engine.warm());
+        }
+        Some((instance, adapter, engine))
     }
 
     /// The early instance, adapter and engine, when they were made for these `settings`.
@@ -692,6 +733,14 @@ impl graphics::Compositor for Compositor {
             }
             early::start(settings);
         }
+    }
+
+    fn when_prepared(ready: Box<dyn FnOnce() + Send>) {
+        #[cfg(target_os = "android")]
+        early::when_ready(ready);
+
+        #[cfg(not(target_os = "android"))]
+        ready();
     }
 
     async fn with_backend(
