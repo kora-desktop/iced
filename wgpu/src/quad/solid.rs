@@ -54,8 +54,9 @@ impl Layer {
     }
 }
 
-/// The plain pipeline draws quads without shadows or dashes; the full one, built when a quad
-/// first needs it, draws every quad. Its shader takes a phone's GL driver most of a second.
+/// The plain pipeline draws quads without shadows or dashes until the full one, built when a
+/// quad first needs it, exists; from then on the full one draws every quad.
+/// Its shader takes a phone's GL driver most of a second to compile.
 #[derive(Debug, Clone)]
 pub struct Pipeline {
     plain: wgpu::RenderPipeline,
@@ -155,7 +156,14 @@ impl Pipeline {
         range: Range<usize>,
         effects: bool,
     ) {
-        render_pass.set_pipeline(if effects { self.effects() } else { &self.plain });
+        // Once the full pipeline exists it draws every quad: a phone GPU scrolls later with
+        // two programs in a frame than with the full one alone.
+        let pipeline = if effects {
+            self.effects()
+        } else {
+            self.full.get().unwrap_or(&self.plain)
+        };
+        render_pass.set_pipeline(pipeline);
         render_pass.set_bind_group(0, constants, &[]);
         render_pass.set_vertex_buffer(0, layer.instances.slice(..));
 
