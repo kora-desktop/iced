@@ -1040,7 +1040,7 @@ impl Renderer {
                 self.quad.render(
                     &self.engine.quad_pipeline,
                     quad_layer,
-                    scissor_rect,
+                    lab_scissor('q', scissor_rect),
                     &layer.quads,
                     &mut render_pass,
                 );
@@ -1183,7 +1183,7 @@ impl Renderer {
                 self.image.render(
                     &self.engine.image_pipeline,
                     image_layer,
-                    scissor_rect,
+                    lab_scissor('i', scissor_rect),
                     &mut render_pass,
                 );
                 render_span.finish();
@@ -1198,7 +1198,7 @@ impl Renderer {
                     &self.text_viewport,
                     text_layer,
                     &layer.text,
-                    scissor_rect,
+                    lab_scissor('t', scissor_rect),
                     &mut render_pass,
                 );
                 render_span.finish();
@@ -1211,7 +1211,7 @@ impl Renderer {
                 self.overlay_quad.render(
                     &self.engine.quad_pipeline,
                     overlay_quad_layer,
-                    scissor_rect,
+                    lab_scissor('o', scissor_rect),
                     &layer.overlay_quads,
                     &mut render_pass,
                 );
@@ -3338,4 +3338,38 @@ mod stacked_blur_tests {
 
         assert_eq!(rendered, [false, false, true, true, true, true]);
     }
+}
+
+/// Lab: primitives named in `debug.iced.skip` draw with a 1x1 scissor.
+pub(crate) fn lab_skip(c: char) -> bool {
+    static SKIP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SKIP.get_or_init(lab_property).contains(c)
+}
+
+fn lab_scissor(c: char, rect: Rectangle<u32>) -> Rectangle<u32> {
+    if lab_skip(c) { Rectangle { x: 0, y: 0, width: 1, height: 1 } } else { rect }
+}
+
+#[cfg(target_os = "android")]
+#[allow(unsafe_code)]
+fn lab_property() -> String {
+    use std::ffi::{CStr, c_char, c_int};
+    unsafe extern "C" {
+        fn __system_property_get(name: *const c_char, value: *mut c_char) -> c_int;
+    }
+    let mut value = [0 as c_char; 92];
+    // SAFETY: NUL-terminated name, PROP_VALUE_MAX buffer.
+    let length = unsafe { __system_property_get(c"debug.iced.skip".as_ptr(), value.as_mut_ptr()) };
+    if length <= 0 {
+        return String::new();
+    }
+    // SAFETY: NUL-terminated by the call.
+    let value = unsafe { CStr::from_ptr(value.as_ptr()) };
+    log::info!("lab: debug.iced.skip {value:?}");
+    value.to_string_lossy().into_owned()
+}
+
+#[cfg(not(target_os = "android"))]
+fn lab_property() -> String {
+    String::new()
 }
