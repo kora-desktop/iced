@@ -399,7 +399,7 @@ impl Pipeline {
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
-            cache: None,
+            cache: crate::pipeline_cache::get(device).as_ref(),
         });
 
         // Pipeline with destination-out blending for erasing the target region.
@@ -444,7 +444,7 @@ impl Pipeline {
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
-            cache: None,
+            cache: crate::pipeline_cache::get(device).as_ref(),
         });
 
         // Pipeline with additive blending (src + dst) for crossfade compositing.
@@ -490,7 +490,7 @@ impl Pipeline {
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
-            cache: None,
+            cache: crate::pipeline_cache::get(device).as_ref(),
         });
 
         let uniform_alignment = device.limits().min_uniform_buffer_offset_alignment;
