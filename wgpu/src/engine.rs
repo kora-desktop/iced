@@ -48,27 +48,55 @@ impl Engine {
     ) -> Self {
         let health = Health::watch(&device);
 
+        #[cfg(any(feature = "image", feature = "svg"))]
+        let image = {
+            let backend = _adapter.get_info().backend;
+            let device = &device;
+
+            move || {
+                trace::with("image pipeline", || {
+                    crate::image::Pipeline::new(device, format, backend)
+                })
+            }
+        };
+        #[cfg(not(any(feature = "image", feature = "svg")))]
+        let image = || {};
+
+        let (quad_pipeline, (text_pipeline, (triangle_pipeline, _image_pipeline))) = both(
+            || {
+                trace::with("quad pipeline", || {
+                    quad::Pipeline::new(&device, format, shell.clone())
+                })
+            },
+            || {
+                both(
+                    || {
+                        trace::with("text pipeline", || {
+                            text::Pipeline::new(&device, &queue, format)
+                        })
+                    },
+                    || {
+                        both(
+                            || {
+                                trace::with("triangle pipeline", || {
+                                    triangle::Pipeline::new(&device, format, antialiasing)
+                                })
+                            },
+                            image,
+                        )
+                    },
+                )
+            },
+        );
+
         Self {
             format,
 
-            quad_pipeline: trace::with("quad pipeline", || {
-                quad::Pipeline::new(&device, format, shell.clone())
-            }),
-            text_pipeline: trace::with("text pipeline", || {
-                text::Pipeline::new(&device, &queue, format)
-            }),
-            triangle_pipeline: trace::with("triangle pipeline", || {
-                triangle::Pipeline::new(&device, format, antialiasing)
-            }),
-
+            quad_pipeline,
+            text_pipeline,
+            triangle_pipeline,
             #[cfg(any(feature = "image", feature = "svg"))]
-            image_pipeline: {
-                let backend = _adapter.get_info().backend;
-
-                trace::with("image pipeline", || {
-                    crate::image::Pipeline::new(&device, format, backend)
-                })
-            },
+            image_pipeline: _image_pipeline,
 
             gradient_fade_pipeline: Arc::default(),
             cached_scale_pipeline: Arc::default(),
@@ -153,7 +181,8 @@ impl Engine {
 
     /// Builds, ahead of the first window's first frame, the image cache its renderer takes
     /// and the lazy pipelines the last launch's first frame drew with, in that order; then,
-    /// once a frame is presented, every other lazy pipeline.
+    /// once a frame is presented, every other lazy pipeline. With no launch recorded, every
+    /// lazy pipeline is built at once.
     ///
     /// On GL these compile on a context of their own, so frames and uploads go on meanwhile.
     #[cfg(target_os = "android")]
@@ -170,20 +199,36 @@ impl Engine {
             }
         }
 
-        for name in pipeline_cache::first_frame() {
-            self.build_lazy(&name);
-        }
+        // One save at the end, not one per pipeline built after the first frame.
+        let saving = pipeline_cache::hold_saves();
+        let first_frame = pipeline_cache::first_frame();
+        let recorded = first_frame.is_some();
+
+        pipeline_cache::ahead(|| {
+            for name in first_frame.unwrap_or_default() {
+                self.build_lazy(&name);
+            }
+            if !recorded {
+                trace::with("build other pipelines", || {
+                    for name in pipeline_cache::LAZY {
+                        self.build_lazy(name);
+                    }
+                });
+            }
+        });
 
         trace::with("wait for first present", || self.presented.wait());
 
         pipeline_cache::record_first_frame();
 
-        trace::with("build other pipelines", || {
-            let _saving = pipeline_cache::hold_saves();
-            for name in pipeline_cache::LAZY {
-                self.build_lazy(name);
-            }
-        });
+        if recorded {
+            trace::with("build other pipelines", || {
+                for name in pipeline_cache::LAZY {
+                    self.build_lazy(name);
+                }
+            });
+        }
+        drop(saving);
         pipeline_cache::save(&self.device);
     }
 
@@ -238,6 +283,23 @@ impl Engine {
             .write()
             .expect("primitive storage should be writable")
             .trim();
+    }
+}
+
+/// Runs `a` and `b` at once on Android, where wgpu compiles each pipeline on a GL context of
+/// its own: a phone's driver takes hundreds of milliseconds for some.
+fn both<A: Send, B: Send>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B + Send) -> (A, B) {
+    if cfg!(target_os = "android") {
+        std::thread::scope(|scope| {
+            let b = scope.spawn(b);
+            let a = a();
+            let b = b
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            (a, b)
+        })
+    } else {
+        (a(), b())
     }
 }
 
