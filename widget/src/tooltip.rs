@@ -439,6 +439,29 @@ pub enum Position {
     FollowCursor,
 }
 
+impl Position {
+    fn opposite(self) -> Option<Self> {
+        match self {
+            Position::Top => Some(Position::Bottom),
+            Position::Bottom => Some(Position::Top),
+            Position::Left => Some(Position::Right),
+            Position::Right => Some(Position::Left),
+            Position::FollowCursor => None,
+        }
+    }
+}
+
+/// How far `bounds`, placed at `position`, sticks out of `viewport` on that side.
+fn overflow(position: Position, bounds: Rectangle, viewport: Rectangle) -> f32 {
+    match position {
+        Position::Top => viewport.y - bounds.y,
+        Position::Bottom => bounds.y + bounds.height - (viewport.y + viewport.height),
+        Position::Left => viewport.x - bounds.x,
+        Position::Right => bounds.x + bounds.width - (viewport.x + viewport.width),
+        Position::FollowCursor => 0.0,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct State {
     hover: Hover,
@@ -538,8 +561,8 @@ where
         let x_center = self.position.x + (self.content_bounds.width - text_bounds.width) / 2.0;
         let y_center = self.position.y + (self.content_bounds.height - text_bounds.height) / 2.0;
 
-        let mut tooltip_bounds = {
-            let offset = match self.positioning {
+        let bounds_at = |positioning: Position| {
+            let offset = match positioning {
                 Position::Top => Vector::new(
                     x_center,
                     self.position.y - text_bounds.height - self.gap - self.padding,
@@ -573,6 +596,24 @@ where
                 height: text_bounds.height + self.padding * 2.0,
             }
         };
+
+        let mut tooltip_bounds = bounds_at(self.positioning);
+
+        // A tooltip with no room on its side goes to the opposite side when that one has more
+        // room, so snapping does not push it over its own widget.
+        if self.snap_within_viewport
+            && let Some(opposite) = self.positioning.opposite()
+        {
+            let outside = overflow(self.positioning, tooltip_bounds, viewport);
+
+            if outside > 0.0 {
+                let flipped = bounds_at(opposite);
+
+                if overflow(opposite, flipped, viewport) < outside {
+                    tooltip_bounds = flipped;
+                }
+            }
+        }
 
         if self.snap_within_viewport {
             if tooltip_bounds.x < viewport.x {
@@ -828,5 +869,80 @@ mod tests {
         setup.send(moved(Point::new(150.0, 80.0)), mouse::Cursor::Unavailable);
         setup.send(moved(Point::new(10.0, 10.0)), over);
         assert!(setup.shown(), "coming back does");
+    }
+
+    /// Where a 30 x 30 tooltip opens for a 40 x 20 widget at `anchor` in a 200 x 100 window.
+    fn placed(position: Position, anchor: Point, snap: bool) -> Rectangle {
+        let viewport = Rectangle::with_size(Size::new(200.0, 100.0));
+        let mut tooltip: TestTooltip<'static> = Tooltip::new(
+            Button::new(Space::new().width(40).height(20))
+                .padding(0)
+                .on_press(()),
+            Space::new().width(30).height(30),
+            position,
+        )
+        .gap(4.0)
+        .delay(Duration::ZERO)
+        .snap_within_viewport(snap);
+        let mut tree = widget::Tree::new(&tooltip as &dyn Widget<(), Theme, ()>);
+        let node = tooltip
+            .layout(
+                &mut tree,
+                &(),
+                &layout::Limits::new(Size::ZERO, viewport.size()),
+            )
+            .move_to(anchor);
+
+        let over = anchor + Vector::new(5.0, 5.0);
+        let mut messages = Vec::new();
+        tooltip.update(
+            &mut tree,
+            &Event::Mouse(mouse::Event::CursorMoved { position: over }),
+            Layout::new(&node),
+            mouse::Cursor::Available(over),
+            &(),
+            &mut Shell::new(&mut messages),
+            &viewport,
+        );
+
+        let mut overlay = tooltip
+            .overlay(&mut tree, Layout::new(&node), &(), &viewport, Vector::ZERO)
+            .expect("the hover shows the tooltip");
+        let group = overlay.as_overlay_mut().layout(&(), viewport.size());
+
+        group.children()[0].bounds()
+    }
+
+    #[test]
+    fn a_tooltip_with_no_room_above_opens_below() {
+        let bounds = placed(Position::Top, Point::new(80.0, 5.0), true);
+        assert_eq!(bounds.y, 5.0 + 20.0 + 4.0, "below the widget, not over it");
+    }
+
+    #[test]
+    fn a_tooltip_with_no_room_below_opens_above() {
+        let bounds = placed(Position::Bottom, Point::new(80.0, 75.0), true);
+        assert_eq!(bounds.y + bounds.height, 75.0 - 4.0, "above the widget");
+    }
+
+    #[test]
+    fn a_tooltip_with_no_room_on_its_side_opens_on_the_other() {
+        let left = placed(Position::Left, Point::new(0.0, 40.0), true);
+        assert_eq!(left.x, 40.0 + 4.0);
+
+        let right = placed(Position::Right, Point::new(160.0, 40.0), true);
+        assert_eq!(right.x + right.width, 160.0 - 4.0);
+    }
+
+    #[test]
+    fn a_tooltip_that_fits_keeps_its_side() {
+        let bounds = placed(Position::Top, Point::new(80.0, 70.0), true);
+        assert_eq!(bounds.y + bounds.height, 70.0 - 4.0);
+    }
+
+    #[test]
+    fn a_tooltip_that_may_leave_the_window_never_flips() {
+        let bounds = placed(Position::Top, Point::new(80.0, 5.0), false);
+        assert!(bounds.y < 0.0, "it stays above, partly outside");
     }
 }
