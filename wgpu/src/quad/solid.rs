@@ -59,6 +59,8 @@ impl Layer {
 #[derive(Debug, Clone)]
 pub struct Pipeline {
     plain: wgpu::RenderPipeline,
+    /// Lab: the pipeline `debug.iced.skip` picks for quads without effects.
+    lab: Option<wgpu::RenderPipeline>,
     full: Arc<OnceLock<wgpu::RenderPipeline>>,
     /// Whether a thread was started to build `full`.
     #[cfg(target_os = "android")]
@@ -86,9 +88,30 @@ impl Pipeline {
 
         let shader = crate::shader::QUAD_SOLID.create(device, "iced_wgpu.quad.solid.shader");
         let plain = build(device, format, &layout, &shader, "solid_fs_plain");
+        let compact = crate::lab_skip('v');
+        let fragment = match (compact, crate::lab_skip('c'), crate::lab_skip('e')) {
+            (true, true, _) => Some("solid_fs_compact_color"),
+            (true, false, _) => Some("solid_fs_compact"),
+            (false, true, _) => Some("solid_fs_color"),
+            (false, false, true) => Some("solid_fs_fast"),
+            (false, false, false) => None,
+        };
+        let lab = fragment.map(|fragment| {
+            log::warn!("lab: quad pipeline {fragment} opaque {}", crate::lab_skip('h'));
+            build_with(
+                device,
+                format,
+                &layout,
+                &shader,
+                if compact { "solid_vs_compact" } else { "solid_vs_main" },
+                fragment,
+                !crate::lab_skip('h'),
+            )
+        });
 
         Self {
             plain,
+            lab,
             full: Arc::default(),
             #[cfg(target_os = "android")]
             building: Arc::default(),
@@ -156,7 +179,7 @@ impl Pipeline {
         effects: bool,
     ) {
         // Lab: one program per frame once the full one exists.
-        let pipeline = if effects { self.effects() } else if crate::lab_skip('p') { &self.plain } else { self.full.get().unwrap_or(&self.plain) };
+        let pipeline = if effects { self.effects() } else if let Some(lab) = &self.lab { lab } else if crate::lab_skip('p') { &self.plain } else { self.full.get().unwrap_or(&self.plain) };
         render_pass.set_pipeline(pipeline);
         render_pass.set_bind_group(0, constants, &[]);
         render_pass.set_vertex_buffer(0, layer.instances.slice(..));
@@ -173,12 +196,30 @@ fn build(
     shader: &wgpu::ShaderModule,
     fragment: &str,
 ) -> wgpu::RenderPipeline {
+    build_with(device, format, layout, shader, "solid_vs_main", fragment, true)
+}
+
+fn build_with(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    vertex: &str,
+    fragment: &str,
+    blend: bool,
+) -> wgpu::RenderPipeline {
+    let mut targets = quad::color_target_state(format);
+    if !blend {
+        if let Some(target) = &mut targets[0] {
+            target.blend = None;
+        }
+    }
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("iced_wgpu.quad.solid.pipeline"),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
-            entry_point: Some("solid_vs_main"),
+            entry_point: Some(vertex),
             buffers: &[wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<Solid>() as u64,
                 step_mode: wgpu::VertexStepMode::Instance,
@@ -218,7 +259,7 @@ fn build(
         fragment: Some(wgpu::FragmentState {
             module: shader,
             entry_point: Some(fragment),
-            targets: &quad::color_target_state(format),
+            targets: &targets,
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         }),
         primitive: wgpu::PrimitiveState {

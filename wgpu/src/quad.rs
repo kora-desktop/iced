@@ -271,6 +271,11 @@ impl Layer {
     ) {
         self.update(encoder, belt, transformation, scale, clip);
 
+        for solid in &quads.solids {
+            let area = (solid.quad.size[0] * scale).min(4096.0) * (solid.quad.size[1] * scale).min(4096.0);
+            crate::lab_count(area, solid.quad.shadow_color.components()[3] > 0.0);
+        }
+
         if !quads.solids.is_empty() {
             self.solid.prepare(device, encoder, belt, &quads.solids);
         }
@@ -345,6 +350,15 @@ impl Batch {
     pub fn add(&mut self, quad: Quad, background: &Background) {
         let kind = match background {
             Background::Color(color) => {
+                if crate::lab_skip('x')
+                    && color.a <= 0.0
+                    && quad.shadow_color.components()[3] <= 0.0
+                    && (quad.border_color.components()[3] <= 0.0
+                        || quad.border_widths.iter().all(|w| *w <= 0.0))
+                {
+                    crate::lab_invisible();
+                    return;
+                }
                 let effects = quad.shadow_color.components()[3] > 0.0 || quad.border_dash[0] > 0.0;
                 self.effects |= effects;
                 self.solids.push(Solid {

@@ -783,6 +783,7 @@ impl Renderer {
         viewport: &Viewport,
     ) {
         use std::mem::ManuallyDrop;
+        lab_frame(viewport);
 
         let mut render_pass =
             ManuallyDrop::new(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -3337,6 +3338,45 @@ mod stacked_blur_tests {
         mark_post_blur_layers(&content(9, Some(12)), 8, &mut rendered);
 
         assert_eq!(rendered, [false, false, true, true, true, true]);
+    }
+}
+
+static LAB_QUADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAB_SHADOWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAB_AREA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAB_INVISIBLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAB_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Lab: counts a solid quad of `area` physical px prepared for drawing.
+pub(crate) fn lab_count(area: f32, shadow: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let _ = LAB_QUADS.fetch_add(1, Relaxed);
+    let _ = LAB_SHADOWS.fetch_add(u64::from(shadow), Relaxed);
+    let _ = LAB_AREA.fetch_add(area.max(0.0) as u64, Relaxed);
+}
+
+/// Lab: counts a quad dropped as invisible.
+pub(crate) fn lab_invisible() {
+    let _ = LAB_INVISIBLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Lab: logs the per-frame quad averages every 120 frames.
+fn lab_frame(viewport: &Viewport) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let frames = LAB_FRAMES.fetch_add(1, Relaxed) + 1;
+    if frames % 120 == 0 {
+        let quads = LAB_QUADS.swap(0, Relaxed);
+        let shadows = LAB_SHADOWS.swap(0, Relaxed);
+        let area = LAB_AREA.swap(0, Relaxed);
+        let invisible = LAB_INVISIBLE.swap(0, Relaxed);
+        let screen = u64::from(viewport.physical_width()) * u64::from(viewport.physical_height());
+        log::warn!(
+            "lab: per frame quads {} shadows {} invisible {} area {:.2} screens",
+            quads / 120,
+            shadows / 120,
+            invisible / 120,
+            area as f64 / 120.0 / screen.max(1) as f64
+        );
     }
 }
 
