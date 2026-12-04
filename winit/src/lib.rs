@@ -1126,6 +1126,20 @@ async fn run_instance<P>(
         let scale_factor = metrics.scale_factor as f32 * program.scale_factor(id);
         let safe_area = metrics.safe_area(scale_factor);
 
+        // The program learns the window's size before its first view, as it does once the
+        // window exists, so the first layout is the one at the size it has.
+        runtime.broadcast(subscription::Event::Interaction {
+            window: id,
+            event: core::Event::Window(window::Event::Opened {
+                position: None,
+                size: Size::new(
+                    metrics.width as f32 / scale_factor,
+                    metrics.height as f32 / scale_factor,
+                ),
+            }),
+            status: core::event::Status::Ignored,
+        });
+
         if safe_area != core::Padding::ZERO {
             runtime.broadcast(subscription::Event::Interaction {
                 window: id,
