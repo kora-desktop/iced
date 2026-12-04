@@ -1389,7 +1389,13 @@ where
             ..text_bounds
         };
 
-        if internal.editor.is_empty() {
+        // Text being composed with an input method stands in for the placeholder.
+        let composing = state
+            .preedit
+            .as_ref()
+            .is_some_and(|preedit| !preedit.content.is_empty());
+
+        if internal.editor.is_empty() && !composing {
             if let Some(placeholder) = self.placeholder.clone() {
                 renderer.fill_text(
                     Text {
