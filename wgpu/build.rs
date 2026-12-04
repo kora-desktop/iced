@@ -119,10 +119,7 @@ fn write_metal_libraries(out_dir: &std::path::Path) {
             entries
                 .filter_map(|entry| {
                     let path = entry.ok()?.path();
-                    let key = path
-                        .file_name()?
-                        .to_str()?
-                        .strip_suffix(".metallib")?;
+                    let key = path.file_name()?.to_str()?.strip_suffix(".metallib")?;
                     Some((u64::from_str_radix(key, 16).ok()?, path))
                 })
                 .collect()
