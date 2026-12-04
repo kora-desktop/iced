@@ -5,7 +5,7 @@ use crate::graphics::disk_cache;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// The device, its cache, the file it is saved to, and whether that file was read.
 static CACHE: Mutex<Option<(wgpu::Device, wgpu::PipelineCache, PathBuf, bool)>> = Mutex::new(None);
@@ -103,6 +103,39 @@ pub const CACHED_DRAW: &str = "cached draw";
 pub const CACHED_SCALE: &str = "cached scale";
 pub const BLUR: &str = "blur";
 
+/// Every pipeline built on first use, the likeliest to be drawn first.
+#[cfg(target_os = "android")]
+pub const LAZY: [&str; 7] = [
+    QUAD_GRADIENT,
+    QUAD_FULL,
+    TRIANGLE_GRADIENT,
+    CACHED_DRAW,
+    CACHED_SCALE,
+    GRADIENT_FADE,
+    BLUR,
+];
+
+/// How many callers hold back the save [`built`] makes.
+static HELD: AtomicUsize = AtomicUsize::new(0);
+
+/// Holds back the save after each build until dropped, for one save after many builds.
+#[cfg(target_os = "android")]
+pub fn hold_saves() -> HeldSaves {
+    let _ = HELD.fetch_add(1, Ordering::Relaxed);
+    HeldSaves(())
+}
+
+/// Returned by [`hold_saves`].
+#[cfg(target_os = "android")]
+pub struct HeldSaves(());
+
+#[cfg(target_os = "android")]
+impl Drop for HeldSaves {
+    fn drop(&mut self) {
+        let _ = HELD.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 static PRESENTED: AtomicBool = AtomicBool::new(false);
 static FIRST_FRAME: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
@@ -125,7 +158,7 @@ pub fn presented() {
 
 /// Saves the cache when a pipeline was built after the first frame, so the next launch has it.
 pub fn built(device: &wgpu::Device) {
-    if PRESENTED.load(Ordering::Relaxed) {
+    if PRESENTED.load(Ordering::Relaxed) && HELD.load(Ordering::Relaxed) == 0 {
         save(device);
     }
 }
