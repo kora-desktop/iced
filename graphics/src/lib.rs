@@ -16,6 +16,7 @@ pub mod cache;
 pub mod color;
 pub mod compositor;
 pub mod damage;
+pub mod disk_cache;
 pub mod error;
 pub mod file;
 pub mod frame_stats;

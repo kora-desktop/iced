@@ -276,7 +276,8 @@ pub struct Pipeline {
 
 impl Pipeline {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
-        let cache = cryoglyph::Cache::new(device);
+        let cache =
+            cryoglyph::Cache::with_pipeline_cache(device, crate::pipeline_cache::get(device));
         let mut atlas =
             cryoglyph::TextAtlas::with_color_mode(device, queue, &cache, format, COLOR_MODE);
 
