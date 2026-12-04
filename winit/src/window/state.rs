@@ -175,24 +175,24 @@ where
         match event {
             WindowEvent::Resized(new_size) => {
                 let size = Size::new(new_size.width, new_size.height);
+                let scale_factor = window.scale_factor() as f32 * self.scale_factor;
 
-                self.viewport = Viewport::with_physical_size(
-                    size,
-                    window.scale_factor() as f32 * self.scale_factor,
-                );
-                self.surface_version += 1;
+                if moves_surface(&self.viewport, size, scale_factor) {
+                    self.viewport = Viewport::with_physical_size(size, scale_factor);
+                    self.surface_version += 1;
+                }
             }
             WindowEvent::ScaleFactorChanged {
                 scale_factor: new_scale_factor,
                 ..
             } => {
                 let size = self.viewport.physical_size();
+                let scale_factor = *new_scale_factor as f32 * self.scale_factor;
 
-                self.viewport = Viewport::with_physical_size(
-                    size,
-                    *new_scale_factor as f32 * self.scale_factor,
-                );
-                self.surface_version += 1;
+                if moves_surface(&self.viewport, size, scale_factor) {
+                    self.viewport = Viewport::with_physical_size(size, scale_factor);
+                    self.surface_version += 1;
+                }
             }
             WindowEvent::CursorMoved { position, .. }
             | WindowEvent::Touch(Touch {
@@ -288,5 +288,33 @@ where
 
             self.theme_mode = new_mode;
         }
+    }
+}
+
+/// Whether a size and scale factor differ from the viewport's: only then must the surface be
+/// configured and the interface laid out again. Android reports a resize when just the insets
+/// moved, and at launch, with the size the window already has.
+fn moves_surface(viewport: &Viewport, size: Size<u32>, scale_factor: f32) -> bool {
+    viewport.physical_size() != size || viewport.scale_factor() != scale_factor
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_resize_to_the_same_size_leaves_the_surface_alone() {
+        let viewport = Viewport::with_physical_size(Size::new(1080, 2400), 2.75);
+
+        assert!(!moves_surface(&viewport, Size::new(1080, 2400), 2.75));
+    }
+
+    #[test]
+    fn a_new_size_or_scale_factor_moves_the_surface() {
+        let viewport = Viewport::with_physical_size(Size::new(1080, 2400), 2.75);
+
+        assert!(moves_surface(&viewport, Size::new(1080, 2200), 2.75));
+        assert!(moves_surface(&viewport, Size::new(2400, 1080), 2.75));
+        assert!(moves_surface(&viewport, Size::new(1080, 2400), 3.0));
     }
 }

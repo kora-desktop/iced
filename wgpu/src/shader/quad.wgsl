@@ -138,7 +138,10 @@ fn blurred_rows(p: vec2<f32>, first: f32, last: f32, lo: vec2<f32>, hi: vec2<f32
     let step = (b - a) / 16.0;
     var below = normal_cdf((a - p.y) / sigma);
     var alpha = 0.0;
-    for (var i = 1; i <= 16; i++) {
+    // Always 16, but read from a uniform: a GL driver that can count the steps unrolls
+    // them, and the PowerVR GE8320 then compiles this shader for most of a second.
+    let slices = 16 + min(i32(globals.scale), 0);
+    for (var i = 1; i <= slices; i++) {
         let above = normal_cdf((a + f32(i) * step - p.y) / sigma);
         let span = box_span(a + (f32(i) - 0.5) * step, lo, hi, rx, ry);
         alpha += (above - below) * (normal_cdf((span.y - p.x) / sigma) - normal_cdf((span.x - p.x) / sigma));
@@ -156,19 +159,27 @@ fn blurred_box(p: vec2<f32>, lo: vec2<f32>, hi: vec2<f32>, rx: vec4<f32>, ry: ve
     }
     let top = max(ry.x, ry.y);
     let bottom = max(ry.z, ry.w);
-    if top + bottom >= hi.y - lo.y {
-        return blurred_rows(p, lo.y, hi.y, lo, hi, rx, ry, sigma);
+
+    // The sliced rows are one band when the corners meet, else a band at the top
+    // and one at the bottom. One call in a loop, so the driver compiles it once.
+    var alpha = 0.0;
+    var bands = 1;
+    var first_end = hi.y;
+    if top + bottom < hi.y - lo.y {
+        let a = max(lo.y + top, p.y - 3.0 * sigma);
+        let b = min(hi.y - bottom, p.y + 3.0 * sigma);
+        if b > a {
+            alpha = (normal_cdf((b - p.y) / sigma) - normal_cdf((a - p.y) / sigma))
+                * (normal_cdf((hi.x - p.x) / sigma) - normal_cdf((lo.x - p.x) / sigma));
+        }
+        bands = 2;
+        first_end = lo.y + top;
     }
-    let a = max(lo.y + top, p.y - 3.0 * sigma);
-    let b = min(hi.y - bottom, p.y + 3.0 * sigma);
-    var straight = 0.0;
-    if b > a {
-        straight = (normal_cdf((b - p.y) / sigma) - normal_cdf((a - p.y) / sigma))
-            * (normal_cdf((hi.x - p.x) / sigma) - normal_cdf((lo.x - p.x) / sigma));
+    for (var band = 0; band < bands; band++) {
+        let second = band == 1;
+        alpha += blurred_rows(p, select(lo.y, hi.y - bottom, second), select(first_end, hi.y, second), lo, hi, rx, ry, sigma);
     }
-    return straight
-        + blurred_rows(p, lo.y, lo.y + top, lo, hi, rx, ry, sigma)
-        + blurred_rows(p, hi.y - bottom, hi.y, lo, hi, rx, ry, sigma);
+    return alpha;
 }
 
 // CSS's corner radii for a shadow whose box grows by `outset` (shrinks when
