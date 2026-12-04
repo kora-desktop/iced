@@ -138,10 +138,9 @@ fn blurred_rows(p: vec2<f32>, first: f32, last: f32, lo: vec2<f32>, hi: vec2<f32
     let step = (b - a) / 16.0;
     var below = normal_cdf((a - p.y) / sigma);
     var alpha = 0.0;
-    // Always 16, but read from a uniform: a GL driver that can count the steps unrolls
-    // them, and the PowerVR GE8320 then compiles this shader for most of a second.
-    let slices = 16 + min(i32(globals.scale), 0);
-    for (var i = 1; i <= slices; i++) {
+    // A count the driver can see, so it unrolls the steps: a loop it cannot count costs
+    // the PowerVR GE8320 a frame while scrolling. Its one call site keeps the compile short.
+    for (var i = 1; i <= 16; i++) {
         let above = normal_cdf((a + f32(i) * step - p.y) / sigma);
         let span = box_span(a + (f32(i) - 0.5) * step, lo, hi, rx, ry);
         alpha += (above - below) * (normal_cdf((span.y - p.x) / sigma) - normal_cdf((span.x - p.x) / sigma));
