@@ -155,7 +155,9 @@ impl Pipeline {
         range: Range<usize>,
         effects: bool,
     ) {
-        render_pass.set_pipeline(if effects { self.effects() } else { &self.plain });
+        // Lab: one program per frame once the full one exists.
+        let pipeline = if effects { self.effects() } else { self.full.get().unwrap_or(&self.plain) };
+        render_pass.set_pipeline(pipeline);
         render_pass.set_bind_group(0, constants, &[]);
         render_pass.set_vertex_buffer(0, layer.instances.slice(..));
 
