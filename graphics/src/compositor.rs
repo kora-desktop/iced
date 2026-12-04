@@ -38,6 +38,11 @@ pub trait Compositor: Sized {
         None
     }
 
+    /// Starts creating the surface of the first window on another thread, for
+    /// [`Self::create_surface`] to pick up, while its interface is laid out. Does nothing unless
+    /// the compositor gains from it.
+    fn prepare_surface(_window: impl Window + Clone, _width: u32, _height: u32) {}
+
     /// Creates a new [`Compositor`] with a backend preference.
     ///
     /// If the backend does not match the preference, it will return
