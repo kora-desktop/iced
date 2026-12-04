@@ -130,7 +130,7 @@ impl Pipeline {
                 alpha_to_coverage_enabled: false,
             },
             multiview_mask: None,
-            cache: None,
+            cache: crate::pipeline_cache::get(device).as_ref(),
         });
 
         Self { pipeline }

@@ -724,7 +724,7 @@ mod solid {
                 depth_stencil: None,
                 multisample: triangle::multisample_state(antialiasing),
                 multiview_mask: None,
-                cache: None,
+                cache: crate::pipeline_cache::get(device).as_ref(),
             });
 
             Self {
@@ -858,7 +858,7 @@ mod gradient {
                 depth_stencil: None,
                 multisample: triangle::multisample_state(antialiasing),
                 multiview_mask: None,
-                cache: None,
+                cache: crate::pipeline_cache::get(device).as_ref(),
             });
 
             Self {

@@ -39,6 +39,7 @@ mod buffer;
 mod color;
 mod engine;
 mod group;
+mod pipeline_cache;
 mod quad;
 mod shader;
 mod text;
