@@ -203,3 +203,63 @@ fn solid_fs_plain(
 
     return mixed_color * edge_coverage(dist) * layer_clip_alpha(input.position.xy);
 }
+
+// Quads with no shadow or dash, unclipped, as nine cells: the middle one, whose pixels are all
+// fill, and the eight around it with the anti-aliased edges, corners and border. Vertices
+// 48..54 draw the middle cell, 0..48 the rest.
+@vertex
+fn solid_vs_split(input: SolidVertexInput) -> SolidVertexOutput {
+    var out: SolidVertexOutput;
+
+    let box_pos = input.pos * globals.scale;
+    let box_size = input.scale * globals.scale;
+
+    var pos_snap = vec2<f32>(0.0, 0.0);
+    var scale_snap = vec2<f32>(0.0, 0.0);
+
+    if bool(input.snap) {
+        pos_snap = round(box_pos + vec2(0.001, 0.001)) - box_pos;
+        scale_snap = round(box_pos + box_size + vec2(0.001, 0.001)) - box_pos - pos_snap - box_size;
+    }
+
+    let pos = box_pos + pos_snap;
+    let size = box_size + scale_snap;
+    let border_radius = min(input.border_radius, vec4(min(input.scale.x, input.scale.y) / 2.0)) * globals.scale;
+    let border_widths = snap_border_widths(input.border_widths * globals.scale);
+
+    // Radii are [top-left, top-right, bottom-right, bottom-left], widths [top, right, bottom, left].
+    // One pixel past the corners and the border, every pixel center is fully inside the fill.
+    let r = border_radius;
+    let w = border_widths;
+    let inset_start = vec2(max(max(r.x, r.w), w.w), max(max(r.x, r.y), w.x)) + 1.0;
+    let inset_end = vec2(max(max(r.y, r.z), w.y), max(max(r.w, r.z), w.z)) + 1.0;
+
+    let outer_start = pos - vec2(0.5, 0.5);
+    let outer_end = pos + size + vec2(0.5, 0.5);
+    let inner_start = clamp(pos + inset_start, outer_start, outer_end);
+    let inner_end = clamp(pos + size - inset_end, inner_start, outer_end);
+
+    let index = input.vertex_index / 6u;
+    let cell = select(index + u32(index >= 4u), 4u, index == 8u);
+    let grid = vec2(cell % 3u, cell / 3u);
+
+    let start = select(select(inner_end, inner_start, grid == vec2(1u)), outer_start, grid == vec2(0u));
+    let end = select(select(outer_end, inner_end, grid == vec2(1u)), inner_start, grid == vec2(0u));
+    let vertex = mix(start, end, vertex_position(input.vertex_index % 6u));
+
+    out.position = globals.transform * vec4<f32>(vertex, 0.0, 1.0);
+    out.color = premultiply(input.color);
+    out.border_color = premultiply(input.border_color);
+    out.pos = pos;
+    out.scale = size;
+    out.border_radius = border_radius;
+    out.border_widths = border_widths;
+
+    return out;
+}
+
+// The middle cell of `solid_vs_split`.
+@fragment
+fn solid_fs_fill(input: SolidVertexOutput) -> @location(0) vec4<f32> {
+    return input.color;
+}
