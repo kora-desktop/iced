@@ -35,6 +35,13 @@ pub struct Compositor {
 pub struct Surface {
     surface: wgpu::Surface<'static>,
     raster: std::sync::Arc<crate::raster::Raster>,
+    /// The size it was last configured at, until a failed present asks for it again.
+    configured: Option<(u32, u32)>,
+}
+
+/// Whether a surface must be configured to be `wanted` when it was last set up as `configured`.
+fn needs_configure(configured: Option<(u32, u32)>, wanted: (u32, u32)) -> bool {
+    configured != Some(wanted)
 }
 
 impl std::ops::Deref for Surface {
@@ -857,6 +864,7 @@ impl graphics::Compositor for Compositor {
         let mut surface = Surface {
             surface,
             raster: std::sync::Arc::clone(&self.engine.raster),
+            configured: None,
         };
 
         if width > 0 && height > 0 {
@@ -867,6 +875,11 @@ impl graphics::Compositor for Compositor {
     }
 
     fn configure_surface(&mut self, surface: &mut Self::Surface, width: u32, height: u32) {
+        // Configuring a surface as it already is costs the main thread milliseconds on a phone.
+        if !needs_configure(surface.configured, (width, height)) {
+            return;
+        }
+
         // A resize must not reconfigure the surface under the frame being presented.
         surface.raster.wait();
 
@@ -911,6 +924,8 @@ impl graphics::Compositor for Compositor {
                 "unknown panic".to_string()
             };
             log::error!("Surface configure failed (will retry next frame): {msg}");
+        } else {
+            surface.configured = Some((width, height));
         }
     }
 
@@ -931,13 +946,20 @@ impl graphics::Compositor for Compositor {
         background_color: Color,
         on_pre_present: impl FnOnce(),
     ) -> Result<(), compositor::SurfaceError> {
-        present(
+        let result = present(
             renderer,
             surface,
             viewport,
             background_color,
             on_pre_present,
-        )
+        );
+
+        // An outdated or lost surface is configured again at the size it has.
+        if result.is_err() {
+            surface.configured = None;
+        }
+
+        result
     }
 
     fn screenshot(
@@ -947,5 +969,22 @@ impl graphics::Compositor for Compositor {
         background_color: Color,
     ) -> Vec<u8> {
         renderer.screenshot(viewport, background_color)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::needs_configure;
+
+    #[test]
+    fn a_surface_is_configured_once_for_a_size() {
+        assert!(needs_configure(None, (1080, 2400)));
+        assert!(!needs_configure(Some((1080, 2400)), (1080, 2400)));
+    }
+
+    #[test]
+    fn a_new_size_configures_the_surface_again() {
+        assert!(needs_configure(Some((1080, 2400)), (1080, 2200)));
+        assert!(needs_configure(Some((1080, 2400)), (2400, 1080)));
     }
 }
