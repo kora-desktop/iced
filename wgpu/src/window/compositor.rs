@@ -155,9 +155,9 @@ impl Compositor {
         } else {
             false
         };
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         let early = early::take(&settings);
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let early: Option<(wgpu::Instance, wgpu::Adapter, Option<Ready>)> = None;
         #[cfg(target_os = "android")]
         let mut prepared = early::take_surface();
@@ -339,7 +339,7 @@ impl Compositor {
 }
 
 /// An engine made before its window existed, for the format it guessed the window takes.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
 #[derive(Clone)]
 struct Ready {
     format: wgpu::TextureFormat,
@@ -349,7 +349,7 @@ struct Ready {
 }
 
 /// Forwards to the window's shell once there is one.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
 struct Late(Arc<OnceLock<Shell>>);
 
 impl graphics::shell::Notifier for Late {
@@ -500,14 +500,21 @@ fn power_preference() -> wgpu::PowerPreference {
 /// takes a while to hand the app its window, and the GL driver as long again to start and to
 /// build the pipelines. Once the window is there, its surface is made on a thread too, while
 /// the first interface is laid out.
-#[cfg(target_os = "android")]
+///
+/// On iOS the same overlaps Metal's start and the pipelines with UIKit's launch; the surface
+/// stays on the main thread, which Core Animation requires.
+#[cfg(any(target_os = "android", target_os = "ios"))]
 mod early {
     use std::pin::pin;
     use std::sync::{Condvar, Mutex};
     use std::task::{Context, Poll, Waker};
+    #[cfg(target_os = "android")]
     use std::thread::JoinHandle;
 
-    use super::{Arc, Late, OnceLock, Prepared, Ready, Settings, Shell};
+    #[cfg(target_os = "android")]
+    use super::Prepared;
+    use super::{Arc, Late, OnceLock, Ready, Settings, Shell};
+    #[cfg(target_os = "android")]
     use crate::graphics::compositor::Window;
 
     type Gpu = (wgpu::Instance, wgpu::Adapter, Option<Ready>);
@@ -539,6 +546,7 @@ mod early {
     }
 
     static EARLY: Mutex<Option<(Settings, Arc<Slot>)>> = Mutex::new(None);
+    #[cfg(target_os = "android")]
     static SURFACE: Mutex<Option<JoinHandle<Option<Prepared>>>> = Mutex::new(None);
 
     pub fn start(settings: Settings) {
@@ -582,12 +590,16 @@ mod early {
             ready(instance.request_adapter(&options))
         })?
         .ok()?;
-        // The format a window surface is picked in on Android, which a window checks
-        // before it takes the engine.
-        let format = if crate::graphics::color::GAMMA_CORRECTION {
-            wgpu::TextureFormat::Rgba8UnormSrgb
-        } else {
-            wgpu::TextureFormat::Rgba8Unorm
+        // The format a window surface is picked in (RGBA on Android, BGRA on Metal), which a
+        // window checks before it takes the engine.
+        let format = match (
+            cfg!(target_os = "ios"),
+            crate::graphics::color::GAMMA_CORRECTION,
+        ) {
+            (false, true) => wgpu::TextureFormat::Rgba8UnormSrgb,
+            (false, false) => wgpu::TextureFormat::Rgba8Unorm,
+            (true, true) => wgpu::TextureFormat::Bgra8UnormSrgb,
+            (true, false) => wgpu::TextureFormat::Bgra8Unorm,
         };
         let shell = Arc::new(OnceLock::new());
         let engine = ready(super::open(
@@ -622,6 +634,7 @@ mod early {
 
     /// Starts making and configuring `window`'s surface once the early device is ready, while
     /// the caller lays out the window's first interface. Not for a window that has none.
+    #[cfg(target_os = "android")]
     pub fn prepare_surface<W: Window + Clone>(window: W, width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;
@@ -677,6 +690,7 @@ mod early {
     }
 
     /// The surface [`prepare_surface`] made, once it is done.
+    #[cfg(target_os = "android")]
     pub fn take_surface() -> Option<Prepared> {
         let thread = SURFACE.lock().ok()?.take()?;
         crate::debug::trace::with("wait for surface", || thread.join())
@@ -856,7 +870,7 @@ impl graphics::Compositor for Compositor {
     type Surface = Surface;
 
     fn prepare(_settings: graphics::Settings) {
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         {
             let mut settings = Settings::from(_settings);
             if let Some(backends) = wgpu::Backends::from_env() {
