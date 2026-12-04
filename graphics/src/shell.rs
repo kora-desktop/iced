@@ -41,6 +41,12 @@ impl Shell {
     }
 }
 
+impl std::fmt::Debug for Shell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Shell").finish_non_exhaustive()
+    }
+}
+
 /// A type that can notify a shell of certain events.
 pub trait Notifier: Send + Sync + 'static {
     /// Requests for [`Renderer::tick`](crate::core::Renderer::tick) to
