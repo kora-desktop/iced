@@ -60,6 +60,13 @@ impl Layer {
 #[derive(Debug, Clone)]
 pub struct Pipeline {
     plain: wgpu::RenderPipeline,
+    /// The middle cells of split quads with an opaque fill, drawn without blending so a
+    /// tiling GPU skips the pixels a later opaque cell covers.
+    fill: wgpu::RenderPipeline,
+    /// The middle cells of split quads with a translucent fill.
+    fill_blended: wgpu::RenderPipeline,
+    /// The edge cells of split quads.
+    edges: wgpu::RenderPipeline,
     full: Arc<OnceLock<wgpu::RenderPipeline>>,
     /// Whether a thread was started to build `full`.
     #[cfg(target_os = "android")]
@@ -87,9 +94,17 @@ impl Pipeline {
 
         let shader = crate::shader::QUAD_SOLID.create(device, "iced_wgpu.quad.solid.shader");
         let plain = build(device, format, &layout, &shader, "solid_fs_plain");
+        let fill = build_with(device, format, &layout, &shader, "solid_vs_split", "solid_fs_fill", false);
+        let fill_blended =
+            build_with(device, format, &layout, &shader, "solid_vs_split", "solid_fs_fill", true);
+        let edges =
+            build_with(device, format, &layout, &shader, "solid_vs_split", "solid_fs_plain", true);
 
         Self {
             plain,
+            fill,
+            fill_blended,
+            edges,
             full: Arc::default(),
             #[cfg(target_os = "android")]
             building: Arc::default(),
@@ -169,6 +184,104 @@ impl Pipeline {
 
         render_pass.draw(0..6, range.start as u32..range.end as u32);
     }
+
+    /// Draws quads with no shadow or dash in an unclipped layer as a flat middle and the
+    /// anti-aliased cells around it, so most pixels skip the rounded-box math.
+    ///
+    /// The middles of a run draw before its edges, so a run ends where an edge of one quad
+    /// would land on the middle of a later one.
+    pub fn render_split<'a>(
+        &'a self,
+        render_pass: &mut wgpu::RenderPass<'a>,
+        constants: &'a wgpu::BindGroup,
+        layer: &'a Layer,
+        solids: &[Solid],
+        offset: usize,
+        scale: f32,
+    ) {
+        render_pass.set_bind_group(0, constants, &[]);
+        render_pass.set_vertex_buffer(0, layer.instances.slice(..));
+
+        let mut start = 0;
+        while start < solids.len() {
+            let end = start + split_run(&solids[start..], scale);
+            let instances = (offset + start) as u32..(offset + end) as u32;
+
+            let fill = if solids[start].is_opaque() { &self.fill } else { &self.fill_blended };
+            render_pass.set_pipeline(fill);
+            render_pass.draw(48..54, instances.clone());
+            render_pass.set_pipeline(&self.edges);
+            render_pass.draw(0..48, instances);
+
+            start = end;
+        }
+    }
+}
+
+/// Most quads one run of [`Pipeline::render_split`] takes, which bounds its overlap checks.
+const SPLIT_RUN: usize = 64;
+
+/// How many of `solids`, from the first, draw their middles before their edges unchanged:
+/// all with the same opacity, and no edge cell on a later middle.
+fn split_run(solids: &[Solid], scale: f32) -> usize {
+    let opaque = solids[0].is_opaque();
+    let cells: Vec<_> = solids.iter().take(SPLIT_RUN).map(|solid| solid.cells(scale)).collect();
+
+    for (next, (_, middle)) in cells.iter().enumerate().skip(1) {
+        let middle = grow(*middle, 1.0);
+        let hidden = solids[next].is_opaque() != opaque
+            || cells[..next].iter().any(|(outer, inner)| {
+                overlaps(middle, grow(*outer, 1.0)) && !contains(grow(*inner, -1.0), middle)
+            });
+        if hidden {
+            return next;
+        }
+    }
+
+    cells.len()
+}
+
+/// `[x0, y0, x1, y1]` grown by `amount` on every side.
+fn grow([x0, y0, x1, y1]: [f32; 4], amount: f32) -> [f32; 4] {
+    [x0 - amount, y0 - amount, x1 + amount, y1 + amount]
+}
+
+fn overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+}
+
+fn contains(outer: [f32; 4], inner: [f32; 4]) -> bool {
+    outer[0] <= inner[0] && outer[1] <= inner[1] && inner[2] <= outer[2] && inner[3] <= outer[3]
+}
+
+impl Solid {
+    /// Whether the quad has a shadow or a dashed border, which only the full shader draws.
+    pub fn has_effects(&self) -> bool {
+        self.quad.shadow_color.components()[3] > 0.0 || self.quad.border_dash[0] > 0.0
+    }
+
+    fn is_opaque(&self) -> bool {
+        self.color.components()[3] >= 1.0
+    }
+
+    /// The outer bounds and the middle cell of `solid_vs_split`, in physical pixels, as
+    /// `[x0, y0, x1, y1]`; within a pixel, since snapping is left out.
+    fn cells(&self, scale: f32) -> ([f32; 4], [f32; 4]) {
+        let quad = &self.quad;
+        let [x, y] = quad.position.map(|v| v * scale);
+        let [width, height] = quad.size.map(|v| v * scale);
+        let radius = quad.border_radius.map(|r| r.min(quad.size[0].min(quad.size[1]) / 2.0) * scale);
+        let [top, right, bottom, left] = quad.border_widths.map(|w| w * scale);
+        let [top_left, top_right, bottom_right, bottom_left] = radius;
+
+        let outer = [x - 0.5, y - 0.5, x + width + 0.5, y + height + 0.5];
+        let x0 = (x + top_left.max(bottom_left).max(left) + 1.0).clamp(outer[0], outer[2]);
+        let y0 = (y + top_left.max(top_right).max(top) + 1.0).clamp(outer[1], outer[3]);
+        let x1 = (x + width - top_right.max(bottom_right).max(right) - 1.0).clamp(x0, outer[2]);
+        let y1 = (y + height - bottom_left.max(bottom_right).max(bottom) - 1.0).clamp(y0, outer[3]);
+
+        (outer, [x0, y0, x1, y1])
+    }
 }
 
 /// The solid quad pipeline with the fragment shader `fragment`.
@@ -179,12 +292,30 @@ fn build(
     shader: &wgpu::ShaderModule,
     fragment: &str,
 ) -> wgpu::RenderPipeline {
+    build_with(device, format, layout, shader, "solid_vs_main", fragment, true)
+}
+
+/// A solid quad pipeline with the given entry points, blending or overwriting.
+fn build_with(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    vertex: &str,
+    fragment: &str,
+    blend: bool,
+) -> wgpu::RenderPipeline {
+    let mut targets = quad::color_target_state(format);
+    if !blend && let Some(target) = &mut targets[0] {
+        target.blend = None;
+    }
+
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("iced_wgpu.quad.solid.pipeline"),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
-            entry_point: Some("solid_vs_main"),
+            entry_point: Some(vertex),
             buffers: &[wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<Solid>() as u64,
                 step_mode: wgpu::VertexStepMode::Instance,
@@ -224,7 +355,7 @@ fn build(
         fragment: Some(wgpu::FragmentState {
             module: shader,
             entry_point: Some(fragment),
-            targets: &quad::color_target_state(format),
+            targets: &targets,
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         }),
         primitive: wgpu::PrimitiveState {
