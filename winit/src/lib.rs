@@ -1132,6 +1132,17 @@ async fn run_instance<P>(
                 let mut early_interface = None;
 
                 if compositor.is_none() {
+                    // Its surface is made and configured on a thread meanwhile.
+                    {
+                        let size = window.inner_size();
+
+                        <P::Renderer as compositor::Default>::Compositor::prepare_surface(
+                            window.clone(),
+                            size.width,
+                            size.height,
+                        );
+                    }
+
                     if let Some(mut renderer) =
                         <P::Renderer as compositor::Default>::Compositor::layout_renderer(
                             graphics_settings,
