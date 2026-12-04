@@ -1039,6 +1039,16 @@ enum Control {
     SetAutomaticWindowTabbing(bool),
 }
 
+/// Whether `event` only moves the cursor or a finger.
+#[cfg(feature = "a11y")]
+fn is_pointer_move(event: &core::Event) -> bool {
+    matches!(
+        event,
+        core::Event::Mouse(core::mouse::Event::CursorMoved { .. })
+            | core::Event::Touch(core::touch::Event::FingerMoved { .. })
+    )
+}
+
 async fn run_instance<P>(
     mut program: program::Instance<P>,
     mut runtime: Runtime<P::Executor, Proxy<P::Message>, Action<P::Message>>,
@@ -2723,9 +2733,11 @@ async fn run_instance<P>(
                             }
 
                             // Input can change what a screen reader reads (focus, a
-                            // pressed toggle) without a message.
+                            // pressed toggle) without a message. A moving pointer or finger
+                            // alone does not, and rebuilding the tree for every move made
+                            // scrolling late while a screen reader listened.
                             #[cfg(feature = "a11y")]
-                            {
+                            if !window_events.iter().all(is_pointer_move) {
                                 a11y_tree_dirty = true;
                             }
 
