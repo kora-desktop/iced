@@ -2,6 +2,8 @@
 //!
 //! The parsed naga module ships in the binary, so a phone does not spend tens of milliseconds of
 //! its launch parsing WGSL. The joined WGSL ships too, for WebGPU and as a fallback.
+//!
+//! On an iOS device it also lists the Metal libraries in `metal/` (see `src/metal.rs`).
 
 use std::env;
 use std::fmt::Write as _;
@@ -99,4 +101,48 @@ fn main() {
     }
 
     fs::write(out_dir.join("shaders.rs"), code).expect("write the shader table");
+
+    let ios_device = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios")
+        && env::var("CARGO_CFG_TARGET_ABI").as_deref() != Ok("sim");
+    if ios_device {
+        write_metal_libraries(&out_dir);
+    }
+}
+
+/// Lists every `metal/<key>.metallib` for `src/metal.rs`.
+fn write_metal_libraries(out_dir: &std::path::Path) {
+    let metal_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("metal");
+    println!("cargo::rerun-if-changed={}", metal_dir.display());
+
+    let mut libraries: Vec<(u64, PathBuf)> = fs::read_dir(&metal_dir)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| {
+                    let path = entry.ok()?.path();
+                    let key = path
+                        .file_name()?
+                        .to_str()?
+                        .strip_suffix(".metallib")?;
+                    Some((u64::from_str_radix(key, 16).ok()?, path))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    libraries.sort();
+
+    let mut code = String::from(
+        "const LIBRARIES: &[wgpu::hal::metal::precompiled::PrecompiledLibrary] = &[\n",
+    );
+    for (key, path) in libraries {
+        writeln!(
+            code,
+            "    wgpu::hal::metal::precompiled::PrecompiledLibrary {{ \
+             key: {key:#018x}, metallib: include_bytes!({:?}) }},",
+            path.display().to_string(),
+        )
+        .unwrap();
+    }
+    code.push_str("];\n");
+
+    fs::write(out_dir.join("metal_libraries.rs"), code).expect("write the Metal library table");
 }
