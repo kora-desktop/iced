@@ -279,6 +279,12 @@ impl Pipeline {
             gradient: gradient::Pipeline::new(device, format, antialiasing),
         }
     }
+
+    /// Builds the gradient pipeline ahead of its first use.
+    #[cfg(target_os = "android")]
+    pub(crate) fn build_gradient(&self) {
+        let _ = self.gradient.pipeline();
+    }
 }
 
 fn render<'a>(
@@ -516,7 +522,7 @@ impl Layer {
                 }
                 Mesh::Gradient { buffers, .. } => {
                     if last_is_solid.unwrap_or(true) {
-                        render_pass.set_pipeline(&gradient.pipeline);
+                        render_pass.set_pipeline(gradient.pipeline());
 
                         last_is_solid = Some(false);
                     }
@@ -724,7 +730,7 @@ mod solid {
                 depth_stencil: None,
                 multisample: triangle::multisample_state(antialiasing),
                 multiview_mask: None,
-                cache: None,
+                cache: crate::pipeline_cache::get(device).as_ref(),
             });
 
             Self {
@@ -741,10 +747,17 @@ mod gradient {
     use crate::graphics::mesh;
     use crate::triangle;
 
+    use std::sync::{Arc, OnceLock};
+
     #[derive(Debug, Clone)]
     pub struct Pipeline {
-        pub pipeline: wgpu::RenderPipeline,
+        /// Built when a gradient mesh is first drawn, since its shader is slow to compile.
+        pipeline: Arc<OnceLock<wgpu::RenderPipeline>>,
         pub constants_layout: wgpu::BindGroupLayout,
+        layout: wgpu::PipelineLayout,
+        device: wgpu::Device,
+        format: wgpu::TextureFormat,
+        antialiasing: Option<Antialiasing>,
     }
 
     #[derive(Debug)]
@@ -817,12 +830,35 @@ mod gradient {
                 immediate_size: 0,
             });
 
+            Self {
+                pipeline: Arc::default(),
+                constants_layout,
+                layout,
+                device: device.clone(),
+                format,
+                antialiasing,
+            }
+        }
+
+        pub fn pipeline(&self) -> &wgpu::RenderPipeline {
+            crate::pipeline_cache::used(crate::pipeline_cache::TRIANGLE_GRADIENT);
+            self.pipeline.get_or_init(|| {
+                let pipeline =
+                    crate::debug::trace::with("triangle gradient pipeline", || self.build());
+                crate::pipeline_cache::built(&self.device);
+                pipeline
+            })
+        }
+
+        fn build(&self) -> wgpu::RenderPipeline {
+            let (device, format, antialiasing) = (&self.device, self.format, self.antialiasing);
+
             let shader = crate::shader::TRIANGLE_GRADIENT
                 .create(device, "iced_wgpu.triangle.gradient.shader");
 
-            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("iced_wgpu.triangle.gradient.pipeline"),
-                layout: Some(&layout),
+                layout: Some(&self.layout),
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("gradient_vs_main"),
@@ -858,13 +894,8 @@ mod gradient {
                 depth_stencil: None,
                 multisample: triangle::multisample_state(antialiasing),
                 multiview_mask: None,
-                cache: None,
-            });
-
-            Self {
-                pipeline,
-                constants_layout,
-            }
+                cache: crate::pipeline_cache::get(device).as_ref(),
+            })
         }
     }
 }

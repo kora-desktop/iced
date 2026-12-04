@@ -6,11 +6,12 @@ use solid::Solid;
 
 use crate::core::{Background, Rectangle, Transformation};
 use crate::graphics;
-use crate::graphics::color;
+use crate::graphics::{Shell, color};
 
 use bytemuck::{Pod, Zeroable};
 
 use std::mem;
+use std::sync::{Arc, OnceLock};
 
 const INITIAL_INSTANCES: usize = 2_000;
 
@@ -84,8 +85,12 @@ pub struct Quad {
 #[derive(Debug, Clone)]
 pub struct Pipeline {
     solid: solid::Pipeline,
-    gradient: gradient::Pipeline,
+    /// Built when a gradient is first drawn: its shader is the costliest to compile, and most
+    /// first frames have none.
+    gradient: Arc<OnceLock<gradient::Pipeline>>,
     constant_layout: wgpu::BindGroupLayout,
+    device: wgpu::Device,
+    format: wgpu::TextureFormat,
 }
 
 #[derive(Default)]
@@ -113,6 +118,13 @@ impl State {
         if self.layers.len() <= self.prepare_layer {
             self.layers
                 .push(Layer::new(device, &pipeline.constant_layout));
+        }
+
+        if !quads.gradients.is_empty() {
+            let _ = pipeline.gradient();
+        }
+        if quads.effects {
+            let _ = pipeline.solid.effects();
         }
 
         let layer = &mut self.layers[self.prepare_layer];
@@ -143,12 +155,13 @@ impl State {
                             &layer.constants,
                             &layer.solid,
                             solid_offset..(solid_offset + count),
+                            quads.effects,
                         );
 
                         solid_offset += count;
                     }
                     Kind::Gradient => {
-                        pipeline.gradient.render(
+                        pipeline.gradient().render(
                             render_pass,
                             &layer.constants,
                             &layer.gradient,
@@ -168,7 +181,7 @@ impl State {
 }
 
 impl Pipeline {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Pipeline {
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, shell: Shell) -> Pipeline {
         let constant_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("iced_wgpu::quad uniforms layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -187,10 +200,28 @@ impl Pipeline {
         });
 
         Self {
-            solid: solid::Pipeline::new(device, format, &constant_layout),
-            gradient: gradient::Pipeline::new(device, format, &constant_layout),
+            solid: solid::Pipeline::new(device, format, &constant_layout, shell),
+            gradient: Arc::default(),
             constant_layout,
+            device: device.clone(),
+            format,
         }
+    }
+
+    pub(crate) fn gradient(&self) -> &gradient::Pipeline {
+        crate::pipeline_cache::used(crate::pipeline_cache::QUAD_GRADIENT);
+        self.gradient.get_or_init(|| {
+            let pipeline = crate::debug::trace::with("quad gradient pipeline", || {
+                gradient::Pipeline::new(&self.device, self.format, &self.constant_layout)
+            });
+            crate::pipeline_cache::built(&self.device);
+            pipeline
+        })
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn full(&self) -> &wgpu::RenderPipeline {
+        self.solid.full()
     }
 }
 
@@ -282,6 +313,10 @@ pub struct Batch {
 
     /// The quad order of the [`Layer`].
     order: Order,
+
+    /// Whether a solid quad has a shadow or a dashed border, which only the full solid
+    /// pipeline draws.
+    effects: bool,
 }
 
 /// The quad order of a [`Layer`]; stored as a tuple of the quad type & its count.
@@ -310,6 +345,8 @@ impl Batch {
     pub fn add(&mut self, quad: Quad, background: &Background) {
         let kind = match background {
             Background::Color(color) => {
+                self.effects |=
+                    quad.shadow_color.components()[3] > 0.0 || quad.border_dash[0] > 0.0;
                 self.solids.push(Solid {
                     color: color::pack(*color),
                     quad,
@@ -344,12 +381,14 @@ impl Batch {
         self.solids.clear();
         self.gradients.clear();
         self.order.clear();
+        self.effects = false;
     }
 
     pub fn append(&mut self, batch: &mut Batch) {
         self.solids.append(&mut batch.solids);
         self.gradients.append(&mut batch.gradients);
         self.order.append(&mut batch.order);
+        self.effects |= batch.effects;
     }
 }
 

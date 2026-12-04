@@ -5,12 +5,13 @@ use crate::debug::trace;
 use crate::gradient_fade;
 use crate::graphics::{Antialiasing, Shell};
 use crate::health::Health;
+use crate::pipeline_cache;
 use crate::primitive;
 use crate::quad;
 use crate::text;
 use crate::triangle;
 
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock};
 
 #[derive(Clone)]
 pub struct Engine {
@@ -23,14 +24,13 @@ pub struct Engine {
     pub(crate) triangle_pipeline: triangle::Pipeline,
     #[cfg(any(feature = "image", feature = "svg"))]
     pub(crate) image_pipeline: crate::image::Pipeline,
-    gradient_fade_pipeline: Arc<OnceLock<gradient_fade::Pipeline>>,
-    cached_scale_pipeline: Arc<OnceLock<cached_scale::Pipeline>>,
-    cached_draw_pipeline: Arc<OnceLock<cached_draw::Pipeline>>,
-    blur_pipeline: Arc<OnceLock<blur::Pipeline>>,
+    lazy: Arc<Lazy>,
+    presented: Arc<Presented>,
     #[cfg(any(feature = "image", feature = "svg"))]
     spare_image_cache: Arc<Mutex<SpareImageCache>>,
     pub(crate) primitive_storage: Arc<RwLock<primitive::Storage>>,
     pub(crate) health: Arc<Health>,
+    pub(crate) raster: Arc<crate::raster::Raster>,
     _shell: Shell,
 }
 
@@ -45,34 +45,86 @@ impl Engine {
     ) -> Self {
         let health = Health::watch(&device);
 
+        #[cfg(any(feature = "image", feature = "svg"))]
+        let image = {
+            let backend = _adapter.get_info().backend;
+            let device = &device;
+
+            move || {
+                trace::with("image pipeline", || {
+                    crate::image::Pipeline::new(device, format, backend)
+                })
+            }
+        };
+        #[cfg(not(any(feature = "image", feature = "svg")))]
+        let image = || {};
+
+        let lazy = Arc::new(Lazy::default());
+
+        // The lazy pipelines a first frame is likely to draw with build alongside the others.
+        #[cfg(target_os = "android")]
+        let early = || {
+            let names = pipeline_cache::first_frame().unwrap_or_else(|| {
+                vec![
+                    String::from(pipeline_cache::CACHED_DRAW),
+                    String::from(pipeline_cache::BLUR),
+                ]
+            });
+            pipeline_cache::ahead(|| {
+                for name in names {
+                    lazy.build(&name, &device, format);
+                }
+            });
+        };
+        #[cfg(not(target_os = "android"))]
+        let early = || {};
+
+        let ((), (quad_pipeline, (text_pipeline, (triangle_pipeline, _image_pipeline)))) =
+            both(early, || {
+                both(
+                    || {
+                        trace::with("quad pipeline", || {
+                            quad::Pipeline::new(&device, format, shell.clone())
+                        })
+                    },
+                    || {
+                        both(
+                            || {
+                                trace::with("text pipeline", || {
+                                    text::Pipeline::new(&device, &queue, format)
+                                })
+                            },
+                            || {
+                                both(
+                                    || {
+                                        trace::with("triangle pipeline", || {
+                                            triangle::Pipeline::new(&device, format, antialiasing)
+                                        })
+                                    },
+                                    image,
+                                )
+                            },
+                        )
+                    },
+                )
+            });
+
         Self {
             format,
 
-            quad_pipeline: trace::with("quad pipeline", || quad::Pipeline::new(&device, format)),
-            text_pipeline: trace::with("text pipeline", || {
-                text::Pipeline::new(&device, &queue, format)
-            }),
-            triangle_pipeline: trace::with("triangle pipeline", || {
-                triangle::Pipeline::new(&device, format, antialiasing)
-            }),
-
+            quad_pipeline,
+            text_pipeline,
+            triangle_pipeline,
             #[cfg(any(feature = "image", feature = "svg"))]
-            image_pipeline: {
-                let backend = _adapter.get_info().backend;
+            image_pipeline: _image_pipeline,
 
-                trace::with("image pipeline", || {
-                    crate::image::Pipeline::new(&device, format, backend)
-                })
-            },
-
-            gradient_fade_pipeline: Arc::default(),
-            cached_scale_pipeline: Arc::default(),
-            cached_draw_pipeline: Arc::default(),
-            blur_pipeline: Arc::default(),
+            lazy,
+            presented: Arc::default(),
             #[cfg(any(feature = "image", feature = "svg"))]
             spare_image_cache: Arc::default(),
             primitive_storage: Arc::new(RwLock::new(primitive::Storage::default())),
             health,
+            raster: Arc::default(),
 
             device,
             queue,
@@ -80,46 +132,24 @@ impl Engine {
         }
     }
 
-    // Each pipeline below compiles its shaders on first use: most screens draw none of them, and
-    // on a phone's GL driver every pipeline costs milliseconds at start-up.
-
     pub(crate) fn gradient_fade_pipeline(&self) -> &gradient_fade::Pipeline {
-        self.gradient_fade_pipeline.get_or_init(|| {
-            trace::with("gradient fade pipeline", || {
-                gradient_fade::Pipeline::new(&self.device, self.format)
-            })
-        })
+        pipeline_cache::used(pipeline_cache::GRADIENT_FADE);
+        self.lazy.gradient_fade(&self.device, self.format)
     }
 
     pub(crate) fn cached_scale_pipeline(&self) -> &cached_scale::Pipeline {
-        self.cached_scale_pipeline.get_or_init(|| {
-            trace::with("cached scale pipeline", || {
-                cached_scale::Pipeline::new(&self.device, self.format)
-            })
-        })
+        pipeline_cache::used(pipeline_cache::CACHED_SCALE);
+        self.lazy.cached_scale(&self.device, self.format)
     }
 
     pub(crate) fn cached_draw_pipeline(&self) -> &cached_draw::Pipeline {
-        self.cached_draw_pipeline.get_or_init(|| {
-            trace::with("cached draw pipeline", || {
-                cached_draw::Pipeline::new(&self.device, self.format)
-            })
-        })
+        pipeline_cache::used(pipeline_cache::CACHED_DRAW);
+        self.lazy.cached_draw(&self.device, self.format)
     }
 
     pub(crate) fn blur_pipeline(&self) -> &blur::Pipeline {
-        self.blur_pipeline.get_or_init(|| {
-            trace::with("blur pipeline", || {
-                blur::Pipeline::new(&self.device, self.format)
-            })
-        })
-    }
-
-    /// Builds the lazy pipelines a first screen usually draws, so it does not wait on them.
-    #[cfg(target_os = "android")]
-    pub(crate) fn warm(&self) {
-        let _ = self.gradient_fade_pipeline();
-        let _ = self.blur_pipeline();
+        pipeline_cache::used(pipeline_cache::BLUR);
+        self.lazy.blur(&self.device, self.format)
     }
 
     #[cfg(any(feature = "image", feature = "svg"))]
@@ -140,7 +170,11 @@ impl Engine {
     }
 
     /// Builds, ahead of the first window's first frame, the image cache its renderer takes
-    /// and the pipelines otherwise built when first drawn.
+    /// and the lazy pipelines the last launch's first frame drew with, in that order; then,
+    /// once a frame is presented, every other lazy pipeline. With no launch recorded, every
+    /// lazy pipeline is built at once.
+    ///
+    /// On GL these compile on a context of their own, so frames and uploads go on meanwhile.
     #[cfg(target_os = "android")]
     pub(crate) fn warm_up(&self) {
         #[cfg(any(feature = "image", feature = "svg"))]
@@ -155,10 +189,58 @@ impl Engine {
             }
         }
 
-        let _ = self.gradient_fade_pipeline();
-        let _ = self.cached_draw_pipeline();
-        let _ = self.cached_scale_pipeline();
-        let _ = self.blur_pipeline();
+        // One save at the end, not one per pipeline built after the first frame.
+        let saving = pipeline_cache::hold_saves();
+        let first_frame = pipeline_cache::first_frame();
+        let recorded = first_frame.is_some();
+
+        pipeline_cache::ahead(|| {
+            for name in first_frame.unwrap_or_default() {
+                self.build_lazy(&name);
+            }
+            if !recorded {
+                trace::with("build other pipelines", || {
+                    for name in pipeline_cache::LAZY {
+                        self.build_lazy(name);
+                    }
+                });
+            }
+        });
+
+        trace::with("wait for first present", || self.presented.wait());
+
+        pipeline_cache::record_first_frame();
+
+        if recorded {
+            trace::with("build other pipelines", || {
+                for name in pipeline_cache::LAZY {
+                    self.build_lazy(name);
+                }
+            });
+        }
+        drop(saving);
+        pipeline_cache::save(&self.device);
+    }
+
+    /// Builds the lazy pipeline a launch recorded as `name`, unless it exists.
+    #[cfg(target_os = "android")]
+    fn build_lazy(&self, name: &str) {
+        match name {
+            pipeline_cache::QUAD_FULL => {
+                let _ = self.quad_pipeline.full();
+            }
+            pipeline_cache::QUAD_GRADIENT => {
+                let _ = self.quad_pipeline.gradient();
+            }
+            pipeline_cache::TRIANGLE_GRADIENT => self.triangle_pipeline.build_gradient(),
+            _ => self.lazy.build(name, &self.device, self.format),
+        }
+    }
+
+    /// Tells [`warm_up`](Self::warm_up) a window presented a frame.
+    pub(crate) fn presented(&self) {
+        pipeline_cache::presented();
+        self.presented.set();
     }
 
     #[cfg(all(target_os = "android", any(feature = "image", feature = "svg")))]
@@ -179,6 +261,136 @@ impl Engine {
             .write()
             .expect("primitive storage should be writable")
             .trim();
+    }
+}
+
+/// The pipelines of an [`Engine`] built on first use: most screens draw none of them, and on a
+/// phone's GL driver every pipeline costs milliseconds at start-up.
+#[derive(Default)]
+struct Lazy {
+    gradient_fade: OnceLock<gradient_fade::Pipeline>,
+    cached_scale: OnceLock<cached_scale::Pipeline>,
+    cached_draw: OnceLock<cached_draw::Pipeline>,
+    blur: OnceLock<blur::Pipeline>,
+}
+
+impl Lazy {
+    fn gradient_fade(
+        &self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> &gradient_fade::Pipeline {
+        build(
+            &self.gradient_fade,
+            "gradient fade pipeline",
+            device,
+            || gradient_fade::Pipeline::new(device, format),
+        )
+    }
+
+    fn cached_scale(
+        &self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> &cached_scale::Pipeline {
+        build(&self.cached_scale, "cached scale pipeline", device, || {
+            cached_scale::Pipeline::new(device, format)
+        })
+    }
+
+    fn cached_draw(
+        &self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> &cached_draw::Pipeline {
+        build(&self.cached_draw, "cached draw pipeline", device, || {
+            cached_draw::Pipeline::new(device, format)
+        })
+    }
+
+    fn blur(&self, device: &wgpu::Device, format: wgpu::TextureFormat) -> &blur::Pipeline {
+        build(&self.blur, "blur pipeline", device, || {
+            blur::Pipeline::new(device, format)
+        })
+    }
+
+    /// Builds the pipeline a launch recorded as `name`, if it is one of these.
+    #[cfg(target_os = "android")]
+    fn build(&self, name: &str, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        match name {
+            pipeline_cache::GRADIENT_FADE => {
+                let _ = self.gradient_fade(device, format);
+            }
+            pipeline_cache::CACHED_SCALE => {
+                let _ = self.cached_scale(device, format);
+            }
+            pipeline_cache::CACHED_DRAW => {
+                let _ = self.cached_draw(device, format);
+            }
+            pipeline_cache::BLUR => {
+                let _ = self.blur(device, format);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn build<'a, T>(
+    pipeline: &'a OnceLock<T>,
+    name: &str,
+    device: &wgpu::Device,
+    new: impl FnOnce() -> T,
+) -> &'a T {
+    pipeline.get_or_init(|| {
+        let pipeline = trace::with(name, new);
+        pipeline_cache::built(device);
+        pipeline
+    })
+}
+
+/// Runs `a` and `b` at once on Android, where wgpu compiles each pipeline on a GL context of
+/// its own: a phone's driver takes hundreds of milliseconds for some.
+fn both<A: Send, B: Send>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B + Send) -> (A, B) {
+    if cfg!(target_os = "android") {
+        std::thread::scope(|scope| {
+            let b = scope.spawn(b);
+            let a = a();
+            let b = b
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            (a, b)
+        })
+    } else {
+        (a(), b())
+    }
+}
+
+/// Whether a window presented a frame with this engine.
+#[derive(Default)]
+struct Presented {
+    done: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Presented {
+    /// How long [`wait`](Self::wait) waits for a window that never presents.
+    #[cfg(target_os = "android")]
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+    fn set(&self) {
+        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        if !*done {
+            *done = true;
+            self.changed.notify_all();
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn wait(&self) {
+        let done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = self
+            .changed
+            .wait_timeout_while(done, Self::LIMIT, |done| !*done);
     }
 }
 

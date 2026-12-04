@@ -180,6 +180,79 @@ struct PassGeometry {
     total_radius: f32,
 }
 
+impl PassGeometry {
+    fn new(blur: &BackdropBlur, viewport: &Viewport) -> Self {
+        let physical_size = viewport.physical_size();
+        let scale_factor = viewport.scale_factor();
+
+        // Calculate normalized clip bounds (original widget bounds for SDF)
+        let bounds = blur.physical_bounds(scale_factor);
+        let clip_bounds = [
+            bounds.x / physical_size.width as f32,
+            bounds.y / physical_size.height as f32,
+            bounds.width / physical_size.width as f32,
+            bounds.height / physical_size.height as f32,
+        ];
+
+        let total_radius = blur.radius * scale_factor;
+        let tex_width = physical_size.width as f32;
+        let tex_height = physical_size.height as f32;
+
+        // Calculate expanded quad bounds (add padding to sample beyond edges)
+        // W3C box blur formula: d = floor(sigma * 1.88 + 0.5)
+        // Each box blur pass samples ±(d-1)/2 ≈ ±sigma pixels
+        // After 3 passes, the effective sampling range compounds slightly
+        // Using 3*sigma as padding provides good coverage
+        let padding = total_radius * 3.0;
+        let expanded_x = (bounds.x - padding).max(0.0);
+        let expanded_y = (bounds.y - padding).max(0.0);
+        let expanded_right = (bounds.x + bounds.width + padding).min(tex_width);
+        let expanded_bottom = (bounds.y + bounds.height + padding).min(tex_height);
+        let quad_bounds = [
+            expanded_x / tex_width,
+            expanded_y / tex_height,
+            (expanded_right - expanded_x) / tex_width,
+            (expanded_bottom - expanded_y) / tex_height,
+        ];
+
+        log::trace!(
+            "blur render: logical_bounds={:?}, physical_bounds=({:.1},{:.1},{:.1},{:.1}), \
+             expanded_quad=({:.1},{:.1},{:.1},{:.1}), radius={:.1}",
+            blur.bounds,
+            bounds.x,
+            bounds.y,
+            bounds.width,
+            bounds.height,
+            expanded_x,
+            expanded_y,
+            expanded_right - expanded_x,
+            expanded_bottom - expanded_y,
+            total_radius
+        );
+
+        // Scale border radius by scale factor
+        let scaled_border_radius = clamp_border_radii(
+            [
+                blur.border_radius[0] * scale_factor,
+                blur.border_radius[1] * scale_factor,
+                blur.border_radius[2] * scale_factor,
+                blur.border_radius[3] * scale_factor,
+            ],
+            bounds.width,
+            bounds.height,
+        );
+
+        Self {
+            quad_bounds,
+            clip_bounds,
+            border_radius: scaled_border_radius,
+            tex_width,
+            tex_height,
+            total_radius,
+        }
+    }
+}
+
 /// Whether a region needs the restore pass.
 ///
 /// The erase pass always clears the whole region, and only the final pass puts
@@ -277,6 +350,85 @@ fn build_uniforms(
         fade_params: [fade_start, 0.0, alpha, fade_end],
         filter_params: [saturation, srgb, f32::from(fade_direction), 0.0],
     });
+
+    all
+}
+
+/// A blur this many device pixels wide, or wider, is blurred on a halved backdrop.
+const LEVEL_SIGMA: f32 = 8.0;
+
+/// The most times a backdrop is halved.
+const MAX_LEVELS: usize = 4;
+
+/// How many times the backdrop of a blur of `sigma` device pixels is halved before it is
+/// blurred: until halving again would leave less than [`LEVEL_SIGMA`].
+///
+/// A blur's cost grows with its radius and area, and a phone GPU spent ~100 ms a frame on one
+/// toast at full resolution. Halving is what browsers do; the box passes then still span
+/// enough texels to stay smooth when the result is scaled back up.
+pub(crate) fn levels(sigma: f32) -> usize {
+    let mut levels = 0;
+    while levels < MAX_LEVELS && sigma / (2u32 << levels) as f32 >= LEVEL_SIGMA {
+        levels += 1;
+    }
+    levels
+}
+
+/// The size of a backdrop halved `level` times.
+pub(crate) fn level_size(size: Size<u32>, level: usize) -> Size<u32> {
+    Size::new(
+        size.width.div_ceil(1 << level).max(1),
+        size.height.div_ceil(1 << level).max(1),
+    )
+}
+
+/// Builds every uniform block for one region blurred on halved backdrops, in execution order:
+/// erase, restore, one copy per level, six box passes on the smallest level, then the final
+/// pass that scales the result up into the region.
+fn build_level_uniforms(
+    geo: &PassGeometry,
+    levels: &[Size<u32>],
+    fade_direction: u8,
+    fade_start: f32,
+    fade_end: f32,
+    alpha: f32,
+    saturation: f32,
+    srgb: f32,
+) -> Vec<BlurUniforms> {
+    let full = build_uniforms(
+        geo,
+        fade_direction,
+        fade_start,
+        fade_end,
+        alpha,
+        saturation,
+        srgb,
+    );
+    let identity = [1.0, srgb, f32::from(fade_direction), 0.0];
+    let copy = |size: Size<u32>, radius: f32, direction: f32| BlurUniforms {
+        quad_bounds: geo.quad_bounds,
+        clip_bounds: geo.quad_bounds,
+        params: [radius, direction, size.width as f32, size.height as f32],
+        border_radius: [0.0; 4],
+        fade_params: [1.0, 0.0, 1.0, 0.0],
+        filter_params: identity,
+    };
+
+    // Erase, and restore when there is one.
+    let mut all: Vec<BlurUniforms> = full[..full.len() - 6].to_vec();
+
+    // A copy at radius 0 samples between four texels of the level above: a 2x2 average.
+    all.extend(levels.iter().map(|&size| copy(size, 0.0, 0.0)));
+
+    let smallest = *levels.last().expect("at least one level");
+    let radius = geo.total_radius / (1u32 << levels.len()) as f32;
+    all.extend([0.0, 1.0, 0.0, 1.0, 0.0, 1.0].map(|direction| copy(smallest, radius, direction)));
+
+    // The final pass covers what the erase pass cleared and samples the smallest level once.
+    let mut last = *full.last().expect("a final pass");
+    last.quad_bounds = geo.clip_bounds;
+    last.params = [0.0, 0.0, geo.tex_width, geo.tex_height];
+    all.push(last);
 
     all
 }
@@ -399,7 +551,7 @@ impl Pipeline {
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
-            cache: None,
+            cache: crate::pipeline_cache::get(device).as_ref(),
         });
 
         // Pipeline with destination-out blending for erasing the target region.
@@ -444,7 +596,7 @@ impl Pipeline {
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
-            cache: None,
+            cache: crate::pipeline_cache::get(device).as_ref(),
         });
 
         // Pipeline with additive blending (src + dst) for crossfade compositing.
@@ -490,7 +642,7 @@ impl Pipeline {
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
-            cache: None,
+            cache: crate::pipeline_cache::get(device).as_ref(),
         });
 
         let uniform_alignment = device.limits().min_uniform_buffer_offset_alignment;
@@ -631,70 +783,32 @@ impl Pipeline {
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         source_texture: &wgpu::TextureView,
-        intermediate_texture: &wgpu::TextureView,
+        scratch: Scratch<'_>,
         target: &wgpu::TextureView,
         blur: &BackdropBlur,
         viewport: &Viewport,
     ) {
-        let physical_size = viewport.physical_size();
-        let scale_factor = viewport.scale_factor();
-
-        // Calculate normalized clip bounds (original widget bounds for SDF)
-        let bounds = blur.physical_bounds(scale_factor);
-        let clip_bounds = [
-            bounds.x / physical_size.width as f32,
-            bounds.y / physical_size.height as f32,
-            bounds.width / physical_size.width as f32,
-            bounds.height / physical_size.height as f32,
-        ];
-
-        let total_radius = blur.radius * scale_factor;
-        let tex_width = physical_size.width as f32;
-        let tex_height = physical_size.height as f32;
-
-        // Calculate expanded quad bounds (add padding to sample beyond edges)
-        // W3C box blur formula: d = floor(sigma * 1.88 + 0.5)
-        // Each box blur pass samples ±(d-1)/2 ≈ ±sigma pixels
-        // After 3 passes, the effective sampling range compounds slightly
-        // Using 3*sigma as padding provides good coverage
-        let padding = total_radius * 3.0;
-        let expanded_x = (bounds.x - padding).max(0.0);
-        let expanded_y = (bounds.y - padding).max(0.0);
-        let expanded_right = (bounds.x + bounds.width + padding).min(tex_width);
-        let expanded_bottom = (bounds.y + bounds.height + padding).min(tex_height);
-        let quad_bounds = [
-            expanded_x / tex_width,
-            expanded_y / tex_height,
-            (expanded_right - expanded_x) / tex_width,
-            (expanded_bottom - expanded_y) / tex_height,
-        ];
-
-        log::trace!(
-            "blur render: logical_bounds={:?}, physical_bounds=({:.1},{:.1},{:.1},{:.1}), \
-             expanded_quad=({:.1},{:.1},{:.1},{:.1}), radius={:.1}",
-            blur.bounds,
-            bounds.x,
-            bounds.y,
-            bounds.width,
-            bounds.height,
-            expanded_x,
-            expanded_y,
-            expanded_right - expanded_x,
-            expanded_bottom - expanded_y,
-            total_radius
-        );
-
-        // Scale border radius by scale factor
-        let scaled_border_radius = clamp_border_radii(
-            [
-                blur.border_radius[0] * scale_factor,
-                blur.border_radius[1] * scale_factor,
-                blur.border_radius[2] * scale_factor,
-                blur.border_radius[3] * scale_factor,
-            ],
-            bounds.width,
-            bounds.height,
-        );
+        let intermediate_texture = match scratch {
+            Scratch::Full(intermediate) => intermediate,
+            Scratch::Levels(levels) => {
+                self.render_levels(
+                    device,
+                    encoder,
+                    source_texture,
+                    &levels,
+                    target,
+                    blur,
+                    viewport,
+                );
+                return;
+            }
+        };
+        let geometry = PassGeometry::new(blur, viewport);
+        let PassGeometry {
+            tex_width,
+            tex_height,
+            ..
+        } = geometry;
 
         // Additive crossfade approach for semi-transparent windows:
         //
@@ -730,14 +844,7 @@ impl Pipeline {
         let intermediate_bg = self.create_texture_bind_group(device, intermediate_texture);
 
         let all_uniforms = build_uniforms(
-            &PassGeometry {
-                quad_bounds,
-                clip_bounds,
-                border_radius: scaled_border_radius,
-                tex_width,
-                tex_height,
-                total_radius,
-            },
+            &geometry,
             fade_direction,
             fade_start,
             fade_end,
@@ -814,6 +921,102 @@ impl Pipeline {
             tex_height,
             BlurPassMode::Additive,
         );
+    }
+
+    /// [`Self::render`] on halved copies of the backdrop: `levels` holds each level, smallest
+    /// last, then a spare as large as the smallest. The source is only read, so the restore
+    /// pass could run at any point.
+    fn render_levels(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        source_texture: &wgpu::TextureView,
+        levels: &[&Level],
+        target: &wgpu::TextureView,
+        blur: &BackdropBlur,
+        viewport: &Viewport,
+    ) {
+        let geometry = PassGeometry::new(blur, viewport);
+        let alpha = blur.alpha.clamp(0.0, 1.0);
+        let (chain, spare) = levels.split_at(levels.len() - 1);
+        let sizes: Vec<_> = chain.iter().map(|level| level.size).collect();
+
+        let uniforms = build_level_uniforms(
+            &geometry,
+            &sizes,
+            blur.fade_direction,
+            blur.fade_start,
+            blur.fade_end,
+            alpha,
+            blur.saturation.max(0.0),
+            self.srgb_flag(),
+        );
+        let (constant_bg, stride) = self.create_packed_uniforms(device, &uniforms);
+        let source_bg = self.create_texture_bind_group(device, source_texture);
+        let level_bgs: Vec<_> = levels
+            .iter()
+            .map(|level| self.create_texture_bind_group(device, &level.view))
+            .collect();
+
+        let mut idx: u32 = 0;
+        let mut pass = |source: &wgpu::BindGroup,
+                        target: &wgpu::TextureView,
+                        size: Size<f32>,
+                        mode: BlurPassMode| {
+            let Size { width, height } = size;
+            self.blur_pass(
+                encoder,
+                &constant_bg,
+                idx * stride,
+                source,
+                target,
+                width,
+                height,
+                mode,
+            );
+            idx += 1;
+        };
+        let full = Size::new(geometry.tex_width, geometry.tex_height);
+        let level_size =
+            |level: &Level| Size::new(level.size.width as f32, level.size.height as f32);
+
+        pass(&source_bg, target, full, BlurPassMode::Erase);
+        if restores(blur.fade_start, blur.fade_end, alpha) {
+            pass(&source_bg, target, full, BlurPassMode::Additive);
+        }
+
+        for (i, level) in chain.iter().enumerate() {
+            let from = if i == 0 {
+                &source_bg
+            } else {
+                &level_bgs[i - 1]
+            };
+            pass(
+                from,
+                &level.view,
+                level_size(level),
+                BlurPassMode::Intermediate,
+            );
+        }
+
+        // Ping-pong between the smallest level and the spare, ending on the level.
+        let smallest = chain.len() - 1;
+        let spare_bg = &level_bgs[chain.len()];
+        for direction in 0..6 {
+            let (from, to) = if direction % 2 == 0 {
+                (&level_bgs[smallest], &spare[0].view)
+            } else {
+                (spare_bg, &chain[smallest].view)
+            };
+            pass(
+                from,
+                to,
+                level_size(chain[smallest]),
+                BlurPassMode::Intermediate,
+            );
+        }
+
+        pass(&level_bgs[smallest], target, full, BlurPassMode::Additive);
     }
 
     /// Copies (blits) content from source to destination using viewport.
@@ -1057,6 +1260,49 @@ impl State {
     }
 }
 
+/// Where [`Pipeline::render`] blurs a region.
+#[derive(Debug)]
+pub enum Scratch<'a> {
+    /// A texture as large as the frame, which the passes ping-pong with the source.
+    Full(&'a wgpu::TextureView),
+    /// Halved copies of the backdrop, smallest last, then a spare as large as the smallest.
+    Levels(Vec<&'a Level>),
+}
+
+/// A backdrop halved one or more times.
+#[derive(Debug)]
+pub struct Level {
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    size: Size<u32>,
+}
+
+impl Level {
+    fn new(device: &wgpu::Device, size: Size<u32>, format: wgpu::TextureFormat) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("iced_wgpu.blur.level_texture"),
+            size: wgpu::Extent3d {
+                width: size.width,
+                height: size.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        Self {
+            _texture: texture,
+            view,
+            size,
+        }
+    }
+}
+
 /// Texture cache for blur operations.
 ///
 /// Maintains intermediate textures needed for two-pass blur.
@@ -1068,6 +1314,12 @@ pub struct TextureCache {
     scene_copy: Option<(wgpu::Texture, wgpu::TextureView, Size<u32>)>,
     /// Ping-pong target used when blur surfaces stack.
     composite: Option<(wgpu::Texture, wgpu::TextureView, Size<u32>)>,
+    /// The frame size the levels below were made for.
+    levels_size: Size<u32>,
+    /// The backdrop halved once, twice, and so on, made as blurs need them.
+    levels: Vec<Level>,
+    /// For each level, a spare of its size for the box passes, made as blurs need them.
+    spares: Vec<Option<Level>>,
 }
 
 impl TextureCache {
@@ -1077,7 +1329,44 @@ impl TextureCache {
             intermediate: None,
             scene_copy: None,
             composite: None,
+            levels_size: Size::new(0, 0),
+            levels: Vec::new(),
+            spares: Vec::new(),
         }
+    }
+
+    /// Where a blur of a frame of `size` is drawn, halving its backdrop `levels` times
+    /// (see [`levels`]).
+    pub fn scratch(
+        &mut self,
+        device: &wgpu::Device,
+        size: Size<u32>,
+        format: wgpu::TextureFormat,
+        levels: usize,
+    ) -> Scratch<'_> {
+        if levels == 0 {
+            return Scratch::Full(self.get_intermediate(device, size, format));
+        }
+
+        if self.levels_size != size {
+            self.levels.clear();
+            self.spares.clear();
+            self.levels_size = size;
+        }
+        while self.levels.len() < levels {
+            let level = level_size(size, self.levels.len() + 1);
+            self.levels.push(Level::new(device, level, format));
+            self.spares.push(None);
+        }
+        let spare = self.spares[levels - 1]
+            .get_or_insert_with(|| Level::new(device, level_size(size, levels), format));
+
+        Scratch::Levels(
+            self.levels[..levels]
+                .iter()
+                .chain(std::iter::once(&*spare))
+                .collect(),
+        )
     }
 
     /// Gets or creates the intermediate texture for blur passes.
@@ -1285,9 +1574,10 @@ impl Default for TextureCache {
 #[cfg(test)]
 mod tests {
     use super::{
-        BackdropBlur, BlurUniforms, PassGeometry, build_uniforms, clamp_border_radii, restores,
+        BackdropBlur, BlurUniforms, PassGeometry, build_level_uniforms, build_uniforms,
+        clamp_border_radii, level_size, levels, restores,
     };
-    use crate::core::Rectangle;
+    use crate::core::{Rectangle, Size};
 
     fn geometry() -> PassGeometry {
         PassGeometry {
@@ -1484,6 +1774,66 @@ mod tests {
 
         let free = BackdropBlur::new(bounds, 10.0).physical_bounds(1.5);
         assert_eq!(free, bounds * 1.5, "an unsnapped region keeps its bounds");
+    }
+
+    #[test]
+    fn a_wide_blur_is_halved_until_its_radius_would_drop_under_eight_pixels() {
+        assert_eq!(levels(0.0), 0);
+        assert_eq!(levels(15.9), 0);
+        assert_eq!(levels(16.0), 1);
+        assert_eq!(levels(40.0), 2);
+        assert_eq!(levels(64.0), 3);
+        assert_eq!(levels(1000.0), 4, "at most four halvings");
+    }
+
+    #[test]
+    fn a_level_rounds_up_and_never_reaches_zero() {
+        let size = Size::new(721, 1600);
+        assert_eq!(level_size(size, 1), Size::new(361, 800));
+        assert_eq!(level_size(size, 3), Size::new(91, 200));
+        assert_eq!(level_size(Size::new(1, 1), 4), Size::new(1, 1));
+    }
+
+    #[test]
+    fn a_halved_blur_copies_each_level_then_blurs_the_smallest_six_times() {
+        let geometry = geometry();
+        let sizes = [Size::new(960, 540), Size::new(480, 270)];
+        let uniforms = build_level_uniforms(&geometry, &sizes, 0, 1.0, 1.0, 0.5, 1.4, 0.0);
+
+        // Erase, restore, two copies, six box passes, final.
+        assert_eq!(uniforms.len(), 11);
+
+        let copies = &uniforms[2..4];
+        for (copy, size) in copies.iter().zip(sizes) {
+            assert_eq!(
+                copy.params,
+                [0.0, 0.0, size.width as f32, size.height as f32]
+            );
+            assert_eq!(copy.quad_bounds, geometry.quad_bounds);
+        }
+
+        let boxes = &uniforms[4..10];
+        for (i, pass) in boxes.iter().enumerate() {
+            assert_eq!(pass.params, [10.0, (i % 2) as f32, 480.0, 270.0]);
+        }
+
+        let last = uniforms.last().unwrap();
+        assert_eq!(
+            last.quad_bounds, geometry.clip_bounds,
+            "what the erase pass cleared"
+        );
+        assert_eq!(last.params, [0.0, 0.0, 1920.0, 1080.0]);
+        assert_eq!(last.fade_params[2], 0.5);
+    }
+
+    #[test]
+    fn a_halved_blur_saturates_once_on_the_final_pass() {
+        let sizes = [Size::new(960, 540)];
+        let uniforms = build_level_uniforms(&geometry(), &sizes, 0, 1.0, 1.0, 1.0, 1.4, 0.0);
+        let (last, rest) = uniforms.split_last().unwrap();
+
+        assert_eq!(last.filter_params[0], 1.4);
+        assert!(rest.iter().all(|pass| pass.filter_params[0] == 1.0));
     }
 }
 

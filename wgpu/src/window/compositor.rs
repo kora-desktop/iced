@@ -28,6 +28,51 @@ pub struct Compositor {
     alpha_mode: wgpu::CompositeAlphaMode,
     engine: Engine,
     settings: Settings,
+    /// The first window's surface, when it was made while the window's interface was laid out.
+    prepared: Option<Prepared>,
+}
+
+/// A surface created and configured on another thread, for [`Compositor::create_surface`] to
+/// hand out once its window asks for it at the same size.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+struct Prepared {
+    surface: wgpu::Surface<'static>,
+    size: (u32, u32),
+    present_mode: wgpu::PresentMode,
+}
+
+/// A window's surface. Dropping it waits for the frame the raster thread may still be
+/// presenting into it: Android destroys the native window once the app lets go of it.
+pub struct Surface {
+    surface: wgpu::Surface<'static>,
+    raster: std::sync::Arc<crate::raster::Raster>,
+    /// The size it was last configured at, until a failed present asks for it again.
+    configured: Option<(u32, u32)>,
+}
+
+/// Whether a surface must be configured to be `wanted` when it was last set up as `configured`.
+fn needs_configure(configured: Option<(u32, u32)>, wanted: (u32, u32)) -> bool {
+    configured != Some(wanted)
+}
+
+impl std::ops::Deref for Surface {
+    type Target = wgpu::Surface<'static>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.surface
+    }
+}
+
+impl std::ops::DerefMut for Surface {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.surface
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        self.raster.wait();
+    }
 }
 
 /// A compositor error.
@@ -114,11 +159,26 @@ impl Compositor {
         let early = early::take(&settings);
         #[cfg(not(target_os = "android"))]
         let early: Option<(wgpu::Instance, wgpu::Adapter, Option<Ready>)> = None;
+        #[cfg(target_os = "android")]
+        let mut prepared = early::take_surface();
+        #[cfg(not(target_os = "android"))]
+        let mut prepared: Option<Prepared> = None;
 
         let (instance, early_adapter, mut ready) = match early {
             Some((instance, adapter, ready)) => (instance, Some(adapter), ready),
             None => (new_instance(settings.backends).await, None, None),
         };
+
+        // The surface belongs to the early instance and to the engine's device, and to the
+        // present mode it was configured for.
+        if early_adapter.is_none()
+            || ready.is_none()
+            || prepared
+                .as_ref()
+                .is_some_and(|prepared| prepared.present_mode != settings.present_mode)
+        {
+            prepared = None;
+        }
 
         // The loader has read it by now; leave the environment as we found it.
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "redox")))]
@@ -144,10 +204,15 @@ impl Compositor {
             log::debug!("Available adapters: {available_adapters:#?}");
         }
 
-        #[allow(unsafe_code)]
-        let compatible_surface = compatible_window
-            .clone()
-            .and_then(|window| instance.create_surface(window).ok());
+        // The window's surface made during its first layout stands in for a new one, which
+        // would be a second surface on the same window.
+        let prepared_size = prepared.as_ref().map(|prepared| prepared.size);
+        let compatible_surface = match prepared.take() {
+            Some(prepared) => Some(prepared.surface),
+            None => compatible_window
+                .clone()
+                .and_then(|window| instance.create_surface(window).ok()),
+        };
 
         let adapter_options = wgpu::RequestAdapterOptions {
             power_preference: power_preference(),
@@ -213,106 +278,31 @@ impl Compositor {
 
         let (format, alpha_mode) = compatible_surface
             .as_ref()
-            .and_then(|surface| {
-                let capabilities = surface.get_capabilities(&adapter);
-
-                let formats = capabilities.formats.iter().copied();
-
-                log::info!("Available formats: {formats:#?}");
-
-                const BLACKLIST: &[wgpu::TextureFormat] = &[
-                    wgpu::TextureFormat::Rgb10a2Unorm,
-                    wgpu::TextureFormat::Rgb10a2Uint,
-                ];
-
-                let formats = formats.filter(|format| {
-                    format.required_features() == wgpu::Features::empty()
-                        && !BLACKLIST.contains(format)
-                });
-
-                let formats_vec: Vec<_> = formats.collect();
-
-                log::info!("Filtered formats (no special features): {formats_vec:#?}");
-
-                // TODO: Explore how to make this better on AMD
-                // Prefer 8-bit sRGB formats over 10-bit HDR for better alpha blending compatibility
-                // especially on AMD GPUs where Rgb10a2Unorm can cause visual artifacts
-                let format = if color::GAMMA_CORRECTION {
-                    // First try 8-bit sRGB formats explicitly
-                    formats_vec
-                        .iter()
-                        .copied()
-                        .find(|f| {
-                            matches!(
-                                f,
-                                wgpu::TextureFormat::Bgra8UnormSrgb
-                                    | wgpu::TextureFormat::Rgba8UnormSrgb
-                            )
-                        })
-                        .or_else(|| {
-                            // Fall back to any sRGB format
-                            formats_vec
-                                .iter()
-                                .copied()
-                                .find(wgpu::TextureFormat::is_srgb)
-                        })
-                } else {
-                    // For non-gamma-corrected, prefer 8-bit over 10-bit
-                    formats_vec
-                        .iter()
-                        .copied()
-                        .find(|f| {
-                            matches!(
-                                f,
-                                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
-                            )
-                        })
-                        .or_else(|| {
-                            formats_vec
-                                .iter()
-                                .copied()
-                                .find(wgpu::TextureFormat::is_srgb)
-                        })
-                };
-
-                let format = format.or_else(|| {
-                    log::warn!("No format found!");
-
-                    capabilities.formats.first().copied()
-                });
-
-                let alpha_modes = capabilities.alpha_modes;
-
-                log::info!("Available alpha modes: {alpha_modes:#?}");
-
-                let preferred_alpha =
-                    if alpha_modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
-                        wgpu::CompositeAlphaMode::PreMultiplied
-                    } else if cfg!(target_os = "ios")
-                        && alpha_modes.contains(&wgpu::CompositeAlphaMode::PostMultiplied)
-                    {
-                        // Metal's only see-through mode, so native layers under
-                        // iced's (video, say) can show. Core Animation still
-                        // reads the pixels as premultiplied.
-                        wgpu::CompositeAlphaMode::PostMultiplied
-                    } else {
-                        wgpu::CompositeAlphaMode::Auto
-                    };
-
-                format.zip(Some(preferred_alpha))
-            })
+            .and_then(|surface| pick_format(&adapter, surface))
             .ok_or(Error::IncompatibleSurface)?;
 
         log::info!("Selected format: {format:?} with alpha mode: {alpha_mode:?}");
 
         // The engine built before the window, when it drew to the format this window takes.
-        let engine = match ready.filter(|ready| ready.format == format) {
+        let ready = ready.filter(|ready| ready.format == format);
+        let engine_is_early = ready.is_some();
+        let engine = match ready {
             Some(ready) => {
                 let _ = ready.shell.set(shell);
                 ready.engine
             }
             None => open(&adapter, format, settings.antialiasing, shell).await?,
         };
+
+        // A surface configured for another device is of no use to this one.
+        let prepared = prepared_size
+            .filter(|_| engine_is_early)
+            .zip(compatible_surface)
+            .map(|(size, surface)| Prepared {
+                surface,
+                size,
+                present_mode: settings.present_mode,
+            });
 
         Ok(Compositor {
             instance,
@@ -321,12 +311,36 @@ impl Compositor {
             alpha_mode,
             engine,
             settings,
+            prepared,
         })
+    }
+}
+
+impl Compositor {
+    /// A surface for `window` on this compositor's instance.
+    fn new_surface<W: compositor::Window + Clone>(&self, window: W) -> wgpu::Surface<'static> {
+        match self.instance.create_surface(window.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                // On Wayland, create_surface can fail with a broken pipe
+                // during rapid maximize/unmaximize transitions.
+                // Retry once after a brief yield, then panic if still failing.
+                log::warn!("Surface creation failed: {e}. Retrying...");
+                match self.instance.create_surface(window) {
+                    Ok(s) => s,
+                    Err(e2) => {
+                        log::error!("Surface creation retry also failed: {e2}");
+                        panic!("Cannot recover from surface creation failure: {e2}");
+                    }
+                }
+            }
+        }
     }
 }
 
 /// An engine made before its window existed, for the format it guessed the window takes.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[derive(Clone)]
 struct Ready {
     format: wgpu::TextureFormat,
     engine: Engine,
@@ -400,6 +414,8 @@ async fn open(
         required_features |= wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
     }
 
+    required_features |= crate::pipeline_cache::feature(adapter);
+
     let mut errors = Vec::new();
 
     for required_limits in limits {
@@ -425,6 +441,8 @@ async fn open(
                 ]
                 .map(|filter| device.push_error_scope(filter));
 
+                crate::pipeline_cache::open(adapter, &device);
+
                 let engine = crate::debug::trace::with("iced_wgpu engine", || {
                     Engine::new(adapter, device, queue, format, antialiasing, shell)
                 });
@@ -447,6 +465,8 @@ async fn open(
                         reason: failures.join("; "),
                     });
                 }
+
+                crate::pipeline_cache::save(&engine.device);
 
                 return Ok(engine);
             }
@@ -478,19 +498,48 @@ fn power_preference() -> wgpu::PowerPreference {
 
 /// The instance, adapter and engine, set up on a thread before the first window exists: Android
 /// takes a while to hand the app its window, and the GL driver as long again to start and to
-/// build the pipelines.
+/// build the pipelines. Once the window is there, its surface is made on a thread too, while
+/// the first interface is laid out.
 #[cfg(target_os = "android")]
 mod early {
     use std::pin::pin;
-    use std::sync::Mutex;
+    use std::sync::{Condvar, Mutex};
     use std::task::{Context, Poll, Waker};
     use std::thread::JoinHandle;
 
-    use super::{Arc, Late, OnceLock, Ready, Settings, Shell};
+    use super::{Arc, Late, OnceLock, Prepared, Ready, Settings, Shell};
+    use crate::graphics::compositor::Window;
 
     type Gpu = (wgpu::Instance, wgpu::Adapter, Option<Ready>);
 
-    static EARLY: Mutex<Option<(Settings, JoinHandle<Option<Gpu>>)>> = Mutex::new(None);
+    /// Where the early thread leaves what it made, for the window's setup and its surface
+    /// thread to both read.
+    struct Slot {
+        gpu: Mutex<Option<Option<Gpu>>>,
+        done: Condvar,
+    }
+
+    impl Slot {
+        fn finish(&self, gpu: Option<Gpu>) {
+            if let Ok(mut slot) = self.gpu.lock() {
+                *slot = Some(gpu);
+            }
+            self.done.notify_all();
+        }
+
+        fn wait(&self) -> Option<Gpu> {
+            let mut slot = self.gpu.lock().ok()?;
+            loop {
+                if let Some(gpu) = slot.as_ref() {
+                    return gpu.clone();
+                }
+                slot = self.done.wait(slot).ok()?;
+            }
+        }
+    }
+
+    static EARLY: Mutex<Option<(Settings, Arc<Slot>)>> = Mutex::new(None);
+    static SURFACE: Mutex<Option<JoinHandle<Option<Prepared>>>> = Mutex::new(None);
 
     /// Who to tell when the early thread ends.
     enum Wake {
@@ -507,26 +556,35 @@ mod early {
         if early.is_some() {
             return;
         }
+        let slot = Arc::new(Slot {
+            gpu: Mutex::new(None),
+            done: Condvar::new(),
+        });
         *WAKE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Wake::Pending(None);
         let thread = std::thread::Builder::new()
             .name(String::from("iced_wgpu early"))
-            .spawn(move || {
-                let gpu = build(settings);
-                let wake = std::mem::replace(
-                    &mut *WAKE
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                    Wake::Done,
-                );
-                if let Wake::Pending(Some(ready)) = wake {
-                    ready();
+            .spawn({
+                let slot = Arc::clone(&slot);
+
+                move || {
+                    // A thread that dies leaves its waiters with nothing, not waiting.
+                    let gpu = std::panic::catch_unwind(|| make(settings)).ok().flatten();
+                    slot.finish(gpu);
+                    let wake = std::mem::replace(
+                        &mut *WAKE
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner),
+                        Wake::Done,
+                    );
+                    if let Wake::Pending(Some(ready)) = wake {
+                        ready();
+                    }
                 }
-                gpu
             });
         match thread {
-            Ok(thread) => *early = Some((settings, thread)),
+            Ok(_) => *early = Some((settings, slot)),
             Err(_) => {
                 *WAKE
                     .lock()
@@ -548,7 +606,7 @@ mod early {
         }
     }
 
-    fn build(settings: Settings) -> Option<Gpu> {
+    fn make(settings: Settings) -> Option<Gpu> {
         let _thread = crate::debug::trace::section("iced_wgpu early");
         let instance = crate::debug::trace::with("wgpu instance", || {
             ready(super::new_instance(settings.backends))
@@ -589,25 +647,79 @@ mod early {
                 shell,
             }
         });
-        // The window takes the engine as soon as this thread ends, and the first frame
-        // would otherwise build these pipelines on the main thread.
-        if let Some(ready) = &engine {
-            let engine = ready.engine.clone();
-            let _ = std::thread::Builder::new()
-                .name(String::from("iced_wgpu warm"))
-                .spawn(move || engine.warm());
-        }
         Some((instance, adapter, engine))
     }
 
     /// The early instance, adapter and engine, when they were made for these `settings`.
     pub fn take(settings: &Settings) -> Option<Gpu> {
-        let (started, thread) = EARLY.lock().ok()?.take()?;
-        let gpu = crate::debug::trace::with("wait for early GPU", || thread.join())
-            .ok()
-            .flatten()?;
+        let (started, slot) = EARLY.lock().ok()?.take()?;
+        let gpu = crate::debug::trace::with("wait for early GPU", || slot.wait())?;
         (started.backends == settings.backends && started.antialiasing == settings.antialiasing)
             .then_some(gpu)
+    }
+
+    /// Starts making and configuring `window`'s surface once the early device is ready, while
+    /// the caller lays out the window's first interface. Not for a window that has none.
+    pub fn prepare_surface<W: Window + Clone>(window: W, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let Ok(mut surface) = SURFACE.lock() else {
+            return;
+        };
+        if surface.is_some() {
+            return;
+        }
+        let Some((settings, slot)) = EARLY
+            .lock()
+            .ok()
+            .and_then(|early| early.as_ref().map(|(s, slot)| (*s, Arc::clone(slot))))
+        else {
+            return;
+        };
+
+        *surface = std::thread::Builder::new()
+            .name(String::from("iced_wgpu surface"))
+            .spawn(move || {
+                let _thread = crate::debug::trace::section("iced_wgpu surface");
+                let (instance, adapter, ready) = slot.wait()?;
+                let ready = ready?;
+                let surface = instance.create_surface(window).ok()?;
+                let (format, alpha_mode) = super::pick_format(&adapter, &surface)?;
+
+                // The engine draws to its own format, which the window has to take.
+                if format != ready.format {
+                    return None;
+                }
+
+                let config = super::surface_configuration(
+                    &adapter,
+                    &surface,
+                    format,
+                    alpha_mode,
+                    settings.present_mode,
+                    (width, height),
+                );
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    surface.configure(&ready.engine.device, &config);
+                }))
+                .ok()?;
+
+                Some(Prepared {
+                    surface,
+                    size: (width, height),
+                    present_mode: settings.present_mode,
+                })
+            })
+            .ok();
+    }
+
+    /// The surface [`prepare_surface`] made, once it is done.
+    pub fn take_surface() -> Option<Prepared> {
+        let thread = SURFACE.lock().ok()?.take()?;
+        crate::debug::trace::with("wait for surface", || thread.join())
+            .ok()
+            .flatten()
     }
 
     /// Native wgpu resolves these futures at once; anything else is left to the window.
@@ -639,6 +751,24 @@ pub fn present(
     let health = std::sync::Arc::clone(renderer.health());
     health.exit_if_lost();
 
+    // The frame in flight goes first: a GL surface has one texture, and our writes to the
+    // queue would otherwise go out with it.
+    let raster = std::sync::Arc::clone(&renderer.engine.raster);
+    let wait_start = std::time::Instant::now();
+    raster.wait();
+    let waited = wait_start.elapsed();
+
+    match raster.take_failure() {
+        Some(crate::raster::Failure::OutOfMemory) => {
+            renderer.release_memory();
+            return Err(compositor::SurfaceError::OutOfMemory);
+        }
+        Some(crate::raster::Failure::Outdated) => {
+            return Err(compositor::SurfaceError::Outdated);
+        }
+        None => {}
+    }
+
     let out_of_memory = health.out_of_memory_count();
     let ran_out = || health.out_of_memory_count() != out_of_memory;
 
@@ -648,13 +778,46 @@ pub fn present(
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let acquire_start = std::time::Instant::now();
         let acquired = surface.get_current_texture();
-        crate::graphics::frame_stats::set(0, acquire_start.elapsed());
+        crate::graphics::frame_stats::set(0, waited + acquire_start.elapsed());
         match acquired {
             Ok(frame) => {
                 let view = &frame
                     .texture
                     .create_view(&wgpu::TextureViewDescriptor::default());
                 let record_start = std::time::Instant::now();
+
+                if raster.running() {
+                    let commands =
+                        renderer.encode(Some(background_color), view, &frame.texture, viewport);
+
+                    crate::graphics::frame_stats::set(1, record_start.elapsed());
+
+                    if ran_out() {
+                        return Err(compositor::SurfaceError::OutOfMemory);
+                    }
+
+                    on_pre_present();
+
+                    let frame = crate::raster::Frame {
+                        queue: renderer.engine.queue.clone(),
+                        commands,
+                        texture: frame,
+                        health: std::sync::Arc::clone(&health),
+                    };
+
+                    return match raster.submit(frame) {
+                        Ok(()) => Ok(()),
+                        Err(frame) => match crate::raster::present(frame) {
+                            Some(crate::raster::Failure::OutOfMemory) => {
+                                Err(compositor::SurfaceError::OutOfMemory)
+                            }
+                            Some(crate::raster::Failure::Outdated) => {
+                                Err(compositor::SurfaceError::Outdated)
+                            }
+                            None => Ok(()),
+                        },
+                    };
+                }
 
                 // Use present_with_texture to enable backdrop blur effects
                 let _submission = renderer.present_with_texture(
@@ -679,6 +842,12 @@ pub fn present(
                 frame.present();
                 crate::graphics::frame_stats::set(2, swap_start.elapsed());
                 renderer.open_image_uploads();
+                renderer.engine.presented();
+
+                // Started only now, so the first frame waits for no thread.
+                if crate::raster::enabled() {
+                    raster.start();
+                }
 
                 Ok(())
             }
@@ -722,7 +891,7 @@ pub fn present(
 
 impl graphics::Compositor for Compositor {
     type Renderer = Renderer;
-    type Surface = wgpu::Surface<'static>;
+    type Surface = Surface;
 
     fn prepare(_settings: graphics::Settings) {
         #[cfg(target_os = "android")]
@@ -741,6 +910,11 @@ impl graphics::Compositor for Compositor {
 
         #[cfg(not(target_os = "android"))]
         ready();
+    }
+
+    fn prepare_surface(_window: impl compositor::Window + Clone, _width: u32, _height: u32) {
+        #[cfg(target_os = "android")]
+        early::prepare_surface(_window, _width, _height);
     }
 
     async fn with_backend(
@@ -805,21 +979,22 @@ impl graphics::Compositor for Compositor {
         width: u32,
         height: u32,
     ) -> Self::Surface {
-        let mut surface = match self.instance.create_surface(window.clone()) {
-            Ok(s) => s,
-            Err(e) => {
-                // On Wayland, create_surface can fail with a broken pipe
-                // during rapid maximize/unmaximize transitions.
-                // Retry once after a brief yield, then panic if still failing.
-                log::warn!("Surface creation failed: {e}. Retrying...");
-                match self.instance.create_surface(window) {
-                    Ok(s) => s,
-                    Err(e2) => {
-                        log::error!("Surface creation retry also failed: {e2}");
-                        panic!("Cannot recover from surface creation failure: {e2}");
-                    }
-                }
-            }
+        // The surface made while the window's first interface was laid out, at the size the
+        // window has now, is already configured.
+        let prepared = self
+            .prepared
+            .take()
+            .filter(|prepared| prepared.size == (width, height));
+
+        let (surface, configured) = match prepared {
+            Some(prepared) => (prepared.surface, Some(prepared.size)),
+            None => (self.new_surface(window), None),
+        };
+
+        let mut surface = Surface {
+            surface,
+            raster: std::sync::Arc::clone(&self.engine.raster),
+            configured,
         };
 
         if width > 0 && height > 0 {
@@ -830,29 +1005,22 @@ impl graphics::Compositor for Compositor {
     }
 
     fn configure_surface(&mut self, surface: &mut Self::Surface, width: u32, height: u32) {
-        // Always need RENDER_ATTACHMENT; request COPY_SRC for backdrop blur only if supported
-        let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
-
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let caps = surface.get_capabilities(&self.adapter);
-            if caps.usages.contains(wgpu::TextureUsages::COPY_SRC) {
-                usage |= wgpu::TextureUsages::COPY_SRC;
-            } else {
-                log::debug!("Surface does not support COPY_SRC; backdrop blur is drawn offscreen");
-            }
+        // Configuring a surface as it already is costs the main thread milliseconds on a phone.
+        if !needs_configure(surface.configured, (width, height)) {
+            return;
         }
 
-        let config = wgpu::SurfaceConfiguration {
-            usage,
-            format: self.format,
-            present_mode: self.settings.present_mode,
-            width,
-            height,
-            alpha_mode: self.alpha_mode,
-            view_formats: vec![],
-            desired_maximum_frame_latency: MAX_FRAME_LATENCY,
-        };
+        // A resize must not reconfigure the surface under the frame being presented.
+        surface.raster.wait();
+
+        let config = surface_configuration(
+            &self.adapter,
+            surface,
+            self.format,
+            self.alpha_mode,
+            self.settings.present_mode,
+            (width, height),
+        );
 
         // Wrap surface.configure in catch_unwind to handle Wayland broken pipe
         // errors (EPIPE / os error 32) that can occur during rapid window
@@ -871,6 +1039,8 @@ impl graphics::Compositor for Compositor {
                 "unknown panic".to_string()
             };
             log::error!("Surface configure failed (will retry next frame): {msg}");
+        } else {
+            surface.configured = Some((width, height));
         }
     }
 
@@ -891,13 +1061,20 @@ impl graphics::Compositor for Compositor {
         background_color: Color,
         on_pre_present: impl FnOnce(),
     ) -> Result<(), compositor::SurfaceError> {
-        present(
+        let result = present(
             renderer,
             surface,
             viewport,
             background_color,
             on_pre_present,
-        )
+        );
+
+        // An outdated or lost surface is configured again at the size it has.
+        if result.is_err() {
+            surface.configured = None;
+        }
+
+        result
     }
 
     fn screenshot(
@@ -907,5 +1084,149 @@ impl graphics::Compositor for Compositor {
         background_color: Color,
     ) -> Vec<u8> {
         renderer.screenshot(viewport, background_color)
+    }
+}
+
+/// How a window surface is configured at `size`.
+fn surface_configuration(
+    adapter: &wgpu::Adapter,
+    surface: &wgpu::Surface<'static>,
+    format: wgpu::TextureFormat,
+    alpha_mode: wgpu::CompositeAlphaMode,
+    present_mode: wgpu::PresentMode,
+    (width, height): (u32, u32),
+) -> wgpu::SurfaceConfiguration {
+    // Always need RENDER_ATTACHMENT; request COPY_SRC for backdrop blur only if supported
+    let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let caps = surface.get_capabilities(adapter);
+        if caps.usages.contains(wgpu::TextureUsages::COPY_SRC) {
+            usage |= wgpu::TextureUsages::COPY_SRC;
+        } else {
+            log::debug!("Surface does not support COPY_SRC; backdrop blur is drawn offscreen");
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    let _ = (adapter, surface);
+
+    wgpu::SurfaceConfiguration {
+        usage,
+        format,
+        present_mode,
+        width,
+        height,
+        alpha_mode,
+        view_formats: vec![],
+        desired_maximum_frame_latency: MAX_FRAME_LATENCY,
+    }
+}
+
+/// The format and alpha mode a window surface is drawn in, when it supports any.
+fn pick_format(
+    adapter: &wgpu::Adapter,
+    surface: &wgpu::Surface<'static>,
+) -> Option<(wgpu::TextureFormat, wgpu::CompositeAlphaMode)> {
+    let capabilities = surface.get_capabilities(adapter);
+
+    let formats = capabilities.formats.iter().copied();
+
+    log::info!("Available formats: {formats:#?}");
+
+    const BLACKLIST: &[wgpu::TextureFormat] = &[
+        wgpu::TextureFormat::Rgb10a2Unorm,
+        wgpu::TextureFormat::Rgb10a2Uint,
+    ];
+
+    let formats = formats.filter(|format| {
+        format.required_features() == wgpu::Features::empty() && !BLACKLIST.contains(format)
+    });
+
+    let formats_vec: Vec<_> = formats.collect();
+
+    log::info!("Filtered formats (no special features): {formats_vec:#?}");
+
+    // TODO: Explore how to make this better on AMD
+    // Prefer 8-bit sRGB formats over 10-bit HDR for better alpha blending compatibility
+    // especially on AMD GPUs where Rgb10a2Unorm can cause visual artifacts
+    let format = if color::GAMMA_CORRECTION {
+        // First try 8-bit sRGB formats explicitly
+        formats_vec
+            .iter()
+            .copied()
+            .find(|f| {
+                matches!(
+                    f,
+                    wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Rgba8UnormSrgb
+                )
+            })
+            .or_else(|| {
+                // Fall back to any sRGB format
+                formats_vec
+                    .iter()
+                    .copied()
+                    .find(wgpu::TextureFormat::is_srgb)
+            })
+    } else {
+        // For non-gamma-corrected, prefer 8-bit over 10-bit
+        formats_vec
+            .iter()
+            .copied()
+            .find(|f| {
+                matches!(
+                    f,
+                    wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+                )
+            })
+            .or_else(|| {
+                formats_vec
+                    .iter()
+                    .copied()
+                    .find(wgpu::TextureFormat::is_srgb)
+            })
+    };
+
+    let format = format.or_else(|| {
+        log::warn!("No format found!");
+
+        capabilities.formats.first().copied()
+    });
+
+    let alpha_modes = capabilities.alpha_modes;
+
+    log::info!("Available alpha modes: {alpha_modes:#?}");
+
+    let preferred_alpha = if alpha_modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
+        wgpu::CompositeAlphaMode::PreMultiplied
+    } else if cfg!(target_os = "ios")
+        && alpha_modes.contains(&wgpu::CompositeAlphaMode::PostMultiplied)
+    {
+        // Metal's only see-through mode, so native layers under
+        // iced's (video, say) can show. Core Animation still
+        // reads the pixels as premultiplied.
+        wgpu::CompositeAlphaMode::PostMultiplied
+    } else {
+        wgpu::CompositeAlphaMode::Auto
+    };
+
+    format.zip(Some(preferred_alpha))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::needs_configure;
+
+    #[test]
+    fn a_surface_is_configured_once_for_a_size() {
+        assert!(needs_configure(None, (1080, 2400)));
+        assert!(!needs_configure(Some((1080, 2400)), (1080, 2400)));
+    }
+
+    #[test]
+    fn a_new_size_configures_the_surface_again() {
+        assert!(needs_configure(Some((1080, 2400)), (1080, 2200)));
+        assert!(needs_configure(Some((1080, 2400)), (2400, 1080)));
     }
 }
