@@ -149,6 +149,36 @@ impl State {
 
             for (kind, count) in &quads.order {
                 match kind {
+                    Kind::Solid if layer.unclipped => {
+                        let solids = &quads.solids[solid_offset..solid_offset + count];
+                        let mut start = 0;
+
+                        // Quads with a shadow or a dash keep the full shader, in order.
+                        for piece in solids.chunk_by(|a, b| a.has_effects() == b.has_effects()) {
+                            let offset = solid_offset + start;
+                            if piece[0].has_effects() {
+                                pipeline.solid.render(
+                                    render_pass,
+                                    &layer.constants,
+                                    &layer.solid,
+                                    offset..offset + piece.len(),
+                                    true,
+                                );
+                            } else {
+                                pipeline.solid.render_split(
+                                    render_pass,
+                                    &layer.constants,
+                                    &layer.solid,
+                                    piece,
+                                    offset,
+                                    layer.scale,
+                                );
+                            }
+                            start += piece.len();
+                        }
+
+                        solid_offset += count;
+                    }
                     Kind::Solid => {
                         pipeline.solid.render(
                             render_pass,
@@ -228,6 +258,10 @@ impl Pipeline {
 #[derive(Debug)]
 pub struct Layer {
     constants: wgpu::BindGroup,
+    /// The scale factor of the quads, in physical pixels per logical one.
+    scale: f32,
+    /// Whether the layer has no rounded clip, so its quads can draw split.
+    unclipped: bool,
     constants_buffer: wgpu::Buffer,
     solid: solid::Layer,
     gradient: gradient::Layer,
@@ -253,6 +287,8 @@ impl Layer {
 
         Self {
             constants,
+            scale: 1.0,
+            unclipped: true,
             constants_buffer,
             solid: solid::Layer::new(device),
             gradient: gradient::Layer::new(device),
@@ -289,6 +325,9 @@ impl Layer {
         scale: f32,
         clip: Clip,
     ) {
+        self.scale = scale;
+        self.unclipped = clip.bounds == Clip::NONE.bounds && clip.radius == Clip::NONE.radius;
+
         let uniforms = Uniforms::new(transformation, scale, clip);
         let bytes = bytemuck::bytes_of(&uniforms);
 
