@@ -30,6 +30,7 @@ pub struct UserInterface<'a, Message, Theme, Renderer> {
     overlay: Option<Overlay>,
     bounds: Size,
     selection: Selection,
+    needs_update_before_draw: bool,
 }
 
 struct Overlay {
@@ -119,6 +120,7 @@ where
             overlay: None,
             bounds,
             selection,
+            needs_update_before_draw: false,
         }
     }
 
@@ -197,6 +199,7 @@ where
         let mut clipboard = Clipboard::new();
         let mut has_layout_changed = false;
         let mut auto_focus_pending = false;
+        let mut needs_update_before_draw = false;
         let viewport = Rectangle::with_size(self.bounds);
 
         let mut maybe_overlay = self
@@ -227,6 +230,7 @@ where
                 redraw_request = redraw_request.min(shell.redraw_request());
                 input_method.merge(shell.input_method());
                 clipboard.merge(shell.clipboard_mut());
+                needs_update_before_draw |= shell.needs_update_before_draw();
 
                 if shell.is_layout_invalid() {
                     drop(maybe_overlay);
@@ -346,6 +350,7 @@ where
                     let shell_cb = shell.clipboard_mut();
                     clipboard.merge(shell_cb);
                 }
+                needs_update_before_draw |= shell.needs_update_before_draw();
 
                 shell.revalidate_layout(|| {
                     has_layout_changed = true;
@@ -501,6 +506,8 @@ where
         } else {
             overlay_interaction
         };
+
+        self.needs_update_before_draw = needs_update_before_draw;
 
         (
             if outdated {
@@ -727,6 +734,13 @@ where
             operation::Outcome::Some(text) => Some(text),
             _ => None,
         }
+    }
+
+    /// Whether the last [`update`](Self::update) published a message the application must
+    /// handle before the next draw: any message but those published with
+    /// [`Shell::publish_after_draw`].
+    pub fn needs_update_before_draw(&self) -> bool {
+        self.needs_update_before_draw
     }
 
     /// Relayouts and returns a new  [`UserInterface`] using the provided
@@ -997,5 +1011,98 @@ mod tests {
 
         assert_eq!(statuses.len(), 2);
         assert_eq!(messages.len(), 1);
+    }
+
+    /// Publishes one message per redraw, after the draw or before it.
+    struct Publisher {
+        after_draw: bool,
+    }
+
+    impl widget::Widget<(), core::Theme, Renderer> for Publisher {
+        fn size(&self) -> Size<Length> {
+            Size::new(Length::Shrink, Length::Shrink)
+        }
+
+        fn layout(
+            &mut self,
+            _tree: &mut widget::Tree,
+            _renderer: &Renderer,
+            _limits: &layout::Limits,
+        ) -> layout::Node {
+            layout::Node::new(Size::ZERO)
+        }
+
+        fn draw(
+            &self,
+            _tree: &widget::Tree,
+            _renderer: &mut Renderer,
+            _theme: &core::Theme,
+            _style: &renderer::Style,
+            _layout: layout::Layout<'_>,
+            _cursor: core::mouse::Cursor,
+            _viewport: &Rectangle,
+        ) {
+        }
+
+        fn update(
+            &mut self,
+            _tree: &mut widget::Tree,
+            event: &Event,
+            _layout: layout::Layout<'_>,
+            _cursor: core::mouse::Cursor,
+            _renderer: &Renderer,
+            shell: &mut Shell<'_, ()>,
+            _viewport: &Rectangle,
+        ) {
+            if matches!(event, Event::Window(window::Event::RedrawRequested(_))) {
+                if self.after_draw {
+                    shell.publish_after_draw(());
+                } else {
+                    shell.publish(());
+                }
+            }
+        }
+    }
+
+    fn redraw(root: Element<'_, (), core::Theme, Renderer>) -> (usize, bool) {
+        let mut renderer = ();
+        let mut user_interface = UserInterface::build(
+            root,
+            window::Settings::default().size,
+            Cache::default(),
+            &mut renderer,
+        );
+        let mut messages = Vec::new();
+
+        let _ = user_interface.update(
+            &[Event::Window(window::Event::RedrawRequested(
+                core::time::Instant::now(),
+            ))],
+            core::mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut messages,
+        );
+
+        (messages.len(), user_interface.needs_update_before_draw())
+    }
+
+    #[test]
+    fn only_messages_published_after_draw_let_the_frame_draw_first() {
+        assert_eq!(
+            redraw(Element::new(Publisher { after_draw: true })),
+            (1, false)
+        );
+        assert_eq!(
+            redraw(Element::new(Publisher { after_draw: false })),
+            (1, true)
+        );
+    }
+
+    #[test]
+    fn a_mapped_element_keeps_whether_its_messages_wait_for_the_draw() {
+        let mapped = |after_draw| Element::new(Publisher { after_draw }).map(|()| ());
+
+        assert_eq!(redraw(mapped(true)), (1, false));
+        assert_eq!(redraw(mapped(false)), (1, true));
     }
 }
