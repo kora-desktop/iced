@@ -2898,7 +2898,7 @@ async fn run_instance<P>(
                         if !messages.is_empty() || uis_stale {
                             // Moved out, not taken: the interface borrows the program that
                             // `update` changes.
-                            if let Some(cache) = early_interface.map(|ui| ui.into_cache()) {
+                            if let Some(cache) = early_interface.map(UserInterface::into_cache) {
                                 early_cache = Some(cache);
                             }
 
