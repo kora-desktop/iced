@@ -9,7 +9,7 @@ use std::ptr::{self, NonNull};
 
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send, sel};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use raw_window_handle::RawWindowHandle;
 
 use crate::graphics::compositor;
 

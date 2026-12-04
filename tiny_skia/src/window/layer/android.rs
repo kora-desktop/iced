@@ -13,7 +13,7 @@ use ndk_sys::{
     AHardwareBuffer, AHardwareBuffer_Desc, AHardwareBuffer_Format, AHardwareBuffer_UsageFlags,
     ANativeWindow,
 };
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use raw_window_handle::RawWindowHandle;
 
 use crate::graphics::compositor;
 

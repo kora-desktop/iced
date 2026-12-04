@@ -1026,7 +1026,8 @@ async fn run_instance<P>(
     use winit::event;
     use winit::event_loop::ControlFlow;
 
-    let mut window_manager = WindowManager::new();
+    let mut window_manager: WindowManager<P, <P::Renderer as compositor::Default>::Compositor> =
+        WindowManager::new();
     let mut is_window_opening = !is_daemon;
 
     #[cfg(all(
