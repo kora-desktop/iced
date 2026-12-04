@@ -249,7 +249,11 @@ impl Pipeline {
         })
     }
 
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(any(
+        target_os = "android",
+        target_os = "ios",
+        all(test, target_os = "macos")
+    ))]
     pub(crate) fn full(&self) -> &wgpu::RenderPipeline {
         self.solid.full()
     }

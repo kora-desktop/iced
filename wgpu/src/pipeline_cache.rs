@@ -104,7 +104,11 @@ pub const CACHED_SCALE: &str = "cached scale";
 pub const BLUR: &str = "blur";
 
 /// Every pipeline built on first use, the likeliest to be drawn first, then the cheapest.
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(any(
+    target_os = "android",
+    target_os = "ios",
+    all(test, target_os = "macos")
+))]
 pub const LAZY: [&str; 7] = [
     CACHED_DRAW,
     BLUR,
