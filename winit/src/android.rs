@@ -19,3 +19,114 @@ pub fn set_app(app: AndroidApp) {
 pub(crate) fn take_app() -> Option<AndroidApp> {
     APP.lock().expect("Lock Android app").take()
 }
+
+/// The activity's window bounds and system insets from the window manager, which knows them
+/// before the window exists. Needs Android 11 (`getCurrentWindowMetrics`).
+#[allow(unsafe_code)]
+pub(crate) fn first_window_metrics() -> Option<crate::platform::WindowMetrics> {
+    use jni::JavaVM;
+    use jni::objects::{JObject, JValue};
+
+    let context = ndk_context::android_context();
+    // SAFETY: android-activity sets the VM and activity before `android_main` runs.
+    let vm = unsafe { JavaVM::from_raw(context.vm().cast()) }.ok()?;
+    let mut env = vm.attach_current_thread().ok()?;
+    let activity = unsafe { JObject::from_raw(context.context().cast()) };
+
+    let metrics = (|| -> jni::errors::Result<Option<crate::platform::WindowMetrics>> {
+        let version = env
+            .get_static_field("android/os/Build$VERSION", "SDK_INT", "I")?
+            .i()?;
+        if version < 30 {
+            return Ok(None);
+        }
+
+        let manager = env
+            .call_method(
+                &activity,
+                "getWindowManager",
+                "()Landroid/view/WindowManager;",
+                &[],
+            )?
+            .l()?;
+        let metrics = env
+            .call_method(
+                &manager,
+                "getCurrentWindowMetrics",
+                "()Landroid/view/WindowMetrics;",
+                &[],
+            )?
+            .l()?;
+        let bounds = env
+            .call_method(&metrics, "getBounds", "()Landroid/graphics/Rect;", &[])?
+            .l()?;
+        let width = env.call_method(&bounds, "width", "()I", &[])?.i()?;
+        let height = env.call_method(&bounds, "height", "()I", &[])?.i()?;
+
+        // The same insets winit reads from the window once it exists.
+        let types = "android/view/WindowInsets$Type";
+        let mut mask = 0;
+        for kind in ["systemBars", "displayCutout", "ime"] {
+            mask |= env.call_static_method(types, kind, "()I", &[])?.i()?;
+        }
+        let insets = env
+            .call_method(
+                &metrics,
+                "getWindowInsets",
+                "()Landroid/view/WindowInsets;",
+                &[],
+            )?
+            .l()?;
+        let edges = env
+            .call_method(
+                &insets,
+                "getInsets",
+                "(I)Landroid/graphics/Insets;",
+                &[JValue::Int(mask)],
+            )?
+            .l()?;
+        let mut edge = |name: &str| -> jni::errors::Result<u32> {
+            Ok(env.get_field(&edges, name, "I")?.i()?.max(0) as u32)
+        };
+        let (top, right, bottom, left) =
+            (edge("top")?, edge("right")?, edge("bottom")?, edge("left")?);
+
+        let resources = env
+            .call_method(
+                &activity,
+                "getResources",
+                "()Landroid/content/res/Resources;",
+                &[],
+            )?
+            .l()?;
+        let display = env
+            .call_method(
+                &resources,
+                "getDisplayMetrics",
+                "()Landroid/util/DisplayMetrics;",
+                &[],
+            )?
+            .l()?;
+        let density = env.get_field(&display, "densityDpi", "I")?.i()?;
+
+        Ok(
+            (width > 0 && height > 0 && density > 0).then(|| crate::platform::WindowMetrics {
+                width: width as u32,
+                height: height as u32,
+                // winit's scale factor: the configuration's density over 160.
+                scale_factor: f64::from(density) / 160.0,
+                top,
+                right,
+                bottom,
+                left,
+            }),
+        )
+    })();
+
+    // An exception left pending would abort the next JNI call.
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+
+    metrics.ok().flatten()
+}
