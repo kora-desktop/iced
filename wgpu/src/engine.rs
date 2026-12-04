@@ -43,6 +43,9 @@ impl Engine {
         antialiasing: Option<Antialiasing>, // TODO: Initialize AA pipelines lazily
         shell: Shell,
     ) -> Self {
+        #[cfg(all(target_os = "ios", not(target_abi = "sim")))]
+        crate::metal::register();
+
         let health = Health::watch(&device);
 
         #[cfg(any(feature = "image", feature = "svg"))]
@@ -223,8 +226,8 @@ impl Engine {
     }
 
     /// Builds the lazy pipeline a launch recorded as `name`, unless it exists.
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    fn build_lazy(&self, name: &str) {
+    #[cfg(any(target_os = "android", target_os = "ios", all(test, target_os = "macos")))]
+    pub(crate) fn build_lazy(&self, name: &str) {
         match name {
             pipeline_cache::QUAD_FULL => {
                 let _ = self.quad_pipeline.full();
@@ -318,7 +321,7 @@ impl Lazy {
     }
 
     /// Builds the pipeline a launch recorded as `name`, if it is one of these.
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(any(target_os = "android", target_os = "ios", all(test, target_os = "macos")))]
     fn build(&self, name: &str, device: &wgpu::Device, format: wgpu::TextureFormat) {
         match name {
             pipeline_cache::GRADIENT_FADE => {
