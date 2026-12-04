@@ -30,6 +30,7 @@ pub use winit;
 pub mod android;
 pub mod clipboard;
 pub mod conversion;
+mod platform;
 
 #[cfg(feature = "a11y")]
 #[cfg_attr(docsrs, doc(cfg(feature = "a11y")))]
@@ -221,12 +222,13 @@ where
     };
 
     let (program, task) = runtime.enter(|| program::Instance::new(program));
-    let is_daemon = window_settings.is_none();
+    let mut first_window = None;
 
     let task = if let Some(window_settings) = window_settings {
         let mut task = Some(task);
 
-        let (_id, open) = runtime::window::open(window_settings);
+        let (id, open) = runtime::window::open(window_settings);
+        first_window = Some(id);
 
         open.then(move |_| task.take().unwrap_or_else(Task::none))
     } else {
@@ -254,7 +256,7 @@ where
         event_receiver,
         control_sender,
         display_handle,
-        is_daemon,
+        first_window,
         graphics_settings,
         settings.fonts,
         system_theme_receiver,
@@ -280,7 +282,7 @@ where
             event_receiver,
             control_sender,
             display_handle,
-            is_daemon,
+            first_window,
             graphics_settings,
             settings.fonts,
             system_theme_receiver,
@@ -300,7 +302,7 @@ where
                     event_receiver,
                     control_sender,
                     display_handle,
-                    is_daemon,
+                    first_window,
                     graphics_settings,
                     fonts,
                     system_theme_receiver,
@@ -313,7 +315,7 @@ where
                     event_receiver,
                     control_sender,
                     display_handle,
-                    is_daemon,
+                    first_window,
                     graphics_settings,
                     fonts,
                     system_theme_receiver,
@@ -1012,7 +1014,7 @@ async fn run_instance<P>(
     mut event_receiver: mpsc::UnboundedReceiver<Event<Action<P::Message>>>,
     mut control_sender: mpsc::UnboundedSender<Control>,
     display_handle: winit::event_loop::OwnedDisplayHandle,
-    is_daemon: bool,
+    first_window: Option<window::Id>,
     graphics_settings: graphics::Settings,
     default_fonts: Vec<Cow<'static, [u8]>>,
     mut _system_theme: oneshot::Receiver<theme::Mode>,
@@ -1025,6 +1027,7 @@ async fn run_instance<P>(
     use winit::event;
     use winit::event_loop::ControlFlow;
 
+    let is_daemon = first_window.is_none();
     let mut window_manager = WindowManager::new();
     let mut is_window_opening = !is_daemon;
 
@@ -1107,6 +1110,34 @@ async fn run_instance<P>(
         }
     }
 
+    // Where the platform knows the first window's size and safe area before the window exists
+    // (Android), the program hears the safe area and lays out while the activity still starts.
+    let early_window = first_window.zip(platform::first_window_metrics());
+    let mut early_renderer = early_window.and_then(|_| {
+        <P::Renderer as compositor::Default>::Compositor::layout_renderer(graphics_settings)
+    });
+    let mut early_interface = None;
+    let mut early_cache = None;
+    let mut early_safe_area = None;
+
+    if let Some((id, metrics)) = early_window
+        && early_renderer.is_some()
+    {
+        let scale_factor = metrics.scale_factor as f32 * program.scale_factor(id);
+        let safe_area = metrics.safe_area(scale_factor);
+
+        if safe_area != core::Padding::ZERO {
+            runtime.broadcast(subscription::Event::Interaction {
+                window: id,
+                event: core::Event::Window(window::Event::SafeAreaChanged(safe_area)),
+                status: core::event::Status::Ignored,
+            });
+        }
+
+        early_safe_area = Some(safe_area);
+        early_cache = Some(user_interface::Cache::default());
+    }
+
     'next_event: loop {
         // Empty the queue if possible
         let event = if let Ok(event) = event_receiver.try_recv() {
@@ -1129,10 +1160,10 @@ async fn run_instance<P>(
             } => {
                 // The first window's interface is laid out before the compositor exists, while
                 // a device started by `Compositor::prepare` is still setting up.
-                let mut early_interface = None;
-
                 if compositor.is_none() {
-                    if let Some(mut renderer) =
+                    if early_interface.is_some() {
+                        // Laid out before the window existed.
+                    } else if let Some(mut renderer) =
                         <P::Renderer as compositor::Default>::Compositor::layout_renderer(
                             graphics_settings,
                         )
@@ -1229,6 +1260,13 @@ async fn run_instance<P>(
                     system_theme,
                 );
 
+                // The program already heard this safe area before the window existed.
+                if let Some(safe_area) = early_safe_area.take() {
+                    window.safe_area = safe_area;
+                }
+                early_renderer = None;
+                early_cache = None;
+
                 #[cfg(feature = "a11y")]
                 {
                     let wake = std::sync::Mutex::new(proxy.clone());
@@ -1265,7 +1303,7 @@ async fn run_instance<P>(
 
                 // Laying out again with the window's renderer keeps the shaped text, so it
                 // costs little next to the first layout.
-                let user_interface = match early_interface {
+                let user_interface = match early_interface.take() {
                     Some(interface) => interface.relayout(logical_size, &mut window.renderer),
                     None => build_user_interface(
                         &program,
@@ -1740,6 +1778,8 @@ async fn run_instance<P>(
                                 // Check if auto-focus was requested before rebuilding
                                 let needs_auto_focus = auto_focus_from_state;
 
+                                drop(early_interface);
+
                                 let caches: FxHashMap<_, _> =
                                     ManuallyDrop::into_inner(user_interfaces)
                                         .into_iter()
@@ -1749,6 +1789,7 @@ async fn run_instance<P>(
                                 let update_start = Instant::now();
                                 let actions = update(&mut program, &mut runtime, &mut messages);
                                 frame_log::rebuild(frame_log::Part::Update, update_start.elapsed());
+                                early_interface = None;
 
                                 user_interfaces = ManuallyDrop::new(build_user_interfaces(
                                     &program,
@@ -2576,6 +2617,7 @@ async fn run_instance<P>(
                             && messages.is_empty()
                             && window_manager.is_idle()
                             && !a11y_pending
+                            && early_cache.is_none()
                         {
                             continue;
                         }
@@ -2818,6 +2860,12 @@ async fn run_instance<P>(
                         }
 
                         if !messages.is_empty() || uis_stale {
+                            // Moved out, not taken: the interface borrows the program that
+                            // `update` changes.
+                            if let Some(cache) = early_interface.map(|ui| ui.into_cache()) {
+                                early_cache = Some(cache);
+                            }
+
                             let cached_interfaces: FxHashMap<_, _> =
                                 ManuallyDrop::into_inner(user_interfaces)
                                     .into_iter()
@@ -2827,6 +2875,7 @@ async fn run_instance<P>(
                             let update_start = Instant::now();
                             let actions = update(&mut program, &mut runtime, &mut messages);
                             frame_log::rebuild(frame_log::Part::Update, update_start.elapsed());
+                            early_interface = None;
 
                             user_interfaces = ManuallyDrop::new(build_user_interfaces(
                                 &program,
@@ -2885,6 +2934,30 @@ async fn run_instance<P>(
                             for (_id, window) in window_manager.iter_mut() {
                                 window.request_frame();
                             }
+                        }
+
+                        // The first window's interface, laid out before the window exists and
+                        // again whenever the program changes until it does.
+                        if window_manager.is_empty()
+                            && let Some((id, metrics)) = early_window
+                            && let Some(renderer) = early_renderer.as_mut()
+                            && let Some(cache) = early_cache.take()
+                        {
+                            let viewport = graphics::Viewport::with_physical_size(
+                                Size::new(metrics.width, metrics.height),
+                                metrics.scale_factor as f32 * program.scale_factor(id),
+                            );
+
+                            #[cfg(feature = "hinting")]
+                            renderer.hint(viewport.scale_factor());
+
+                            early_interface = Some(build_user_interface(
+                                &program,
+                                cache,
+                                renderer,
+                                viewport.logical_size(),
+                                id,
+                            ));
                         }
 
                         // Run auto-focus after UI rebuild so the operation
