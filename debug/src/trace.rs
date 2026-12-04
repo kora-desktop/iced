@@ -19,6 +19,8 @@ pub fn with<T>(name: &str, f: impl FnOnce() -> T) -> T {
 pub struct Section {
     #[cfg(target_os = "android")]
     open: bool,
+    #[cfg(target_os = "ios")]
+    open: Open,
 }
 
 #[cfg(target_os = "android")]
@@ -34,10 +36,71 @@ impl Section {
     }
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 impl Section {
     fn begin(_name: &str) -> Self {
         Self {}
+    }
+}
+
+// Lab only: sections as lines in $TMPDIR/iced-trace.txt, wall-clock microseconds.
+#[cfg(target_os = "ios")]
+#[derive(Debug)]
+pub struct Open(String, u128);
+
+#[cfg(target_os = "ios")]
+fn now_us() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros())
+        .unwrap_or(0)
+}
+
+/// Lab only: writes a line to the trace file.
+#[cfg(target_os = "ios")]
+pub fn mark(line: &str) {
+    use std::io::Write;
+    static FILE: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+    let Ok(mut file) = FILE.lock() else { return };
+    if file.is_none() {
+        let dir = std::env::var_os("TMPDIR").unwrap_or_default();
+        *file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(std::path::PathBuf::from(dir).join("iced-trace.txt"))
+            .ok();
+    }
+    if let Some(file) = file.as_mut() {
+        let thread = std::thread::current();
+        let _ = writeln!(
+            file,
+            "{} {} {}",
+            now_us(),
+            thread.name().unwrap_or("?"),
+            line
+        );
+    }
+}
+
+#[cfg(target_os = "ios")]
+impl Section {
+    fn begin(name: &str) -> Self {
+        Self {
+            open: Open(name.to_owned(), now_us()),
+        }
+    }
+}
+
+#[cfg(target_os = "ios")]
+impl Drop for Section {
+    fn drop(&mut self) {
+        let end = now_us();
+        mark(&format!(
+            "{} {} {}",
+            self.open.0,
+            self.open.1,
+            end - self.open.1
+        ));
     }
 }
 

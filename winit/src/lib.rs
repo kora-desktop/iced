@@ -160,6 +160,8 @@ where
 {
     use winit::event_loop::EventLoop;
 
+    #[cfg(target_os = "ios")]
+    debug::trace::mark("iced run");
     let boot_span = debug::boot();
     let settings = program.settings();
     let window_settings = program.window();
@@ -372,6 +374,8 @@ where
         F: Future<Output = ()>,
     {
         fn resumed(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
+            #[cfg(target_os = "ios")]
+            debug::trace::mark("resumed");
             if let Some(sender) = self.system_theme.take() {
                 let _ = sender.send(
                     event_loop
@@ -1174,6 +1178,8 @@ async fn run_instance<P>(
             } => {
                 // The first window's interface is laid out before the compositor exists, while
                 // a device started by `Compositor::prepare` is still setting up.
+                #[cfg(target_os = "ios")]
+                debug::trace::mark("WindowCreated");
                 if compositor.is_none() {
                     // Its surface is made and configured on a thread meanwhile.
                     {
@@ -1342,6 +1348,8 @@ async fn run_instance<P>(
                 let _ = user_interfaces.insert(id, user_interface);
                 let _ = ui_caches.insert(id, user_interface::Cache::default());
 
+                #[cfg(target_os = "ios")]
+                debug::trace::mark("before visible");
                 if make_visible {
                     window.raw.set_visible(true);
                 }
@@ -2080,6 +2088,14 @@ async fn run_instance<P>(
                         ) {
                             Ok(()) => {
                                 present_span.finish();
+                                #[cfg(target_os = "ios")]
+                                {
+                                    static N: std::sync::atomic::AtomicU32 =
+                                        std::sync::atomic::AtomicU32::new(0);
+                                    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+                                        debug::trace::mark("presented");
+                                    }
+                                }
                                 frame_log::frame(
                                     frame_start,
                                     frame_events,
