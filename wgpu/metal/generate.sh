@@ -15,7 +15,7 @@ rm -f ./*.metallib
 for source in "$work"/*.metal; do
     key=$(basename "$source" .metal)
     # shellcheck disable=SC2046 # the flags file holds several flags
-    xcrun -sdk iphoneos metal -mios-version-min=17.0 $(cat "$work/$key.flags") \
+    xcrun -sdk iphoneos metal -w -mios-version-min=17.0 $(cat "$work/$key.flags") \
         "$source" -o "$key.metallib"
 done
 ls ./*.metallib | wc -l | xargs printf '%s libraries\n'
