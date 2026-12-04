@@ -149,13 +149,13 @@ impl State {
 
             for (kind, count) in &quads.order {
                 match kind {
-                    Kind::Solid | Kind::Effects => {
+                    Kind::Solid => {
                         pipeline.solid.render(
                             render_pass,
                             &layer.constants,
                             &layer.solid,
                             solid_offset..(solid_offset + count),
-                            *kind == Kind::Effects,
+                            quads.effects,
                         );
 
                         solid_offset += count;
@@ -345,14 +345,14 @@ impl Batch {
     pub fn add(&mut self, quad: Quad, background: &Background) {
         let kind = match background {
             Background::Color(color) => {
-                let effects = quad.shadow_color.components()[3] > 0.0 || quad.border_dash[0] > 0.0;
-                self.effects |= effects;
+                self.effects |=
+                    quad.shadow_color.components()[3] > 0.0 || quad.border_dash[0] > 0.0;
                 self.solids.push(Solid {
                     color: color::pack(*color),
                     quad,
                 });
 
-                if effects { Kind::Effects } else { Kind::Solid }
+                Kind::Solid
             }
             Background::Gradient(gradient) => {
                 self.gradients.push(Gradient {
@@ -397,9 +397,6 @@ impl Batch {
 enum Kind {
     /// A solid quad
     Solid,
-    /// A solid quad with a shadow or a dashed border. Its own runs keep the
-    /// plain quads around it off the full shader, which costs every pixel it draws.
-    Effects,
     /// A gradient quad
     Gradient,
 }
