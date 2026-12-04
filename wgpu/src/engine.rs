@@ -161,6 +161,7 @@ impl Engine {
         }
 
         let _ = self.quad_pipeline.gradient();
+        self.triangle_pipeline.build_gradient();
         let _ = self.gradient_fade_pipeline();
         let _ = self.cached_draw_pipeline();
         let _ = self.cached_scale_pipeline();
