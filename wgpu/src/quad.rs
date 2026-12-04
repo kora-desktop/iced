@@ -6,7 +6,7 @@ use solid::Solid;
 
 use crate::core::{Background, Rectangle, Transformation};
 use crate::graphics;
-use crate::graphics::color;
+use crate::graphics::{Shell, color};
 
 use bytemuck::{Pod, Zeroable};
 
@@ -124,7 +124,7 @@ impl State {
             let _ = pipeline.gradient();
         }
         if quads.effects {
-            let _ = pipeline.solid.full();
+            let _ = pipeline.solid.effects();
         }
 
         let layer = &mut self.layers[self.prepare_layer];
@@ -181,7 +181,7 @@ impl State {
 }
 
 impl Pipeline {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Pipeline {
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, shell: Shell) -> Pipeline {
         let constant_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("iced_wgpu::quad uniforms layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -200,7 +200,7 @@ impl Pipeline {
         });
 
         Self {
-            solid: solid::Pipeline::new(device, format, &constant_layout),
+            solid: solid::Pipeline::new(device, format, &constant_layout, shell),
             gradient: Arc::default(),
             constant_layout,
             device: device.clone(),
