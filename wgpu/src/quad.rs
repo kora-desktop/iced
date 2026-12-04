@@ -123,6 +123,9 @@ impl State {
         if !quads.gradients.is_empty() {
             let _ = pipeline.gradient();
         }
+        if quads.effects {
+            let _ = pipeline.solid.full();
+        }
 
         let layer = &mut self.layers[self.prepare_layer];
         layer.prepare(device, encoder, belt, quads, transformation, scale, clip);
@@ -152,6 +155,7 @@ impl State {
                             &layer.constants,
                             &layer.solid,
                             solid_offset..(solid_offset + count),
+                            quads.effects,
                         );
 
                         solid_offset += count;
@@ -205,11 +209,19 @@ impl Pipeline {
     }
 
     pub(crate) fn gradient(&self) -> &gradient::Pipeline {
+        crate::pipeline_cache::used(crate::pipeline_cache::QUAD_GRADIENT);
         self.gradient.get_or_init(|| {
-            crate::debug::trace::with("quad gradient pipeline", || {
+            let pipeline = crate::debug::trace::with("quad gradient pipeline", || {
                 gradient::Pipeline::new(&self.device, self.format, &self.constant_layout)
-            })
+            });
+            crate::pipeline_cache::built(&self.device);
+            pipeline
         })
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn full(&self) -> &wgpu::RenderPipeline {
+        self.solid.full()
     }
 }
 
@@ -301,6 +313,10 @@ pub struct Batch {
 
     /// The quad order of the [`Layer`].
     order: Order,
+
+    /// Whether a solid quad has a shadow or a dashed border, which only the full solid
+    /// pipeline draws.
+    effects: bool,
 }
 
 /// The quad order of a [`Layer`]; stored as a tuple of the quad type & its count.
@@ -329,6 +345,8 @@ impl Batch {
     pub fn add(&mut self, quad: Quad, background: &Background) {
         let kind = match background {
             Background::Color(color) => {
+                self.effects |=
+                    quad.shadow_color.components()[3] > 0.0 || quad.border_dash[0] > 0.0;
                 self.solids.push(Solid {
                     color: color::pack(*color),
                     quad,
@@ -363,12 +381,14 @@ impl Batch {
         self.solids.clear();
         self.gradients.clear();
         self.order.clear();
+        self.effects = false;
     }
 
     pub fn append(&mut self, batch: &mut Batch) {
         self.solids.append(&mut batch.solids);
         self.gradients.append(&mut batch.gradients);
         self.order.append(&mut batch.order);
+        self.effects |= batch.effects;
     }
 }
 

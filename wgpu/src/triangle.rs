@@ -841,8 +841,12 @@ mod gradient {
         }
 
         pub fn pipeline(&self) -> &wgpu::RenderPipeline {
+            crate::pipeline_cache::used(crate::pipeline_cache::TRIANGLE_GRADIENT);
             self.pipeline.get_or_init(|| {
-                crate::debug::trace::with("triangle gradient pipeline", || self.build())
+                let pipeline =
+                    crate::debug::trace::with("triangle gradient pipeline", || self.build());
+                crate::pipeline_cache::built(&self.device);
+                pipeline
             })
         }
 

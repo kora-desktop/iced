@@ -169,3 +169,37 @@ fn solid_fs_main(
 
     return quad_color * clip_a;
 }
+
+// `solid_fs_main` for quads with no shadow and a solid border: the same pixels from a far
+// smaller shader, which a phone's GL driver compiles in a fraction of the time.
+@fragment
+fn solid_fs_plain(
+    input: SolidVertexOutput
+) -> @location(0) vec4<f32> {
+    var dist = rounded_box_sdf(
+        -(input.position.xy - input.pos - input.scale * 0.5) * 2.0,
+        input.scale,
+        input.border_radius * 2.0
+    ) / 2.0;
+
+    let bw = input.border_widths; // [top, right, bottom, left]
+    let max_border_width = max(max(bw.x, bw.y), max(bw.z, bw.w));
+    let all_equal = bw.x == bw.y && bw.y == bw.z && bw.z == bw.w;
+
+    var mixed_color = input.color;
+    if max_border_width > 0.0 {
+        var padding_dist = dist + bw.x;
+        if !all_equal {
+            padding_dist = padding_edge_distance(
+                input.position.xy,
+                input.pos,
+                input.scale,
+                input.border_radius,
+                bw
+            );
+        }
+        mixed_color = border_over(input.color, input.border_color, border_fraction(dist, padding_dist) * 1.0);
+    }
+
+    return mixed_color * edge_coverage(dist) * layer_clip_alpha(input.position.xy);
+}
