@@ -13,6 +13,13 @@ static APP: Mutex<Option<AndroidApp>> = Mutex::new(None);
 /// Android may start `android_main` again for a new activity in the same process, so each
 /// run takes the app it was given.
 pub fn set_app(app: AndroidApp) {
+    // The app's cache directory, a sibling of its files directory.
+    if let Some(cache) = app
+        .internal_data_path()
+        .and_then(|files| Some(files.parent()?.join("cache")))
+    {
+        crate::graphics::disk_cache::set_directory(cache);
+    }
     *APP.lock().expect("Lock Android app") = Some(app);
 }
 

@@ -400,6 +400,8 @@ async fn open(
         required_features |= wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
     }
 
+    required_features |= crate::pipeline_cache::feature(adapter);
+
     let mut errors = Vec::new();
 
     for required_limits in limits {
@@ -425,6 +427,8 @@ async fn open(
                 ]
                 .map(|filter| device.push_error_scope(filter));
 
+                crate::pipeline_cache::open(adapter, &device);
+
                 let engine = crate::debug::trace::with("iced_wgpu engine", || {
                     Engine::new(adapter, device, queue, format, antialiasing, shell)
                 });
@@ -447,6 +451,8 @@ async fn open(
                         reason: failures.join("; "),
                     });
                 }
+
+                crate::pipeline_cache::save(&engine.device);
 
                 return Ok(engine);
             }
@@ -544,14 +550,6 @@ mod early {
                         shell,
                     }
                 });
-                // The window takes the engine as soon as this thread ends, and the first frame
-                // would otherwise build these pipelines on the main thread.
-                if let Some(ready) = &engine {
-                    let engine = ready.engine.clone();
-                    let _ = std::thread::Builder::new()
-                        .name(String::from("iced_wgpu warm"))
-                        .spawn(move || engine.warm());
-                }
                 Some((instance, adapter, engine))
             });
         if let Ok(thread) = thread {

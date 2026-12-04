@@ -132,7 +132,7 @@ pub fn convert(
         depth_stencil: None,
         multisample: wgpu::MultisampleState::default(),
         multiview_mask: None,
-        cache: None,
+        cache: crate::pipeline_cache::get(device).as_ref(),
     });
 
     let texture = device.create_texture(&wgpu::TextureDescriptor {
