@@ -172,7 +172,7 @@ impl Engine {
     /// Builds, ahead of the first window's first frame, the image cache its renderer takes
     /// and the lazy pipelines the last launch's first frame drew with, in that order; then,
     /// once a frame is presented, every other lazy pipeline. With no launch recorded, every
-    /// lazy pipeline is built at once.
+    /// lazy pipeline is built at once on GL, and after the first present on Metal.
     ///
     /// On GL these compile on a context of their own, so frames and uploads go on meanwhile.
     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -193,12 +193,16 @@ impl Engine {
         let saving = pipeline_cache::hold_saves();
         let first_frame = pipeline_cache::first_frame();
         let recorded = first_frame.is_some();
+        // A GL driver compiles each pipeline on a context of its own, so with no launch
+        // recorded every lazy pipeline builds beside the first frame. Metal compiles one at a
+        // time, so there they wait for the first present instead of holding it back.
+        let all_ahead = !recorded && cfg!(target_os = "android");
 
         pipeline_cache::ahead(|| {
             for name in first_frame.unwrap_or_default() {
                 self.build_lazy(&name);
             }
-            if !recorded {
+            if all_ahead {
                 trace::with("build other pipelines", || {
                     for name in pipeline_cache::LAZY {
                         self.build_lazy(name);
@@ -211,7 +215,7 @@ impl Engine {
 
         pipeline_cache::record_first_frame();
 
-        if recorded {
+        if !all_ahead {
             trace::with("build other pipelines", || {
                 for name in pipeline_cache::LAZY {
                     self.build_lazy(name);
