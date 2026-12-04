@@ -1785,6 +1785,12 @@ async fn run_instance<P>(
                                 break state;
                             }
 
+                            // Lab: draw the tree as it stands and leave the messages of this
+                            // redraw to the update that follows the frame.
+                            if redraw_count == 0 && message_count == 0 && lab_defer() {
+                                break state;
+                            }
+
                             // Before continuing the loop, preserve any clipboard
                             // requests from this iteration.
                             match &state {
@@ -5008,4 +5014,36 @@ mod tests {
         );
         assert!(program.poll(&mut context).is_ready());
     }
+}
+
+/// Lab: `setprop debug.iced.defer 1` draws before updating for messages of a redraw.
+fn lab_defer() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+    *ON.get_or_init(|| {
+        let on = lab_defer_property();
+        log::warn!("lab: debug.iced.defer {on}");
+        on
+    })
+}
+
+#[cfg(target_os = "android")]
+#[allow(unsafe_code)]
+fn lab_defer_property() -> bool {
+    use std::ffi::{c_char, c_int};
+
+    unsafe extern "C" {
+        fn __system_property_get(name: *const c_char, value: *mut c_char) -> c_int;
+    }
+
+    let mut value = [0 as c_char; 92];
+    // SAFETY: NUL-terminated name, PROP_VALUE_MAX buffer.
+    let length = unsafe { __system_property_get(c"debug.iced.defer".as_ptr(), value.as_mut_ptr()) };
+
+    length > 0 && value[0] == b'1' as c_char
+}
+
+#[cfg(not(target_os = "android"))]
+fn lab_defer_property() -> bool {
+    std::env::var("ICED_DEFER").is_ok_and(|value| value == "1")
 }
