@@ -226,7 +226,11 @@ impl Engine {
     }
 
     /// Builds the lazy pipeline a launch recorded as `name`, unless it exists.
-    #[cfg(any(target_os = "android", target_os = "ios", all(test, target_os = "macos")))]
+    #[cfg(any(
+        target_os = "android",
+        target_os = "ios",
+        all(test, target_os = "macos")
+    ))]
     pub(crate) fn build_lazy(&self, name: &str) {
         match name {
             pipeline_cache::QUAD_FULL => {
@@ -321,7 +325,11 @@ impl Lazy {
     }
 
     /// Builds the pipeline a launch recorded as `name`, if it is one of these.
-    #[cfg(any(target_os = "android", target_os = "ios", all(test, target_os = "macos")))]
+    #[cfg(any(
+        target_os = "android",
+        target_os = "ios",
+        all(test, target_os = "macos")
+    ))]
     fn build(&self, name: &str, device: &wgpu::Device, format: wgpu::TextureFormat) {
         match name {
             pipeline_cache::GRADIENT_FADE => {

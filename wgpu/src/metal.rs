@@ -39,10 +39,9 @@ mod tests {
             instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
         )
         .expect("a Metal adapter");
-        let (device, queue) = futures::executor::block_on(
-            adapter.request_device(&wgpu::DeviceDescriptor::default()),
-        )
-        .expect("a Metal device");
+        let (device, queue) =
+            futures::executor::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .expect("a Metal device");
 
         let engine = Engine::new(
             &adapter,
