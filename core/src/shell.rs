@@ -19,6 +19,7 @@ pub struct Shell<'a, Message> {
     is_layout_invalid: bool,
     are_widgets_invalid: bool,
     is_auto_focus_pending: bool,
+    needs_update_before_draw: bool,
     clipboard: Clipboard,
 }
 
@@ -32,6 +33,7 @@ impl<'a, Message> Shell<'a, Message> {
             is_layout_invalid: false,
             are_widgets_invalid: false,
             is_auto_focus_pending: false,
+            needs_update_before_draw: false,
             input_method: InputMethod::Disabled,
             clipboard: Clipboard {
                 reads: Vec::new(),
@@ -52,6 +54,22 @@ impl<'a, Message> Shell<'a, Message> {
     /// Publish the given `Message` for an application to process it.
     pub fn publish(&mut self, message: Message) {
         self.messages.push(message);
+        self.needs_update_before_draw = true;
+    }
+
+    /// Publishes a `Message` whose effect may show one frame late.
+    ///
+    /// When a redraw publishes only such messages, the shell draws the widgets as they
+    /// stand and updates the application right after the frame, so a costly update, like a
+    /// list building the rows a scroll brings near, does not make the frame late.
+    pub fn publish_after_draw(&mut self, message: Message) {
+        self.messages.push(message);
+    }
+
+    /// Whether a published message must reach the application before the next draw.
+    #[must_use]
+    pub fn needs_update_before_draw(&self) -> bool {
+        self.needs_update_before_draw
     }
 
     /// Marks the current event as captured. Prevents "event bubbling".
@@ -310,6 +328,8 @@ impl<'a, Message> Shell<'a, Message> {
         self.is_layout_invalid = self.is_layout_invalid || other.is_layout_invalid;
         self.are_widgets_invalid = self.are_widgets_invalid || other.are_widgets_invalid;
         self.is_auto_focus_pending = self.is_auto_focus_pending || other.is_auto_focus_pending;
+        self.needs_update_before_draw =
+            self.needs_update_before_draw || other.needs_update_before_draw;
         self.redraw_request = self.redraw_request.min(other.redraw_request);
         self.event_status = self.event_status.merge(other.event_status);
 
