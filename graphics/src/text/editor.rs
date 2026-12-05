@@ -110,15 +110,36 @@ impl editor::Editor for Editor {
             line_height: 1.0,
         });
 
-        let mut font_system = text::font_system().write().expect("Write font system");
+        // The lines are shaped by the first `update`, which knows the font, size and
+        // bounds; `Buffer::set_text` would shape them here first, with the default font.
+        let attrs = cosmic_text::AttrsList::new(&text::unhinted(cosmic_text::Attrs::new()));
 
-        buffer.set_text(
-            font_system.raw(),
-            text,
-            &text::unhinted(cosmic_text::Attrs::new()),
-            cosmic_text::Shaping::Advanced,
-            None,
-        );
+        buffer.lines = cosmic_text::LineIter::new(text)
+            .map(|(range, ending)| {
+                cosmic_text::BufferLine::new(
+                    &text[range],
+                    ending,
+                    attrs.clone(),
+                    cosmic_text::Shaping::Advanced,
+                )
+            })
+            .collect();
+
+        // `Buffer::set_text` ends the buffer with a line without an ending, too.
+        if buffer
+            .lines
+            .last()
+            .is_none_or(|line| line.ending() != cosmic_text::LineEnding::None)
+        {
+            buffer.lines.push(cosmic_text::BufferLine::new(
+                "",
+                cosmic_text::LineEnding::None,
+                attrs,
+                cosmic_text::Shaping::Advanced,
+            ));
+        }
+
+        let font_system = text::font_system().read().expect("Read font system");
 
         Editor(Some(Arc::new(Internal {
             editor: cosmic_text::Editor::new(buffer),
