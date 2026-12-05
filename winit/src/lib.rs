@@ -1821,6 +1821,17 @@ async fn run_instance<P>(
                                 break state;
                             }
 
+                            // Messages published to be handled after the draw: the tree as
+                            // it stands draws this frame, and the update that follows the
+                            // redraw handles them, so a costly one does not make it late.
+                            if redraw_count == 0
+                                && message_count == 0
+                                && !interface.needs_update_before_draw()
+                                && matches!(state, user_interface::State::Updated { .. })
+                            {
+                                break state;
+                            }
+
                             // Before continuing the loop, preserve any clipboard
                             // requests from this iteration.
                             match &state {
