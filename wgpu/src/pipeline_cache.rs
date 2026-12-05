@@ -1,15 +1,13 @@
 //! Compiled pipelines kept across launches, where the backend supports it (GL program binaries).
 //!
 //! Only used when the platform gives a cache directory, which Android does.
+//!
+//! A wgpu device is not `Send` on the web (WebGPU), and the web has no cache directory, so the
+//! cache lives in a module that is only built where devices are `Send`.
 use crate::graphics::disk_cache;
 
-use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-/// The device, its cache, the file it is saved to, and whether that file was read.
-static CACHE: Mutex<Option<(wgpu::Device, wgpu::PipelineCache, PathBuf, bool)>> = Mutex::new(None);
-static SAVING: Mutex<()> = Mutex::new(());
 
 /// The feature to request from `adapter` for a cache.
 ///
@@ -25,73 +23,107 @@ pub fn feature(adapter: &wgpu::Adapter) -> wgpu::Features {
     }
 }
 
-/// Loads the cache of `device` from disk, or starts an empty one.
-pub fn open(adapter: &wgpu::Adapter, device: &wgpu::Device) {
-    let Some(directory) = disk_cache::directory() else {
-        return;
-    };
-    if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
-        return;
+#[cfg(not(target_arch = "wasm32"))]
+pub use store::{get, open, save};
+
+#[cfg(not(target_arch = "wasm32"))]
+mod store {
+    use super::disk_cache;
+
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    /// The device, its cache, the file it is saved to, and whether that file was read.
+    static CACHE: Mutex<Option<(wgpu::Device, wgpu::PipelineCache, PathBuf, bool)>> =
+        Mutex::new(None);
+    static SAVING: Mutex<()> = Mutex::new(());
+
+    /// Loads the cache of `device` from disk, or starts an empty one.
+    pub fn open(adapter: &wgpu::Adapter, device: &wgpu::Device) {
+        let Some(directory) = disk_cache::directory() else {
+            return;
+        };
+        if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+            return;
+        }
+        // Another driver's data is refused even with `fallback`, so each adapter has its own file.
+        let info = adapter.get_info();
+        let path = directory.join(format!(
+            "iced_wgpu-pipelines-{:?}-{:x}-{:x}.bin",
+            info.backend, info.vendor, info.device
+        ));
+        let data = std::fs::read(&path).ok();
+
+        // SAFETY: the data was written by `save` for this adapter, and is checked against its driver.
+        #[allow(unsafe_code)]
+        let cache = unsafe {
+            device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                label: Some("iced_wgpu pipeline cache"),
+                data: data.as_deref(),
+                fallback: true,
+            })
+        };
+
+        if let Ok(mut current) = CACHE.lock() {
+            *current = Some((device.clone(), cache, path, data.is_some()));
+        }
     }
-    // Another driver's data is refused even with `fallback`, so each adapter has its own file.
-    let info = adapter.get_info();
-    let path = directory.join(format!(
-        "iced_wgpu-pipelines-{:?}-{:x}-{:x}.bin",
-        info.backend, info.vendor, info.device
-    ));
-    let data = std::fs::read(&path).ok();
 
-    // SAFETY: the data was written by `save` for this adapter, and is checked against its driver.
-    #[allow(unsafe_code)]
-    let cache = unsafe {
-        device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
-            label: Some("iced_wgpu pipeline cache"),
-            data: data.as_deref(),
-            fallback: true,
-        })
-    };
+    /// The cache for pipelines of `device`.
+    pub fn get(device: &wgpu::Device) -> Option<wgpu::PipelineCache> {
+        let current = CACHE.lock().ok()?;
+        let (cached_device, cache, _, _) = current.as_ref()?;
+        (cached_device == device).then(|| cache.clone())
+    }
 
-    if let Ok(mut current) = CACHE.lock() {
-        *current = Some((device.clone(), cache, path, data.is_some()));
+    /// Writes the cache to disk on another thread, once the pipelines it should hold exist.
+    pub fn save(device: &wgpu::Device) {
+        let Some((cache, path)) = CACHE.lock().ok().and_then(|current| {
+            let (cached_device, cache, path, _) = current.as_ref()?;
+            (cached_device == device).then(|| (cache.clone(), path.clone()))
+        }) else {
+            return;
+        };
+
+        let _ = std::thread::Builder::new()
+            .name(String::from("iced_wgpu cache"))
+            .spawn(move || {
+                let Ok(_saving) = SAVING.lock() else {
+                    return;
+                };
+                let Some(data) = cache.get_data() else {
+                    return;
+                };
+                if std::fs::read(&path).is_ok_and(|old| old == data) {
+                    return;
+                }
+                // Written aside and renamed, so a launch never reads half a file.
+                let partial = path.with_extension("partial");
+                if let Err(error) =
+                    std::fs::write(&partial, &data).and_then(|()| std::fs::rename(&partial, &path))
+                {
+                    log::warn!("Saving the pipeline cache: {error}");
+                }
+            });
     }
 }
 
-/// The cache for pipelines of `device`.
-pub fn get(device: &wgpu::Device) -> Option<wgpu::PipelineCache> {
-    let current = CACHE.lock().ok()?;
-    let (cached_device, cache, _, _) = current.as_ref()?;
-    (cached_device == device).then(|| cache.clone())
-}
+/// The web keeps no pipeline cache: it has no directory to save one to.
+#[cfg(target_arch = "wasm32")]
+pub use stub::{get, open, save};
 
-/// Writes the cache to disk on another thread, once the pipelines it should hold exist.
-pub fn save(device: &wgpu::Device) {
-    let Some((cache, path)) = CACHE.lock().ok().and_then(|current| {
-        let (cached_device, cache, path, _) = current.as_ref()?;
-        (cached_device == device).then(|| (cache.clone(), path.clone()))
-    }) else {
-        return;
-    };
+#[cfg(target_arch = "wasm32")]
+mod stub {
+    /// Does nothing: [`feature`](super::feature) asks for no cache here.
+    pub fn open(_adapter: &wgpu::Adapter, _device: &wgpu::Device) {}
 
-    let _ = std::thread::Builder::new()
-        .name(String::from("iced_wgpu cache"))
-        .spawn(move || {
-            let Ok(_saving) = SAVING.lock() else {
-                return;
-            };
-            let Some(data) = cache.get_data() else {
-                return;
-            };
-            if std::fs::read(&path).is_ok_and(|old| old == data) {
-                return;
-            }
-            // Written aside and renamed, so a launch never reads half a file.
-            let partial = path.with_extension("partial");
-            if let Err(error) =
-                std::fs::write(&partial, &data).and_then(|()| std::fs::rename(&partial, &path))
-            {
-                log::warn!("Saving the pipeline cache: {error}");
-            }
-        });
+    /// There is no cache.
+    pub fn get(_device: &wgpu::Device) -> Option<wgpu::PipelineCache> {
+        None
+    }
+
+    /// There is nothing to save.
+    pub fn save(_device: &wgpu::Device) {}
 }
 
 // The pipelines built on first use, by the names a launch records.
