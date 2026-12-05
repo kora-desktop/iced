@@ -2822,6 +2822,7 @@ dependencies = [
  "bitflags 2.13.1",
  "bytemuck",
  "cosmic-text",
+ "criterion",
  "half",
  "iced_core",
  "iced_futures",
