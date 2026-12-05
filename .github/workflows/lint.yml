@@ -8,6 +8,7 @@ jobs:
       with:
         rust-version: 1.95.0
         components: clippy
+        targets: wasm32-unknown-unknown
     - uses: actions/checkout@master
     - name: Install dependencies
       run: |
@@ -16,3 +17,6 @@ jobs:
         sudo apt-get install -y libxkbcommon-dev libgtk-3-dev
     - name: Check lints
       run: cargo lint
+    # The WebGPU device is not `Send`: nothing in the renderer may need it to be.
+    - name: Check the wgpu renderer for the web
+      run: cargo check -p iced_wgpu --target wasm32-unknown-unknown --features geometry,image,svg
