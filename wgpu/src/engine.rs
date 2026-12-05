@@ -365,19 +365,23 @@ fn build<'a, T>(
 
 /// Runs `a` and `b` at once on Android, where wgpu compiles each pipeline on a GL context of
 /// its own: a phone's driver takes hundreds of milliseconds for some.
+#[cfg(target_os = "android")]
 fn both<A: Send, B: Send>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B + Send) -> (A, B) {
-    if cfg!(target_os = "android") {
-        std::thread::scope(|scope| {
-            let b = scope.spawn(b);
-            let a = a();
-            let b = b
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            (a, b)
-        })
-    } else {
-        (a(), b())
-    }
+    std::thread::scope(|scope| {
+        let b = scope.spawn(b);
+        let a = a();
+        let b = b
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        (a, b)
+    })
+}
+
+/// Runs `a`, then `b`. Only Android builds pipelines on two threads, and a web device is not
+/// `Send`, so nothing here may require it.
+#[cfg(not(target_os = "android"))]
+fn both<A, B>(a: impl FnOnce() -> A, b: impl FnOnce() -> B) -> (A, B) {
+    (a(), b())
 }
 
 /// Whether a window presented a frame with this engine.
