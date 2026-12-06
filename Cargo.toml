@@ -154,6 +154,7 @@ members = [
     "futures",
     "graphics",
     "highlighter",
+    "mobile",
     "program",
     "renderer",
     "runtime",
