@@ -139,14 +139,13 @@ mod ios {
             objc2::Encoding::Struct("CGRect", &[Point::ENCODING, Size::ENCODING]);
     }
 
-    /// The window's `UIWindow`, from its view.
-    fn ui_window(window: &winit::window::Window) -> Option<Retained<AnyObject>> {
+    /// The window's `UIView`, the one iced draws in.
+    fn ui_view(window: &winit::window::Window) -> Option<Retained<AnyObject>> {
         let RawWindowHandle::UiKit(handle) = window.window_handle().ok()?.as_raw() else {
             return None;
         };
-        let view = handle.ui_view.as_ptr().cast::<AnyObject>();
         // SAFETY: winit hands out a live `UIView`.
-        unsafe { msg_send_id![&*view, window] }
+        unsafe { Retained::retain(handle.ui_view.as_ptr().cast::<AnyObject>()) }
     }
 
     /// `UILaunchScreen`'s value for `key` in the app's `Info.plist`.
@@ -172,7 +171,7 @@ mod ios {
         let Some(colour) = launch_screen("UIColorName") else {
             return;
         };
-        let Some(ui_window) = ui_window(window) else {
+        let Some(host) = ui_view(window) else {
             return;
         };
 
@@ -189,7 +188,7 @@ mod ios {
 
             let view: Allocated<AnyObject> = msg_send_id![class!(UIImageView), alloc];
             let view: Retained<AnyObject> = msg_send_id![view, initWithImage: image.as_deref()];
-            let bounds: Rect = msg_send![&ui_window, bounds];
+            let bounds: Rect = msg_send![&host, bounds];
             let _: () = msg_send![&view, setFrame: bounds];
             // UIViewContentModeCenter, as the launch screen draws its image.
             let _: () = msg_send![&view, setContentMode: 4isize];
@@ -197,8 +196,13 @@ mod ios {
             let _: () = msg_send![&view, setAutoresizingMask: 2usize | 16usize];
             let _: () = msg_send![&view, setBackgroundColor: &*colour];
             let _: () = msg_send![&view, setUserInteractionEnabled: false];
-            let _: () = msg_send![&ui_window, setBackgroundColor: &*colour];
-            let _: () = msg_send![&ui_window, addSubview: &*view];
+            // A subview of the drawing view stays above it. On a window that is still being
+            // set up, UIKit re-adds that view and would bury a cover added to the window.
+            let ui_window: Option<Retained<AnyObject>> = msg_send_id![&host, window];
+            if let Some(ui_window) = ui_window {
+                let _: () = msg_send![&ui_window, setBackgroundColor: &*colour];
+            }
+            let _: () = msg_send![&host, addSubview: &*view];
 
             COVER.set(Some(Cover { view, fading: None }));
         }
