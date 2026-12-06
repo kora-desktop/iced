@@ -8,8 +8,8 @@
 //!   keeps its splash screen, or its last picture, up until the surface has the new frame.
 //! - iOS: a new window is covered with the launch screen the app's `Info.plist` describes
 //!   (`UILaunchScreen` with `UIColorName` and `UIImageName`), which fades out on the first
-//!   frame. The covered window shows at once, and its background takes the launch colour, for
-//!   any edge a frame leaves.
+//!   frame. The covered window shows at once, committed before the renderer starts, and its
+//!   background takes the launch colour, for any edge a frame leaves.
 #![allow(unsafe_code)]
 
 #[cfg(target_os = "android")]
@@ -209,6 +209,9 @@ mod ios {
         // A new window stays hidden until its renderer is ready, which takes a second on a first
         // launch; covered, it can show at once instead of leaving the screen black.
         window.set_visible(true);
+        // The first frame can keep the main thread busy for most of a second before it returns to
+        // the run loop, which is when UIKit would show the cover. Committing now shows it at once.
+        let _: () = unsafe { msg_send![class!(CATransaction), flush] };
     }
 
     pub(crate) fn presented(_window: &winit::window::Window) {
