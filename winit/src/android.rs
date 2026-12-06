@@ -31,6 +31,11 @@ pub(crate) fn take_app() -> Option<AndroidApp> {
     APP.lock().expect("Lock Android app").take()
 }
 
+/// The activity of the latest run.
+pub(crate) fn activity() -> Option<AndroidApp> {
+    ACTIVITY.lock().ok()?.clone()
+}
+
 /// The activity's window bounds and system insets from the window manager, which knows them
 /// before the window exists. Needs Android 11 (`getCurrentWindowMetrics`).
 #[allow(unsafe_code)]
