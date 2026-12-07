@@ -49,3 +49,12 @@ kamadak-exif.optional = true
 
 lyon_path.workspace = true
 lyon_path.optional = true
+
+[dev-dependencies]
+criterion = "0.5"
+# Shape as Kora apps do: plain ASCII is shaped with kerning too.
+iced_core = { workspace = true, features = ["advanced-auto-shaping"] }
+
+[[bench]]
+name = "text"
+harness = false
