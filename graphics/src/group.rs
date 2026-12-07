@@ -1,0 +1,324 @@
+//! Groups drawn offscreen and composited through a transform, kept the same
+//! way by every renderer.
+//!
+//! The contents of a group are recorded moved to the top left corner of a
+//! picture of their own, no larger than the frame, that holds only what can
+//! show. Every renderer then draws them as it draws a frame, and composites
+//! the picture with [`Picture::matrix`].
+use crate::core::renderer::Group;
+use crate::core::{Matrix, Point, Rectangle, Size, Transformation, border};
+
+/// How many groups one frame may composite.
+const MAX_GROUPS: usize = 1024;
+
+/// How many frames' worth of pixels the groups open at once may hold.
+const MAX_OPEN_FRAMES: f32 = 4.0;
+
+/// How many frames' worth of pixels all the groups of one frame may draw.
+const MAX_DRAWN_FRAMES: f32 = 32.0;
+
+/// How far a group is enlarged before its pixels are stretched instead.
+const MAX_SCALE: f32 = 8.0;
+
+/// A group's own picture, and how it is composited onto what is below it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Picture {
+    /// The logical size of the picture.
+    pub size: Size,
+    /// Where each point of the picture lands below.
+    pub matrix: Matrix,
+    /// What the picture is clipped to below.
+    pub clip: Rectangle,
+    /// How the clip's corners are rounded.
+    pub clip_radius: Option<border::Radius>,
+    /// The opacity the picture is composited with.
+    pub opacity: f32,
+    /// Whether the picture must be as large as the frame, because something
+    /// in it can only draw on a target of that size.
+    pub full: bool,
+}
+
+impl Picture {
+    /// Everywhere the picture can draw below.
+    pub fn area(&self) -> Rectangle {
+        self.matrix
+            .bounds(Rectangle::with_size(self.size))
+            .map_or(Some(self.clip), |bounds| bounds.intersection(&self.clip))
+            .unwrap_or(Rectangle::new(self.clip.position(), Size::ZERO))
+    }
+
+    /// Whether every pixel of the picture lands on one pixel below, at the
+    /// given scale factor. Returns where its corner lands.
+    pub fn aligned(&self, scale_factor: f32) -> Option<(i32, i32)> {
+        let transformation = self.matrix.as_transformation()?;
+        if (transformation.scale_factor() - 1.0).abs() > 1.0e-5 {
+            return None;
+        }
+        let at = transformation.translation() * scale_factor;
+        let (x, y) = (at.x.round(), at.y.round());
+
+        ((at.x - x).abs() < 1.0e-2 && (at.y - y).abs() < 1.0e-2).then_some((x as i32, y as i32))
+    }
+}
+
+/// Where the contents of a group are recorded.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Placement {
+    /// In place, moved and scaled.
+    Direct(Transformation),
+    /// In a picture of their own, with this as the whole transformation.
+    Picture(Picture, Transformation),
+}
+
+/// Where a group starts.
+#[derive(Debug, Clone, Copy)]
+pub struct Place {
+    /// The bounds of the frame.
+    pub frame: Rectangle,
+    /// The scale factor of the frame.
+    pub scale_factor: f32,
+    /// The transformation the group starts in.
+    pub transformation: Transformation,
+    /// The bounds of the layer it starts in.
+    pub clip: Rectangle,
+    /// How the corners of that layer are rounded.
+    pub clip_radius: Option<border::Radius>,
+}
+
+/// What the groups of one frame may still use.
+#[derive(Debug, Default)]
+pub struct Budget {
+    groups: usize,
+    drawn: f32,
+    open: f32,
+}
+
+impl Budget {
+    /// Takes what a picture of the given area needs, if there is enough left.
+    fn take(&mut self, area: f32, frame: f32) -> bool {
+        let fits = self.groups < MAX_GROUPS
+            && self.open + area <= frame * MAX_OPEN_FRAMES
+            && self.drawn + area <= frame * MAX_DRAWN_FRAMES;
+
+        if fits {
+            self.groups += 1;
+            self.open += area;
+            self.drawn += area;
+        }
+
+        fits
+    }
+
+    /// Gives back what an open picture held.
+    pub fn close(&mut self, picture: &Picture) {
+        self.open = (self.open - picture.size.width * picture.size.height).max(0.0);
+    }
+}
+
+/// Decides where the contents of a group are recorded.
+pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -> Placement {
+    let opacity = group.opacity.clamp(0.0, 1.0);
+    let moved = group.transform.as_transformation();
+
+    if opacity >= 1.0
+        && let Some(transformation) = moved
+    {
+        return Placement::Direct(transformation);
+    }
+
+    // Moving and scaling evenly is drawn at full quality inside the picture.
+    let (transformation, matrix) = match moved {
+        Some(transformation) => (at.transformation * transformation, Matrix::IDENTITY),
+        None => (at.transformation, group.transform.within(at.transformation)),
+    };
+
+    let drawn = bounds * transformation;
+    let region = region(drawn, matrix, at);
+    let scale = raster_scale(matrix, region)
+        .min(at.frame.width / region.width)
+        .min(at.frame.height / region.height);
+    let size = Size::new(region.width * scale, region.height * scale);
+
+    if !budget.take(size.width * size.height, at.frame.area().max(1.0)) {
+        return Placement::Direct(approximate(group, bounds));
+    }
+
+    let to_picture = Transformation::scale(scale) * Transformation::translate(-region.x, -region.y);
+    let from_picture =
+        Matrix::translate(region.x, region.y) * Matrix::scale(1.0 / scale, 1.0 / scale);
+
+    Placement::Picture(
+        Picture {
+            size,
+            matrix: matrix * from_picture,
+            clip: at.clip,
+            clip_radius: at.clip_radius,
+            opacity,
+            full: false,
+        },
+        to_picture * transformation,
+    )
+}
+
+/// The part of `drawn` that can show through `matrix`, on whole pixels.
+fn region(drawn: Rectangle, matrix: Matrix, at: Place) -> Rectangle {
+    let pixel = 1.0 / at.scale_factor;
+    let moves = matrix.as_transformation().is_some();
+    let visible = at.clip.intersection(&at.frame);
+
+    // A picture that is resampled needs a clear edge to fade into.
+    let edge = if moves { 0.0 } else { 2.0 * pixel };
+    let drawn = drawn.expand(edge);
+
+    let region = visible.and_then(|visible| {
+        match matrix.inverse() {
+            // Everything lands on a line, which has no area to show.
+            None => None,
+            Some(inverse) => inverse
+                .bounds(visible)
+                .map_or(Some(drawn), |seen| seen.expand(edge).intersection(&drawn)),
+        }
+    });
+
+    let region = region.unwrap_or(Rectangle::new(drawn.position(), Size::new(pixel, pixel)));
+    let snap = |value: f32| value * at.scale_factor;
+    let left = snap(region.x).floor();
+    let top = snap(region.y).floor();
+    let right = snap(region.x + region.width).ceil().max(left + 1.0);
+    let bottom = snap(region.y + region.height).ceil().max(top + 1.0);
+
+    Rectangle::new(
+        Point::new(left * pixel, top * pixel),
+        Size::new((right - left) * pixel, (bottom - top) * pixel),
+    )
+}
+
+/// How far to enlarge the contents of a picture so that `matrix` does not
+/// stretch its pixels. It moves in steps, so that a group that grows slowly
+/// does not draw its text at a new size on every frame.
+fn raster_scale(matrix: Matrix, region: Rectangle) -> f32 {
+    let scale = matrix.scale_at(region.center());
+    if !scale.is_finite() || (scale - 1.0).abs() < 1.0e-3 {
+        return 1.0;
+    }
+
+    let steps = (scale.max(1.0e-3).log2() * 2.0 - 1.0e-3).ceil();
+    (steps / 2.0).exp2().clamp(1.0 / 16.0, MAX_SCALE)
+}
+
+/// The closest to a group's transform that needs no picture: its center lands
+/// in the right place.
+fn approximate(group: &Group, bounds: Rectangle) -> Transformation {
+    let center = bounds.center();
+
+    group
+        .transform
+        .project(center)
+        .map_or(Transformation::IDENTITY, |to| {
+            Transformation::translate(to.x - center.x, to.y - center.y)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::Degrees;
+
+    fn at() -> Place {
+        let frame = Rectangle::with_size(Size::new(400.0, 300.0));
+        Place {
+            frame,
+            scale_factor: 2.0,
+            transformation: Transformation::IDENTITY,
+            clip: frame,
+            clip_radius: None,
+        }
+    }
+
+    fn turned() -> Group {
+        Matrix::rotate(Degrees(30.0))
+            .around(Point::new(100.0, 100.0))
+            .into()
+    }
+
+    const BOUNDS: Rectangle = Rectangle {
+        x: 50.0,
+        y: 60.0,
+        width: 100.0,
+        height: 80.0,
+    };
+
+    #[test]
+    fn moving_needs_no_picture() {
+        let group = Group::from(Matrix::translate(3.0, 4.0) * Matrix::scale(2.0, 2.0));
+        let placement = place(&group, BOUNDS, at(), &mut Budget::default());
+        assert!(matches!(placement, Placement::Direct(_)), "{placement:?}");
+    }
+
+    #[test]
+    fn a_picture_is_as_large_as_what_is_drawn() {
+        let Placement::Picture(picture, transformation) =
+            place(&turned(), BOUNDS, at(), &mut Budget::default())
+        else {
+            panic!("a picture");
+        };
+        assert_eq!(picture.size, Size::new(102.0, 82.0));
+        let corner = Point::new(50.0, 60.0);
+        let there = picture.matrix.project(corner * transformation).unwrap();
+        let expected = turned().transform.project(corner).unwrap();
+        assert!(there.distance(expected) < 1.0e-3, "{there:?} {expected:?}");
+    }
+
+    #[test]
+    fn a_picture_holds_only_what_can_show() {
+        let wide = Rectangle::new(Point::new(-5000.0, 0.0), Size::new(10000.0, 100.0));
+        for group in [
+            turned(),
+            Group {
+                opacity: 0.5,
+                ..Group::default()
+            },
+        ] {
+            let Placement::Picture(picture, _) = place(&group, wide, at(), &mut Budget::default())
+            else {
+                panic!("a picture");
+            };
+            assert!(picture.size.width <= 400.0 && picture.size.height <= 300.0);
+        }
+    }
+
+    #[test]
+    fn a_faded_group_lands_on_whole_pixels() {
+        let group = Group {
+            transform: Matrix::translate(0.3, 0.2),
+            opacity: 0.5,
+        };
+        let Placement::Picture(picture, _) = place(&group, BOUNDS, at(), &mut Budget::default())
+        else {
+            panic!("a picture");
+        };
+        assert_eq!(picture.aligned(2.0), Some((100, 120)));
+    }
+
+    #[test]
+    fn nested_pictures_run_out() {
+        let whole = at().frame;
+        let group = Group {
+            opacity: 0.5,
+            ..Group::default()
+        };
+        let mut budget = Budget::default();
+        let mut pictures = Vec::new();
+        while let Placement::Picture(picture, _) = place(&group, whole, at(), &mut budget) {
+            pictures.push(picture);
+        }
+        assert_eq!(pictures.len(), MAX_OPEN_FRAMES as usize);
+
+        // A closed picture leaves room for the next, until the frame's end.
+        budget.close(&pictures[0]);
+        assert!(matches!(
+            place(&group, whole, at(), &mut budget),
+            Placement::Picture(..)
+        ));
+    }
+}

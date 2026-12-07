@@ -21,6 +21,7 @@ image = ["iced_tiny_skia?/image", "iced_wgpu?/image"]
 svg = ["iced_tiny_skia?/svg", "iced_wgpu?/svg"]
 geometry = ["iced_graphics/geometry", "iced_tiny_skia?/geometry", "iced_wgpu?/geometry"]
 web-colors = ["iced_wgpu?/web-colors"]
+css = ["iced_graphics/css", "iced_tiny_skia?/css", "iced_wgpu?/css"]
 webgl = ["iced_wgpu?/webgl"]
 fira-sans = ["iced_graphics/fira-sans"]
 strict-assertions = ["iced_wgpu?/strict-assertions"]
@@ -38,3 +39,12 @@ iced_wgpu.optional = true
 
 log.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+iced_tiny_skia = { workspace = true, features = ["geometry", "image", "svg", "x11"] }
+iced_wgpu = { workspace = true, features = ["geometry", "image", "svg", "default", "web-colors"] }
+
+futures = { workspace = true, features = ["executor"] }
+
+image.workspace = true
+image.features = ["png"]

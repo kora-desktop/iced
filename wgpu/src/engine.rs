@@ -4,6 +4,7 @@ use crate::cached_scale;
 use crate::debug::trace;
 use crate::gradient_fade;
 use crate::graphics::{Antialiasing, Shell};
+use crate::group;
 use crate::health::Health;
 use crate::pipeline_cache;
 use crate::primitive;
@@ -151,6 +152,11 @@ impl Engine {
         self.lazy.cached_draw(&self.device, self.format)
     }
 
+    pub(crate) fn group_pipeline(&self) -> &group::Pipeline {
+        pipeline_cache::used(pipeline_cache::GROUP);
+        self.lazy.group(&self.device, self.format)
+    }
+
     pub(crate) fn blur_pipeline(&self) -> &blur::Pipeline {
         pipeline_cache::used(pipeline_cache::BLUR);
         self.lazy.blur(&self.device, self.format)
@@ -283,6 +289,7 @@ struct Lazy {
     cached_scale: OnceLock<cached_scale::Pipeline>,
     cached_draw: OnceLock<cached_draw::Pipeline>,
     blur: OnceLock<blur::Pipeline>,
+    group: OnceLock<group::Pipeline>,
 }
 
 impl Lazy {
@@ -325,6 +332,12 @@ impl Lazy {
         })
     }
 
+    fn group(&self, device: &wgpu::Device, format: wgpu::TextureFormat) -> &group::Pipeline {
+        build(&self.group, "group pipeline", device, || {
+            group::Pipeline::new(device, format)
+        })
+    }
+
     /// Builds the pipeline a launch recorded as `name`, if it is one of these.
     #[cfg(any(
         target_os = "android",
@@ -344,6 +357,9 @@ impl Lazy {
             }
             pipeline_cache::BLUR => {
                 let _ = self.blur(device, format);
+            }
+            pipeline_cache::GROUP if crate::core::css::ENABLED => {
+                let _ = self.group(device, format);
             }
             _ => {}
         }

@@ -23,6 +23,7 @@ geometry = ["iced_graphics/geometry", "lyon"]
 image = ["iced_graphics/image"]
 svg = ["iced_graphics/svg", "resvg/text"]
 web-colors = ["iced_graphics/web-colors"]
+css = ["iced_graphics/css"]
 webgl = ["wgpu/webgl"]
 strict-assertions = []
 x11 = [

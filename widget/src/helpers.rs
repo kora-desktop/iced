@@ -2127,6 +2127,14 @@ where
     Float::new(content)
 }
 
+/// Creates a new [`Group`](crate::Group) that draws the given content as one picture.
+#[cfg(feature = "css")]
+pub fn group<'a, Message, Theme, Renderer>(
+    content: impl Into<Element<'a, Message, Theme, Renderer>>,
+) -> crate::Group<'a, Message, Theme, Renderer> {
+    crate::Group::new(content)
+}
+
 /// Creates a new [`Responsive`] widget with a closure that produces its
 /// contents.
 ///

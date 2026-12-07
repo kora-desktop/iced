@@ -134,6 +134,7 @@ pub const GRADIENT_FADE: &str = "gradient fade";
 pub const CACHED_DRAW: &str = "cached draw";
 pub const CACHED_SCALE: &str = "cached scale";
 pub const BLUR: &str = "blur";
+pub const GROUP: &str = "group";
 
 /// Every pipeline built on first use, the likeliest to be drawn first, then the cheapest.
 #[cfg(any(

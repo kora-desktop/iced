@@ -1,0 +1,35 @@
+name: Test
+on: [push, pull_request]
+jobs:
+  renderers:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        css: [false, true]
+    name: renderers (css ${{ matrix.css && 'on' || 'off' }})
+    env:
+      # Mesa's software driver, which draws the same everywhere.
+      WGPU_BACKEND: vulkan
+    steps:
+    - uses: hecrj/setup-rust-action@v2
+      with:
+        rust-version: 1.95.0
+    - uses: actions/checkout@master
+    - name: Install dependencies
+      run: |
+        export DEBIAN_FRONTED=noninteractive
+        sudo apt-get -qq update
+        sudo apt-get install -y libxkbcommon-dev libgtk-3-dev mesa-vulkan-drivers
+    - name: Test what draws
+      run: >-
+        cargo test
+        -p iced_core -p iced_graphics -p iced_tiny_skia -p iced_renderer -p iced_widget
+        --lib --test css --test group
+        --features iced_tiny_skia/x11${{ matrix.css && ',iced_widget/css' || '' }}
+        -- --include-ignored
+    - name: Test the wgpu renderer
+      run: >-
+        cargo test -p iced_wgpu --lib
+        --features geometry,image,svg,web-colors${{ matrix.css && ',css' || '' }}
+        -- --include-ignored --test-threads=2

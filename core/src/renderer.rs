@@ -2,6 +2,10 @@
 #[cfg(debug_assertions)]
 mod null;
 
+mod group;
+
+pub use group::Group;
+
 use crate::image;
 use crate::{
     Background, Border, Color, Font, Outline, Pixels, Rectangle, Shadow, Size, Transformation,
@@ -119,6 +123,38 @@ pub trait Renderer {
         self.start_opacity(bounds, opacity);
         f(self);
         self.end_opacity();
+    }
+
+    /// Starts recording a group: everything drawn until
+    /// [`end_group`](Self::end_group) is transformed and faded as if it were
+    /// one picture.
+    ///
+    /// `bounds` is where the group draws, before its transform and with any
+    /// overflow; what it draws outside is cut. The layers of the group are
+    /// clipped where they are drawn, and the group by the layer it starts in.
+    ///
+    /// The group is drawn offscreen, at the size of the part that shows, unless
+    /// it only moves or scales evenly. Nested groups share a limited amount of
+    /// memory: past it, a group is drawn without the rest of its effects.
+    ///
+    /// A backdrop blur inside a group does not blur.
+    ///
+    /// Needs the `css` feature.
+    #[cfg(feature = "css")]
+    fn start_group(&mut self, _bounds: Rectangle, _group: &Group) {}
+
+    /// Ends recording the current group.
+    #[cfg(feature = "css")]
+    fn end_group(&mut self) {}
+
+    /// Draws the primitives recorded in the given closure as a group.
+    ///
+    /// See [`start_group`](Self::start_group).
+    #[cfg(feature = "css")]
+    fn with_group(&mut self, bounds: Rectangle, group: &Group, f: impl FnOnce(&mut Self)) {
+        self.start_group(bounds, group);
+        f(self);
+        self.end_group();
     }
 
     /// Starts recording a stretch: Android 12's overscroll effect.
