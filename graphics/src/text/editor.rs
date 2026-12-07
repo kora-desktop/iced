@@ -695,18 +695,17 @@ impl editor::Editor for Editor {
             debug_assert!(!hinting_changed);
 
             // Lay out at this width as the next layout will, so that layout
-            // finds every line ready.
-            if width != internal.bounds.width {
-                let buffer = buffer_mut_from_editor(&mut internal.editor);
+            // finds every line ready. The buffer's own width is the one to
+            // compare with: `internal.bounds` starts at zero, which would
+            // read as already set on an editor never laid out. The next
+            // layout sets the bounds, and costs nothing for a width it finds set.
+            let buffer = buffer_mut_from_editor(&mut internal.editor);
+            let width = Some(width * internal.hint_factor);
+
+            if buffer.size().0 != width {
                 let height = buffer.size().1;
 
-                buffer.set_size(
-                    font_system.raw(),
-                    Some(width * internal.hint_factor),
-                    height,
-                );
-
-                internal.bounds.width = width;
+                buffer.set_size(font_system.raw(), width, height);
             }
 
             let buffer = buffer_mut_from_editor(&mut internal.editor);
@@ -921,8 +920,6 @@ impl editor::Editor for Editor {
     }
 }
 
-/// The attributes of a font with letter spacing in EM, which is how the
-/// editor holds it — `text::to_attributes_with_spacing` takes pixels.
 /// Gives the editor's text the font, size, line height and wrapping it is
 /// shown with, and whether that changed its hinting.
 fn restyle(
@@ -1014,6 +1011,8 @@ fn restyle(
     hinting_changed
 }
 
+/// The attributes of a font with letter spacing in EM, which is how the
+/// editor holds it — `text::to_attributes_with_spacing` takes pixels.
 fn to_attributes(font: Font, letter_spacing: Option<f32>) -> cosmic_text::Attrs<'static> {
     let attributes = text::to_attributes(font);
     match letter_spacing {
@@ -1438,6 +1437,81 @@ mod tests {
     #[test]
     fn empty_text_takes_one_visual_line() {
         assert_eq!(visual_lines(&mut Editor::with_text(""), NARROW), 1);
+    }
+
+    /// The lines of a fresh editor laid out at `width`, with the arguments of
+    /// `visual_lines`.
+    fn laid_out_lines(text: &str, width: f32) -> usize {
+        let mut editor = Editor::with_text(text);
+
+        update(
+            &mut editor,
+            Size::new(width, 10_000.0),
+            &mut PlainText::new(&()),
+        );
+
+        editor.buffer().layout_runs().count()
+    }
+
+    #[test]
+    fn a_never_laid_out_editor_counts_width_zero_as_layout_does() {
+        // `internal.bounds` starts at zero, so a width of zero must not be read
+        // as already set.
+        let text = "hello world";
+        let laid_out = laid_out_lines(text, 0.0);
+
+        assert!(laid_out > 1, "{laid_out} lines at 0 px");
+        assert_eq!(visual_lines(&mut Editor::with_text(text), 0.0), laid_out);
+    }
+
+    #[test]
+    fn visual_lines_match_the_layout_for_other_widths_and_texts() {
+        let long_word = "a".repeat(200);
+        let texts = [
+            format!("x {long_word} y"),
+            "a\tb\tc\td\te\tf".to_owned(),
+            "abc\n".to_owned(),
+            "\n\n".to_owned(),
+            "one two three four five six\r\nseven".to_owned(),
+            "one two three\nfour".to_owned(),
+        ];
+
+        for text in &texts {
+            for width in [0.5, 40.0, 50.0, NARROW, f32::INFINITY] {
+                assert_eq!(
+                    visual_lines(&mut Editor::with_text(text), width),
+                    laid_out_lines(text, width).max(1),
+                    "{text:?} at {width} px",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn counting_before_layout_leaves_the_layout_unchanged() {
+        let text = format!("{SENTENCE} {SENTENCE} {SENTENCE}");
+        let mut plain = Editor::with_text(&text);
+        let mut counted = Editor::with_text(&text);
+
+        for editor in [&mut plain, &mut counted] {
+            update(editor, Size::new(WIDE, 60.0), &mut PlainText::new(&()));
+            editor.perform(Action::Move(Motion::DocumentEnd));
+        }
+
+        // A view counts at the new width, then layout follows at that width.
+        let _ = visual_lines(&mut counted, NARROW);
+
+        for editor in [&mut plain, &mut counted] {
+            update(editor, Size::new(NARROW, 60.0), &mut PlainText::new(&()));
+        }
+
+        assert_eq!(plain.cursor().position.line, counted.cursor().position.line);
+        assert_eq!(
+            plain.cursor().position.column,
+            counted.cursor().position.column
+        );
+        assert_eq!(plain.buffer().scroll(), counted.buffer().scroll());
+        assert_eq!(plain.bounds(), counted.bounds());
     }
 
     #[test]
