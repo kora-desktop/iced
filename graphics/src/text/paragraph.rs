@@ -1019,12 +1019,13 @@ mod shared {
     use std::hash::{Hash, Hasher};
     use std::sync::{Mutex, Weak};
 
-    /// Bytes of paragraphs no widget holds that stay shaped: about 80,000
-    /// characters, a chat thread of some 800 messages of 100 characters, or
-    /// 240 of 330. Measured with 200 long messages shown again: 4 MB keeps
-    /// 15% of the saving, 8 MB 30%, 16 MB 61%, 32 MB 99%. The
-    /// pool takes about what it counts in memory.
-    const RETIRED_BYTES: usize = 32 * 1024 * 1024;
+    /// Bytes of paragraphs no widget holds that stay shaped: about 190
+    /// chat messages of 100 characters (20,000 characters), a screen or two
+    /// of text. A view shown again finds its paragraphs here only while they
+    /// fit, so the saving grows with this size (4 MB, 8 MB and 16 MB kept
+    /// 15%, 30% and 61% of it for 200 messages of 330 characters), and every
+    /// process holds the pool for good, so it stays small.
+    const RETIRED_BYTES: usize = 8 * 1024 * 1024;
 
     /// Bytes a shaped paragraph holds per character of its text: its shaped
     /// and laid-out glyphs, the text and the paragraph around them, as the
@@ -1355,7 +1356,7 @@ mod shared {
         #[test]
         fn a_large_paragraph_drops_for_good() {
             let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
-            let content = "a large paragraph drops for good ".repeat(24 * 1024 / 33);
+            let content = "a large paragraph drops for good ".repeat(18 * 1024 / 33);
 
             drop(Paragraph::with_text(text(&content)));
             assert!(!retired(&content));
