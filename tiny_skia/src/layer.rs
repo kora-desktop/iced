@@ -42,7 +42,7 @@ pub fn scaled(mut quad: Quad, scale: f32) -> Quad {
             dash.on *= scale;
             dash.off *= scale;
         }
-        shadow.offset = shadow.offset * scale;
+        shadow.offset *= scale;
         shadow.blur_radius *= scale;
         shadow.spread_radius *= scale;
     }
