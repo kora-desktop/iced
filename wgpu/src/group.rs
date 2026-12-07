@@ -288,7 +288,7 @@ impl Pass {
                 continue;
             }
 
-            if let Some(picture) = region.picture {
+            if let Some(picture) = region.picture() {
                 self.composite(&compositor.pictures[picture], &target, compositor, encoder);
             } else {
                 if self.open.last().is_some_and(|open| open.fresh) {
@@ -342,7 +342,7 @@ impl Pass {
     pub fn open(&mut self, layer: usize, pool: &mut Pool, compositor: Compositor<'_>) {
         for region in self.walk.opening(layer) {
             let picture = region
-                .picture
+                .picture()
                 .map(|picture| &compositor.pictures[picture])
                 .filter(|picture| !picture.full);
             let target = match picture {

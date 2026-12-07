@@ -2713,6 +2713,7 @@ impl core::Renderer for Renderer {
         }
     }
 
+    #[cfg(feature = "css")]
     fn start_group(&mut self, bounds: Rectangle, group: &core::renderer::Group) {
         self.groups.start_group(
             &mut self.layers,
@@ -2722,6 +2723,7 @@ impl core::Renderer for Renderer {
         );
     }
 
+    #[cfg(feature = "css")]
     fn end_group(&mut self) {
         let _ = self.groups.end_group(&mut self.layers);
     }
