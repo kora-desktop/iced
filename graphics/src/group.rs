@@ -309,11 +309,8 @@ mod tests {
         };
         let mut budget = Budget::default();
         let mut pictures = Vec::new();
-        loop {
-            match place(&group, whole, at(), &mut budget) {
-                Placement::Picture(picture, _) => pictures.push(picture),
-                Placement::Direct(_) => break,
-            }
+        while let Placement::Picture(picture, _) = place(&group, whole, at(), &mut budget) {
+            pictures.push(picture);
         }
         assert_eq!(pictures.len(), MAX_OPEN_FRAMES as usize);
 
