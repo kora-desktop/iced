@@ -177,6 +177,21 @@ fn a_tap_shows_what_a_hover_would_and_the_next_one_uses_it() {
 }
 
 #[test]
+fn a_tap_on_what_a_hover_shows_does_not_press_what_is_under_it() {
+    let mut ui = simulator(hover(
+        mouse_area(Space::new().width(100).height(40)).on_right_press(Message::Menu),
+        button(Space::new().width(100).height(40)).on_press(Message::Top),
+    ));
+
+    tap(&mut ui, AT);
+    tap(&mut ui, AT);
+    std::thread::sleep(Duration::from_millis(520));
+    frame(&mut ui);
+
+    assert_eq!(messages(ui), [Message::Top]);
+}
+
+#[test]
 fn a_drag_does_not_show_what_a_hover_would_and_a_scroll_hides_it() {
     let drag = |ui: &mut Ui, from: f32, to: f32| {
         press(ui, Point::new(50.0, from));
@@ -278,4 +293,36 @@ fn a_finger_still_drags_over_a_mouse_area() {
 
     // The press says where it is too.
     assert_eq!(messages(ui), [Message::Moved, Message::Moved]);
+}
+
+/// As in a window where a finger's cursor does not levitate, such as a layer shell's.
+#[test]
+fn a_finger_that_drags_over_a_mouse_area_stays_in_it_until_it_lifts() {
+    let mut ui = simulator(column![
+        Space::new().height(100),
+        mouse_area(Space::new().width(100).height(40))
+            .on_enter(Message::Enter)
+            .on_exit(Message::Exit)
+            .on_release(Message::Base),
+    ]);
+    let id = touch::Finger(0);
+    let mut drag = |event: touch::Event| {
+        ui.point_at(event.position());
+        let _ = ui.simulate([Event::Touch(event)]);
+        frame(&mut ui);
+    };
+
+    drag(touch::Event::FingerPressed { id, position: AT });
+    for y in [80.0, 110.0, 115.0, 120.0] {
+        drag(touch::Event::FingerMoved {
+            id,
+            position: Point::new(50.0, y),
+        });
+    }
+    drag(touch::Event::FingerLifted {
+        id,
+        position: Point::new(50.0, 120.0),
+    });
+
+    assert_eq!(messages(ui), [Message::Enter, Message::Base]);
 }
