@@ -859,8 +859,8 @@ pub fn present(
             renderer.release_memory();
             return Err(compositor::SurfaceError::OutOfMemory);
         }
-        Some(crate::raster::Failure::Outdated) => {
-            return Err(compositor::SurfaceError::Outdated);
+        Some(crate::raster::Failure::Panicked) => {
+            return Err(compositor::SurfaceError::Panicked);
         }
         None => {}
     }
@@ -907,8 +907,8 @@ pub fn present(
                             Some(crate::raster::Failure::OutOfMemory) => {
                                 Err(compositor::SurfaceError::OutOfMemory)
                             }
-                            Some(crate::raster::Failure::Outdated) => {
-                                Err(compositor::SurfaceError::Outdated)
+                            Some(crate::raster::Failure::Panicked) => {
+                                Err(compositor::SurfaceError::Panicked)
                             }
                             None => Ok(()),
                         },
@@ -975,12 +975,12 @@ pub fn present(
             } else {
                 "unknown panic".to_string()
             };
-            // Treat as Outdated (reconfigure) rather than Lost (recreate).
+            // Not Lost, which recreates the surface instead of reconfiguring it.
             // Recreating the surface on Wayland can trigger a fatal protocol
             // error ("surface already has a syncobj_surface") when the
             // underlying surface is still valid.
-            log::error!("Present panicked (treating as outdated): {msg}");
-            Err(compositor::SurfaceError::Outdated)
+            log::error!("Present panicked: {msg}");
+            Err(compositor::SurfaceError::Panicked)
         }
     }
 }

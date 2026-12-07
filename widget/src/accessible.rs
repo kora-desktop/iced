@@ -7,6 +7,10 @@
 //! content beneath it: use that for content that reports no node, such as an
 //! icon standing for a status.
 //!
+//! [`Accessible::merged`] reads the whole content as that one node, as a chat
+//! message reads as its sender, words and time: the text and static nodes
+//! inside are hidden, and only the controls inside stay elements of their own.
+//!
 //! The wrapper is otherwise invisible: it draws, lays out, handles events and
 //! keeps state exactly as the widget it wraps.
 use crate::core::layout::{self, Layout};
@@ -27,7 +31,9 @@ use std::any::Any;
 #[allow(missing_debug_implementations)]
 pub struct Accessible<'a, Message, Theme = crate::Theme, Renderer = crate::Renderer> {
     content: Element<'a, Message, Theme, Renderer>,
+    id: Option<Id>,
     role: Option<Role>,
+    merged: bool,
     overrides: Overrides,
 }
 
@@ -68,15 +74,38 @@ impl<'a, Message, Theme, Renderer> Accessible<'a, Message, Theme, Renderer> {
     pub fn new(content: impl Into<Element<'a, Message, Theme, Renderer>>) -> Self {
         Self {
             content: content.into(),
+            id: None,
             role: None,
+            merged: false,
             overrides: Overrides::default(),
         }
+    }
+
+    /// Sets the [`Id`] of the node the wrapper reports, with a
+    /// [`role`](Self::role) or when [`merged`](Self::merged). A row of a list
+    /// whose rows come and go keeps its node by it, and a merged row the
+    /// controls read after it; without one, a node is known by its place among
+    /// its siblings.
+    pub fn id(mut self, id: impl Into<Id>) -> Self {
+        self.id = Some(id.into());
+        self
     }
 
     /// Reports a node of this [`Role`] for the content, instead of amending
     /// the content's own node.
     pub fn role(mut self, role: Role) -> Self {
         self.role = Some(role);
+        self
+    }
+
+    /// Reports the content as one node, named by [`label`](Self::label), with
+    /// the text and static nodes inside hidden. Controls inside (buttons,
+    /// links, fields) stay elements of their own, read after it. A screen
+    /// reader then stops once on the content instead of on each piece of it,
+    /// and has fewer nodes to read. Without a [`role`](Self::role), the node
+    /// is a [`Role::Group`].
+    pub fn merged(mut self) -> Self {
+        self.merged = true;
         self
     }
 
@@ -262,16 +291,17 @@ where
         let bounds = layout.bounds();
         let content = &mut self.content;
 
-        if let Some(role) = self.role {
+        if self.merged || self.role.is_some() {
             operation.accessible(
-                None,
+                self.id.as_ref(),
                 bounds,
                 &self.overrides.apply(info::Accessible {
-                    role,
+                    role: self.role.unwrap_or(Role::Group),
+                    merged: self.merged,
                     ..info::Accessible::default()
                 }),
             );
-            operation.container(None, bounds);
+            operation.container(self.id.as_ref(), bounds);
             operation.traverse(&mut |operation| {
                 content
                     .as_widget_mut()
@@ -383,6 +413,9 @@ mod tests {
     #[derive(Default)]
     struct Recorder {
         seen: Vec<(Role, Option<String>, bool, Option<bool>)>,
+        texts: Vec<String>,
+        merged: Vec<Option<Id>>,
+        containers: Vec<Id>,
     }
 
     impl Operation for Recorder {
@@ -390,18 +423,29 @@ mod tests {
             operate(self);
         }
 
+        fn container(&mut self, id: Option<&Id>, _bounds: Rectangle) {
+            self.containers.extend(id.cloned());
+        }
+
         fn accessible(
             &mut self,
-            _id: Option<&Id>,
+            id: Option<&Id>,
             _bounds: Rectangle,
             accessible: &info::Accessible<'_>,
         ) {
+            if accessible.merged {
+                self.merged.push(id.cloned());
+            }
             self.seen.push((
                 accessible.role,
                 accessible.label.map(str::to_owned),
                 accessible.current,
                 accessible.selected,
             ));
+        }
+
+        fn text(&mut self, _id: Option<&Id>, _bounds: Rectangle, text: &str) {
+            self.texts.push(text.to_owned());
         }
     }
 
@@ -450,6 +494,39 @@ mod tests {
                 Some(false)
             )]
         );
+    }
+
+    #[test]
+    fn merged_is_one_node_and_hides_nothing_from_other_operations() {
+        let message = crate::column![
+            crate::container(crate::text("Mira")).id("sender"),
+            button(crate::text("Open picture")).on_press(()),
+        ];
+        let mut message = accessible(message)
+            .merged()
+            .id("message-1")
+            .label("Mira, 10:42");
+        let mut tree = Tree::new(&message as &dyn Widget<(), crate::Theme, ()>);
+        let node = Widget::<(), crate::Theme, ()>::layout(
+            &mut message,
+            &mut tree,
+            &(),
+            &layout::Limits::new(Size::ZERO, Size::new(400.0, 400.0)),
+        );
+        let mut recorder = Recorder::default();
+
+        message.operate(&mut tree, Layout::new(&node), &(), &mut recorder);
+
+        assert_eq!(
+            recorder.seen,
+            vec![
+                (Role::Group, Some("Mira, 10:42".to_owned()), false, None),
+                (Role::Button, None, false, None),
+            ]
+        );
+        assert_eq!(recorder.merged, [Some(Id::new("message-1"))]);
+        assert_eq!(recorder.texts, ["Mira", "Open picture"]);
+        assert!(recorder.containers.contains(&Id::new("sender")));
     }
 
     #[test]
