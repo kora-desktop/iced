@@ -241,6 +241,9 @@ where
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct State {
     is_pressed: bool,
+    /// The finger that pressed the button, or `None` for the mouse. Only this
+    /// finger moves, lifts or loses the press: others may rest on the screen.
+    finger: Option<touch::Finger>,
     /// Finger position where a touch press landed, for the tap-vs-drag slop.
     press_origin: Point,
     is_focused: bool,
@@ -378,6 +381,7 @@ where
                     let state = tree.state.downcast_mut::<State>();
 
                     state.is_pressed = true;
+                    state.finger = None;
 
                     shell.capture_event();
                 }
@@ -386,7 +390,7 @@ where
             // capture the event, so an enclosing scrollable can still turn the
             // same press into a drag-scroll. The tap fires on lift (below) and is
             // cancelled by `FingerMoved` once the finger travels past the slop.
-            Event::Touch(touch::Event::FingerPressed { position, .. })
+            Event::Touch(touch::Event::FingerPressed { id, position })
                 if self.on_press.is_some() =>
             {
                 let bounds = layout.bounds();
@@ -395,23 +399,32 @@ where
                     let state = tree.state.downcast_mut::<State>();
 
                     state.is_pressed = true;
+                    state.finger = Some(*id);
                     state.press_origin = *position;
                 }
             }
-            Event::Touch(touch::Event::FingerMoved { position, .. }) => {
+            Event::Touch(touch::Event::FingerMoved { id, position }) => {
                 let state = tree.state.downcast_mut::<State>();
 
-                if state.is_pressed && state.press_origin.distance(*position) > TOUCH_DRAG_SLOP {
+                if state.is_pressed
+                    && state.finger == Some(*id)
+                    && state.press_origin.distance(*position) > TOUCH_DRAG_SLOP
+                {
                     // The gesture became a scroll/drag — no longer a tap.
                     state.is_pressed = false;
                 }
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
             | Event::Touch(touch::Event::FingerLifted { .. }) => {
+                let pointer = match event {
+                    Event::Touch(touch::Event::FingerLifted { id, .. }) => Some(*id),
+                    _ => None,
+                };
+
                 if let Some(on_press) = &self.on_press {
                     let state = tree.state.downcast_mut::<State>();
 
-                    if state.is_pressed {
+                    if state.is_pressed && state.finger == pointer {
                         state.is_pressed = false;
 
                         let bounds = layout.bounds();
@@ -424,10 +437,12 @@ where
                     }
                 }
             }
-            Event::Touch(touch::Event::FingerLost { .. }) => {
+            Event::Touch(touch::Event::FingerLost { id, .. }) => {
                 let state = tree.state.downcast_mut::<State>();
 
-                state.is_pressed = false;
+                if state.finger == Some(*id) {
+                    state.is_pressed = false;
+                }
             }
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(key::Named::Enter | key::Named::Space),
