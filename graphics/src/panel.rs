@@ -11,7 +11,7 @@ pub struct Shape {
     pub lo: Vec2,
     /// The bottom-right corner.
     pub hi: Vec2,
-    /// The radii of each corner, also whole.
+    /// The radii of each corner, also whole where they are larger than the widths.
     pub radii: [Vec2; 4],
     /// The width of each side.
     pub widths: [f32; 4],
@@ -71,6 +71,22 @@ impl Shape {
                 (side.width + 1.0e-3).floor().max(0.0)
             }
         });
+        // A corner as large as its curve is a whole number of pixels.
+        let whole = |radius: f32, width: f32| {
+            if radius > width {
+                (radius + 1.0e-3).floor().max(width)
+            } else {
+                radius
+            }
+        };
+        let radii = std::array::from_fn(|corner| {
+            let [side, top] = [[3, 0], [1, 0], [1, 2], [3, 2]][corner];
+            [
+                whole(panel.radii[corner].width, widths[side]),
+                whole(panel.radii[corner].height, widths[top]),
+            ]
+        });
+
         let mut shades = panel.shades();
         let mut styles = panel.sides.map(|side| side.style);
         for side in 0..4 {
@@ -83,9 +99,7 @@ impl Shape {
         Some(Self {
             lo,
             hi,
-            radii: panel
-                .radii
-                .map(|radius| [radius.width, radius.height].map(|radius| (radius + 1.0e-3).floor())),
+            radii,
             widths,
             styles,
             shades,

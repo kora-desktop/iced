@@ -273,7 +273,8 @@ fn straight_side(side: i32, p: vec2<f32>, deep: f32, input: PanelVertexOutput) -
     } else if (style == PANEL_DOTTED) {
         let period = 2.0 * width;
         let used = max(floor(length_ / period), 1.0) * period;
-        at -= floor((length_ - used) * 0.5 + 0.5);
+        let half = (length_ - used) * 0.5;
+        at -= sign(half) * floor(abs(half) + 0.5);
         if (length_ < period * 0.75 || at < 0.0 || at >= used) {
             return vec4<f32>(0.0);
         }
