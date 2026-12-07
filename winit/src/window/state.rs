@@ -12,26 +12,44 @@ use std::fmt::{Debug, Formatter};
 
 /// What points at the window, and where.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
-enum Pointer {
-    #[default]
-    Away,
-    Mouse(winit::dpi::PhysicalPosition<f64>),
-    /// The last finger, which stays here once it lifts.
-    Finger(winit::dpi::PhysicalPosition<f64>),
+struct Pointer {
+    mouse: Option<winit::dpi::PhysicalPosition<f64>>,
+    /// The last finger, which stays here once it lifts, until the mouse is used.
+    finger: Option<winit::dpi::PhysicalPosition<f64>>,
 }
 
 impl Pointer {
+    fn mouse(at: winit::dpi::PhysicalPosition<f64>) -> Self {
+        Self {
+            mouse: Some(at),
+            finger: None,
+        }
+    }
+
+    fn update(&mut self, event: &WindowEvent) {
+        match event {
+            WindowEvent::CursorMoved { position, .. } => *self = Self::mouse(*position),
+            WindowEvent::Touch(Touch { location, .. }) => self.finger = Some(*location),
+            // A mouse at rest is used where it was.
+            WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. }
+                if self.mouse.is_some() =>
+            {
+                self.finger = None;
+            }
+            WindowEvent::CursorLeft { .. } => self.mouse = None,
+            _ => {}
+        }
+    }
+
     /// The cursor widgets see. A finger presses but never hovers, so it levitates
     /// except for its own touch events, where the user interface brings it down.
     fn cursor(self, scale_factor: f32) -> mouse::Cursor {
-        match self {
-            Self::Away => mouse::Cursor::Unavailable,
-            Self::Mouse(at) => {
-                mouse::Cursor::Available(conversion::cursor_position(at, scale_factor))
-            }
-            Self::Finger(at) => {
-                mouse::Cursor::Levitating(conversion::cursor_position(at, scale_factor))
-            }
+        let point = |at| conversion::cursor_position(at, scale_factor);
+
+        match (self.finger, self.mouse) {
+            (Some(at), _) => mouse::Cursor::Levitating(point(at)),
+            (None, Some(at)) => mouse::Cursor::Available(point(at)),
+            (None, None) => mouse::Cursor::Unavailable,
         }
     }
 }
@@ -143,7 +161,7 @@ where
     pub fn place_cursor(&mut self, position: crate::core::Point) {
         let scale_factor = f64::from(self.viewport.scale_factor());
 
-        self.pointer = Pointer::Mouse(winit::dpi::PhysicalPosition::new(
+        self.pointer = Pointer::mouse(winit::dpi::PhysicalPosition::new(
             f64::from(position.x) * scale_factor,
             f64::from(position.y) * scale_factor,
         ));
@@ -152,7 +170,7 @@ where
     /// Forgets the cursor, as if the pointer had left the window.
     #[cfg(all(feature = "automation", target_os = "linux"))]
     pub fn clear_cursor(&mut self) {
-        self.pointer = Pointer::Away;
+        self.pointer = Pointer::default();
     }
 
     /// Sets the cursor position from logical coordinates.
@@ -161,7 +179,7 @@ where
     /// with injected `CursorMoved` events.
     pub fn set_cursor_position(&mut self, logical: crate::core::Point) {
         let scale = f64::from(self.viewport.scale_factor());
-        self.pointer = Pointer::Mouse(
+        self.pointer = Pointer::mouse(
             winit::dpi::LogicalPosition::new(logical.x, logical.y).to_physical(scale),
         );
     }
@@ -195,6 +213,8 @@ where
         window: &Window,
         event: &WindowEvent,
     ) -> bool {
+        self.pointer.update(event);
+
         match event {
             WindowEvent::Resized(new_size) => {
                 let size = Size::new(new_size.width, new_size.height);
@@ -216,15 +236,6 @@ where
                     self.viewport = Viewport::with_physical_size(size, scale_factor);
                     self.surface_version += 1;
                 }
-            }
-            WindowEvent::CursorMoved { position, .. } => {
-                self.pointer = Pointer::Mouse(*position);
-            }
-            WindowEvent::Touch(Touch { location, .. }) => {
-                self.pointer = Pointer::Finger(*location);
-            }
-            WindowEvent::CursorLeft { .. } => {
-                self.pointer = Pointer::Away;
             }
             WindowEvent::ModifiersChanged(new_modifiers) => {
                 self.modifiers = new_modifiers.state();
@@ -349,18 +360,50 @@ mod tests {
 
     #[test]
     fn the_mouse_hovers_and_a_finger_does_not() {
-        let at = winit::dpi::PhysicalPosition::new(20.0, 40.0);
-        let point = crate::core::Point::new(10.0, 20.0);
+        use crate::core::Point;
+        use winit::dpi::PhysicalPosition;
+        use winit::event::{DeviceId, ElementState, MouseButton, TouchPhase};
 
+        let device_id = DeviceId::dummy();
+        let moved = WindowEvent::CursorMoved {
+            device_id,
+            position: PhysicalPosition::new(20.0, 40.0),
+        };
+        let touched = WindowEvent::Touch(Touch {
+            device_id,
+            phase: TouchPhase::Ended,
+            location: PhysicalPosition::new(60.0, 80.0),
+            force: None,
+            id: 0,
+        });
+        let clicked = WindowEvent::MouseInput {
+            device_id,
+            state: ElementState::Pressed,
+            button: MouseButton::Left,
+        };
+        let left = WindowEvent::CursorLeft { device_id };
+
+        let at_mouse = mouse::Cursor::Available(Point::new(10.0, 20.0));
+        let at_finger = mouse::Cursor::Levitating(Point::new(30.0, 40.0));
+
+        let mut pointer = Pointer::default();
+        let mut after = |event| {
+            pointer.update(event);
+            pointer.cursor(2.0)
+        };
+
+        assert_eq!(after(&moved), at_mouse);
+        assert_eq!(after(&touched), at_finger);
         assert_eq!(
-            Pointer::Mouse(at).cursor(2.0),
-            mouse::Cursor::Available(point)
+            after(&clicked),
+            at_mouse,
+            "a mouse at rest clicks where it is"
         );
-        assert_eq!(
-            Pointer::Finger(at).cursor(2.0),
-            mouse::Cursor::Levitating(point)
-        );
-        assert_eq!(Pointer::Away.cursor(2.0), mouse::Cursor::Unavailable);
+        assert_eq!(after(&touched), at_finger);
+        assert_eq!(after(&left), at_finger);
+        assert_eq!(after(&clicked), at_finger, "the mouse is gone");
+        assert_eq!(after(&moved), at_mouse);
+        assert_eq!(after(&left), mouse::Cursor::Unavailable);
     }
 
     #[test]

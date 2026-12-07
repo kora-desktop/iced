@@ -20,6 +20,8 @@ enum Message {
     Top,
     Menu,
     Moved,
+    Enter,
+    Exit,
 }
 
 type Ui = Simulator<'static, Message, Theme, Renderer>;
@@ -142,18 +144,100 @@ fn a_button_under_a_finger_is_pressed_and_never_hovered() {
     assert_eq!(drawn(&mut ui), button::Status::Hovered);
 }
 
-#[test]
-fn a_tap_reaches_what_shows_and_not_what_a_hover_would_show() {
+/// A base and a top that a hover shows, above a long list.
+fn hidden_buttons() -> Ui {
     let layer = |message| button(Space::new().width(100).height(40)).on_press(message);
-    let mut ui = simulator(hover(layer(Message::Base), layer(Message::Top)));
+
+    simulator(scrollable(column![
+        hover(layer(Message::Base), layer(Message::Top)),
+        Space::new().height(2000),
+    ]))
+}
+
+fn tap(ui: &mut Ui, at: Point) {
+    press(ui, at);
+    lift(ui, at);
+}
+
+#[test]
+fn a_tap_shows_what_a_hover_would_and_the_next_one_uses_it() {
+    let elsewhere = Point::new(300.0, 250.0);
+    let mut ui = hidden_buttons();
+
+    tap(&mut ui, AT);
+    tap(&mut ui, AT);
+    tap(&mut ui, elsewhere);
+    tap(&mut ui, AT);
+
+    assert_eq!(
+        messages(ui),
+        [Message::Base, Message::Top, Message::Base],
+        "a tap elsewhere hides it again"
+    );
+}
+
+#[test]
+fn a_drag_does_not_show_what_a_hover_would_and_a_scroll_hides_it() {
+    let drag = |ui: &mut Ui, from: f32, to: f32| {
+        press(ui, Point::new(50.0, from));
+        for n in 1..=4 {
+            slide(ui, Point::new(50.0, from + (to - from) * n as f32 / 4.0));
+        }
+        lift(ui, Point::new(50.0, to));
+    };
+
+    let mut ui = hidden_buttons();
+    drag(&mut ui, 35.0, 15.0);
+    tap(&mut ui, Point::new(50.0, 10.0));
+    assert_eq!(messages(ui), [Message::Base]);
+
+    let mut ui = hidden_buttons();
+    tap(&mut ui, AT);
+    drag(&mut ui, 250.0, 235.0);
+    tap(&mut ui, Point::new(50.0, 10.0));
+    assert_eq!(messages(ui), [Message::Base, Message::Base]);
+}
+
+#[test]
+fn a_tap_enters_a_mouse_area_until_the_next_one_elsewhere() {
+    let mut ui = simulator(column![
+        mouse_area(button(Space::new().width(100).height(40)).on_press(Message::Base))
+            .on_enter(Message::Enter)
+            .on_exit(Message::Exit),
+        Space::new().height(200),
+    ]);
+
+    tap(&mut ui, AT);
+    frame(&mut ui);
+    tap(&mut ui, Point::new(300.0, 250.0));
+
+    assert_eq!(messages(ui), [Message::Base, Message::Enter, Message::Exit]);
+}
+
+#[test]
+fn a_tap_on_a_button_in_a_mouse_area_does_not_open_the_menu() {
+    let mut ui = simulator(
+        mouse_area(button(Space::new().width(100).height(40)).on_press(Message::Base))
+            .on_right_press(Message::Menu),
+    );
+
+    tap(&mut ui, AT);
+    std::thread::sleep(Duration::from_millis(520));
+    frame(&mut ui);
+
+    assert_eq!(messages(ui), [Message::Base]);
+}
+
+#[test]
+fn a_press_says_where_it_is_first() {
+    let mut ui = simulator(
+        mouse_area(Space::new().width(100).height(40))
+            .on_move(|_| Message::Moved)
+            .on_press(Message::Base),
+    );
 
     press(&mut ui, AT);
-    lift(&mut ui, AT);
-
-    ui.point_at(AT);
-    let _ = ui.simulate(iced_test::simulator::click());
-
-    assert_eq!(messages(ui), [Message::Base, Message::Top]);
+    assert_eq!(messages(ui), [Message::Moved, Message::Base]);
 }
 
 #[test]
@@ -192,5 +276,6 @@ fn a_finger_still_drags_over_a_mouse_area() {
     slide(&mut ui, Point::new(60.0, 20.0));
     lift(&mut ui, Point::new(60.0, 20.0));
 
-    assert_eq!(messages(ui), [Message::Moved]);
+    // The press says where it is too.
+    assert_eq!(messages(ui), [Message::Moved, Message::Moved]);
 }
