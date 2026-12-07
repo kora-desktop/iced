@@ -22,6 +22,7 @@ geometry = ["lyon_path"]
 image = ["dep:image", "dep:jxl-oxide", "kamadak-exif"]
 svg = []
 web-colors = []
+css = ["iced_core/css"]
 fira-sans = []
 
 [dependencies]

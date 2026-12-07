@@ -75,10 +75,12 @@ where
         delegate!(self, renderer, renderer.end_opacity());
     }
 
+    #[cfg(feature = "css")]
     fn start_group(&mut self, bounds: Rectangle, group: &renderer::Group) {
         delegate!(self, renderer, renderer.start_group(bounds, group));
     }
 
+    #[cfg(feature = "css")]
     fn end_group(&mut self) {
         delegate!(self, renderer, renderer.end_group());
     }

@@ -299,14 +299,14 @@ impl Pass {
             };
 
             // A group the pool had no room for is left out.
-            let lost = region.picture.is_some() && target.size == Size::new(1, 1);
+            let lost = region.picture().is_some() && target.size == Size::new(1, 1);
             if fresh || lost {
                 pool.release(target);
                 continue;
             }
 
             let mut target = target;
-            if let Some(picture) = region.picture {
+            if let Some(picture) = region.picture() {
                 let picture = &compositor.pictures[picture];
                 if !picture.filters.is_empty() {
                     let size = physical_size(picture, compositor.viewport.scale_factor());
@@ -370,7 +370,7 @@ impl Pass {
     pub fn open(&mut self, layer: usize, pool: &mut Pool, compositor: Compositor<'_>) {
         for region in self.walk.opening(layer) {
             let picture = region
-                .picture
+                .picture()
                 .map(|picture| &compositor.pictures[picture])
                 .filter(|picture| !picture.full);
             let target = match picture {

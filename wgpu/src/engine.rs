@@ -371,10 +371,10 @@ impl Lazy {
             pipeline_cache::BLUR => {
                 let _ = self.blur(device, format);
             }
-            pipeline_cache::FILTER => {
+            pipeline_cache::FILTER if crate::core::css::ENABLED => {
                 let _ = self.filter(device, format);
             }
-            pipeline_cache::GROUP => {
+            pipeline_cache::GROUP if crate::core::css::ENABLED => {
                 let _ = self.group(device, format);
             }
             _ => {}

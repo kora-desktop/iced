@@ -139,14 +139,19 @@ pub trait Renderer {
     /// memory: past it, a group is drawn without the rest of its effects.
     ///
     /// A backdrop blur inside a group does not blur.
+    ///
+    /// Needs the `css` feature.
+    #[cfg(feature = "css")]
     fn start_group(&mut self, _bounds: Rectangle, _group: &Group) {}
 
     /// Ends recording the current group.
+    #[cfg(feature = "css")]
     fn end_group(&mut self) {}
 
     /// Draws the primitives recorded in the given closure as a group.
     ///
     /// See [`start_group`](Self::start_group).
+    #[cfg(feature = "css")]
     fn with_group(&mut self, bounds: Rectangle, group: &Group, f: impl FnOnce(&mut Self)) {
         self.start_group(bounds, group);
         f(self);

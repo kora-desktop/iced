@@ -18,6 +18,7 @@ default = ["x11", "wayland"]
 image = ["iced_graphics/image"]
 svg = ["iced_graphics/svg", "resvg"]
 geometry = ["iced_graphics/geometry"]
+css = ["iced_graphics/css"]
 x11 = ["softbuffer/x11", "softbuffer/x11-dlopen"]
 wayland = ["softbuffer/wayland", "softbuffer/wayland-dlopen"]
 

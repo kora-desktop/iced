@@ -17,6 +17,8 @@ jobs:
         sudo apt-get install -y libxkbcommon-dev libgtk-3-dev
     - name: Check lints
       run: cargo lint
+    - name: Check lints without the optional features
+      run: cargo clippy --workspace --benches --no-deps -- -D warnings
     # The WebGPU device is not `Send`: nothing in the renderer may need it to be.
     - name: Check the wgpu renderer for the web
       run: cargo check -p iced_wgpu --target wasm32-unknown-unknown --features geometry,image,svg
