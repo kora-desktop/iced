@@ -2,7 +2,7 @@
 //!
 //! Skipped with the `wgpu` feature: it builds the renderer without a backend,
 //! so the simulator can't make one.
-#![cfg(not(feature = "wgpu"))]
+#![cfg(all(feature = "css", not(feature = "wgpu")))]
 use iced_test::Simulator;
 use iced_widget::core::{Degrees, Element, Matrix, Point, Settings, Size, Theme};
 use iced_widget::{Space, button, container, group};

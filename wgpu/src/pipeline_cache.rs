@@ -142,7 +142,7 @@ pub const GROUP: &str = "group";
     target_os = "ios",
     all(test, target_os = "macos")
 ))]
-pub const LAZY: [&str; 8] = [
+pub const LAZY: [&str; 7] = [
     CACHED_DRAW,
     BLUR,
     QUAD_GRADIENT,
@@ -150,7 +150,6 @@ pub const LAZY: [&str; 8] = [
     TRIANGLE_GRADIENT,
     CACHED_SCALE,
     GRADIENT_FADE,
-    GROUP,
 ];
 
 /// How many callers hold back the save [`built`] makes.

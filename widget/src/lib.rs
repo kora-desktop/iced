@@ -32,6 +32,7 @@ pub mod combo_box;
 pub mod container;
 pub mod float;
 pub mod grid;
+#[cfg(feature = "css")]
 pub mod group;
 pub mod keyed;
 pub mod overlay;
@@ -88,6 +89,7 @@ pub use focus_order::{FocusOrder, focus_order};
 pub use gradient_fade::{FadeEdge, GradientFade, gradient_fade};
 #[doc(no_inline)]
 pub use grid::Grid;
+#[cfg(feature = "css")]
 pub use group::Group;
 pub use menu_list::{MenuList, menu_list};
 #[doc(no_inline)]
