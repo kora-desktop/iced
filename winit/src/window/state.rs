@@ -5,6 +5,7 @@ use crate::graphics::Viewport;
 use crate::program::{self, Program};
 
 use winit::event::{Touch, WindowEvent};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::Window;
 
 use std::fmt::{Debug, Formatter};
@@ -19,7 +20,7 @@ where
     viewport: Viewport,
     surface_version: u64,
     cursor_position: Option<winit::dpi::PhysicalPosition<f64>>,
-    modifiers: winit::keyboard::ModifiersState,
+    modifiers: ModifiersState,
     theme: Option<P::Theme>,
     theme_mode: theme::Mode,
     default_theme: P::Theme,
@@ -74,7 +75,7 @@ where
             viewport,
             surface_version: 0,
             cursor_position: None,
-            modifiers: winit::keyboard::ModifiersState::default(),
+            modifiers: ModifiersState::default(),
             theme,
             theme_mode,
             default_theme,
@@ -143,7 +144,7 @@ where
             Some(winit::dpi::LogicalPosition::new(logical.x, logical.y).to_physical(scale));
     }
 
-    pub fn modifiers(&self) -> winit::keyboard::ModifiersState {
+    pub fn modifiers(&self) -> ModifiersState {
         self.modifiers
     }
 
@@ -205,6 +206,14 @@ where
             }
             WindowEvent::ModifiersChanged(new_modifiers) => {
                 self.modifiers = new_modifiers.state();
+            }
+            // winit reports a hardware keyboard's modifiers there only as the keys they are.
+            WindowEvent::KeyboardInput { event, .. } if cfg!(target_os = "android") => {
+                let pressed = event.state.is_pressed();
+                self.modifiers = held_modifiers(self.modifiers, &event.logical_key, pressed);
+            }
+            WindowEvent::Focused(false) if cfg!(target_os = "android") => {
+                self.modifiers = ModifiersState::empty();
             }
             WindowEvent::ThemeChanged(theme) => {
                 self.default_theme =
@@ -298,9 +307,38 @@ fn moves_surface(viewport: &Viewport, size: Size<u32>, scale_factor: f32) -> boo
     viewport.physical_size() != size || viewport.scale_factor() != scale_factor
 }
 
+/// The modifiers held once `key` is `pressed` or released.
+fn held_modifiers(mut held: ModifiersState, key: &Key, pressed: bool) -> ModifiersState {
+    let modifier = match key {
+        Key::Named(NamedKey::Shift) => ModifiersState::SHIFT,
+        Key::Named(NamedKey::Control) => ModifiersState::CONTROL,
+        Key::Named(NamedKey::Alt) => ModifiersState::ALT,
+        Key::Named(NamedKey::Super | NamedKey::Meta) => ModifiersState::SUPER,
+        _ => return held,
+    };
+
+    held.set(modifier, pressed);
+    held
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_modifier_is_held_until_its_key_is_released() {
+        let control = Key::Named(NamedKey::Control);
+        let shift = Key::Named(NamedKey::Shift);
+        let backspace = Key::Named(NamedKey::Backspace);
+
+        let held = held_modifiers(ModifiersState::empty(), &control, true);
+        let held = held_modifiers(held, &shift, true);
+        let held = held_modifiers(held, &backspace, true);
+        assert_eq!(held, ModifiersState::CONTROL | ModifiersState::SHIFT);
+
+        let held = held_modifiers(held, &control, false);
+        assert_eq!(held, ModifiersState::SHIFT);
+    }
 
     #[test]
     fn a_resize_to_the_same_size_leaves_the_surface_alone() {
