@@ -3,7 +3,7 @@ use iced_graphics::core::alignment;
 use iced_graphics::core::border::{self, Border};
 use iced_graphics::core::image;
 use iced_graphics::core::renderer::{
-    Blend, Filter, Group, Panel, Quad, Renderer, Side, SideStyle, Tile,
+    BackdropFilter, Blend, Filter, Group, Panel, Quad, Renderer, Side, SideStyle, Tile,
 };
 use iced_graphics::core::text::{self, LineHeight, Text};
 use iced_graphics::core::{
@@ -165,6 +165,12 @@ pub const SCENES: &[Scene] = &[
 <p style='top:150px;text-decoration-style:wavy'>Waves</p>",
         tolerance: 0.01,
     },
+    Scene {
+        name: "backdrop",
+        html: "<div style='left:20px;top:20px;width:280px;height:160px;background:conic-gradient(from 90deg,#ff2d55 0 25%,#ffcc00 25% 50%,#34c759 50% 75%,#3478f6 75%)'></div>
+<div style='left:60px;top:50px;width:200px;height:100px;border-radius:20px;background:#ffffff40;backdrop-filter:blur(8px) saturate(1.5)'></div>",
+        tolerance: 0.01,
+    },
 ];
 
 pub fn draw<R: Target>(name: &str, renderer: &mut R) {
@@ -182,6 +188,7 @@ pub fn draw<R: Target>(name: &str, renderer: &mut R) {
         "gradients" => gradients(renderer),
         "borders" => borders(renderer),
         "lines" => lines(renderer),
+        "backdrop" => backdrop(renderer),
         _ => unreachable!("{name} is not drawn"),
     }
 }
@@ -852,4 +859,47 @@ fn lines(renderer: &mut impl Target) {
             Color::BLACK,
         );
     }
+}
+
+fn backdrop(renderer: &mut impl Target) {
+    let squares = [
+        (1, 1, 0xff2d55),
+        (0, 1, 0xffcc00),
+        (0, 0, 0x34c759),
+        (1, 0, 0x3478f6),
+    ];
+    for (column, row, color) in squares {
+        fill(
+            renderer,
+            rect(
+                20.0 + column as f32 * 140.0,
+                20.0 + row as f32 * 80.0,
+                140.0,
+                80.0,
+            ),
+            hex(color),
+        );
+    }
+    let bounds = rect(60.0, 50.0, 200.0, 100.0);
+    renderer.draw_backdrop_filter(BackdropFilter {
+        bounds,
+        radius: 8.0,
+        border_radius: [20.0; 4],
+        fade_direction: 0,
+        fade_start: 1.0,
+        fade_end: 1.0,
+        saturation: 1.5,
+        software: true,
+        snap: false,
+    });
+    renderer.with_post_blur_layer(bounds, |renderer| {
+        renderer.fill_quad(
+            Quad {
+                bounds,
+                border: border::rounded(20.0),
+                ..Quad::default()
+            },
+            Color::from_rgba8(255, 255, 255, 0.25),
+        );
+    });
 }
