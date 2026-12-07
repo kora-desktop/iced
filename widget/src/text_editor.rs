@@ -745,6 +745,34 @@ where
         self.0.borrow().editor.line_count()
     }
 
+    /// Returns how many lines the text of the [`Content`] takes when wrapped at
+    /// `width`, as a [`TextEditor`] with that text width, font, size, line height
+    /// and wrapping lays it out.
+    ///
+    /// The lines stay laid out for that [`TextEditor`], so a view can size it
+    /// from its text without shaping the text twice.
+    ///
+    /// Pass the same values the [`TextEditor`] uses: with a different font, size,
+    /// line height or wrapping, the count and the layout each reshape the whole text
+    /// every frame. Without `font` a [`TextEditor`] uses the renderer's default
+    /// font, which a view cannot read, so set it on both.
+    pub fn visual_line_count(
+        &self,
+        width: f32,
+        font: R::Font,
+        size: impl Into<Pixels>,
+        line_height: impl Into<LineHeight>,
+        wrapping: Wrapping,
+    ) -> usize {
+        self.0.borrow_mut().editor.visual_line_count(
+            width,
+            font,
+            size.into(),
+            line_height.into(),
+            wrapping,
+        )
+    }
+
     /// Returns the text of the line at the given index, if it exists.
     pub fn line(&self, index: usize) -> Option<Line<'_>> {
         let internal = self.0.borrow();
