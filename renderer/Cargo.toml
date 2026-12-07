@@ -38,3 +38,12 @@ iced_wgpu.optional = true
 
 log.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+iced_tiny_skia = { workspace = true, features = ["geometry", "image", "svg", "x11"] }
+iced_wgpu = { workspace = true, features = ["geometry", "image", "svg", "default", "web-colors"] }
+
+futures = { workspace = true, features = ["executor"] }
+
+image.workspace = true
+image.features = ["png"]

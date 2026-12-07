@@ -9,6 +9,10 @@
 //! drawn offscreen, because the blur reads the finished frame. Its contents
 //! are scaled one by one instead, and a stretch is dropped. Both renderers
 //! decide this here, so they draw the same picture.
+use crate::core::Rectangle;
+use crate::core::renderer::Group;
+use crate::group::{self, Picture, Placement};
+use crate::layer;
 use crate::stretch::Stretch;
 
 /// A group composited offscreen: its layers, end exclusive, its opacity and
@@ -23,6 +27,9 @@ pub struct Region {
     pub opacity: f32,
     /// The stretch the group is composited through, if any.
     pub stretch: Option<Stretch>,
+    /// The picture the group is drawn in, if it is a group of
+    /// [`Groups::start_group`]: an index into [`Groups::pictures`].
+    pub picture: Option<usize>,
 }
 
 /// What a renderer does when a group starts.
@@ -52,6 +59,13 @@ enum Open {
         backdrop: bool,
         stretch: Option<Stretch>,
     },
+    /// A group recorded in place, under a transformation.
+    Moved,
+    /// A group recorded in a picture of its own.
+    Picture {
+        start: usize,
+        picture: usize,
+    },
 }
 
 /// The opacity groups of one frame.
@@ -59,6 +73,8 @@ enum Open {
 pub struct Groups {
     open: Vec<Open>,
     regions: Vec<Region>,
+    pictures: Vec<Picture>,
+    budget: group::Budget,
 }
 
 /// A group that holds a backdrop, so its recorded layers are scaled by its
@@ -125,7 +141,7 @@ impl Groups {
     /// Ends the innermost group.
     pub fn end(&mut self) -> End {
         match self.open.last() {
-            None | Some(Open::Pass) => {
+            None | Some(Open::Pass | Open::Moved | Open::Picture { .. }) => {
                 let _ = self.open.pop();
                 End::Pass
             }
@@ -161,6 +177,7 @@ impl Groups {
                 end,
                 opacity,
                 stretch,
+                picture: None,
             });
         }
 
@@ -174,6 +191,91 @@ impl Groups {
             if let Open::Composite { backdrop, .. } = open {
                 *backdrop = true;
             }
+        }
+    }
+
+    /// Starts a group in `layers`, moving what it draws to where it is recorded.
+    pub fn start_group<T: layer::Layer>(
+        &mut self,
+        layers: &mut layer::Stack<T>,
+        group: &Group,
+        bounds: Rectangle,
+        scale_factor: f32,
+    ) {
+        let at = layers.place(scale_factor);
+
+        match group::place(group, bounds, at, &mut self.budget) {
+            Placement::Direct(transformation) => {
+                layers.push_transformation(transformation);
+                self.open.push(Open::Moved);
+            }
+            Placement::Picture(picture, transformation) => {
+                self.open.push(Open::Picture {
+                    start: layers.push_picture(picture.size, transformation),
+                    picture: self.pictures.len(),
+                });
+                self.pictures.push(picture);
+            }
+        }
+    }
+
+    /// Ends the innermost group in `layers`. Returns its layers and the
+    /// picture they are drawn in, if it has one.
+    pub fn end_group<T: layer::Layer>(
+        &mut self,
+        layers: &mut layer::Stack<T>,
+    ) -> Option<(Region, &Picture)> {
+        match self.open.pop()? {
+            Open::Picture { start, picture } => {
+                let region = Region {
+                    start,
+                    end: layers.pop_picture(),
+                    opacity: 1.0,
+                    stretch: None,
+                    picture: Some(picture),
+                };
+                self.regions.push(region);
+
+                let picture = &self.pictures[picture];
+                self.budget.close(picture);
+                Some((region, picture))
+            }
+            Open::Moved => {
+                layers.pop_transformation();
+                None
+            }
+            Open::Pass | Open::Composite { .. } => None,
+        }
+    }
+
+    /// The pictures of the groups of the frame.
+    pub fn pictures(&self) -> &[Picture] {
+        &self.pictures
+    }
+
+    /// Whether a group started with [`start_group`](Self::start_group) is open.
+    pub fn in_group(&self) -> bool {
+        self.open
+            .iter()
+            .any(|open| matches!(open, Open::Moved | Open::Picture { .. }))
+    }
+
+    /// Whether what is drawn now goes into a group's picture.
+    pub fn in_picture(&self) -> bool {
+        self.open
+            .iter()
+            .any(|open| matches!(open, Open::Picture { .. }))
+    }
+
+    /// Makes the picture being drawn as large as the frame, for what can only
+    /// draw on a target of that size.
+    pub fn fill_picture(&mut self) {
+        let picture = self.open.iter().rev().find_map(|open| match open {
+            Open::Picture { picture, .. } => Some(*picture),
+            _ => None,
+        });
+        if let Some(picture) = picture {
+            self.pictures[picture].full = true;
         }
     }
 
@@ -194,13 +296,15 @@ impl Groups {
             || self
                 .open
                 .iter()
-                .any(|open| matches!(open, Open::Composite { .. }))
+                .any(|open| matches!(open, Open::Composite { .. } | Open::Picture { .. }))
     }
 
     /// Forgets every group, for a new frame.
     pub fn clear(&mut self) {
         self.open.clear();
         self.regions.clear();
+        self.pictures.clear();
+        self.budget = group::Budget::default();
     }
 }
 
@@ -222,9 +326,10 @@ impl Walk {
 
     /// The groups opening at `layer`, outermost first.
     pub fn opening(&self, layer: usize) -> impl Iterator<Item = &Region> {
-        self.regions
+        let first = self.regions.partition_point(|region| region.start < layer);
+        self.regions[first..]
             .iter()
-            .filter(move |region| region.start == layer)
+            .take_while(move |region| region.start == layer)
     }
 
     /// Whether any group is composited this frame.
@@ -259,7 +364,8 @@ mod tests {
                 start: 3,
                 end: 6,
                 opacity: 0.4,
-                stretch: None
+                stretch: None,
+                picture: None
             }]
         );
     }
@@ -341,12 +447,14 @@ mod tests {
                 end: 3,
                 opacity: 0.5,
                 stretch: None,
+                picture: None,
             },
             Region {
                 start: 2,
                 end: 5,
                 opacity: 0.5,
                 stretch: None,
+                picture: None,
             },
         ]);
         let ends: Vec<usize> = walk.opening(2).map(|region| region.end).collect();

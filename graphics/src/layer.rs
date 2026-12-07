@@ -1,5 +1,6 @@
 //! Draw and stack layers of graphical primitives.
-use crate::core::{Rectangle, Transformation};
+use crate::core::{Point, Rectangle, Size, Transformation};
+use crate::group;
 
 /// A layer of graphical primitives.
 ///
@@ -190,6 +191,39 @@ impl<T: Layer> Stack<T> {
             self.layers[self.current].set_clip_radius(radius);
         }
         self.split_on_pop = true;
+    }
+
+    /// Where a group that starts now is placed.
+    pub fn place(&self, scale_factor: f32) -> group::Place {
+        let layer = &self.layers[self.current];
+
+        group::Place {
+            frame: self.layers[0].bounds(),
+            scale_factor,
+            transformation: self.transformation(),
+            clip: layer.bounds(),
+            clip_radius: layer.clip_radius(),
+        }
+    }
+
+    /// Starts recording a picture of the given size, with the given
+    /// transformation and nothing of the current one. Returns its first layer.
+    pub fn push_picture(&mut self, size: Size, transformation: Transformation) -> usize {
+        self.transformations.push(Transformation::IDENTITY);
+        self.push_clip(Rectangle::new(Point::ORIGIN, size));
+        *self.transformations.last_mut().unwrap() = transformation;
+
+        self.current
+    }
+
+    /// Ends the picture started last. Returns one past its last layer.
+    pub fn pop_picture(&mut self) -> usize {
+        let end = self.active_count;
+        self.split_on_pop = true;
+        self.pop_clip();
+        self.pop_transformation();
+
+        end
     }
 
     /// Performs layer merging wherever possible.

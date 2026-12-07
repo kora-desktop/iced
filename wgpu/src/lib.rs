@@ -146,12 +146,17 @@ pub struct Renderer {
     recall_belt: bool,
 }
 
-/// What composites an opacity group onto the target below it.
-fn compositor<'a>(engine: &'a Engine, viewport: &'a Viewport) -> group::Compositor<'a> {
+/// What composites a group onto the target below it.
+fn compositor<'a>(
+    engine: &'a Engine,
+    groups: &'a graphics::opacity::Groups,
+    viewport: &'a Viewport,
+) -> group::Compositor<'a> {
     group::Compositor {
         device: &engine.device,
         format: engine.format,
-        pipeline: engine.cached_draw_pipeline(),
+        engine,
+        pictures: groups.pictures(),
         viewport,
     }
 }
@@ -255,6 +260,7 @@ impl Renderer {
     /// the frames that need them.
     pub fn release_memory(&mut self) {
         self.engine.raster.wait();
+        self.group_pool.trim();
         self.recall_belt = false;
         self.blur_cache = blur::TextureCache::new();
         self.group_pool = group::Pool::default();
@@ -848,7 +854,7 @@ impl Renderer {
 
         // Composited opacity groups: each draws into its own texture, which
         // is composited once onto the target below it when the group ends.
-        let mut groups = group::Pass::new(self.groups.regions(), frame);
+        let mut groups = group::Pass::new(self.groups.regions(), frame, viewport);
         let mut current = frame.clone();
 
         // Use index-based loop so we can call &mut self methods for gradient
@@ -927,11 +933,11 @@ impl Renderer {
                 groups.close(
                     layer_index,
                     &mut self.group_pool,
-                    compositor(&self.engine, viewport),
+                    compositor(&self.engine, &self.groups, viewport),
                     encoder,
                 );
                 current = groups.target().clone();
-                render_pass = ManuallyDrop::new(group::load_pass(encoder, &current));
+                render_pass = ManuallyDrop::new(groups.begin(encoder));
             }
 
             let layer = &self.layers.as_slice()[layer_index];
@@ -1019,11 +1025,10 @@ impl Renderer {
                 groups.open(
                     layer_index,
                     &mut self.group_pool,
-                    compositor(&self.engine, viewport),
-                    encoder,
+                    compositor(&self.engine, &self.groups, viewport),
                 );
                 current = groups.target().clone();
-                render_pass = ManuallyDrop::new(group::load_pass(encoder, &current));
+                render_pass = ManuallyDrop::new(groups.begin(encoder));
             }
 
             let Some(physical_bounds) =
@@ -1035,6 +1040,7 @@ impl Renderer {
             let Some(scissor_rect) = physical_bounds.snap() else {
                 continue;
             };
+            let scissor_rect = groups.clip(scissor_rect);
 
             if !layer.quads.is_empty() {
                 let render_span = debug::render(debug::Primitive::Quad);
@@ -1226,7 +1232,7 @@ impl Renderer {
 
         groups.finish(
             &mut self.group_pool,
-            compositor(&self.engine, viewport),
+            compositor(&self.engine, &self.groups, viewport),
             encoder,
         );
 
@@ -1710,7 +1716,7 @@ impl Renderer {
                 multiview_mask: None,
             }));
 
-        let mut groups = group::Pass::new(self.groups.regions(), frame);
+        let mut groups = group::Pass::new(self.groups.regions(), frame, viewport);
         let mut target = frame.clone();
 
         for (layer_index, layer) in self.layers.as_slice().iter().enumerate() {
@@ -1753,11 +1759,11 @@ impl Renderer {
                 groups.step(
                     layer_index,
                     &mut self.group_pool,
-                    compositor(&self.engine, viewport),
+                    compositor(&self.engine, &self.groups, viewport),
                     encoder,
                 );
                 target = groups.target().clone();
-                render_pass = std::mem::ManuallyDrop::new(group::load_pass(encoder, &target));
+                render_pass = std::mem::ManuallyDrop::new(groups.begin(encoder));
             }
 
             log::trace!(
@@ -1783,6 +1789,7 @@ impl Renderer {
                 log::warn!("Post-blur layer {} scissor rect snap failed", layer_index);
                 continue;
             };
+            let scissor_rect = groups.clip(scissor_rect);
 
             log::trace!(
                 "Post-blur layer {} scissor_rect: {:?}",
@@ -1979,7 +1986,7 @@ impl Renderer {
 
         groups.finish(
             &mut self.group_pool,
-            compositor(&self.engine, viewport),
+            compositor(&self.engine, &self.groups, viewport),
             encoder,
         );
     }
@@ -2124,7 +2131,7 @@ impl Renderer {
             #[cfg(any(feature = "svg", feature = "image"))]
             let mut image_layer = image_offset;
 
-            let mut groups = group::Pass::new(self.groups.regions(), offscreen_view);
+            let mut groups = group::Pass::new(self.groups.regions(), offscreen_view, viewport);
 
             for (layer_index, layer) in layers_slice
                 .iter()
@@ -2135,18 +2142,13 @@ impl Renderer {
                 if groups.changes_at(layer_index) {
                     let _ = ManuallyDrop::into_inner(render_pass);
 
-                    groups.finish(
-                        &mut self.group_pool,
-                        compositor(&self.engine, viewport),
-                        encoder,
-                    );
                     groups.step(
                         layer_index,
                         &mut self.group_pool,
-                        compositor(&self.engine, viewport),
+                        compositor(&self.engine, &self.groups, viewport),
                         encoder,
                     );
-                    render_pass = ManuallyDrop::new(group::load_pass(encoder, groups.target()));
+                    render_pass = ManuallyDrop::new(groups.begin(encoder));
                 }
 
                 let Some(layer_physical_bounds) =
@@ -2158,6 +2160,7 @@ impl Renderer {
                 let Some(scissor_rect) = layer_physical_bounds.snap() else {
                     continue;
                 };
+                let scissor_rect = groups.clip(scissor_rect);
 
                 if !layer.quads.is_empty() {
                     self.quad.render(
@@ -2332,7 +2335,7 @@ impl Renderer {
             #[cfg(any(feature = "svg", feature = "image"))]
             let mut image_layer = image_offset;
 
-            let mut groups = group::Pass::new(self.groups.regions(), offscreen_view);
+            let mut groups = group::Pass::new(self.groups.regions(), offscreen_view, viewport);
 
             for (layer_index, layer) in layers_slice
                 .iter()
@@ -2343,18 +2346,13 @@ impl Renderer {
                 if groups.changes_at(layer_index) {
                     let _ = ManuallyDrop::into_inner(render_pass);
 
-                    groups.finish(
-                        &mut self.group_pool,
-                        compositor(&self.engine, viewport),
-                        encoder,
-                    );
                     groups.step(
                         layer_index,
                         &mut self.group_pool,
-                        compositor(&self.engine, viewport),
+                        compositor(&self.engine, &self.groups, viewport),
                         encoder,
                     );
-                    render_pass = ManuallyDrop::new(group::load_pass(encoder, groups.target()));
+                    render_pass = ManuallyDrop::new(groups.begin(encoder));
                 }
 
                 let Some(layer_physical_bounds) =
@@ -2366,6 +2364,7 @@ impl Renderer {
                 let Some(scissor_rect) = layer_physical_bounds.snap() else {
                     continue;
                 };
+                let scissor_rect = groups.clip(scissor_rect);
 
                 if !layer.quads.is_empty() {
                     self.quad.render(
@@ -2566,24 +2565,19 @@ impl Renderer {
             #[cfg(any(feature = "svg", feature = "image"))]
             let mut image_layer = image_offset;
 
-            let mut groups = group::Pass::new(self.groups.regions(), view);
+            let mut groups = group::Pass::new(self.groups.regions(), view, viewport);
 
             for (layer_index, layer) in layers_slice.iter().enumerate().take(end).skip(start) {
                 if groups.changes_at(layer_index) {
                     let _ = ManuallyDrop::into_inner(render_pass);
 
-                    groups.finish(
-                        &mut self.group_pool,
-                        compositor(&self.engine, viewport),
-                        encoder,
-                    );
                     groups.step(
                         layer_index,
                         &mut self.group_pool,
-                        compositor(&self.engine, viewport),
+                        compositor(&self.engine, &self.groups, viewport),
                         encoder,
                     );
-                    render_pass = ManuallyDrop::new(group::load_pass(encoder, groups.target()));
+                    render_pass = ManuallyDrop::new(groups.begin(encoder));
                 }
 
                 let Some(layer_physical_bounds) =
@@ -2595,6 +2589,7 @@ impl Renderer {
                 let Some(scissor_rect) = layer_physical_bounds.snap() else {
                     continue;
                 };
+                let scissor_rect = groups.clip(scissor_rect);
 
                 if !layer.quads.is_empty() {
                     self.quad.render(
@@ -2698,6 +2693,7 @@ impl core::Renderer for Renderer {
         match self.groups.start(opacity) {
             graphics::opacity::Start::Pass => {}
             graphics::opacity::Start::Composite => {
+                self.groups.fill_picture();
                 self.layers.split();
                 self.groups.open(self.layers.active_count() - 1);
             }
@@ -2717,6 +2713,19 @@ impl core::Renderer for Renderer {
         }
     }
 
+    fn start_group(&mut self, bounds: Rectangle, group: &core::renderer::Group) {
+        self.groups.start_group(
+            &mut self.layers,
+            group,
+            bounds,
+            self.scale_factor.unwrap_or(1.0),
+        );
+    }
+
+    fn end_group(&mut self) {
+        let _ = self.groups.end_group(&mut self.layers);
+    }
+
     fn start_stretch(&mut self, bounds: Rectangle, intensity: Vector) {
         let stretch = graphics::stretch::Stretch {
             bounds: bounds * self.layers.transformation(),
@@ -2725,6 +2734,7 @@ impl core::Renderer for Renderer {
         match self.groups.start_stretch(stretch) {
             graphics::opacity::Start::Pass => {}
             graphics::opacity::Start::Composite => {
+                self.groups.fill_picture();
                 self.layers.split();
                 self.groups.open(self.layers.active_count() - 1);
             }
@@ -2743,6 +2753,7 @@ impl core::Renderer for Renderer {
         fade_end: f32,
         overflow_margin: f32,
     ) {
+        self.groups.fill_picture();
         // Flush current layer to ensure all prior content is committed
         self.layers.flush();
         let layer_count = self.layers.active_count();
@@ -2781,6 +2792,7 @@ impl core::Renderer for Renderer {
         display_scale: f32,
         blur_radius: f32,
     ) {
+        self.groups.fill_picture();
         // Get the current transformation (e.g. scroll offset) BEFORE flushing
         // so we can transform bounds from content-space to screen-space.
         // The region must store screen-space bounds for correct offscreen
@@ -2849,6 +2861,7 @@ impl core::Renderer for Renderer {
     }
 
     fn start_cached_draw(&mut self, key: u64, bounds: Rectangle) {
+        self.groups.fill_picture();
         self.layers.flush();
         let layer_count = self.layers.active_count();
         self.cached_draw_state.start(key, bounds, layer_count);
@@ -2866,6 +2879,7 @@ impl core::Renderer for Renderer {
     }
 
     fn draw_cached(&mut self, key: u64, bounds: Rectangle, opacity: f32) {
+        self.groups.fill_picture();
         // Record a composite request at the current layer position.
         // The actual compositing happens during the render phase.
         self.layers.flush();
@@ -2904,7 +2918,7 @@ impl core::Renderer for Renderer {
             filter.saturation,
         );
 
-        if filter.snap {
+        if filter.snap && !self.groups.in_picture() {
             self.blur_state.snap_last();
         }
     }
@@ -2919,6 +2933,10 @@ impl core::Renderer for Renderer {
         fade_end: f32,
         saturation: f32,
     ) {
+        if self.groups.in_picture() {
+            return;
+        }
+
         // A group around the blur is scaled rather than composited, and
         // scales the region's strength when it ends (see `scale_group`).
         self.groups.mark_backdrop();
@@ -2970,6 +2988,11 @@ impl core::Renderer for Renderer {
     }
 
     fn start_post_blur_layer(&mut self, bounds: Rectangle) {
+        if self.groups.in_picture() {
+            self.layers.push_clip(bounds);
+            return;
+        }
+
         self.groups.mark_backdrop();
         // Transform bounds from content-space to screen-space
         let transformation = self.layers.transformation();
@@ -3018,6 +3041,11 @@ impl core::Renderer for Renderer {
     }
 
     fn end_post_blur_layer(&mut self) {
+        if self.groups.in_picture() {
+            self.layers.pop_clip();
+            return;
+        }
+
         let current_layer = self.layers.active_count() - 1;
         log::trace!(
             "end_post_blur_layer: current_layer={}, will record end_layer={}",
@@ -3135,6 +3163,7 @@ impl core::svg::Renderer for Renderer {
 
 impl graphics::mesh::Renderer for Renderer {
     fn draw_mesh(&mut self, mesh: graphics::Mesh) {
+        self.groups.fill_picture();
         debug_assert!(
             !mesh.indices().is_empty(),
             "Mesh must not have empty indices"
@@ -3150,6 +3179,7 @@ impl graphics::mesh::Renderer for Renderer {
     }
 
     fn draw_mesh_cache(&mut self, cache: mesh::Cache) {
+        self.groups.fill_picture();
         let (layer, transformation) = self.layers.current_mut();
         layer.draw_mesh_cache(cache, transformation);
     }
@@ -3165,6 +3195,7 @@ impl graphics::geometry::Renderer for Renderer {
     }
 
     fn draw_geometry(&mut self, geometry: Self::Geometry) {
+        self.groups.fill_picture();
         let (layer, transformation) = self.layers.current_mut();
 
         match geometry {
@@ -3202,6 +3233,7 @@ impl graphics::geometry::Renderer for Renderer {
 
 impl primitive::Renderer for Renderer {
     fn draw_primitive(&mut self, bounds: Rectangle, primitive: impl Primitive) {
+        self.groups.fill_picture();
         let (layer, transformation) = self.layers.current_mut();
         layer.draw_primitive(bounds, primitive, transformation);
     }

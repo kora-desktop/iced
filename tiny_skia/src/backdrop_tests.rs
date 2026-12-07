@@ -388,7 +388,7 @@ fn removing_the_last_filter_also_redraws_changed_content_outside_its_bounds() {
     let damage = crate::graphics::damage::diff(
         &previous,
         tested.layers(),
-        |layer| vec![layer.bounds],
+        |layer| vec![layer.drawn_area()],
         crate::Layer::damage,
     );
     let damage = crate::graphics::damage::group(damage, screen);

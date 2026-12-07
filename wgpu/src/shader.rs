@@ -48,6 +48,7 @@ mod tests {
             CACHED_DRAW,
             CACHED_SCALE,
             GRADIENT_FADE,
+            GROUP,
             IMAGE,
             QUAD_SOLID,
             QUAD_GRADIENT,

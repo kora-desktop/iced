@@ -134,6 +134,7 @@ pub const GRADIENT_FADE: &str = "gradient fade";
 pub const CACHED_DRAW: &str = "cached draw";
 pub const CACHED_SCALE: &str = "cached scale";
 pub const BLUR: &str = "blur";
+pub const GROUP: &str = "group";
 
 /// Every pipeline built on first use, the likeliest to be drawn first, then the cheapest.
 #[cfg(any(
@@ -141,7 +142,7 @@ pub const BLUR: &str = "blur";
     target_os = "ios",
     all(test, target_os = "macos")
 ))]
-pub const LAZY: [&str; 7] = [
+pub const LAZY: [&str; 8] = [
     CACHED_DRAW,
     BLUR,
     QUAD_GRADIENT,
@@ -149,6 +150,7 @@ pub const LAZY: [&str; 7] = [
     TRIANGLE_GRADIENT,
     CACHED_SCALE,
     GRADIENT_FADE,
+    GROUP,
 ];
 
 /// How many callers hold back the save [`built`] makes.

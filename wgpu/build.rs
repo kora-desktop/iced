@@ -17,6 +17,7 @@ const SHADERS: &[(&str, &[&str])] = &[
     ("CACHED_DRAW", &["cached_draw.wgsl"]),
     ("CACHED_SCALE", &["cached_scale.wgsl"]),
     ("GRADIENT_FADE", &["gradient_fade.wgsl"]),
+    ("GROUP", &["group.wgsl"]),
     ("IMAGE", &["vertex.wgsl", "color.wgsl", "image.wgsl"]),
     (
         "QUAD_SOLID",
