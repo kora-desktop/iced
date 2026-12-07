@@ -167,6 +167,46 @@ fn in_tile(input: GradientVertexOutput) -> vec3<f32> {
     return vec3<f32>(corner + in_step, select(0.0, 1.0, shown));
 }
 
+/// Its type, marked when browsers would draw its tile once, into whole pixels,
+/// and stretch that over every copy (see `Packed::repeats`).
+fn smoothed_type(input: GradientVertexInput) -> u32 {
+    let size = vec2<f32>(input.shadow.z, bitcast<f32>(input.flags.y)) * globals.scale;
+    let over_16 = ((input.gradient_type >> 9u) & 1u) == 1u && all(size < vec2<f32>(1024.0));
+    let over_64 = ((input.gradient_type >> 10u) & 1u) == 1u && size.x * size.y < 1048576.0;
+    if (is_tiled(input.gradient_type) && (over_16 || over_64)) {
+        return input.gradient_type | (1u << 11u);
+    }
+    return input.gradient_type;
+}
+
+/// A tiled gradient, through one picture of its tile if `smoothed_type` says so.
+fn gradient_css(
+    input: GradientVertexOutput,
+    direction: vec4<f32>,
+    flagged_type: u32,
+    colors: array<vec4<f32>, 8>,
+    offsets: array<f32, 8>,
+    last_index: i32
+) -> vec4<f32> {
+    let tile = in_tile(input);
+    if (((flagged_type >> 11u) & 1u) == 0u || tile.z == 0.0) {
+        return gradient_flagged(tile, direction, flagged_type, colors, offsets, last_index);
+    }
+    let corner = input.shadow_offset;
+    let size = input.shadow_blur_spread_dash.xy;
+    let texels = max(round(size), vec2<f32>(1.0));
+    let at = clamp((tile.xy - corner) / size * texels, vec2<f32>(0.5), texels - 0.5) - 0.5;
+    let first = floor(at);
+    let second = min(first + 1.0, texels - 1.0) + corner + 0.5;
+    let part = at - first;
+    let near = first + corner + 0.5;
+    let a = gradient_flagged(vec3<f32>(near, 1.0), direction, flagged_type, colors, offsets, last_index);
+    let b = gradient_flagged(vec3<f32>(second.x, near.y, 1.0), direction, flagged_type, colors, offsets, last_index);
+    let c = gradient_flagged(vec3<f32>(near.x, second.y, 1.0), direction, flagged_type, colors, offsets, last_index);
+    let d = gradient_flagged(vec3<f32>(second, 1.0), direction, flagged_type, colors, offsets, last_index);
+    return mix(mix(a, b, part.x), mix(c, d, part.x), part.y);
+}
+
 /// A gradient that repeats, mixes its colors in another space or turns
 /// clockwise.
 fn gradient_flagged(
@@ -203,6 +243,10 @@ fn gradient_flagged(
         at = dot(along, raw_position - direction.xy) / dot(along, along);
     }
 
+    // A pixel right on a hard stop takes the color before it, as in browsers.
+    if (!repeat) {
+        at -= 2.0e-6;
+    }
     let first = offsets_arr[0];
     let last = offsets_arr[last_index];
     if (repeat && last > first) {

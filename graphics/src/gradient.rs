@@ -349,6 +349,12 @@ impl Packed {
         core::css::ENABLED && self.gradient_type > 3
     }
 
+    /// Notes how many times its tile repeats (see [`copies`]), for the shader
+    /// to decide whether browsers would stretch one picture of it.
+    pub fn repeats(&mut self, copies: f32) {
+        self.gradient_type |= u32::from(copies > 16.0) << 9 | u32::from(copies > 64.0) << 10;
+    }
+
     /// Scales the alpha of every color stop by `factor`.
     pub fn scale_alpha(&mut self, factor: f32) {
         for color in &mut self.colors {
@@ -359,8 +365,62 @@ impl Packed {
     }
 }
 
+/// How many times the tile of a rounded gradient repeats over `area`, as
+/// browsers count them: from the first tile at or before the area to its far
+/// edge. Zero if browsers draw every copy themselves, as they do for a linear
+/// gradient along an axis.
+pub fn copies(gradient: &core::Gradient, area: Rectangle) -> f32 {
+    let mode = gradient.mode();
+    let Some(tile) = mode.tile.filter(|_| mode.rounded) else {
+        return 0.0;
+    };
+    if let core::Gradient::Linear(linear) = gradient {
+        let (start, end) = linear.angle.to_distance(&tile.bounds);
+        let line = end - start;
+        let along = line.x.abs().max(line.y.abs()) * 1.0e-4;
+        if line.x.abs() <= along || line.y.abs() <= along {
+            return 0.0;
+        }
+    }
+    let size = tile.bounds.size();
+    let pattern = |start: f32, step: f32, from: f32, length: f32| {
+        let step = step.max(f32::EPSILON);
+        from + length - (start + ((from - start) / step).floor() * step)
+    };
+    let width = pattern(
+        tile.bounds.x,
+        tile.step.width.max(size.width),
+        area.x,
+        area.width,
+    );
+    let height = pattern(
+        tile.bounds.y,
+        tile.step.height.max(size.height),
+        area.y,
+        area.height,
+    );
+    width * height / (size.width * size.height).max(f32::EPSILON)
+}
+
+/// Whether browsers draw a tile that repeats `copies` times once, into a
+/// picture of whole pixels, and stretch that picture over every copy. `size`
+/// is the tile's, in pixels.
+pub fn smoothed(copies: f32, size: core::Size) -> bool {
+    (copies > 16.0 && size.width < 1024.0 && size.height < 1024.0)
+        || (copies > 64.0 && size.width * size.height < 1024.0 * 1024.0)
+}
+
 /// Creates a new [`Packed`] gradient for use in shader code.
 pub fn pack(gradient: &core::Gradient, bounds: Rectangle) -> Packed {
+    let stretch = gradient.mode().stretch();
+    let stretched = |point: Point| {
+        let corner = bounds.position();
+        Point::new(
+            corner.x + (point.x - corner.x) * stretch.x,
+            corner.y + (point.y - corner.y) * stretch.y,
+        )
+    };
+
     match gradient {
         core::Gradient::Linear(linear) => {
             let mut colors = [[0u32; 2]; 8];
@@ -386,6 +446,7 @@ pub fn pack(gradient: &core::Gradient, bounds: Rectangle) -> Packed {
             ];
 
             let (start, end) = linear.angle.to_distance(&bounds);
+            let (start, end) = (stretched(start), stretched(end));
 
             let direction = [start.x, start.y, end.x, end.y];
 
@@ -421,10 +482,13 @@ pub fn pack(gradient: &core::Gradient, bounds: Rectangle) -> Packed {
             ];
 
             // Convert relative center and radius to absolute coordinates
-            let center_x = bounds.x + radial.center.x * bounds.width;
-            let center_y = bounds.y + radial.center.y * bounds.height;
-            let radius_x = radial.radius_x * bounds.width;
-            let radius_y = radial.radius_y * bounds.height;
+            let center = stretched(Point::new(
+                bounds.x + radial.center.x * bounds.width,
+                bounds.y + radial.center.y * bounds.height,
+            ));
+            let (center_x, center_y) = (center.x, center.y);
+            let radius_x = radial.radius_x * bounds.width * stretch.x;
+            let radius_y = radial.radius_y * bounds.height * stretch.y;
 
             Packed {
                 colors,
@@ -459,8 +523,11 @@ pub fn pack(gradient: &core::Gradient, bounds: Rectangle) -> Packed {
             ];
 
             // Convert relative center to absolute coordinates
-            let center_x = bounds.x + conic.center.x * bounds.width;
-            let center_y = bounds.y + conic.center.y * bounds.height;
+            let center = stretched(Point::new(
+                bounds.x + conic.center.x * bounds.width,
+                bounds.y + conic.center.y * bounds.height,
+            ));
+            let (center_x, center_y) = (center.x, center.y);
 
             Packed {
                 colors,
@@ -482,6 +549,7 @@ fn flags(gradient: &core::Gradient) -> u32 {
         clockwise,
         premultiplied,
         tile,
+        ..
     } = gradient.mode();
     let mix = match mix {
         Mix::Rgb => 0,

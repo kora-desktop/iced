@@ -59,7 +59,7 @@ impl Layer {
         transformation: Transformation,
     ) {
         #[cfg(feature = "css")]
-        let background = background.moved(transformation);
+        let background = background.moved(quad.bounds, transformation);
         quad.bounds = quad.bounds * transformation;
         self.quads.push((quad, background));
     }

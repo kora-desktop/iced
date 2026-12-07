@@ -507,7 +507,10 @@ impl Batch {
                     quad.shadow_spread_radius = bounds.height;
                     quad.border_dash = tile.step.into();
                 }
-                let gradient = graphics::gradient::pack(gradient, bounds);
+                let area = Rectangle::new(quad.position.into(), quad.size.into());
+                let copies = graphics::gradient::copies(gradient, area);
+                let mut gradient = graphics::gradient::pack(gradient, bounds);
+                gradient.repeats(copies);
                 let is_css = gradient.is_css();
                 self.gradients.push(Gradient { gradient, quad });
 
