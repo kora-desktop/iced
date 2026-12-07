@@ -149,6 +149,9 @@ impl Painter {
             distance = distance.max(ellipse(c, r)).max(-ellipse(c, inner));
         }
 
+        let level = 0.5 + (q[0] * w[1] - q[1] * w[0]) / w[0].hypot(w[1]).max(1.0e-6);
+        let level = level.clamp(0.0, 1.0);
+
         let color = |upright: bool| {
             let (side, axis) = if upright {
                 ([3, 1, 1, 3][corner], 0)
@@ -163,13 +166,18 @@ impl Painter {
                     outer.map(|value| value * edge(gap))
                 }
                 (Style::Groove | Style::Ridge, Some(c)) => {
-                    mix(outer, inner, edge(ellipse(c, inset(0.5))))
+                    // The other side is lit the other way in these corners.
+                    let turned = match corner {
+                        1 | 3 if upright => level,
+                        1 | 3 => 1.0 - level,
+                        _ => 0.0,
+                    };
+                    let shade = edge(ellipse(c, inset(0.5)));
+                    mix(outer, inner, shade + turned - 2.0 * shade * turned)
                 }
                 (style, _) => self.across(side, style, q[axis], w[axis]),
             }
         };
-        let level = 0.5 + (q[0] * w[1] - q[1] * w[0]) / w[0].hypot(w[1]).max(1.0e-6);
-        let level = level.clamp(0.0, 1.0);
         mix(color(true), color(false), level).map(|value| value * edge(distance))
     }
 

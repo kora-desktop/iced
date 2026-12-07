@@ -160,7 +160,7 @@ fn side_across(side: i32, deep: f32, width: f32, input: PanelVertexOutput) -> ve
 }
 
 // One of the two sides at a corner.
-fn corner_side(corner: i32, upright: bool, q: vec2<f32>, r: vec2<f32>, w: vec2<f32>, input: PanelVertexOutput) -> vec4<f32> {
+fn corner_side(corner: i32, upright: bool, q: vec2<f32>, r: vec2<f32>, w: vec2<f32>, level: f32, input: PanelVertexOutput) -> vec4<f32> {
     var side = select(0, 2, corner >= 2);
     if (upright) {
         side = select(3, 1, corner == 1 || corner == 2);
@@ -177,7 +177,12 @@ fn corner_side(corner: i32, upright: bool, q: vec2<f32>, r: vec2<f32>, w: vec2<f
             return outer * edge_coverage(gap);
         } else if (style == PANEL_GROOVE) {
             let inside = edge_coverage(ellipse_distance(q - r, r - w * 0.5));
-            return mix(outer, unpack_color(shades.zw), inside);
+            // The other side is lit the other way in these corners.
+            var turned = 0.0;
+            if (corner == 1 || corner == 3) {
+                turned = select(1.0 - level, level, upright);
+            }
+            return mix(outer, unpack_color(shades.zw), inside + turned - 2.0 * inside * turned);
         }
         return outer;
     }
@@ -215,8 +220,8 @@ fn corner_color(corner: i32, q: vec2<f32>, input: PanelVertexOutput) -> vec4<f32
 
     let level = clamp(0.5 + (q.x * w.y - q.y * w.x) / max(length(w), 1.0e-6), 0.0, 1.0);
     let color = mix(
-        corner_side(corner, true, q, r, w, input),
-        corner_side(corner, false, q, r, w, input),
+        corner_side(corner, true, q, r, w, level, input),
+        corner_side(corner, false, q, r, w, level, input),
         level
     );
     return color * edge_coverage(d);
