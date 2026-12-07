@@ -1,9 +1,9 @@
 //! Operate on widgets that can be focused.
 use std::cell::Cell;
 
-use crate::Rectangle;
 use crate::widget::Id;
-use crate::widget::operation::{self, Operation, Outcome};
+use crate::widget::operation::{self, Operation, Outcome, Scrollable};
+use crate::{Rectangle, Vector};
 
 thread_local! {
     /// Center of the widget that was focused before the last directional
@@ -395,6 +395,12 @@ pub struct FocusGroup {
     /// Defaults to `false`: Left/Right stay on their row. See [`shares_band`]
     /// for why that is the safer default.
     pub horizontal_leaves_row: bool,
+
+    /// Whether a vertical move stops at every row, whichever side it is on.
+    ///
+    /// Defaults to `false`: Up/Down prefer what is straight above or below, as
+    /// in a grid. A conversation, whose messages alternate sides, wants `true`.
+    pub vertical_visits_rows: bool,
 }
 
 /// A focusable widget seen during a scan, in tree order.
@@ -403,11 +409,24 @@ struct Spot {
     /// Position in the tree walk.
     index: usize,
     bounds: Rectangle,
+    /// Where it is on screen: `bounds` with every scroll area's offset applied.
+    seen: Rectangle,
+    /// The scroll areas containing it, outermost first.
+    areas: Vec<usize>,
     id: Option<Id>,
     /// Traversal order hint; lower wins ties. [`u32::MAX`] when unset.
     order: u32,
     /// The innermost group containing this widget.
     group: FocusGroup,
+}
+
+/// A scroll area seen during a scan.
+#[derive(Debug, Clone, Copy)]
+struct Area {
+    /// Its viewport on screen.
+    viewport: Rectangle,
+    /// How far its content is scrolled, outer areas included.
+    scrolled: Vector,
 }
 
 /// A snapshot of all focusable widgets: their indices, bounds, and which is focused.
@@ -429,6 +448,38 @@ struct SpatialScan {
     pending_order: Option<u32>,
     /// Groups currently open in the walk; the last one is the innermost.
     open_groups: Vec<FocusGroup>,
+    /// Every scroll area in tree order.
+    areas: Vec<Area>,
+    /// Areas currently open in the walk; the last one is the innermost.
+    open_areas: Vec<usize>,
+    /// The area met last, whose content the next traversal enters.
+    next_area: Option<usize>,
+}
+
+impl SpatialScan {
+    /// How far the widgets now walked are scrolled.
+    fn scrolled(&self) -> Vector {
+        self.open_areas
+            .last()
+            .map_or(Vector::ZERO, |&area| self.areas[area].scrolled)
+    }
+
+    /// Whether `spot` is out of `area`'s viewport.
+    fn hides(&self, area: usize, spot: &Spot) -> bool {
+        !self.areas[area].viewport.intersects(&spot.seen)
+    }
+
+    fn is_on_screen(&self, spot: &Spot) -> bool {
+        !spot.areas.iter().any(|&area| self.hides(area, spot))
+    }
+
+    /// Whether a move from `here` may end on `spot`: one scrolled out of an area is only
+    /// reached from inside that area, which scrolls to it.
+    fn is_reachable(&self, here: &Spot, spot: &Spot) -> bool {
+        spot.areas
+            .iter()
+            .all(|area| here.areas.contains(area) || !self.hides(*area, spot))
+    }
 }
 
 /// Produces an [`Operation`] that collects all focusable widget bounds.
@@ -450,12 +501,30 @@ fn spatial_scan(direction: FocusDirection, wrap: bool) -> impl Operation<Spatial
             let _ = self.result.open_groups.pop();
         }
 
+        fn scrollable(
+            &mut self,
+            _id: Option<&Id>,
+            bounds: Rectangle,
+            _content_bounds: Rectangle,
+            translation: Vector,
+            _state: &mut dyn Scrollable,
+        ) {
+            let outer = self.result.scrolled();
+            self.result.next_area = Some(self.result.areas.len());
+            self.result.areas.push(Area {
+                viewport: bounds - outer,
+                scrolled: outer + translation,
+            });
+        }
+
         fn focusable(&mut self, id: Option<&Id>, bounds: Rectangle, state: &mut dyn Focusable) {
             let idx = self.result.total;
             let order = self.result.pending_order.take().unwrap_or(u32::MAX);
             self.result.widgets.push(Spot {
                 index: idx,
                 bounds,
+                seen: bounds - self.result.scrolled(),
+                areas: self.result.open_areas.clone(),
                 id: id.cloned(),
                 order,
                 group: self.result.open_groups.last().copied().unwrap_or_default(),
@@ -473,7 +542,10 @@ fn spatial_scan(direction: FocusDirection, wrap: bool) -> impl Operation<Spatial
         }
 
         fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<SpatialScan>)) {
+            let outside = self.result.open_areas.len();
+            self.result.open_areas.extend(self.result.next_area.take());
             operate(self);
+            self.result.open_areas.truncate(outside);
         }
 
         fn finish(&self) -> Outcome<SpatialScan> {
@@ -646,6 +718,10 @@ where
 /// Horizontal moves are the exception to (4): they never leave their row.
 /// See [`shares_band`].
 ///
+/// Widgets are compared by where they are on screen, and the rest of a scroll
+/// area comes before anything outside it: the innermost area with a row that
+/// way, or with something further along the row, takes the move.
+///
 /// Returns `Some(index)` of the best candidate, or a direction-appropriate
 /// edge widget if nothing is focused, or `None` if there are no candidates.
 fn find_directional_target(
@@ -657,7 +733,7 @@ fn find_directional_target(
         return None;
     }
 
-    let Some((focused_idx, focused_bounds)) = scan.focused else {
+    let Some((focused_idx, _)) = scan.focused else {
         // Nothing focused — try to restore the last focused widget
         // if it still exists at the same tree position with matching bounds.
         if let Some((last_idx, last_bounds)) = LAST_FOCUSED.get()
@@ -670,35 +746,62 @@ fn find_directional_target(
         }
 
         // No restorable widget — pick the edge widget that matches
-        // the direction the user is pressing FROM (opposite edge).
-        return Some(edge_widget(scan, direction));
+        // the direction the user is pressing FROM (opposite edge), out of
+        // what is on screen.
+        let on_screen = scan
+            .widgets
+            .iter()
+            .filter(|spot| scan.is_on_screen(spot))
+            .map(|spot| (spot.index, spot.seen));
+        return edge_widget(on_screen, direction)
+            .or_else(|| edge_widget(laid_out(scan), direction));
     };
 
+    let here = scan.widgets.iter().find(|spot| spot.index == focused_idx)?;
+
+    let is_vertical = matches!(direction, FocusDirection::Up | FocusDirection::Down);
+
+    here.areas
+        .iter()
+        .rev()
+        .find_map(|area| {
+            nearest(scan, here, direction, |spot| {
+                spot.areas.contains(area) && shares_band(here.seen, spot.seen) != is_vertical
+            })
+        })
+        .or_else(|| nearest(scan, here, direction, |_| true))
+        .or_else(|| wrap.then(|| wrap_widget(scan, focused_idx, direction)))
+}
+
+/// The best candidate `direction` of `here`, among those `is_candidate` accepts.
+fn nearest(
+    scan: &SpatialScan,
+    here: &Spot,
+    direction: FocusDirection,
+    is_candidate: impl Fn(&Spot) -> bool,
+) -> Option<usize> {
+    let focused_bounds = here.seen;
     let origin = focused_bounds.center();
     let prev_center = PREV_FOCUS_CENTER.get();
 
     // A move is governed by the group it starts from, so that a shelf inside a
     // loose panel still keeps its own rules.
-    let group = scan
-        .widgets
-        .iter()
-        .find(|spot| spot.index == focused_idx)
-        .map_or_else(FocusGroup::default, |spot| spot.group);
+    let group = here.group;
+    let visits_rows = group.vertical_visits_rows
+        && matches!(direction, FocusDirection::Up | FocusDirection::Down);
 
     // Best candidate: (index, in_beam, primary_edge_dist, beam_overlap,
     //                  cross_edge_dist, history_dist, focus_order).
     let mut best: Option<(usize, bool, f32, f32, f32, f32, u32)> = None;
 
-    for &Spot {
-        index: idx,
-        bounds,
-        order,
-        ..
-    } in &scan.widgets
-    {
-        if idx == focused_idx {
+    for spot in &scan.widgets {
+        if spot.index == here.index || !scan.is_reachable(here, spot) || !is_candidate(spot) {
             continue;
         }
+
+        let idx = spot.index;
+        let bounds = spot.seen;
+        let order = spot.order;
 
         let candidate = bounds.center();
 
@@ -722,6 +825,11 @@ fn find_directional_target(
             && matches!(direction, FocusDirection::Left | FocusDirection::Right)
             && !shares_band(focused_bounds, bounds)
         {
+            continue;
+        }
+
+        // What is beside it is neither above nor below it.
+        if visits_rows && shares_band(focused_bounds, bounds) {
             continue;
         }
 
@@ -776,15 +884,18 @@ fn find_directional_target(
         // Cross-axis distance from the candidate's center to the previously
         // focused widget's center. Used as a tiebreaker so that reversing
         // direction returns to the original widget.
+        let laid_out = spot.bounds.center();
         let history_dist = prev_center.map_or(f32::MAX, |(px, py)| match direction {
-            FocusDirection::Up | FocusDirection::Down => (candidate.x - px).abs(),
-            FocusDirection::Left | FocusDirection::Right => (candidate.y - py).abs(),
+            FocusDirection::Up | FocusDirection::Down => (laid_out.x - px).abs(),
+            FocusDirection::Left | FocusDirection::Right => (laid_out.y - py).abs(),
         });
 
         let is_better = match best {
             None => true,
             Some((_, best_in_beam, best_primary, best_beam, best_cross, best_hist, best_order)) => {
-                if in_beam != best_in_beam {
+                if visits_rows && (primary_dist - best_primary).abs() > 0.5 {
+                    primary_dist < best_primary
+                } else if in_beam != best_in_beam {
                     // In-beam always wins over out-of-beam.
                     in_beam
                 } else if in_beam {
@@ -823,18 +934,7 @@ fn find_directional_target(
         }
     }
 
-    // If a candidate was found, use it. Otherwise, optionally wrap to the
-    // opposite edge.
-    best.map_or_else(
-        || {
-            if wrap {
-                Some(wrap_widget(scan, focused_idx, direction))
-            } else {
-                None
-            }
-        },
-        |(idx, _, _, _, _, _, _)| Some(idx),
-    )
+    best.map(|(idx, ..)| idx)
 }
 
 /// Whether two rectangles sit on the same row: one's vertical centre line
@@ -890,29 +990,33 @@ fn bounds_match(a: Rectangle, b: Rectangle) -> bool {
 /// Picks the widget at the edge the user is pressing *from*.
 /// Pressing Up → user is below → start from the bottom-most widget.
 /// Pressing Down → user is above → start from the top-most widget.
-fn edge_widget(scan: &SpatialScan, direction: FocusDirection) -> usize {
-    let spot = scan
-        .widgets
-        .iter()
-        .max_by(|a, b| {
-            let val = |w: &Spot| -> f32 {
-                match direction {
-                    // Pressing Up → want bottom-most (max y)
-                    FocusDirection::Up => w.bounds.y + w.bounds.height,
-                    // Pressing Down → want top-most (min y → negate for max_by)
-                    FocusDirection::Down => -(w.bounds.y),
-                    // Pressing Left → want right-most (max x)
-                    FocusDirection::Left => w.bounds.x + w.bounds.width,
-                    // Pressing Right → want left-most (min x → negate)
-                    FocusDirection::Right => -(w.bounds.x),
-                }
-            };
-            val(a)
-                .partial_cmp(&val(b))
+fn edge_widget(
+    widgets: impl Iterator<Item = (usize, Rectangle)>,
+    direction: FocusDirection,
+) -> Option<usize> {
+    let edge = |bounds: Rectangle| match direction {
+        // Pressing Up → want bottom-most (max y)
+        FocusDirection::Up => bounds.y + bounds.height,
+        // Pressing Down → want top-most (min y → negate for max_by)
+        FocusDirection::Down => -bounds.y,
+        // Pressing Left → want right-most (max x)
+        FocusDirection::Left => bounds.x + bounds.width,
+        // Pressing Right → want left-most (min x → negate)
+        FocusDirection::Right => -bounds.x,
+    };
+
+    widgets
+        .max_by(|(_, a), (_, b)| {
+            edge(*a)
+                .partial_cmp(&edge(*b))
                 .unwrap_or(std::cmp::Ordering::Equal)
         })
-        .unwrap_or(&scan.widgets[0]);
-    spot.index
+        .map(|(index, _)| index)
+}
+
+/// Every widget with its place in the layout, whatever is scrolled.
+fn laid_out(scan: &SpatialScan) -> impl Iterator<Item = (usize, Rectangle)> + '_ {
+    scan.widgets.iter().map(|spot| (spot.index, spot.bounds))
 }
 
 /// Wraps focus to the opposite edge when no candidate exists in the
@@ -951,15 +1055,7 @@ fn wrap_widget(scan: &SpatialScan, focused_idx: usize, direction: FocusDirection
     // Wrap direction is the opposite of movement: pressing Up wraps
     // to the bottom edge, so we reuse `edge_widget` with the same direction
     // (Up → bottom-most is exactly what `edge_widget` already returns).
-    let candidate = edge_widget(scan, direction);
-
-    // If the edge widget is the currently focused one (single-item list),
-    // don't move focus.
-    if candidate == focused_idx {
-        focused_idx
-    } else {
-        candidate
-    }
+    edge_widget(laid_out(scan), direction).unwrap_or(focused_idx)
 }
 
 #[cfg(test)]
@@ -970,11 +1066,13 @@ mod tests {
     /// The default: Left/Right stay on their row.
     const ROW_LOCKED: FocusGroup = FocusGroup {
         horizontal_leaves_row: false,
+        vertical_visits_rows: false,
     };
 
     /// A panel that places its controls at differing heights on purpose.
     const FREE: FocusGroup = FocusGroup {
         horizontal_leaves_row: true,
+        vertical_visits_rows: false,
     };
 
     fn rect(x: f32, y: f32, width: f32, height: f32) -> Rectangle {
@@ -1004,6 +1102,8 @@ mod tests {
                 .map(|(index, &(bounds, group))| Spot {
                     index,
                     bounds,
+                    seen: bounds,
+                    areas: Vec::new(),
                     id: None,
                     order: u32::MAX,
                     group,
@@ -1144,6 +1244,144 @@ mod tests {
             find_directional_target(&grouped_scan(&page, 0), FocusDirection::Right, false),
             Some(2)
         );
+    }
+
+    /// A list showing 400 of itself below a header, beside a sidebar and above a message box.
+    mod scrolled {
+        use super::super::{LAST_FOCUSED, spatial_scan};
+        use super::*;
+        use crate::widget::operation::focusable::Focusable;
+        use crate::widget::operation::scrollable::{AbsoluteOffset, RelativeOffset, Scrollable};
+        use crate::widget::operation::{Operation, Outcome};
+        use crate::{Vector, widget::Id};
+
+        const HEADER: usize = 0;
+        const SIDE: usize = 1;
+        const SIDE_BELOW: usize = 2;
+        const FIRST: usize = 3;
+        /// The item on top once the list is scrolled `HALF_WAY`.
+        const TOP: usize = FIRST + 5;
+        const LAST: usize = FIRST + 10;
+        const BOX: usize = LAST + 1;
+
+        const HALF_WAY: f32 = 500.0;
+        const END: f32 = 700.0;
+
+        struct Plain(bool);
+
+        impl Focusable for Plain {
+            fn is_focused(&self) -> bool {
+                self.0
+            }
+            fn focus(&mut self) {}
+            fn unfocus(&mut self) {}
+        }
+
+        impl Scrollable for Plain {
+            fn snap_to(&mut self, _: RelativeOffset<Option<f32>>) {}
+            fn scroll_to(&mut self, _: AbsoluteOffset<Option<f32>>) {}
+            fn scroll_by(&mut self, _: AbsoluteOffset, _: Rectangle, _: Rectangle) {}
+        }
+
+        fn walk(
+            operation: &mut dyn Operation<SpatialScan>,
+            scrolled: f32,
+            focused: Option<usize>,
+            group: FocusGroup,
+        ) {
+            let mut next = 0;
+            let mut meet = |operation: &mut dyn Operation<SpatialScan>, at| {
+                operation.focusable(None::<&Id>, at, &mut Plain(focused == Some(next)));
+                next += 1;
+            };
+            meet(operation, rect(300.0, 0.0, 40.0, 40.0));
+            meet(operation, rect(0.0, 100.0, 200.0, 40.0));
+            meet(operation, rect(0.0, 600.0, 200.0, 40.0));
+            operation.enter_focus_group(group);
+            operation.scrollable(
+                None,
+                rect(300.0, 100.0, 400.0, 400.0),
+                rect(300.0, 100.0, 400.0, 1100.0),
+                Vector::new(0.0, scrolled),
+                &mut Plain(false),
+            );
+            operation.traverse(&mut |operation| {
+                for item in 0..11_u8 {
+                    // Alternate sides, as a conversation does.
+                    let x = if item % 2 == 0 { 300.0 } else { 600.0 };
+                    meet(
+                        operation,
+                        rect(x, 100.0 + 100.0 * f32::from(item), 40.0, 40.0),
+                    );
+                }
+            });
+            operation.exit_focus_group();
+            operation.traverse(&mut |operation| {
+                meet(operation, rect(300.0, 520.0, 400.0, 60.0));
+            });
+        }
+
+        fn go_in(
+            group: FocusGroup,
+            scrolled: f32,
+            focused: Option<usize>,
+            direction: FocusDirection,
+        ) -> Option<usize> {
+            LAST_FOCUSED.set(None);
+            let mut operation = spatial_scan(direction, false);
+            walk(&mut operation, scrolled, focused, group);
+            let Outcome::Some(scan) = operation.finish() else {
+                unreachable!()
+            };
+            find_directional_target(&scan, direction, false)
+        }
+
+        fn go(scrolled: f32, focused: usize, direction: FocusDirection) -> Option<usize> {
+            go_in(ROW_LOCKED, scrolled, Some(focused), direction)
+        }
+
+        #[test]
+        fn a_move_goes_by_what_is_on_screen() {
+            // `TOP` is laid out beside `SIDE_BELOW` and seen beside `SIDE`.
+            assert_eq!(go(HALF_WAY, TOP, FocusDirection::Left), Some(SIDE));
+            assert_eq!(go(HALF_WAY, SIDE, FocusDirection::Right), Some(TOP));
+        }
+
+        #[test]
+        fn a_list_is_left_at_its_ends_and_not_before() {
+            assert_eq!(go(HALF_WAY, TOP, FocusDirection::Up), Some(TOP - 2));
+            assert_eq!(go(HALF_WAY, TOP + 3, FocusDirection::Down), Some(LAST));
+            assert_eq!(go(END, LAST, FocusDirection::Down), Some(BOX));
+            assert_eq!(go(0.0, FIRST, FocusDirection::Up), Some(HEADER));
+        }
+
+        #[test]
+        fn what_is_scrolled_out_of_a_list_is_not_reached_from_outside_it() {
+            assert_eq!(go(HALF_WAY, HEADER, FocusDirection::Down), Some(TOP + 1));
+            assert_eq!(go(HALF_WAY, BOX, FocusDirection::Up), Some(TOP + 3));
+        }
+
+        #[test]
+        fn with_nothing_focused_a_move_starts_on_screen() {
+            assert_eq!(
+                go_in(ROW_LOCKED, HALF_WAY, None, FocusDirection::Up),
+                Some(SIDE_BELOW)
+            );
+        }
+
+        #[test]
+        fn a_group_can_visit_every_row() {
+            let go = |scrolled, focused, direction| {
+                let rows = FocusGroup {
+                    vertical_visits_rows: true,
+                    ..ROW_LOCKED
+                };
+                go_in(rows, scrolled, Some(focused), direction)
+            };
+            assert_eq!(go(HALF_WAY, TOP, FocusDirection::Down), Some(TOP + 1));
+            assert_eq!(go(HALF_WAY, TOP, FocusDirection::Up), Some(TOP - 1));
+            assert_eq!(go(END, LAST, FocusDirection::Down), Some(BOX));
+        }
     }
 
     mod generation {
