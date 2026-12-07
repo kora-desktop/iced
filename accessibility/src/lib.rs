@@ -617,6 +617,25 @@ fn to_accesskit_rect(bounds: Rectangle) -> accesskit::Rect {
     }
 }
 
+/// Whether assistive technology must reach a node of this role on its own.
+fn is_control(role: IcedRole) -> bool {
+    matches!(
+        role,
+        IcedRole::Button
+            | IcedRole::CheckBox
+            | IcedRole::ComboBox
+            | IcedRole::Link
+            | IcedRole::MenuItem
+            | IcedRole::MultilineTextInput
+            | IcedRole::RadioButton
+            | IcedRole::Slider
+            | IcedRole::Switch
+            | IcedRole::Tab
+            | IcedRole::TextInput
+            | IcedRole::TreeItem
+    )
+}
+
 /// The result of building an accessibility tree from the widget tree.
 pub struct A11yTree {
     /// The [`TreeUpdate`] to push to the adapter.
@@ -636,8 +655,17 @@ pub struct TreeBuilder {
     nodes: Vec<(NodeId, Node)>,
     node_map: HashMap<NodeId, (Option<widget::Id>, Rectangle)>,
     children: HashMap<NodeId, Vec<NodeId>>,
+    /// The last merged widget with an id inside each node, on screen or not,
+    /// and the place of the child after it. The children from there on are
+    /// known by it.
+    anchors: HashMap<NodeId, (NodeId, usize)>,
     parent_stack: Vec<NodeId>,
     current_accessible: Option<NodeId>,
+    /// The id and bounds of the widget just described, if it is merged: the
+    /// content it reports next reads as part of it.
+    merges_content: Option<(Option<widget::Id>, Rectangle)>,
+    /// Inside a merged widget, where only controls are nodes.
+    merged: bool,
     focused: Option<NodeId>,
     announcements: Vec<String>,
     scroll_offset: Vector,
@@ -661,8 +689,11 @@ impl TreeBuilder {
             nodes: vec![(ROOT_ID, root)],
             node_map: HashMap::new(),
             children: HashMap::new(),
+            anchors: HashMap::new(),
             parent_stack: vec![ROOT_ID],
             current_accessible: None,
+            merges_content: None,
+            merged: false,
             focused: None,
             announcements: Vec::new(),
             scroll_offset: Vector::ZERO,
@@ -700,9 +731,15 @@ impl TreeBuilder {
             wid.hash(&mut hasher);
         } else {
             let parent = self.current_parent();
-            parent.0.hash(&mut hasher);
-            let sibling_count = self.children.get(&parent).map_or(0, Vec::len) as u64;
-            sibling_count.hash(&mut hasher);
+            let siblings = self.children.get(&parent).map_or(0, Vec::len);
+            // Counted from the merged widget before it, when there is one, so
+            // it stays with that widget as others come and go.
+            match self.anchors.get(&parent) {
+                Some((anchor, first)) => {
+                    ("after", anchor.0, (siblings - first) as u64).hash(&mut hasher);
+                }
+                None => (parent.0, siblings as u64).hash(&mut hasher),
+            }
         }
 
         let mut raw = hasher.finish();
@@ -750,12 +787,35 @@ impl TreeBuilder {
             || bounds.y >= clip.y + clip.height
     }
 
+    fn is_scroll_view(&self, id: NodeId) -> bool {
+        self.nodes
+            .iter()
+            .any(|(node_id, node)| *node_id == id && node.role() == Role::ScrollView)
+    }
+
     fn current_parent(&self) -> NodeId {
         self.parent_stack.last().copied().unwrap_or(ROOT_ID)
     }
 
     fn add_child(&mut self, parent: NodeId, child: NodeId) {
         self.children.entry(parent).or_default().push(child);
+    }
+
+    /// Names the nodes that follow in the current parent after `node`.
+    fn anchor(&mut self, node: NodeId) {
+        let parent = self.current_parent();
+        let siblings = self.children.get(&parent).map_or(0, Vec::len);
+        let _ = self.anchors.insert(parent, (node, siblings));
+    }
+
+    /// Whether the merged widget just described is the one reporting. Another
+    /// widget means it has no content.
+    fn is_merged_widget(&mut self, id: Option<&widget::Id>, bounds: Rectangle) -> bool {
+        self.merges_content = self
+            .merges_content
+            .take()
+            .filter(|(merged, merged_bounds)| merged.as_ref() == id && *merged_bounds == bounds);
+        self.merges_content.is_some()
     }
 
     /// Consumes the builder and returns the finished [`A11yTree`].
@@ -826,9 +886,22 @@ impl Operation for TreeBuilder {
         let parent = self.current_accessible.take();
         let saved_offset = self.scroll_offset;
         let saved_clip = self.clip;
+        let saved_merged = self.merged;
+
+        // The controls inside a merged widget are read after it, not inside
+        // it: a node holding controls is a container on iOS, which reads none
+        // of its own label.
+        let merges = self.merges_content.take().is_some();
+        let parent = parent.filter(|_| !merges);
 
         if let Some(node_id) = parent {
             self.parent_stack.push(node_id);
+        }
+        if merges {
+            self.merged = true;
+        } else if self.merged && parent.is_some_and(|parent| !self.is_scroll_view(parent)) {
+            // All of a control's content names it.
+            self.merged = false;
         }
 
         operate(self);
@@ -838,6 +911,8 @@ impl Operation for TreeBuilder {
         self.current_accessible = None;
         self.scroll_offset = saved_offset;
         self.clip = saved_clip;
+        self.merged = saved_merged;
+        self.merges_content = None;
 
         if parent.is_some() {
             let _ = self.parent_stack.pop();
@@ -850,6 +925,7 @@ impl Operation for TreeBuilder {
         // Compare against adjusted bounds because node_map stores
         // scroll-adjusted values.
         let adjusted = self.adjusted_bounds(bounds);
+        let merges = self.is_merged_widget(id, adjusted);
         if let Some(prev_id) = self.current_accessible
             && let Some((prev_wid, prev_bounds)) = self.node_map.get(&prev_id)
             && *prev_bounds == adjusted
@@ -860,7 +936,7 @@ impl Operation for TreeBuilder {
 
         // Previous sibling's stale state or no accessible -- create container
         self.current_accessible = None;
-        if self.clipped_out(adjusted) {
+        if self.merged || merges || self.clipped_out(adjusted) {
             return;
         }
         let node_id = self.alloc_id(id);
@@ -880,8 +956,18 @@ impl Operation for TreeBuilder {
         accessible: &Accessible<'_>,
     ) {
         let adjusted = self.adjusted_bounds(bounds);
+        self.merges_content = accessible.merged.then(|| (id.cloned(), adjusted));
+        if self.merged && !is_control(accessible.role) {
+            self.current_accessible = None;
+            return;
+        }
+        let anchors = accessible.merged && id.is_some();
         if self.clipped_out(adjusted) {
             self.current_accessible = None;
+            if anchors {
+                let node_id = self.alloc_id(id);
+                self.anchor(node_id);
+            }
             return;
         }
 
@@ -1002,6 +1088,9 @@ impl Operation for TreeBuilder {
 
         let parent = self.current_parent();
         self.add_child(parent, node_id);
+        if anchors {
+            self.anchor(node_id);
+        }
         self.nodes.push((node_id, node));
         let _ = self.node_map.insert(node_id, (id.cloned(), adjusted));
         self.current_accessible = Some(node_id);
@@ -1026,7 +1115,7 @@ impl Operation for TreeBuilder {
         // descendant_label_filter). GenericContainers in between are
         // transparently skipped.
         let adjusted = self.adjusted_bounds(bounds);
-        if self.clipped_out(adjusted) {
+        if self.merged || self.clipped_out(adjusted) {
             return;
         }
         let parent = self.current_parent();
@@ -1069,6 +1158,7 @@ impl Operation for TreeBuilder {
         // Where the scrollable shows its content, before its own scroll
         // moves the coordinates.
         let viewport = self.adjusted_bounds(bounds);
+        let _ = self.is_merged_widget(id, viewport);
 
         // iced's scrollable describes itself with a node before it reports
         // here; a custom one may report only here, so it gets its node now.
@@ -1479,6 +1569,414 @@ mod tests {
         assert_eq!(tree.update.nodes[0].1.children(), &[group_id]);
         assert_eq!(tree.update.nodes[1].1.children(), &[button_id]);
         assert_eq!(tree.update.nodes[2].1.role(), Role::Button);
+    }
+
+    struct NoScroll;
+
+    impl Scrollable for NoScroll {
+        fn snap_to(
+            &mut self,
+            _: crate::core::widget::operation::scrollable::RelativeOffset<Option<f32>>,
+        ) {
+        }
+
+        fn scroll_to(
+            &mut self,
+            _: crate::core::widget::operation::scrollable::AbsoluteOffset<Option<f32>>,
+        ) {
+        }
+
+        fn scroll_by(
+            &mut self,
+            _: crate::core::widget::operation::scrollable::AbsoluteOffset,
+            _: Rectangle,
+            _: Rectangle,
+        ) {
+        }
+    }
+
+    /// The `n`th of a column of widgets.
+    fn nth(n: u8) -> Rectangle {
+        Rectangle {
+            y: 100.0 * f32::from(n),
+            ..UNIT
+        }
+    }
+
+    #[test]
+    fn with_nothing_merged_nodes_are_known_by_their_id_or_place() {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        fn hashed(value: impl Hash) -> NodeId {
+            let mut hasher = DefaultHasher::new();
+            value.hash(&mut hasher);
+            NodeId(hasher.finish())
+        }
+        let named = |id: &'static str| hashed(widget::Id::new(id));
+        let place = |parent: NodeId, siblings: u64| hashed((parent.0, siblings));
+
+        let mut builder = TreeBuilder::new("Test Window").with_announcements(&["Saved".to_owned()]);
+        let button = Accessible {
+            role: IcedRole::Button,
+            ..Accessible::default()
+        };
+        let id = widget::Id::new;
+
+        builder.accessible(None, nth(0), &button);
+        builder.container(Some(&id("page")), nth(1));
+        builder.traverse(&mut |op| {
+            op.text(Some(&id("title")), nth(1), "Title");
+            op.text(None, nth(1), "Words");
+        });
+        let field = Accessible {
+            role: IcedRole::TextInput,
+            ..Accessible::default()
+        };
+        builder.accessible(Some(&id("field")), nth(2), &field);
+        let row = Accessible {
+            role: IcedRole::Group,
+            current: true,
+            ..Accessible::default()
+        };
+        builder.accessible(Some(&id("row")), nth(3), &row);
+        builder.container(Some(&id("row")), nth(3));
+        builder.traverse(&mut |op| op.accessible(None, nth(3), &button));
+        builder.accessible(None, nth(4), &button);
+        let tall = Rectangle {
+            height: 1000.0,
+            ..nth(5)
+        };
+        builder.container(None, nth(5));
+        builder.traverse(&mut |op| {
+            op.scrollable(Some(&id("list")), nth(5), tall, Vector::ZERO, &mut NoScroll);
+            op.traverse(&mut |op| {
+                op.accessible(Some(&id("away")), nth(9), &row);
+                op.text(None, nth(5), "Item");
+            });
+        });
+        builder.text(None, nth(6), "After");
+
+        let nodes: Vec<_> = builder
+            .build()
+            .update
+            .nodes
+            .iter()
+            .map(|(id, node)| (node.role(), *id))
+            .collect();
+        assert_eq!(
+            nodes,
+            [
+                (Role::Window, ROOT_ID),
+                (Role::Button, place(ROOT_ID, 0)),
+                (Role::GenericContainer, named("page")),
+                (Role::Label, named("title")),
+                (Role::Label, place(named("page"), 1)),
+                (Role::TextInput, named("field")),
+                (Role::Group, named("row")),
+                (Role::Button, place(named("row"), 0)),
+                (Role::Button, place(ROOT_ID, 4)),
+                (Role::GenericContainer, place(ROOT_ID, 5)),
+                (Role::ScrollView, named("list")),
+                (Role::ScrollBar, place(place(ROOT_ID, 5), 1)),
+                (Role::Label, place(named("list"), 1)),
+                (Role::Label, place(ROOT_ID, 6)),
+                (Role::Label, place(ROOT_ID, 7)),
+            ]
+        );
+    }
+
+    /// A list showing the rows in `shown`, each a message with an id and a
+    /// button after it, as `(label, node id)`.
+    fn rows(shown: std::ops::Range<usize>) -> Vec<(String, NodeId)> {
+        let mut builder = TreeBuilder::new("Test Window");
+        builder.container(Some(&widget::Id::new("list")), UNIT);
+        builder.traverse(&mut |op| {
+            for i in shown.clone() {
+                let id = widget::Id::from(format!("message-{i}"));
+                // Each row is laid out in a container of its own.
+                op.container(None, UNIT);
+                op.traverse(&mut |op| {
+                    op.accessible(
+                        Some(&id),
+                        UNIT,
+                        &Accessible {
+                            role: IcedRole::Group,
+                            label: Some(&format!("Message {i}")),
+                            merged: true,
+                            ..Accessible::default()
+                        },
+                    );
+                    op.traverse(&mut |_| {});
+                    op.accessible(
+                        None,
+                        UNIT,
+                        &Accessible {
+                            role: IcedRole::Button,
+                            label: Some(&format!("Copy {i}")),
+                            ..Accessible::default()
+                        },
+                    );
+                    op.traverse(&mut |_| {});
+                });
+            }
+        });
+
+        builder
+            .build()
+            .update
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() != Role::Window)
+            .filter_map(|(id, node)| Some((node.label()?.to_owned(), *id)))
+            .collect()
+    }
+
+    #[test]
+    fn rows_keep_their_nodes_as_the_list_scrolls() {
+        let before = rows(0..10);
+        let after = rows(3..13);
+
+        let kept: Vec<_> = before
+            .iter()
+            .filter(|(label, _)| after.iter().any(|(other, _)| other == label))
+            .collect();
+        assert_eq!(kept.len(), 14, "7 messages and their buttons stay");
+        for (label, id) in kept {
+            let now = after.iter().find(|(other, _)| other == label);
+            assert_eq!(now.map(|(_, id)| id), Some(id), "{label}");
+        }
+        for (label, id) in &after {
+            let was = before.iter().find(|(_, other)| other == id);
+            assert!(
+                was.is_none_or(|(other, _)| other == label),
+                "{label} took the node of {was:?}"
+            );
+        }
+    }
+
+    /// A widget reporting one node, as iced's widgets do, with its content.
+    fn report(
+        op: &mut dyn Operation,
+        accessible: &Accessible<'_>,
+        content: &mut dyn FnMut(&mut dyn Operation),
+    ) {
+        op.accessible(None, UNIT, accessible);
+        op.container(None, UNIT);
+        op.traverse(content);
+    }
+
+    fn merged(label: &str) -> Accessible<'_> {
+        Accessible {
+            role: IcedRole::Group,
+            label: Some(label),
+            merged: true,
+            ..Accessible::default()
+        }
+    }
+
+    fn of(role: IcedRole) -> Accessible<'static> {
+        Accessible {
+            role,
+            ..Accessible::default()
+        }
+    }
+
+    /// A tree as lines, indented by depth.
+    fn outline(tree: &A11yTree) -> Vec<String> {
+        fn read(tree: &A11yTree, id: NodeId, depth: usize, out: &mut Vec<String>) {
+            let Some((_, node)) = tree.update.nodes.iter().find(|(node, _)| *node == id) else {
+                return;
+            };
+            let name = node.label().or(node.value()).unwrap_or_default();
+            let line = format!("{}{:?} {name}", "  ".repeat(depth), node.role());
+            out.push(line.trim_end().to_owned());
+            for child in node.children() {
+                read(tree, *child, depth + 1, out);
+            }
+        }
+        let mut out = Vec::new();
+        read(tree, ROOT_ID, 0, &mut out);
+        out
+    }
+
+    #[test]
+    fn a_merged_widget_reads_as_one_node_then_its_controls() {
+        let mut builder = TreeBuilder::new("Chat");
+        report(&mut builder, &merged("Mira, hello"), &mut |op| {
+            op.container(None, UNIT);
+            op.traverse(&mut |op| {
+                op.text(None, UNIT, "Mira");
+                report(op, &of(IcedRole::Image), &mut |_| {});
+                report(op, &of(IcedRole::Button), &mut |op| {
+                    op.container(None, UNIT);
+                    op.traverse(&mut |op| op.text(None, UNIT, "Copy"));
+                });
+                op.text(None, UNIT, "hello");
+            });
+        });
+        builder.text(None, UNIT, "after");
+
+        assert_eq!(
+            outline(&builder.build()),
+            [
+                "Window Chat",
+                "  Group Mira, hello",
+                "  Button",
+                "    GenericContainer",
+                "      Label Copy",
+                "  Label after",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_control_with_no_content_does_not_let_the_next_text_through() {
+        let mut builder = TreeBuilder::new("Chat");
+        report(&mut builder, &merged("Volume"), &mut |op| {
+            op.accessible(None, UNIT, &of(IcedRole::Slider));
+            let below = Rectangle { y: 50.0, ..UNIT };
+            op.container(None, below);
+            op.traverse(&mut |op| {
+                op.text(None, below, "Volume");
+                op.accessible(None, below, &of(IcedRole::Button));
+            });
+        });
+
+        assert_eq!(
+            outline(&builder.build()),
+            ["Window Chat", "  Group Volume", "  Slider", "  Button"]
+        );
+    }
+
+    #[test]
+    fn a_control_in_a_scrollable_in_a_merged_widget_stays() {
+        let mut builder = TreeBuilder::new("Chat");
+        report(&mut builder, &merged("Kora, nix build"), &mut |op| {
+            op.accessible(None, UNIT, &of(IcedRole::ScrollView));
+            op.scrollable(None, UNIT, UNIT, Vector::ZERO, &mut NoScroll);
+            op.traverse(&mut |op| {
+                op.text(None, UNIT, "nix build");
+                report(op, &of(IcedRole::Button), &mut |_| {});
+            });
+        });
+
+        assert_eq!(
+            outline(&builder.build()),
+            [
+                "Window Chat",
+                "  Group Kora, nix build",
+                "  ScrollView",
+                "    Button",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_merged_widget_out_of_view_shows_nothing_of_itself() {
+        let mut builder = TreeBuilder::new("Chat");
+        builder.clip = Some(UNIT);
+        let away = Rectangle { y: 500.0, ..UNIT };
+        builder.accessible(None, away, &merged("Mira, hello"));
+        builder.container(None, away);
+        // Content that reaches into view.
+        builder.traverse(&mut |op| op.text(None, UNIT, "hello"));
+        builder.text(None, UNIT, "after");
+
+        assert_eq!(outline(&builder.build()), ["Window Chat", "  Label after"]);
+    }
+
+    /// The node of the button after `first`, in a window showing `UNIT`.
+    fn button_after(first: &dyn Fn(&mut dyn Operation)) -> NodeId {
+        let mut builder = TreeBuilder::new("Test Window");
+        builder.clip = Some(UNIT);
+        first(&mut builder);
+        builder.accessible(None, UNIT, &of(IcedRole::Button));
+        let tree = builder.build();
+        let button = |(_, node): &&(NodeId, Node)| node.role() == Role::Button;
+        tree.update.nodes.iter().find(button).expect("a button").0
+    }
+
+    #[test]
+    fn an_id_on_a_plain_widget_names_nothing_after_it() {
+        let reports: [fn(&mut dyn Operation, &widget::Id); 4] = [
+            |op, id| op.container(Some(id), UNIT),
+            |op, id| op.text(Some(id), UNIT, "Title"),
+            |op, id| op.scrollable(Some(id), UNIT, UNIT, Vector::ZERO, &mut NoScroll),
+            |op, id| op.accessible(Some(id), UNIT, &of(IcedRole::Group)),
+        ];
+        for (i, report) in reports.into_iter().enumerate() {
+            let on = |id: &'static str| {
+                button_after(&|op| {
+                    report(op, &widget::Id::new(id));
+                    op.container(None, nth(1));
+                })
+            };
+            assert_eq!(on("page-1"), on("page-2"), "report {i}");
+        }
+    }
+
+    #[test]
+    fn a_button_keeps_its_node_once_its_message_is_out_of_view() {
+        let id = widget::Id::new("message-1");
+        let after = |bounds: Rectangle| {
+            button_after(&|op| {
+                op.accessible(Some(&id), bounds, &merged("Mira, hello"));
+                op.container(Some(&id), bounds);
+                op.traverse(&mut |_| {});
+            })
+        };
+        assert_eq!(after(UNIT), after(nth(5)));
+    }
+
+    #[test]
+    fn a_merged_widget_with_no_content_hides_nothing_after_it() {
+        let next: [fn(&mut dyn Operation); 2] = [
+            |op| op.container(None, nth(1)),
+            |op| op.scrollable(None, nth(1), nth(1), Vector::ZERO, &mut NoScroll),
+        ];
+        for (next, role) in next.into_iter().zip(["GenericContainer", "ScrollView"]) {
+            // On screen, then scrolled out of view.
+            for clip in [None, Some(nth(1))] {
+                let mut builder = TreeBuilder::new("Chat");
+                builder.clip = clip;
+                builder.accessible(None, UNIT, &merged("Online"));
+                next(&mut builder);
+                builder.traverse(&mut |op| op.text(None, nth(1), "Mira"));
+
+                let after = [format!("  {role}"), "    Label Mira".to_owned()];
+                assert!(
+                    outline(&builder.build()).ends_with(&after),
+                    "{role}, clip {clip:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn siblings_after_a_row_stay_with_it() {
+        // The same list with no containers: every row under one parent.
+        let list = |shown: std::ops::Range<usize>| {
+            let mut builder = TreeBuilder::new("Test Window");
+            for i in shown {
+                let id = widget::Id::from(format!("message-{i}"));
+                builder.accessible(Some(&id), UNIT, &merged("Message"));
+                builder.traverse(&mut |_| {});
+                builder.text(None, UNIT, &format!("words {i}"));
+            }
+            let tree = builder.build();
+            tree.update
+                .nodes
+                .iter()
+                .filter_map(|(id, node)| Some((node.value()?.to_owned(), *id)))
+                .collect::<HashMap<_, _>>()
+        };
+        let before = list(0..4);
+        let after = list(1..5);
+
+        for i in 1..4 {
+            let words = format!("words {i}");
+            assert_eq!(before[&words], after[&words]);
+        }
     }
 
     #[test]
