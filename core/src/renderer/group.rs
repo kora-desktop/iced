@@ -1,5 +1,5 @@
 use super::{Blend, Filter};
-use crate::Matrix;
+use crate::{Matrix, Rectangle, Size};
 
 /// What is done to everything a group draws, as if it were one picture.
 ///
@@ -18,6 +18,21 @@ pub struct Group {
     /// Whether the groups inside blend only with one another, as with CSS's
     /// `isolation: isolate`. Any other effect does this too.
     pub isolated: bool,
+    /// Where it is repeated, if it is.
+    pub tile: Option<Tile>,
+}
+
+/// How a group is repeated, like a CSS background: the bounds of the group are
+/// one tile. Tiles are sharpest on whole pixels.
+///
+/// A repeated group is put onto what is below it with [`Blend::Normal`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tile {
+    /// Where the tiles show, before the group's transform.
+    pub area: Rectangle,
+    /// How far each tile is from the next. Less than a tile's size counts as
+    /// its size.
+    pub step: Size,
 }
 
 impl Default for Group {
@@ -28,6 +43,7 @@ impl Default for Group {
             filters: Vec::new(),
             blend: Blend::Normal,
             isolated: false,
+            tile: None,
         }
     }
 }

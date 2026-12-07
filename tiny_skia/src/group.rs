@@ -1,7 +1,7 @@
 //! Groups drawn into a pixmap of their own (see [`crate::graphics::group`]).
 use crate::blend::blend;
 use crate::core::renderer::Blend;
-use crate::core::{Rectangle, Size, Transformation};
+use crate::core::{Point, Rectangle, Size, Transformation};
 use crate::engine;
 use crate::graphics::group::Picture;
 
@@ -111,7 +111,10 @@ pub fn composite(
         mask.data()
     });
 
-    let sampler = match picture.aligned(scale_factor) {
+    let aligned = picture
+        .aligned(scale_factor)
+        .filter(|_| picture.tile.is_none());
+    let sampler = match aligned {
         Some((x, y)) => Sampler::Aligned(x, y),
         None => {
             let Some(inverse) = picture
@@ -121,7 +124,14 @@ pub fn composite(
             else {
                 return;
             };
-            Sampler::Projected(inverse.to_columns())
+            Sampler::Projected(
+                inverse.to_columns(),
+                picture.tile.map(|tile| Tiles {
+                    area: tile.area * scale_factor,
+                    step: tile.step * scale_factor,
+                    size: picture.size * scale_factor,
+                }),
+            )
         }
     };
 
@@ -166,16 +176,25 @@ pub fn composite(
     }
 }
 
+/// A repeated picture, in its own pixels.
+struct Tiles {
+    area: Rectangle,
+    step: Size,
+    size: Size,
+}
+
 enum Sampler {
     Aligned(i32, i32),
-    Projected([f32; 16]),
+    Projected([f32; 16], Option<Tiles>),
 }
 
 impl Sampler {
     fn sample(&self, source: &Source<'_>, x: usize, y: usize) -> [f32; 4] {
         match self {
             Self::Aligned(left, top) => source.pixel(x as i32 - left, y as i32 - top),
-            Self::Projected(m) => source.projected(m, x as f32 + 0.5, y as f32 + 0.5),
+            Self::Projected(m, tiles) => {
+                source.projected(m, x as f32 + 0.5, y as f32 + 0.5, tiles.as_ref())
+            }
         }
     }
 }
@@ -201,13 +220,27 @@ impl Source<'_> {
     }
 
     /// The colour the inverse of a picture's matrix finds for a point below.
-    fn projected(&self, m: &[f32; 16], x: f32, y: f32) -> [f32; 4] {
+    fn projected(&self, m: &[f32; 16], x: f32, y: f32, tiles: Option<&Tiles>) -> [f32; 4] {
         let w = m[3] * x + m[7] * y + m[15];
         if w <= 1.0e-6 {
             return [0.0; 4];
         }
-        let u = (m[0] * x + m[4] * y + m[12]) / w - 0.5;
-        let v = (m[1] * x + m[5] * y + m[13]) / w - 0.5;
+        let mut u = (m[0] * x + m[4] * y + m[12]) / w;
+        let mut v = (m[1] * x + m[5] * y + m[13]) / w;
+        if let Some(tiles) = tiles {
+            if !tiles.area.contains(Point::new(u, v)) {
+                return [0.0; 4];
+            }
+            u = u.rem_euclid(tiles.step.width);
+            v = v.rem_euclid(tiles.step.height);
+            if u >= tiles.size.width || v >= tiles.size.height {
+                return [0.0; 4];
+            }
+            // A tile's edge does not fade into the next one.
+            u = u.clamp(0.5, (self.width as f32 - 0.5).max(0.5));
+            v = v.clamp(0.5, (self.height as f32 - 0.5).max(0.5));
+        }
+        let (u, v) = (u - 0.5, v - 0.5);
         if !(u > -1.0 && v > -1.0 && u < self.width as f32 && v < self.height as f32) {
             return [0.0; 4];
         }
