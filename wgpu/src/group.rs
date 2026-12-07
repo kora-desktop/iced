@@ -5,6 +5,7 @@
 //! [`Picture`] (see [`crate::graphics::group`]) is drawn in the corner of a
 //! texture no larger than the picture, and composited through its matrix.
 use crate::core::{Rectangle, Size};
+use crate::filter::Filters;
 use crate::graphics::Viewport;
 use crate::graphics::group::Picture;
 use crate::graphics::opacity::{Region, Walk};
@@ -24,8 +25,9 @@ pub struct Pool {
     in_use: u64,
 }
 
-#[derive(Debug, Clone)]
-struct Target {
+/// A texture a group is drawn on.
+#[derive(Debug)]
+pub struct Target {
     view: wgpu::TextureView,
     size: Size<u32>,
     unused: u32,
@@ -55,6 +57,18 @@ impl Target {
         }
     }
 
+    pub fn view(&self) -> &wgpu::TextureView {
+        &self.view
+    }
+
+    /// The part of `size` that is on the target.
+    pub fn clip(&self, size: Size<u32>) -> Size<u32> {
+        Size::new(
+            size.width.min(self.size.width),
+            size.height.min(self.size.height),
+        )
+    }
+
     fn area(&self) -> u64 {
         area(self.size)
     }
@@ -76,7 +90,7 @@ impl Pool {
 
     /// A texture that holds at least `size`, and not much more. One pixel of
     /// it, if it is a `picture` there is no room for.
-    fn acquire(
+    pub fn acquire(
         &mut self,
         compositor: Compositor<'_>,
         size: Size<u32>,
@@ -138,7 +152,8 @@ impl Pool {
         target
     }
 
-    fn release(&mut self, target: Target) {
+    /// Gives back a texture nothing draws on anymore.
+    pub fn release(&mut self, target: Target) {
         self.in_use = self.in_use.saturating_sub(target.area());
         self.free.push(target);
     }
@@ -290,13 +305,26 @@ impl Pass {
                 break;
             };
 
-            if fresh {
+            // A group the pool had no room for is left out.
+            let lost = region.picture().is_some() && target.size == Size::new(1, 1);
+            if fresh || lost {
                 pool.release(target);
                 continue;
             }
 
+            let mut target = target;
             if let Some(picture) = region.picture() {
-                self.composite(&compositor.pictures[picture], &target, compositor, encoder);
+                let picture = &compositor.pictures[picture];
+                if !picture.filters.is_empty() {
+                    let size = physical_size(picture, compositor.viewport.scale_factor());
+                    target = Filters {
+                        pool,
+                        compositor,
+                        encoder,
+                    }
+                    .run(target, size, &picture.filters);
+                }
+                self.composite(picture, &target, compositor, encoder);
             } else {
                 if self.open.last().is_some_and(|open| open.fresh) {
                     drop(self.begin(encoder));
