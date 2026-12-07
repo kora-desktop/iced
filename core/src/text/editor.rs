@@ -62,6 +62,23 @@ pub trait Editor: Sized + Default {
     /// Returns the hint factor of the [`Editor`].
     fn hint_factor(&self) -> Option<f32>;
 
+    /// Returns how many lines the text takes when wrapped at `width` with the
+    /// given font, size, line height and wrapping.
+    ///
+    /// The [`Editor`] keeps the lines it lays out, so the next
+    /// [`Editor::update`] at that width shapes nothing again. One that cannot
+    /// measure ahead of its layout returns [`Editor::line_count`].
+    fn visual_line_count(
+        &mut self,
+        _width: f32,
+        _font: Self::Font,
+        _size: Pixels,
+        _line_height: LineHeight,
+        _wrapping: Wrapping,
+    ) -> usize {
+        self.line_count()
+    }
+
     /// Sets the letter spacing of the [`Editor`], in pixels.
     ///
     /// It takes effect on the next [`Editor::update`], which is where the
