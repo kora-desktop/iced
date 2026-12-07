@@ -592,6 +592,14 @@ pub fn scenes() -> Vec<Scene> {
         all.push(html(format!("lines-{name}").leak(), lines));
     }
     all.push(html(
+        "gradients-more",
+        every_gradient()
+            .iter()
+            .enumerate()
+            .map(|(i, (_, css))| format!("<div style='{}background:{css}'></div>", place(cell(i))))
+            .collect(),
+    ));
+    all.push(html(
         "filters-more",
         every_filter()
             .iter()
@@ -646,6 +654,30 @@ pub fn scenes() -> Vec<Scene> {
             )
         })
         .collect(),
+    ));
+    all.push(html(
+        "tiles-more",
+        every_tile()
+            .iter()
+            .enumerate()
+            .map(|(i, (tile, _))| {
+                let area = cell(i);
+                let at = tile.position() - area.position();
+                let picture = if i % 2 == 0 {
+                    "linear-gradient(90deg,#3478f6 50%,#ffcc00 50%)"
+                } else {
+                    "radial-gradient(closest-side,#ff2d55 60%,transparent 80%)"
+                };
+                format!(
+                    "<div style='{}background:{picture} {}px {}px / {}px {}px'></div>",
+                    place(area),
+                    at.x,
+                    at.y,
+                    tile.width,
+                    tile.height
+                )
+            })
+            .collect(),
     ));
     all
 }
