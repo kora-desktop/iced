@@ -4,6 +4,7 @@ pub mod window;
 
 mod backdrop;
 mod engine;
+mod filter;
 mod group;
 mod layer;
 mod primitive;
@@ -255,6 +256,15 @@ impl Renderer {
                         continue;
                     };
                     let below = open.last().map_or(damage_bounds, |group| group.damage);
+                    if let Some(picture) = group.region.picture() {
+                        let picture = &pictures[picture];
+                        filter::apply(
+                            &mut canvases.get_mut(open.len()).pixmap,
+                            group::physical_size(picture, scale_factor, size),
+                            &picture.filters,
+                            scale_factor,
+                        );
+                    }
                     let (canvas, target) = canvases.pair(open.len());
                     let source = canvas.pixmap.as_ref();
                     let finish = |target: &mut tiny_skia::PixmapMut<'_>, mask: &mut _| match group

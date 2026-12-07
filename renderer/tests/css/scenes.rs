@@ -2,10 +2,11 @@
 use iced_graphics::core::alignment;
 use iced_graphics::core::border::{self, Border};
 use iced_graphics::core::image;
-use iced_graphics::core::renderer::{Group, Quad, Renderer};
+use iced_graphics::core::renderer::{Filter, Group, Quad, Renderer};
 use iced_graphics::core::text::{self, LineHeight, Text};
 use iced_graphics::core::{
-    Background, Color, Degrees, Font, Gradient, Matrix, Point, Radians, Rectangle, Size, gradient,
+    Background, Color, Degrees, Font, Gradient, Matrix, Point, Radians, Rectangle, Size, Vector,
+    gradient,
 };
 
 pub const FONT: &[u8] = include_bytes!("../../../graphics/fonts/FiraSans-Regular.ttf");
@@ -73,6 +74,35 @@ pub const SCENES: &[Scene] = &[
 <img style='position:absolute;left:180px;top:50px;width:100px;height:80px;border-radius:20px;transform:skewX(-20deg) scale(1.2,.9);opacity:.8' src=picture.png>",
         tolerance: 0.01,
     },
+    Scene {
+        name: "filters",
+        html: "<div style='left:10px;top:15px' class=card><div class=text>None</div><div class=dot></div></div>
+<style>.f{top:15px;filter:var(--f)}</style>
+<div style='left:120px;--f:blur(3px)' class='card f'><div class=text>Blur</div><div class=dot></div></div>
+<div style='left:230px;--f:drop-shadow(6px 8px 5px rgba(0,0,0,.5))' class='card f'><div class=text>Cast</div><div class=dot></div></div>
+<div style='left:10px;top:120px;transform:rotate(10deg);filter:blur(2px) drop-shadow(0 0 4px red)' class=card><div class=text>Two</div></div>
+<div style='left:170px;top:110px;font:40px/50px F;color:#1c1c1e;text-shadow:3px 4px 4px #3478f6'>Shade</div>",
+        tolerance: 0.01,
+    },
+    Scene {
+        name: "colors",
+        html: "<style>.card{transform:none}</style>
+<div style='left:5px;top:5px;filter:grayscale(1)' class=card><div class=text>Gray</div><div class=dot></div></div>
+<div style='left:110px;top:5px;filter:sepia(.8)' class=card><div class=text>Sepia</div><div class=dot></div></div>
+<div style='left:215px;top:5px;filter:hue-rotate(90deg)' class=card><div class=text>Hue</div><div class=dot></div></div>
+<div style='left:5px;top:70px;filter:invert(1)' class=card><div class=text>Invert</div><div class=dot></div></div>
+<div style='left:110px;top:70px;filter:brightness(1.5)' class=card><div class=text>Bright</div><div class=dot></div></div>
+<div style='left:215px;top:70px;filter:contrast(.5)' class=card><div class=text>Flat</div><div class=dot></div></div>
+<div style='left:5px;top:135px;filter:saturate(3)' class=card><div class=text>Vivid</div><div class=dot></div></div>
+<div style='left:110px;top:135px;filter:opacity(.4) contrast(2)' class=card><div class=text>Fade</div><div class=dot></div></div>
+<div style='left:215px;top:135px;filter:brightness(3) saturate(.3) invert(.8)' class=card><div class=text>Many</div><div class=dot></div></div>",
+        tolerance: 0.01,
+    },
+    Scene {
+        name: "large-blur",
+        html: "<div style='left:60px;top:50px;width:200px;height:100px;background:#af52de;border-radius:20px;filter:blur(25px)'></div>",
+        tolerance: 0.01,
+    },
 ];
 
 pub fn draw<R: Target>(name: &str, renderer: &mut R) {
@@ -81,6 +111,9 @@ pub fn draw<R: Target>(name: &str, renderer: &mut R) {
         "nested" => nested(renderer),
         "perspective" => perspective(renderer),
         "pictures" => pictures(renderer),
+        "filters" => filters(renderer),
+        "colors" => colors(renderer),
+        "large-blur" => large_blur(renderer),
         _ => unreachable!("{name} is not drawn"),
     }
 }
@@ -195,6 +228,7 @@ fn transforms(renderer: &mut impl Target) {
             &Group {
                 transform: transform.around(bounds.center()),
                 opacity,
+                ..Group::default()
             },
             |renderer| {
                 card(renderer, bounds, content);
@@ -283,6 +317,7 @@ fn pictures(renderer: &mut impl Target) {
         let group = Group {
             transform: transform.around(bounds.center()),
             opacity,
+            ..Group::default()
         };
         renderer.with_group(bounds, &group, |renderer| {
             renderer.draw_image(
@@ -295,4 +330,100 @@ fn pictures(renderer: &mut impl Target) {
             );
         });
     }
+}
+
+fn filters(renderer: &mut impl Target) {
+    let shadow = |color: Color, x, y, blur| Filter::DropShadow {
+        color,
+        offset: Vector::new(x, y),
+        blur,
+    };
+    let half_black = Color::from_rgba(0.0, 0.0, 0.0, 0.5);
+
+    for (x, content, filters) in [
+        (10.0, "None", vec![]),
+        (120.0, "Blur", vec![Filter::Blur(3.0)]),
+        (230.0, "Cast", vec![shadow(half_black, 6.0, 8.0, 5.0)]),
+    ] {
+        let bounds = rect(x, 15.0, 80.0, 60.0);
+        let group = Group {
+            filters,
+            ..Group::default()
+        };
+        renderer.with_group(bounds, &group, |renderer| {
+            card(renderer, bounds, content);
+            dot(renderer, bounds);
+        });
+    }
+
+    let bounds = rect(10.0, 120.0, 80.0, 60.0);
+    let group = Group {
+        transform: Matrix::rotate(Degrees(10.0)).around(bounds.center()),
+        filters: vec![Filter::Blur(2.0), shadow(hex(0xff0000), 0.0, 0.0, 4.0)],
+        ..Group::default()
+    };
+    renderer.with_group(bounds, &group, |renderer| card(renderer, bounds, "Two"));
+
+    // A text shadow is the text itself, blurred, under the text.
+    let at = Point::new(170.0, 110.0);
+    let blurred = Group::from(Filter::Blur(2.0));
+    renderer.with_group(rect(173.0, 114.0, 140.0, 50.0), &blurred, |renderer| {
+        label(
+            renderer,
+            "Shade",
+            at + Vector::new(3.0, 4.0),
+            40.0,
+            hex(0x3478f6),
+        );
+    });
+    label(renderer, "Shade", at, 40.0, hex(0x1c1c1e));
+}
+
+fn colors(renderer: &mut impl Target) {
+    for (index, (content, filters)) in [
+        ("Gray", vec![Filter::Grayscale(1.0)]),
+        ("Sepia", vec![Filter::Sepia(0.8)]),
+        ("Hue", vec![Filter::HueRotate(Degrees(90.0).into())]),
+        ("Invert", vec![Filter::Invert(1.0)]),
+        ("Bright", vec![Filter::Brightness(1.5)]),
+        ("Flat", vec![Filter::Contrast(0.5)]),
+        ("Vivid", vec![Filter::Saturate(3.0)]),
+        ("Fade", vec![Filter::Opacity(0.4), Filter::Contrast(2.0)]),
+        (
+            "Many",
+            vec![
+                Filter::Brightness(3.0),
+                Filter::Saturate(0.3),
+                Filter::Invert(0.8),
+            ],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (column, row) = ((index % 3) as f32, (index / 3) as f32);
+        let bounds = rect(5.0 + column * 105.0, 5.0 + row * 65.0, 80.0, 60.0);
+        let group = Group {
+            filters,
+            ..Group::default()
+        };
+        renderer.with_group(bounds, &group, |renderer| {
+            card(renderer, bounds, content);
+            dot(renderer, bounds);
+        });
+    }
+}
+
+fn large_blur(renderer: &mut impl Target) {
+    let bounds = rect(60.0, 50.0, 200.0, 100.0);
+    renderer.with_group(bounds, &Filter::Blur(25.0).into(), |renderer| {
+        renderer.fill_quad(
+            Quad {
+                bounds,
+                border: border::rounded(20.0),
+                ..Quad::default()
+            },
+            hex(0xaf52de),
+        );
+    });
 }
