@@ -751,6 +751,11 @@ where
     ///
     /// The lines stay laid out for that [`TextEditor`], so a view can size it
     /// from its text without shaping the text twice.
+    ///
+    /// Pass the same values the [`TextEditor`] uses: with a different font, size,
+    /// line height or wrapping, the count and the layout each reshape the whole text
+    /// every frame. Without `font` a [`TextEditor`] uses the renderer's default
+    /// font, which a view cannot read, so set it on both.
     pub fn visual_line_count(
         &self,
         width: f32,
