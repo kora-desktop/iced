@@ -868,13 +868,19 @@ where
                 }
             };
 
-            if matches!(
-                event,
-                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
-                    | Event::Touch(
-                        touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. }
-                    )
-            ) {
+            let released = match event {
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => true,
+                // Another finger leaving does not end a finger's scroll.
+                Event::Touch(
+                    touch @ (touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. }),
+                ) => !matches!(
+                    state.interaction,
+                    Interaction::TouchScrolling { finger, .. } if finger != touch.finger()
+                ),
+                _ => false,
+            };
+
+            if released {
                 state.interaction = Interaction::None;
                 return;
             }
@@ -951,36 +957,40 @@ where
                     shell.request_redraw();
                 }
                 Event::Touch(event)
-                    if matches!(state.interaction, Interaction::TouchScrolling(_))
+                    if matches!(state.interaction, Interaction::TouchScrolling { .. })
                         || (!mouse_over_y_scrollbar && !mouse_over_x_scrollbar) =>
                 {
                     match event {
-                        touch::Event::FingerPressed { .. } => {
-                            let Some(position) = cursor_over_scrollable else {
+                        touch::Event::FingerPressed { id, position } => {
+                            if cursor_over_scrollable.is_none() {
                                 return;
-                            };
+                            }
 
-                            state.interaction = Interaction::TouchScrolling(position);
+                            state.interaction = Interaction::TouchScrolling {
+                                finger: *id,
+                                at: *position,
+                            };
                         }
-                        touch::Event::FingerMoved { .. } => {
-                            let Interaction::TouchScrolling(scroll_box_touched_at) =
-                                state.interaction
+                        touch::Event::FingerMoved { id, position } => {
+                            // Only the finger that started the scroll moves it; the
+                            // cursor may be another finger that moved last.
+                            let Interaction::TouchScrolling { finger, at } = state.interaction
                             else {
                                 return;
                             };
 
-                            let Some(cursor_position) = cursor.position() else {
+                            if finger != *id {
                                 return;
-                            };
+                            }
 
-                            let delta = Vector::new(
-                                scroll_box_touched_at.x - cursor_position.x,
-                                scroll_box_touched_at.y - cursor_position.y,
-                            );
+                            let delta = at - *position;
 
                             state.scroll(self.direction.align(delta), bounds, content_bounds);
 
-                            state.interaction = Interaction::TouchScrolling(cursor_position);
+                            state.interaction = Interaction::TouchScrolling {
+                                finger,
+                                at: *position,
+                            };
 
                             // TODO: bubble up touch movements if not consumed.
                             let _ = notify_scroll(
@@ -991,7 +1001,7 @@ where
                                 shell,
                             );
                         }
-                        _ => {}
+                        _ => return,
                     }
 
                     shell.capture_event();
@@ -1678,7 +1688,11 @@ enum Interaction {
     None,
     YScrollerGrabbed(f32),
     XScrollerGrabbed(f32),
-    TouchScrolling(Point),
+    /// A finger scrolls, last seen `at` in the window.
+    TouchScrolling {
+        finger: touch::Finger,
+        at: Point,
+    },
     AutoScrolling {
         origin: Point,
         current: Point,
