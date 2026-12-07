@@ -2,7 +2,7 @@
 use iced_graphics::core::alignment;
 use iced_graphics::core::border::{self, Border};
 use iced_graphics::core::image;
-use iced_graphics::core::renderer::{Filter, Group, Quad, Renderer};
+use iced_graphics::core::renderer::{Blend, Filter, Group, Quad, Renderer};
 use iced_graphics::core::text::{self, LineHeight, Text};
 use iced_graphics::core::{
     Background, Color, Degrees, Font, Gradient, Matrix, Point, Radians, Rectangle, Size, Vector,
@@ -103,6 +103,21 @@ pub const SCENES: &[Scene] = &[
         html: "<div style='left:60px;top:50px;width:200px;height:100px;background:#af52de;border-radius:20px;filter:blur(25px)'></div>",
         tolerance: 0.01,
     },
+    Scene {
+        name: "blends",
+        html: "<style>.s{width:46px;height:54px;background:linear-gradient(90deg,#3478f6,#ffcc00)}.m{left:4px;top:12px;width:38px;height:30px;background:linear-gradient(180deg,#34c759,rgba(255,45,85,.6))}</style>
+<div style='left:0;top:0;width:320px;height:200px;isolation:isolate'><div class=s style='left:10px;top:10px'><div class=m style='mix-blend-mode:normal'></div></div><div class=s style='left:62px;top:10px'><div class=m style='mix-blend-mode:multiply'></div></div><div class=s style='left:114px;top:10px'><div class=m style='mix-blend-mode:screen'></div></div><div class=s style='left:166px;top:10px'><div class=m style='mix-blend-mode:overlay'></div></div><div class=s style='left:218px;top:10px'><div class=m style='mix-blend-mode:darken'></div></div><div class=s style='left:270px;top:10px'><div class=m style='mix-blend-mode:lighten'></div></div><div class=s style='left:10px;top:72px'><div class=m style='mix-blend-mode:color-dodge'></div></div><div class=s style='left:62px;top:72px'><div class=m style='mix-blend-mode:color-burn'></div></div><div class=s style='left:114px;top:72px'><div class=m style='mix-blend-mode:hard-light'></div></div><div class=s style='left:166px;top:72px'><div class=m style='mix-blend-mode:soft-light'></div></div><div class=s style='left:218px;top:72px'><div class=m style='mix-blend-mode:difference'></div></div><div class=s style='left:270px;top:72px'><div class=m style='mix-blend-mode:exclusion'></div></div><div class=s style='left:10px;top:134px'><div class=m style='mix-blend-mode:hue'></div></div><div class=s style='left:62px;top:134px'><div class=m style='mix-blend-mode:saturation'></div></div><div class=s style='left:114px;top:134px'><div class=m style='mix-blend-mode:color'></div></div><div class=s style='left:166px;top:134px'><div class=m style='mix-blend-mode:luminosity'></div></div></div>",
+        // Their gradients step apart, and some modes make more of it.
+        tolerance: 0.02,
+    },
+    Scene {
+        name: "masks",
+        html: "<div class=card style='left:15px;top:20px;width:90px;height:70px;clip-path:circle(30px)'><div class=text>Circle</div></div>
+<div class=card style='left:120px;top:20px;width:90px;height:70px;mask:linear-gradient(90deg,black,transparent)'><div class=text>Fade out</div></div>
+<div class=card style='left:225px;top:20px;width:80px;height:60px;transform:rotate(20deg);clip-path:inset(10px round 15px)'><div class=text>Turned</div></div>
+<div style='left:20px;top:110px;font:60px/75px F;background:linear-gradient(90deg,#ff2d55,#3478f6);background-clip:text;color:transparent;width:280px;height:75px'>Clip text</div>",
+        tolerance: 0.01,
+    },
 ];
 
 pub fn draw<R: Target>(name: &str, renderer: &mut R) {
@@ -114,6 +129,8 @@ pub fn draw<R: Target>(name: &str, renderer: &mut R) {
         "filters" => filters(renderer),
         "colors" => colors(renderer),
         "large-blur" => large_blur(renderer),
+        "blends" => blends(renderer),
+        "masks" => masks(renderer),
         _ => unreachable!("{name} is not drawn"),
     }
 }
@@ -426,4 +443,130 @@ fn large_blur(renderer: &mut impl Target) {
             hex(0xaf52de),
         );
     });
+}
+
+pub fn across(degrees: f32, from: Color, to: Color) -> Background {
+    Background::Gradient(Gradient::Linear(
+        gradient::Linear::new(Radians::from(Degrees(degrees)))
+            .add_stop(0.0, from)
+            .add_stop(1.0, to),
+    ))
+}
+
+fn blends(renderer: &mut impl Target) {
+    for (index, blend) in [
+        Blend::Normal,
+        Blend::Multiply,
+        Blend::Screen,
+        Blend::Overlay,
+        Blend::Darken,
+        Blend::Lighten,
+        Blend::ColorDodge,
+        Blend::ColorBurn,
+        Blend::HardLight,
+        Blend::SoftLight,
+        Blend::Difference,
+        Blend::Exclusion,
+        Blend::Hue,
+        Blend::Saturation,
+        Blend::Color,
+        Blend::Luminosity,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let x = 10.0 + (index % 6) as f32 * 52.0;
+        let y = 10.0 + (index / 6) as f32 * 62.0;
+        fill(
+            renderer,
+            rect(x, y, 46.0, 54.0),
+            across(90.0, hex(0x3478f6), hex(0xffcc00)),
+        );
+        // Every other one with the window itself.
+        let around = rect(x, y, 46.0, 54.0);
+        let group = Group {
+            isolated: index % 2 == 1,
+            ..Group::default()
+        };
+        renderer.with_group(around, &group, |renderer| {
+            if index % 2 == 1 {
+                fill(renderer, around, across(90.0, hex(0x3478f6), hex(0xffcc00)));
+            }
+            let bounds = rect(x + 4.0, y + 12.0, 38.0, 30.0);
+            renderer.with_group(bounds, &blend.into(), |renderer| {
+                let faded = Color {
+                    a: 0.6,
+                    ..hex(0xff2d55)
+                };
+                fill(renderer, bounds, across(180.0, hex(0x34c759), faded));
+            });
+        });
+    }
+}
+
+fn masks(renderer: &mut impl Target) {
+    let bounds = rect(15.0, 20.0, 90.0, 70.0);
+    renderer.with_mask(
+        bounds,
+        |renderer| card(renderer, bounds, "Circle"),
+        |renderer| {
+            renderer.fill_quad(
+                Quad {
+                    bounds: rect(30.0, 25.0, 60.0, 60.0),
+                    border: border::rounded(30.0),
+                    ..Quad::default()
+                },
+                Color::BLACK,
+            );
+        },
+    );
+
+    let bounds = rect(120.0, 20.0, 90.0, 70.0);
+    renderer.with_mask(
+        bounds,
+        |renderer| card(renderer, bounds, "Fade out"),
+        |renderer| {
+            fill(
+                renderer,
+                bounds,
+                across(90.0, Color::BLACK, Color::TRANSPARENT),
+            );
+        },
+    );
+
+    let bounds = rect(225.0, 20.0, 80.0, 60.0);
+    let turned = Matrix::rotate(Degrees(20.0)).around(bounds.center());
+    renderer.with_group(bounds, &turned.into(), |renderer| {
+        renderer.with_mask(
+            bounds,
+            |renderer| card(renderer, bounds, "Turned"),
+            |renderer| {
+                renderer.fill_quad(
+                    Quad {
+                        bounds: bounds.shrink(10.0),
+                        border: border::rounded(15.0),
+                        ..Quad::default()
+                    },
+                    Color::BLACK,
+                );
+            },
+        );
+    });
+
+    let bounds = rect(20.0, 110.0, 280.0, 75.0);
+    renderer.with_mask(
+        bounds,
+        |renderer| {
+            fill(renderer, bounds, across(90.0, hex(0xff2d55), hex(0x3478f6)));
+        },
+        |renderer| {
+            label(
+                renderer,
+                "Background",
+                bounds.position(),
+                60.0,
+                Color::BLACK,
+            )
+        },
+    );
 }

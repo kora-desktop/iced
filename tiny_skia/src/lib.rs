@@ -3,6 +3,7 @@
 pub mod window;
 
 mod backdrop;
+mod blend;
 mod engine;
 mod filter;
 mod group;

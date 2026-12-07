@@ -1,4 +1,6 @@
 //! Groups drawn into a pixmap of their own (see [`crate::graphics::group`]).
+use crate::blend::blend;
+use crate::core::renderer::Blend;
 use crate::core::{Rectangle, Size, Transformation};
 use crate::engine;
 use crate::graphics::group::Picture;
@@ -138,15 +140,27 @@ pub fn composite(
             if let Some(mask) = mask {
                 opacity *= f32::from(mask[at]) / 255.0;
             }
+            if picture.blend == Blend::Mask {
+                // Outside a rounded clip, nothing is masked.
+                let color = sampler.sample(&source, x, y);
+                let covered = mask.map_or(1.0, |mask| f32::from(mask[at]) / 255.0);
+                let keep = 1.0 - covered * (1.0 - color[3] / 255.0 * picture.opacity);
+                for value in &mut target[at * 4..at * 4 + 4] {
+                    *value = (f32::from(*value) * keep).round() as u8;
+                }
+                continue;
+            }
             if opacity <= 0.0 {
                 continue;
             }
-            let color = match &sampler {
-                Sampler::Aligned(left, top) => source.pixel(x as i32 - left, y as i32 - top),
-                Sampler::Projected(m) => source.projected(m, x as f32 + 0.5, y as f32 + 0.5),
-            };
+            let color = sampler.sample(&source, x, y);
             if color[3] > 0.0 {
-                over(&mut target[at * 4..at * 4 + 4], color.map(|c| c * opacity));
+                let target = &mut target[at * 4..at * 4 + 4];
+                let color = color.map(|c| c * opacity);
+                match picture.blend {
+                    Blend::Normal => over(target, color),
+                    mode => blend(target, color, mode),
+                }
             }
         }
     }
@@ -155,6 +169,15 @@ pub fn composite(
 enum Sampler {
     Aligned(i32, i32),
     Projected([f32; 16]),
+}
+
+impl Sampler {
+    fn sample(&self, source: &Source<'_>, x: usize, y: usize) -> [f32; 4] {
+        match self {
+            Self::Aligned(left, top) => source.pixel(x as i32 - left, y as i32 - top),
+            Self::Projected(m) => source.projected(m, x as f32 + 0.5, y as f32 + 0.5),
+        }
+    }
 }
 
 struct Source<'a> {

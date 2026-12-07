@@ -5,7 +5,7 @@
 //! picture of their own, no larger than the frame, that holds only what can
 //! show. Every renderer then draws them as it draws a frame, and composites
 //! the picture with [`Picture::matrix`].
-use crate::core::renderer::Group;
+use crate::core::renderer::{Blend, Group};
 use crate::core::{Matrix, Point, Rectangle, Size, Transformation, border};
 use crate::filter;
 
@@ -36,6 +36,8 @@ pub struct Picture {
     pub filters: Vec<filter::Step>,
     /// The opacity the picture is composited with.
     pub opacity: f32,
+    /// How it is put onto what is below.
+    pub blend: Blend,
     /// Whether the picture must be as large as the frame, because something
     /// in it can only draw on a target of that size.
     pub full: bool,
@@ -44,6 +46,11 @@ pub struct Picture {
 impl Picture {
     /// Everywhere the picture can draw below.
     pub fn area(&self) -> Rectangle {
+        // A mask also clears what is around it.
+        if self.blend == Blend::Mask {
+            return self.clip;
+        }
+
         self.matrix
             .bounds(Rectangle::with_size(self.size))
             .map_or(Some(self.clip), |bounds| bounds.intersection(&self.clip))
@@ -86,6 +93,8 @@ pub struct Place {
     pub clip: Rectangle,
     /// How the corners of that layer are rounded.
     pub clip_radius: Option<border::Radius>,
+    /// Whether it is in the picture of another group.
+    pub in_picture: bool,
 }
 
 /// What the groups of one frame may still use.
@@ -119,6 +128,16 @@ impl Budget {
     }
 }
 
+/// Whether a group has to see what is below it.
+pub fn blends(blend: Blend) -> bool {
+    !matches!(blend, Blend::Normal | Blend::PlusLighter | Blend::Mask)
+}
+
+/// Where a group that is not drawn is recorded, off every frame.
+fn nowhere() -> Transformation {
+    Transformation::translate(-1.0e6, -1.0e6)
+}
+
 /// Decides where the contents of a group are recorded.
 pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -> Placement {
     let opacity = group.opacity.clamp(0.0, 1.0);
@@ -126,9 +145,16 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
 
     if opacity >= 1.0
         && group.filters.is_empty()
+        && group.blend == Blend::Normal
+        && !group.isolated
         && let Some(transformation) = moved
     {
         return Placement::Direct(transformation);
+    }
+
+    // A mask would clear the whole window.
+    if group.blend == Blend::Mask && !at.in_picture {
+        return Placement::Direct(nowhere());
     }
 
     // Moving and scaling evenly is drawn at full quality inside the picture.
@@ -153,7 +179,11 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
         area * (1 + filters.len()) as f32,
         at.frame.area().max(1.0),
     ) {
-        return Placement::Direct(approximate(group, bounds));
+        return Placement::Direct(if group.blend == Blend::Mask {
+            nowhere()
+        } else {
+            approximate(group, bounds)
+        });
     }
 
     let to_picture = Transformation::scale(scale) * Transformation::translate(-region.x, -region.y);
@@ -168,6 +198,7 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
             clip_radius: at.clip_radius,
             filters: filter::steps(&group.filters, transformation.scale_factor() * scale),
             opacity,
+            blend: group.blend,
             full: false,
         },
         to_picture * transformation,
@@ -274,6 +305,7 @@ mod tests {
             transformation: Transformation::IDENTITY,
             clip: frame,
             clip_radius: None,
+            in_picture: false,
         }
     }
 

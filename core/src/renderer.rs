@@ -1,9 +1,11 @@
 //! Write your own renderer.
+mod blend;
 mod filter;
 mod group;
 #[cfg(debug_assertions)]
 mod null;
 
+pub use blend::Blend;
 pub use filter::Filter;
 pub use group::Group;
 
@@ -127,8 +129,8 @@ pub trait Renderer {
     }
 
     /// Starts recording a group: everything drawn until
-    /// [`end_group`](Self::end_group) is transformed, faded and filtered as if it
-    /// were one picture.
+    /// [`end_group`](Self::end_group) is transformed, faded, filtered and blended
+    /// as if it were one picture.
     ///
     /// `bounds` is where the group draws, before its transform and with any
     /// overflow; what it draws outside is cut. The layers of the group are
@@ -151,6 +153,26 @@ pub trait Renderer {
         self.start_group(bounds, group);
         f(self);
         self.end_group();
+    }
+
+    /// Draws `content`, kept only as far as what `mask` draws is opaque: a CSS
+    /// `mask` or `clip-path` of any shape.
+    ///
+    /// `bounds` is where both draw.
+    fn with_mask(
+        &mut self,
+        bounds: Rectangle,
+        content: impl FnOnce(&mut Self),
+        mask: impl FnOnce(&mut Self),
+    ) {
+        let isolated = Group {
+            isolated: true,
+            ..Group::default()
+        };
+        self.with_group(bounds, &isolated, |renderer| {
+            content(renderer);
+            renderer.with_group(bounds, &Blend::Mask.into(), mask);
+        });
     }
 
     /// Starts recording a stretch: Android 12's overscroll effect.
