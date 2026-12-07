@@ -1,0 +1,277 @@
+//! What a [`Panel`] looks like in pixels, as Firefox draws a CSS box.
+use crate::core::renderer::{Panel, SideStyle as Style};
+use crate::core::{Color, Transformation};
+
+type Vec2 = [f32; 2];
+
+/// A [`Panel`] in pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Shape {
+    /// The top-left corner.
+    pub lo: Vec2,
+    /// The bottom-right corner.
+    pub hi: Vec2,
+    /// The radii of each corner.
+    pub radii: [Vec2; 4],
+    /// The width of each side.
+    pub widths: [f32; 4],
+    /// What each side looks like.
+    pub styles: [Style; 4],
+    /// The colors of the outer and the inner half of each side.
+    pub shades: [[Color; 2]; 4],
+    /// The color under the border and inside of it.
+    pub fill: Color,
+}
+
+/// A dot or a dash in a corner.
+///
+/// Its points count from the outer corner, inwards.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Mark {
+    /// A round dot.
+    Dot {
+        /// Its center.
+        center: Vec2,
+        /// Its radius.
+        radius: f32,
+    },
+    /// The part of the border between two lines across it.
+    Dash {
+        /// A point of each line, and the way the border runs there.
+        ends: [(Vec2, Vec2); 2],
+    },
+}
+
+/// The most dots or dashes in a corner.
+const MOST: usize = 256;
+
+impl Shape {
+    /// Puts a [`Panel`] on the pixel grid, or nothing if it covers no pixel.
+    pub fn new(panel: Panel, scale_factor: f32) -> Option<Self> {
+        let panel = panel.fitted() * Transformation::scale(scale_factor);
+        let bounds = panel.bounds;
+        let snap = |value: f32| (value + 0.001).round_ties_even();
+        let lo = [snap(bounds.x), snap(bounds.y)];
+        let hi = [snap(bounds.x + bounds.width), snap(bounds.y + bounds.height)];
+        if !(lo[0] < hi[0] && lo[1] < hi[1]) {
+            return None;
+        }
+
+        let widths = panel.sides.map(|side| {
+            if side.width > 0.0 && side.width < 1.0 {
+                1.0
+            } else {
+                (side.width + 1.0e-3).floor().max(0.0)
+            }
+        });
+        let mut shades = panel.shades();
+        let mut styles = panel.sides.map(|side| side.style);
+        for side in 0..4 {
+            let thin = match styles[side] {
+                Style::Groove | Style::Ridge => widths[side] < 2.0,
+                Style::Double => widths[side] < 3.0,
+                _ => continue,
+            };
+            if thin {
+                styles[side] = Style::Solid;
+                shades[side] = [panel.sides[side].color; 2];
+            }
+        }
+
+        Some(Self {
+            lo,
+            hi,
+            radii: panel.radii.map(|radius| [radius.width, radius.height]),
+            widths,
+            styles,
+            shades,
+            fill: panel.color,
+        })
+    }
+
+    /// The widths of the upright and the level side at a corner.
+    pub fn corner_widths(&self, corner: usize) -> Vec2 {
+        [
+            self.widths[[3, 1, 1, 3][corner]],
+            self.widths[[0, 0, 2, 2][corner]],
+        ]
+    }
+
+    /// The size of a corner, where its two sides meet.
+    pub fn corner_size(&self, corner: usize) -> Vec2 {
+        let [x, y] = self.radii[corner];
+        let [wx, wy] = self.corner_widths(corner);
+        [x.max(wx), y.max(wy)]
+    }
+
+    /// The dots or dashes of a corner, or nothing if it is drawn whole.
+    pub fn marks(&self, corner: usize) -> Vec<Mark> {
+        let widths = self.corner_widths(corner);
+        // The first of the two sides, going clockwise, unless there is none.
+        let (first, second) = ((corner + 3) % 4, corner);
+        let side = if self.widths[first] > 0.0 { first } else { second };
+        if self.widths[side] <= 0.0 {
+            return Vec::new();
+        }
+        match self.styles[side] {
+            Style::Dashed => dashes(self.radii[corner], widths),
+            Style::Dotted => dots(self.radii[corner], widths),
+            _ => Vec::new(),
+        }
+    }
+}
+
+fn dashes(radii: Vec2, widths: Vec2) -> Vec<Mark> {
+    let arc = Arc::new(radii);
+    let (half, count) = half_dash((widths[0] + widths[1]) * 0.5, arc.length());
+    if count == 0 {
+        return Vec::new();
+    }
+    let end = |length: f32| {
+        let angle = arc.angle(length);
+        let (sin, cos) = angle.sin_cos();
+        (
+            [radii[0] * (1.0 - cos), radii[1] * (1.0 - sin)],
+            unit([radii[0] * sin, -radii[1] * cos]),
+        )
+    };
+
+    // Half a dash, then every gap and dash, up to the half dash at the end.
+    (0..=(count / 4).min(MOST))
+        .map(|index| {
+            let middle = index as f32 * 4.0;
+            Mark::Dash {
+                ends: [end((middle - 1.0) * half), end((middle + 1.0) * half)],
+            }
+        })
+        .collect()
+}
+
+/// The length of half a dash of a side of some length, and how many fit in it.
+fn half_dash(width: f32, length: f32) -> (f32, usize) {
+    let count = (length / (width * 1.5)).ceil() as usize;
+    let count = count.next_multiple_of(4);
+    (length / count.max(1) as f32, count)
+}
+
+fn dots(radii: Vec2, widths: Vec2) -> Vec<Mark> {
+    let [wide, high] = widths;
+    let radii = [0, 1].map(|axis| {
+        if radii[axis] < widths[axis] * 0.5 {
+            0.0
+        } else {
+            radii[axis]
+        }
+    });
+    let middle = [0, 1].map(|axis| (radii[axis] - widths[axis] * 0.5).abs());
+    let arc = Arc::new(middle);
+    let total = arc.length();
+    let most = (total * 0.5 / wide.min(high)).ceil();
+    if radii == [0.0; 2] || most == 1.0 {
+        return vec![Mark::Dot {
+            center: [wide * 0.5, high * 0.5],
+            radius: (wide + high) * 0.25,
+        }];
+    }
+    if most == 0.0 {
+        return Vec::new();
+    }
+
+    // From both ends in turn, each dot as far from the last as it is wide.
+    let mut ends = [vec![(wide, wide)], vec![(total - high, high)]];
+    let mut left = 0.0;
+    for index in 0..(most as usize).min(MOST) {
+        let [front, back] = [0, 1].map(|end| ends[end][ends[end].len() - 1]);
+        let (at, gap) = if index % 2 == 0 {
+            let at = front.0 + 2.0 * front.1;
+            (at, back.0 - at)
+        } else {
+            let at = back.0 - 2.0 * back.1;
+            (at, at - front.0)
+        };
+        let diameter = wide + (high - wide) * at / total;
+        if gap < diameter {
+            left = gap;
+            break;
+        }
+        ends[index % 2].push((at, diameter));
+    }
+
+    // What is left over goes between all of them.
+    let spread = left / (ends[0].len() + ends[1].len() - 1) as f32;
+    let [front, back] = ends;
+    let front = front.into_iter().enumerate().map(|(index, (at, diameter))| (at + index as f32 * spread, diameter));
+    let back = back.into_iter().enumerate().map(|(index, (at, diameter))| (at - index as f32 * spread, diameter));
+    front
+        .chain(back)
+        .map(|(at, diameter)| {
+            let (sin, cos) = arc.angle(at).sin_cos();
+            Mark::Dot {
+                center: [radii[0] - middle[0] * cos, radii[1] - middle[1] * sin],
+                radius: diameter * 0.5,
+            }
+        })
+        .collect()
+}
+
+fn unit([x, y]: Vec2) -> Vec2 {
+    let length = x.hypot(y).max(1.0e-6);
+    [x / length, y / length]
+}
+
+/// A quarter of an ellipse, from its upright end.
+struct Arc {
+    /// The length up to each of the angles that divide it evenly.
+    lengths: [f32; Arc::STEPS + 1],
+}
+
+impl Arc {
+    const STEPS: usize = 64;
+
+    fn new([x, y]: Vec2) -> Self {
+        let step = std::f32::consts::FRAC_PI_2 / Self::STEPS as f32;
+        let speed = |index: usize| {
+            let (sin, cos) = (index as f32 * step).sin_cos();
+            (x * sin).hypot(y * cos)
+        };
+        let mut lengths = [0.0; Self::STEPS + 1];
+        for index in 1..=Self::STEPS {
+            lengths[index] =
+                lengths[index - 1] + (speed(index - 1) + speed(index)) * 0.5 * step;
+        }
+        Self { lengths }
+    }
+
+    fn length(&self) -> f32 {
+        self.lengths[Self::STEPS]
+    }
+
+    /// The angle at some length.
+    fn angle(&self, length: f32) -> f32 {
+        let next = self.lengths.partition_point(|to| *to < length).clamp(1, Self::STEPS);
+        let (from, to) = (self.lengths[next - 1], self.lengths[next]);
+        let along = ((length - from) / (to - from).max(1.0e-6)).clamp(0.0, 1.0);
+        (next as f32 - 1.0 + along) / Self::STEPS as f32 * std::f32::consts::FRAC_PI_2
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_quarter_circle_is_as_long_as_it_should_be() {
+        let arc = Arc::new([10.0, 10.0]);
+        assert!((arc.length() - 10.0 * std::f32::consts::FRAC_PI_2).abs() < 0.01);
+        assert!((arc.angle(arc.length() * 0.5) - std::f32::consts::FRAC_PI_4).abs() < 0.001);
+    }
+
+    #[test]
+    fn a_square_corner_has_one_dot_and_no_dashes() {
+        assert_eq!(
+            dots([0.0; 2], [4.0, 6.0]),
+            [Mark::Dot { center: [2.0, 3.0], radius: 2.5 }]
+        );
+        assert_eq!(dashes([0.0; 2], [4.0; 2]), []);
+    }
+}

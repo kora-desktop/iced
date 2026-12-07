@@ -1,4 +1,4 @@
-use crate::{Color, Rectangle, Size, Transformation};
+use crate::{Color, Point, Rectangle, Size, Transformation};
 
 /// A rectangle with elliptical corners and a border of its own on each side, as
 /// a CSS box has.
@@ -37,9 +37,9 @@ pub enum Style {
     Solid,
     /// Two lines, with a third of the width between them.
     Double,
-    /// Dashes twice as long as they are wide.
+    /// Dashes about three times as long as they are wide, which fit the side.
     Dashed,
-    /// Round dots.
+    /// Round dots, which fit the side.
     Dotted,
     /// A line carved in.
     Groove,
@@ -49,8 +49,12 @@ pub enum Style {
     Inset,
     /// The whole box looks standing out.
     Outset,
-    /// A wave as high as the side is wide, drawn with a line a third of that,
-    /// for a line under text.
+    /// Dashes of one length from the left, for a line under text.
+    LineDashed,
+    /// Dots from the left, for a line under text.
+    LineDotted,
+    /// A wave as high as the panel, drawn with a line as wide as the side, for a
+    /// line under text.
     Wavy,
 }
 
@@ -107,6 +111,65 @@ impl Panel {
                 _ => [color; 2],
             }
         })
+    }
+}
+
+/// A line under, over or through text.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Line {
+    /// Where its top left corner is.
+    pub position: Point,
+    /// How long it is.
+    pub length: f32,
+    /// How thick it is, which lands on whole pixels.
+    pub thickness: f32,
+    /// What it looks like.
+    pub style: LineStyle,
+    /// The color.
+    pub color: Color,
+}
+
+/// What a [`Line`] looks like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LineStyle {
+    /// One line.
+    #[default]
+    Solid,
+    /// Two lines.
+    Double,
+    /// Dashes.
+    Dashed,
+    /// Round dots.
+    Dotted,
+    /// A wave.
+    Wavy,
+}
+
+impl Line {
+    /// The [`Panel`] that draws it at some scale factor.
+    pub fn panel(self, scale_factor: f32) -> Panel {
+        let thickness = (self.thickness * scale_factor).round().max(1.0);
+        let (style, height) = match self.style {
+            LineStyle::Solid => (Style::Solid, thickness),
+            LineStyle::Double => (Style::Solid, 2.0 * thickness + (thickness * 0.5).round().max(1.0)),
+            LineStyle::Dashed => (Style::LineDashed, thickness),
+            LineStyle::Dotted => (Style::LineDotted, thickness),
+            LineStyle::Wavy if thickness > 2.0 => (Style::Wavy, 4.0 * thickness),
+            LineStyle::Wavy => (Style::Wavy, 3.0 * thickness),
+        };
+        let side = Side::from((thickness / scale_factor, style, self.color));
+        let mut panel = Panel {
+            bounds: Rectangle::new(
+                self.position,
+                Size::new(self.length, height / scale_factor),
+            ),
+            ..Panel::default()
+        };
+        panel.sides[0] = side;
+        if self.style == LineStyle::Double {
+            panel.sides[2] = side;
+        }
+        panel
     }
 }
 

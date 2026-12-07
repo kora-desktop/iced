@@ -1,66 +1,90 @@
 use crate::Buffer;
 use crate::core::renderer::{self, SideStyle as Style};
 use crate::graphics::color;
+use crate::graphics::panel::{Mark, Shape};
 use crate::quad;
 
 use bytemuck::{Pod, Zeroable};
 use half::f16;
 use std::ops::Range;
 
-/// A [`renderer::Panel`], as its shader takes it.
+/// A [`renderer::Panel`], or a dot or a dash of one, as its shader takes it.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C)]
-pub struct Panel {
-    bounds: [f32; 4],
+pub struct Instance {
+    edges: [f32; 4],
     radii_x: [f32; 4],
     radii_y: [f32; 4],
     widths: [f32; 4],
     shades: [[u32; 4]; 4],
     color: [u32; 2],
-    styles: u32,
+    flags: u32,
+    mark: [f32; 8],
 }
 
-impl Panel {
-    pub fn new(panel: renderer::Panel) -> Self {
-        let panel = panel.fitted();
-        let bounds = panel.bounds;
-        let styles = panel.sides.iter().rev().fold(0, |styles, side| {
-            let style = match side.style {
-                Style::Solid | Style::Groove | Style::Ridge | Style::Inset | Style::Outset => 0,
+impl Instance {
+    fn new(shape: &Shape) -> Self {
+        let flags = shape.styles.iter().rev().fold(0, |styles, style| {
+            let style = match style {
+                Style::Solid | Style::Inset | Style::Outset => 0,
                 Style::Double => 1,
                 Style::Dashed => 2,
                 Style::Dotted => 3,
                 Style::Wavy => 4,
+                Style::Groove | Style::Ridge => 5,
+                Style::LineDashed => 6,
+                Style::LineDotted => 7,
             };
             styles << 4 | style
         });
 
         Self {
-            bounds: [bounds.x, bounds.y, bounds.width, bounds.height],
-            radii_x: panel.radii.map(|radius| radius.width),
-            radii_y: panel.radii.map(|radius| radius.height),
-            widths: panel.sides.map(|side| side.width),
-            shades: panel.shades().map(|[outer, inner]| {
+            edges: [shape.lo[0], shape.lo[1], shape.hi[0], shape.hi[1]],
+            radii_x: shape.radii.map(|radius| radius[0]),
+            radii_y: shape.radii.map(|radius| radius[1]),
+            widths: shape.widths,
+            shades: shape.shades.map(|[outer, inner]| {
                 let [a, b] = pack(color::pack(outer));
                 let [c, d] = pack(color::pack(inner));
                 [a, b, c, d]
             }),
-            color: pack(color::pack(panel.color)),
-            styles,
+            color: pack(color::pack(shape.fill)),
+            flags,
+            mark: [0.0; 8],
         }
     }
 
-    pub fn scale_opacity(&mut self, opacity: f32) {
-        let scale = |alpha: u32| {
-            let [blue, alpha] =
-                [alpha >> 16, alpha & 0xFFFF].map(|bits| f16::from_bits(bits as u16));
-            join(blue, f16::from_f32(alpha.to_f32() * opacity))
+    /// Adds what draws a panel.
+    fn add(panel: renderer::Panel, scale: f32, to: &mut Vec<Self>) {
+        let Some(shape) = Shape::new(panel, scale) else {
+            return;
         };
-        self.color[1] = scale(self.color[1]);
-        for shades in &mut self.shades {
-            shades[1] = scale(shades[1]);
-            shades[3] = scale(shades[3]);
+        let mut panel = Self::new(&shape);
+        let first = to.len();
+        to.push(panel);
+        for corner in 0..4 {
+            let marks = shape.marks(corner);
+            if !marks.is_empty() {
+                panel.flags |= 1 << (16 + corner);
+            }
+            for mark in marks {
+                let (kind, mark) = match mark {
+                    Mark::Dot {
+                        center: [x, y],
+                        radius,
+                    } => (1, [x, y, radius, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                    Mark::Dash {
+                        ends: [([x0, y0], [u0, v0]), ([x1, y1], [u1, v1])],
+                    } => (2, [x0, y0, u0, v0, x1, y1, u1, v1]),
+                };
+                to.push(Self {
+                    flags: panel.flags | kind << 20 | (corner as u32) << 22,
+                    mark,
+                    ..panel
+                });
+            }
         }
+        to[first] = panel;
     }
 }
 
@@ -76,18 +100,23 @@ fn pack(color: color::Packed) -> [u32; 2] {
 
 #[derive(Debug)]
 pub struct Layer {
-    instances: Buffer<Panel>,
+    buffer: Buffer<Instance>,
+    instances: Vec<Instance>,
+    /// How many instances are drawn before each panel, and in all.
+    starts: Vec<u32>,
 }
 
 impl Layer {
     pub fn new(device: &wgpu::Device) -> Self {
         Self {
-            instances: Buffer::new(
+            buffer: Buffer::new(
                 device,
                 "iced_wgpu.quad.panel.buffer",
                 32,
                 wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             ),
+            instances: Vec::new(),
+            starts: Vec::new(),
         }
     }
 
@@ -96,10 +125,18 @@ impl Layer {
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         belt: &mut wgpu::util::StagingBelt,
-        instances: &[Panel],
+        panels: &[renderer::Panel],
+        scale: f32,
     ) {
-        let _ = self.instances.resize(device, instances.len());
-        let _ = self.instances.write(encoder, belt, 0, instances);
+        self.instances.clear();
+        self.starts.clear();
+        self.starts.push(0);
+        for panel in panels {
+            Instance::add(*panel, scale, &mut self.instances);
+            self.starts.push(self.instances.len() as u32);
+        }
+        let _ = self.buffer.resize(device, self.instances.len());
+        let _ = self.buffer.write(encoder, belt, 0, &self.instances);
     }
 }
 
@@ -127,7 +164,7 @@ impl Pipeline {
                     module: &shader,
                     entry_point: Some("panel_vs_main"),
                     buffers: &[wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<Panel>() as u64,
+                        array_stride: std::mem::size_of::<Instance>() as u64,
                         step_mode: wgpu::VertexStepMode::Instance,
                         attributes: &wgpu::vertex_attr_array![
                             0 => Float32x4,
@@ -139,6 +176,8 @@ impl Pipeline {
                             6 => Uint32x4,
                             7 => Uint32x4,
                             8 => Uint32x3,
+                            9 => Float32x4,
+                            10 => Float32x4,
                         ],
                     }],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -169,29 +208,16 @@ impl Pipeline {
         layer: &'a Layer,
         range: Range<usize>,
     ) {
+        let (Some(start), Some(end)) = (layer.starts.get(range.start), layer.starts.get(range.end))
+        else {
+            return;
+        };
+        if start == end {
+            return;
+        }
         render_pass.set_pipeline(&self.0);
         render_pass.set_bind_group(0, constants, &[]);
-        render_pass.set_vertex_buffer(0, layer.instances.slice(..));
-        render_pass.draw(0..6, range.start as u32..range.end as u32);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::core::Color;
-
-    #[test]
-    fn opacity_scales_only_the_alpha() {
-        let mut panel = Panel::new(renderer::Panel {
-            color: Color::from_rgba(1.0, 1.0, 0.5, 1.0),
-            ..renderer::Panel::default()
-        });
-        let faded = Panel::new(renderer::Panel {
-            color: Color::from_rgba(1.0, 1.0, 0.5, 0.5),
-            ..renderer::Panel::default()
-        });
-        panel.scale_opacity(0.5);
-        assert_eq!(panel.color, faded.color);
+        render_pass.set_vertex_buffer(0, layer.buffer.slice(..));
+        render_pass.draw(0..6, *start..*end);
     }
 }

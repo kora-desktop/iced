@@ -3,7 +3,7 @@ mod panel;
 mod solid;
 
 use gradient::Gradient;
-use panel::Panel;
+use renderer::Panel;
 use solid::Solid;
 
 use crate::core::css;
@@ -402,7 +402,7 @@ impl Layer {
         {
             layer
                 .get_or_insert_with(|| panel::Layer::new(device))
-                .prepare(device, encoder, belt, panels);
+                .prepare(device, encoder, belt, panels, scale);
         }
     }
 
@@ -466,7 +466,10 @@ impl Batch {
             gradient.quad.border_color = gradient.quad.border_color.scale_alpha(opacity);
         }
         for panel in self.panels.get_mut().into_iter().flatten() {
-            panel.scale_opacity(opacity);
+            panel.color.a *= opacity;
+            for side in &mut panel.sides {
+                side.color.a *= opacity;
+            }
         }
     }
 
@@ -512,7 +515,7 @@ impl Batch {
     /// Adds a [`renderer::Panel`] to the quad [`Layer`].
     pub fn add_panel(&mut self, panel: renderer::Panel) {
         if let Some(panels) = self.panels.get_mut() {
-            panels.push(Panel::new(panel));
+            panels.push(panel);
             self.push(Kind::Panel);
         }
     }
