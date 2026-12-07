@@ -83,8 +83,9 @@ impl<'a, Message, Theme, Renderer> Accessible<'a, Message, Theme, Renderer> {
 
     /// Sets the [`Id`] of the node the wrapper reports, with a
     /// [`role`](Self::role) or when [`merged`](Self::merged). A row of a list
-    /// whose rows come and go keeps its node by it, with the controls read
-    /// after it; without one, a node is known by its place among its siblings.
+    /// whose rows come and go keeps its node by it, and a merged row the
+    /// controls read after it; without one, a node is known by its place among
+    /// its siblings.
     pub fn id(mut self, id: impl Into<Id>) -> Self {
         self.id = Some(id.into());
         self
