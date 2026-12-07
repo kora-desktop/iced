@@ -41,7 +41,7 @@ use crate::core::widget::tree::{self, Tree};
 use crate::core::window;
 use crate::core::{
     self, Background, Color, Element, Event, Layout, Length, Pixels, Point, Rectangle, Shell, Size,
-    Theme, Widget,
+    Theme, Vector, Widget,
 };
 
 use std::ops::RangeInclusive;
@@ -361,6 +361,12 @@ where
                         } else {
                             let _ = locate(cursor_position).map(change);
                             state.is_dragging = true;
+                            state.finger = match event {
+                                Event::Touch(touch::Event::FingerPressed { id, position }) => {
+                                    Some((*id, cursor_position - *position))
+                                }
+                                _ => None,
+                            };
                         }
 
                         shell.capture_event();
@@ -369,7 +375,8 @@ where
                 Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
                 | Event::Touch(touch::Event::FingerLifted { .. })
                 | Event::Touch(touch::Event::FingerLost { .. })
-                    if state.is_dragging =>
+                    if state.is_dragging
+                        && pointer(event) == state.finger.map(|(finger, _)| finger) =>
                 {
                     if let Some(on_release) = self.on_release.clone() {
                         shell.publish(on_release);
@@ -377,12 +384,20 @@ where
                     state.is_dragging = false;
                 }
                 Event::Mouse(mouse::Event::CursorMoved { .. })
-                | Event::Touch(touch::Event::FingerMoved { .. })
-                    if state.is_dragging =>
+                    if state.is_dragging && state.finger.is_none() =>
                 {
                     let _ = cursor.land().position().and_then(locate).map(change);
 
                     shell.capture_event();
+                }
+                Event::Touch(touch::Event::FingerMoved { id, position }) if state.is_dragging => {
+                    if let Some((finger, offset)) = state.finger
+                        && finger == *id
+                    {
+                        let _ = locate(*position + offset).map(change);
+
+                        shell.capture_event();
+                    }
                 }
                 Event::Mouse(mouse::Event::WheelScrolled { delta })
                     if state.keyboard_modifiers.control() && cursor.is_over(layout.bounds()) =>
@@ -567,9 +582,12 @@ where
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct State {
     is_dragging: bool,
+    /// The finger dragging the slider, and how far the slider's space is from
+    /// the window's, so the finger is followed even when another moved last.
+    finger: Option<(touch::Finger, Vector)>,
     keyboard_modifiers: keyboard::Modifiers,
 }
 
@@ -699,5 +717,13 @@ pub fn default(theme: &Theme, status: Status) -> Style {
             border_color: Color::TRANSPARENT,
             border_width: 0.0,
         },
+    }
+}
+
+/// The finger of a touch event, or `None` for the mouse.
+fn pointer(event: &Event) -> Option<touch::Finger> {
+    match event {
+        Event::Touch(touch) => Some(touch.finger()),
+        _ => None,
     }
 }
