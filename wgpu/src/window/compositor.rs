@@ -382,6 +382,24 @@ impl graphics::shell::Notifier for Late {
     }
 }
 
+/// The limits to ask a device for, the first that works, on an adapter with these of its own.
+fn device_limits(adapter: wgpu::Limits) -> impl Iterator<Item = wgpu::Limits> {
+    #[cfg(target_arch = "wasm32")]
+    let limits = [wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter)];
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let limits = [
+        wgpu::Limits::default().using_resolution(adapter.clone()),
+        wgpu::Limits::downlevel_defaults().using_resolution(adapter),
+    ];
+
+    limits.into_iter().map(|limits| wgpu::Limits {
+        max_bind_groups: 2,
+        max_non_sampler_bindings: 2048,
+        ..limits
+    })
+}
+
 /// Opens a device on `adapter` and builds the engine's pipelines for `format`.
 async fn open(
     adapter: &wgpu::Adapter,
@@ -389,18 +407,6 @@ async fn open(
     antialiasing: Option<graphics::Antialiasing>,
     shell: Shell,
 ) -> Result<Engine, Error> {
-    #[cfg(target_arch = "wasm32")]
-    let limits = [wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits())];
-
-    #[cfg(not(target_arch = "wasm32"))]
-    let limits = [wgpu::Limits::default(), wgpu::Limits::downlevel_defaults()];
-
-    let limits = limits.into_iter().map(|limits| wgpu::Limits {
-        max_bind_groups: 2,
-        max_non_sampler_bindings: 2048,
-        ..limits
-    });
-
     // Request SHADER_F16 only if the adapter supports it (e.g., not available in WebGL2)
     let mut required_features = if adapter.features().contains(wgpu::Features::SHADER_F16) {
         wgpu::Features::SHADER_F16
@@ -428,7 +434,7 @@ async fn open(
 
     let mut errors = Vec::new();
 
-    for required_limits in limits {
+    for required_limits in device_limits(adapter.limits()) {
         let result = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("iced_wgpu::window::compositor device descriptor"),
@@ -1317,7 +1323,7 @@ fn pick_format(
 
 #[cfg(test)]
 mod tests {
-    use super::needs_configure;
+    use super::{device_limits, needs_configure};
 
     #[test]
     fn a_surface_is_configured_once_for_a_size() {
@@ -1329,6 +1335,19 @@ mod tests {
     fn a_new_size_configures_the_surface_again() {
         assert!(needs_configure(Some((1080, 2400)), (1080, 2200)));
         assert!(needs_configure(Some((1080, 2400)), (2400, 1080)));
+    }
+
+    #[test]
+    fn every_device_draws_to_the_largest_surface_of_its_adapter() {
+        // A phone's GL driver, short of the default limits.
+        let phone = wgpu::Limits {
+            max_texture_dimension_2d: 4096,
+            ..wgpu::Limits::downlevel_defaults()
+        };
+
+        for limits in device_limits(phone) {
+            assert_eq!(limits.max_texture_dimension_2d, 4096);
+        }
     }
 }
 

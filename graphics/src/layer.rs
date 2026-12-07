@@ -32,8 +32,9 @@ pub trait Layer: Default {
     /// The level represents the lowest index of the primitive types it
     /// contains.
     ///
-    /// Two layers A and B can therefore be merged if they have the same bounds,
-    /// and the end level of A is lower or equal than the start level of B.
+    /// Two layers A and B can therefore be merged if they have the same bounds
+    /// and rounded clip, and the end level of A is lower or equal than the start
+    /// level of B.
     fn start(&self) -> usize;
 
     /// Returns the end level of the [`Layer`].
@@ -210,19 +211,25 @@ impl<T: Layer> Stack<T> {
 
             // We scan downwards for a contiguous block of mergeable layer candidates
             while current > 0 {
-                let candidate = &self.layers[current - 1];
+                current -= 1;
+
+                let candidate = &self.layers[current];
                 let start = candidate.start();
                 let end = candidate.end();
 
                 // We skip empty layers
                 if end == 0 {
-                    current -= 1;
                     continue;
                 }
 
                 // Candidate can be merged if primitive sublayers do not overlap with
-                // previous targets and the clipping bounds match
-                if end > target_start || candidate.bounds() != target.bounds() {
+                // previous targets and the clips match, rounded corners included
+                if end > target_start
+                    || candidate.bounds() != target.bounds()
+                    || candidate.clip_radius() != target.clip_radius()
+                {
+                    // It is the topmost layer of the next block
+                    current += 1;
                     break;
                 }
 
@@ -230,7 +237,6 @@ impl<T: Layer> Stack<T> {
                 target = candidate;
                 target_start = start;
                 target_index = current;
-                current -= 1;
             }
 
             // We merge all the layers scanned into the target
@@ -272,5 +278,195 @@ impl<T: Layer> Stack<T> {
 impl<T: Layer> Default for Stack<T> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::border::Radius;
+    use crate::core::{Point, Size};
+
+    /// A layer that holds the `(level, name)` of what was drawn in it.
+    #[derive(Debug)]
+    struct Test {
+        bounds: Rectangle,
+        radius: Option<Radius>,
+        drawn: Vec<(usize, &'static str)>,
+    }
+
+    impl Default for Test {
+        fn default() -> Self {
+            Self::with_bounds(Rectangle::INFINITE)
+        }
+    }
+
+    impl Layer for Test {
+        fn with_bounds(bounds: Rectangle) -> Self {
+            Self {
+                bounds,
+                radius: None,
+                drawn: Vec::new(),
+            }
+        }
+
+        fn bounds(&self) -> Rectangle {
+            self.bounds
+        }
+
+        fn flush(&mut self) {}
+
+        fn resize(&mut self, bounds: Rectangle) {
+            self.bounds = bounds;
+            self.radius = None;
+        }
+
+        fn reset(&mut self) {
+            *self = Self::default();
+        }
+
+        fn start(&self) -> usize {
+            let levels = self.drawn.iter().map(|(level, _)| *level);
+            levels.min().unwrap_or(usize::MAX)
+        }
+
+        fn end(&self) -> usize {
+            let levels = self.drawn.iter().map(|(level, _)| *level);
+            levels.max().unwrap_or(0)
+        }
+
+        fn merge(&mut self, layer: &mut Self) {
+            self.drawn.append(&mut layer.drawn);
+        }
+
+        fn set_clip_radius(&mut self, radius: Radius) {
+            self.radius = Some(radius);
+        }
+
+        fn clip_radius(&self) -> Option<Radius> {
+            self.radius
+        }
+    }
+
+    const QUAD: usize = 1;
+    const TEXT: usize = 2;
+
+    fn clip(width: f32) -> Rectangle {
+        Rectangle::new(Point::ORIGIN, Size::new(width, 50.0))
+    }
+
+    /// Draws each `(clip, radius, what)` in a layer of its own, merges them, and
+    /// returns what is left in each, with the clip it draws with.
+    fn merged(
+        layers: &[(Rectangle, f32, &[(usize, &'static str)])],
+    ) -> Vec<(Rectangle, f32, Vec<&'static str>)> {
+        let mut stack = Stack::<Test>::new();
+
+        for (bounds, radius, drawn) in layers {
+            if *radius > 0.0 {
+                stack.push_clip_rounded(*bounds, Radius::from(*radius));
+            } else {
+                stack.push_clip(*bounds);
+            }
+
+            stack.current_mut().0.drawn.extend_from_slice(drawn);
+            stack.pop_clip();
+        }
+
+        stack.merge();
+
+        stack
+            .iter()
+            .filter(|layer| !layer.drawn.is_empty())
+            .map(|layer| {
+                let names = layer.drawn.iter().map(|(_, name)| *name).collect();
+
+                (
+                    layer.bounds,
+                    layer.radius.map_or(0.0, |radius| radius.top_left),
+                    names,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn two_layers_with_one_clip_merge() {
+        let a = clip(100.0);
+
+        assert_eq!(
+            merged(&[(a, 0.0, &[(QUAD, "row")]), (a, 0.0, &[(TEXT, "label")])]),
+            [(a, 0.0, vec!["row", "label"])]
+        );
+    }
+
+    #[test]
+    fn a_whole_block_merges_into_its_lowest_layer() {
+        let a = clip(100.0);
+
+        assert_eq!(
+            merged(&[
+                (a, 0.0, &[(QUAD, "1")]),
+                (a, 0.0, &[(QUAD, "2")]),
+                (a, 0.0, &[(QUAD, "3")]),
+                (a, 0.0, &[(TEXT, "4")]),
+            ]),
+            [(a, 0.0, vec!["1", "2", "3", "4"])]
+        );
+    }
+
+    #[test]
+    fn an_empty_layer_never_lends_its_clip() {
+        let (a, narrow) = (clip(100.0), clip(10.0));
+
+        assert_eq!(
+            merged(&[
+                (a, 0.0, &[(QUAD, "row")]),
+                (narrow, 0.0, &[]),
+                (a, 0.0, &[(TEXT, "label")]),
+            ]),
+            [(a, 0.0, vec!["row", "label"])]
+        );
+    }
+
+    #[test]
+    fn a_layer_that_ends_a_block_starts_the_next() {
+        let (a, b) = (clip(100.0), clip(10.0));
+
+        assert_eq!(
+            merged(&[
+                (a, 0.0, &[(QUAD, "row")]),
+                (a, 0.0, &[(TEXT, "label")]),
+                (b, 0.0, &[(QUAD, "menu")]),
+            ]),
+            [(a, 0.0, vec!["row", "label"]), (b, 0.0, vec!["menu"])]
+        );
+    }
+
+    #[test]
+    fn layers_that_would_change_the_drawing_order_stay_apart() {
+        let a = clip(100.0);
+
+        assert_eq!(
+            merged(&[(a, 0.0, &[(TEXT, "label")]), (a, 0.0, &[(QUAD, "cover")])]),
+            [(a, 0.0, vec!["label"]), (a, 0.0, vec!["cover"])]
+        );
+    }
+
+    #[test]
+    fn layers_merge_only_with_the_same_rounded_clip() {
+        let a = clip(100.0);
+
+        for (under, over) in [(0.0, 12.0), (12.0, 0.0), (8.0, 12.0)] {
+            assert_eq!(
+                merged(&[(a, under, &[(QUAD, "under")]), (a, over, &[(QUAD, "over")])]),
+                [(a, under, vec!["under"]), (a, over, vec!["over"])]
+            );
+        }
+
+        assert_eq!(
+            merged(&[(a, 12.0, &[(QUAD, "under")]), (a, 12.0, &[(QUAD, "over")])]),
+            [(a, 12.0, vec!["under", "over"])]
+        );
     }
 }

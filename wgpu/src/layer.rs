@@ -443,15 +443,15 @@ impl graphics::Layer for Layer {
         }
 
         if !self.images.is_empty() {
-            return 4;
-        }
-
-        if !self.text.is_empty() {
             return 5;
         }
 
-        if !self.overlay_quads.is_empty() {
+        if !self.text.is_empty() {
             return 6;
+        }
+
+        if !self.overlay_quads.is_empty() {
+            return 7;
         }
 
         usize::MAX
@@ -459,19 +459,21 @@ impl graphics::Layer for Layer {
 
     fn end(&self) -> usize {
         if !self.overlay_quads.is_empty() {
-            return 6;
+            return 7;
         }
 
         if !self.text.is_empty() {
-            return 5;
+            return 6;
         }
 
         if !self.images.is_empty() {
-            return 4;
+            return 5;
         }
 
+        // A layer draws the primitives that need their own pass after its other ones,
+        // so two layers with primitives never merge: the lower could end up on top.
         if !self.primitives.is_empty() {
-            return 3;
+            return 4;
         }
 
         if !self.triangles.is_empty() {
@@ -566,5 +568,45 @@ mod tests {
         let split = stack.as_slice().last().expect("a layer");
         assert_eq!(split.bounds, card());
         assert_eq!(split.bounds_radius, Some(12.0.into()));
+    }
+
+    #[derive(Debug)]
+    struct Nothing;
+
+    struct NoPipeline;
+
+    impl primitive::Pipeline for NoPipeline {
+        fn new(_: &wgpu::Device, _: &wgpu::Queue, _: wgpu::TextureFormat) -> Self {
+            Self
+        }
+    }
+
+    impl Primitive for Nothing {
+        type Pipeline = NoPipeline;
+
+        fn prepare(
+            &self,
+            _: &mut Self::Pipeline,
+            _: &wgpu::Device,
+            _: &wgpu::Queue,
+            _: &Rectangle,
+            _: &graphics::Viewport,
+        ) {
+        }
+    }
+
+    #[test]
+    fn layers_with_primitives_stay_apart() {
+        let mut stack = Stack::new();
+        for _ in 0..2 {
+            stack.push_clip(card());
+            let (layer, transformation) = stack.current_mut();
+            layer.draw_primitive(card(), Nothing, transformation);
+            stack.pop_clip();
+        }
+        stack.merge();
+
+        let left: Vec<_> = stack.iter().map(|layer| layer.primitives.len()).collect();
+        assert_eq!(left, [0, 1, 1]);
     }
 }
