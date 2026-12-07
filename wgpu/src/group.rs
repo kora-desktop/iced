@@ -4,10 +4,11 @@
 //! and composited at its opacity, or through its stretch. A group with a
 //! [`Picture`] (see [`crate::graphics::group`]) is drawn in the corner of a
 //! texture no larger than the picture, and composited through its matrix.
-use crate::core::{Rectangle, Size};
+use crate::core::renderer::Blend;
+use crate::core::{Matrix, Rectangle, Size, Transformation};
 use crate::filter::Filters;
 use crate::graphics::Viewport;
-use crate::graphics::group::Picture;
+use crate::graphics::group::{self, Picture};
 use crate::graphics::opacity::{Region, Walk};
 
 use wgpu::util::DeviceExt;
@@ -184,16 +185,25 @@ struct Open {
 pub struct Pass {
     walk: Walk,
     base: wgpu::TextureView,
+    /// Whether the base can be sampled.
+    sampled: bool,
     frame: Size<u32>,
     open: Vec<Open>,
 }
 
 impl Pass {
-    /// A walk over `regions`, drawing onto `base` outside any group.
-    pub fn new(regions: &[Region], base: &wgpu::TextureView, viewport: &Viewport) -> Self {
+    /// A walk over `regions`, drawing onto `base` outside any group. Groups
+    /// blend with it if it can be sampled.
+    pub fn new(
+        regions: &[Region],
+        base: &wgpu::TextureView,
+        sampled: bool,
+        viewport: &Viewport,
+    ) -> Self {
         Self {
             walk: Walk::new(regions),
             base: base.clone(),
+            sampled,
             frame: viewport.physical_size(),
             open: Vec::new(),
         }
@@ -246,26 +256,12 @@ impl Pass {
             .last_mut()
             .is_some_and(|open| std::mem::take(&mut open.fresh));
 
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("iced_wgpu render pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: self.target(),
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: if fresh {
-                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
-                    } else {
-                        wgpu::LoadOp::Load
-                    },
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
+        let load = if fresh {
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+        } else {
+            wgpu::LoadOp::Load
+        };
+        let mut pass = begin_pass(encoder, self.target(), load);
 
         // Every pipeline draws as if on the whole frame. A smaller texture is
         // its top left corner.
@@ -307,7 +303,12 @@ impl Pass {
 
             // A group the pool had no room for is left out.
             let lost = region.picture().is_some() && target.size == Size::new(1, 1);
-            if fresh || lost {
+            // A mask with nothing in it clears everything.
+            let empty = fresh
+                && region
+                    .picture()
+                    .is_none_or(|picture| compositor.pictures[picture].blend != Blend::Mask);
+            if empty || lost {
                 pool.release(target);
                 continue;
             }
@@ -315,6 +316,13 @@ impl Pass {
             let mut target = target;
             if let Some(picture) = region.picture() {
                 let picture = &compositor.pictures[picture];
+                if fresh {
+                    drop(begin_pass(
+                        encoder,
+                        &target.view,
+                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    ));
+                }
                 if !picture.filters.is_empty() {
                     let size = physical_size(picture, compositor.viewport.scale_factor());
                     target = Filters {
@@ -324,7 +332,7 @@ impl Pass {
                     }
                     .run(target, size, &picture.filters);
                 }
-                self.composite(picture, &target, compositor, encoder);
+                self.composite(picture, &target, pool, compositor, encoder);
             } else {
                 if self.open.last().is_some_and(|open| open.fresh) {
                     drop(self.begin(encoder));
@@ -349,6 +357,7 @@ impl Pass {
         &mut self,
         picture: &Picture,
         source: &Target,
+        pool: &mut Pool,
         compositor: Compositor<'_>,
         encoder: &mut wgpu::CommandEncoder,
     ) {
@@ -363,14 +372,36 @@ impl Pass {
             return;
         };
 
+        let sampled = self.sampled || !self.open.is_empty();
+        let below = (group::blends(picture.blend) && sampled).then(|| {
+            let size = self.open.last().map_or(self.frame, |open| open.target.size);
+            let view = self.target().clone();
+            Filters {
+                pool,
+                compositor,
+                encoder,
+            }
+            .copy(&view, size)
+        });
+
         let pipeline = compositor.engine.group_pipeline();
-        let bindings = pipeline.bind(compositor, picture, source);
+        let bindings = pipeline.bind(compositor, picture, source, below.as_ref());
         let mut pass = self.begin(encoder);
 
         pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
-        pass.set_pipeline(&pipeline.over);
+        pass.set_pipeline(match picture.blend {
+            Blend::Mask => &pipeline.mask,
+            Blend::PlusLighter => &pipeline.lighter,
+            _ if below.is_some() => &pipeline.blend,
+            _ => &pipeline.over,
+        });
         pass.set_bind_group(0, &bindings, &[]);
         pass.draw(0..6, 0..1);
+        drop(pass);
+
+        if let Some(below) = below {
+            pool.release(below);
+        }
     }
 
     /// Opens the groups that start at `layer`, outermost first.
@@ -425,6 +456,29 @@ impl Pass {
     }
 }
 
+fn begin_pass<'a>(
+    encoder: &'a mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
+) -> wgpu::RenderPass<'a> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("iced_wgpu render pass"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    })
+}
+
 /// The size of a picture in whole pixels.
 fn physical_size(picture: &Picture, scale_factor: f32) -> Size<u32> {
     // The size is a whole number of pixels already, but for rounding.
@@ -438,11 +492,14 @@ fn physical_size(picture: &Picture, scale_factor: f32) -> Size<u32> {
 struct Uniforms {
     /// From the unit square to where the picture lands, in clip space.
     matrix: [f32; 16],
+    /// From the target to the unit square, in pixels.
+    inverse: [f32; 16],
     /// The clip on the target, in pixels: x, y, width, height.
     clip: [f32; 4],
     /// The radii of the clip's corners, clockwise from the top left.
     radii: [f32; 4],
-    /// xy: the part of the texture the picture fills. z: the opacity.
+    /// xy: the part of the texture the picture fills. z: the opacity. w: how
+    /// it is blended.
     params: [f32; 4],
 }
 
@@ -450,6 +507,9 @@ struct Uniforms {
 #[derive(Debug, Clone)]
 pub struct Pipeline {
     over: wgpu::RenderPipeline,
+    lighter: wgpu::RenderPipeline,
+    mask: wgpu::RenderPipeline,
+    blend: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
 }
@@ -492,6 +552,16 @@ impl Pipeline {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -503,34 +573,53 @@ impl Pipeline {
 
         let shader = crate::shader::GROUP.create(device, "iced_wgpu.group.shader");
 
-        let over = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("iced_wgpu.group.pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: crate::pipeline_cache::get(device).as_ref(),
-        });
+        let pipeline = |vertex, fragment, blend| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("iced_wgpu.group.pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some(vertex),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fragment),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: crate::pipeline_cache::get(device).as_ref(),
+            })
+        };
+        let component = |src_factor, dst_factor| wgpu::BlendComponent {
+            src_factor,
+            dst_factor,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let both = |component| wgpu::BlendState {
+            color: component,
+            alpha: component,
+        };
+        use wgpu::BlendFactor::{One, SrcAlpha, Zero};
 
         Self {
-            over,
+            over: pipeline(
+                "vs_main",
+                "fs_main",
+                Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            ),
+            lighter: pipeline("vs_main", "fs_main", Some(both(component(One, One)))),
+            mask: pipeline("vs_mask", "fs_mask", Some(both(component(Zero, SrcAlpha)))),
+            blend: pipeline("vs_main", "fs_blend", None),
             layout,
             sampler,
         }
@@ -541,6 +630,7 @@ impl Pipeline {
         compositor: Compositor<'_>,
         picture: &Picture,
         source: &Target,
+        below: Option<&Target>,
     ) -> wgpu::BindGroup {
         let scale_factor = compositor.viewport.scale_factor();
         let frame = compositor.viewport.physical_size();
@@ -563,6 +653,11 @@ impl Pipeline {
         matrix[4..8].copy_from_slice(&column(4, size.height as f32 / scale_factor));
         matrix[12..16].copy_from_slice(&column(12, 1.0));
 
+        let inverse = (picture.matrix.within(Transformation::scale(scale_factor))
+            * Matrix::scale(size.width as f32, size.height as f32))
+        .inverse()
+        .unwrap_or(Matrix::translate(-1.0, -1.0) * Matrix::scale(0.0, 0.0));
+
         let clip = picture.clip * scale_factor;
         let most = (clip.width.min(clip.height) / 2.0).max(0.0);
         let radii = picture.clip_radius.map_or([0.0; 4], |radius| {
@@ -575,13 +670,14 @@ impl Pipeline {
                 label: Some("iced_wgpu.group.uniforms"),
                 contents: bytemuck::bytes_of(&Uniforms {
                     matrix,
+                    inverse: inverse.to_columns(),
                     clip: [clip.x, clip.y, clip.width, clip.height],
                     radii,
                     params: [
                         size.width as f32 / source.size.width as f32,
                         size.height as f32 / source.size.height as f32,
                         picture.opacity,
-                        0.0,
+                        picture.blend as u32 as f32,
                     ],
                 }),
                 usage: wgpu::BufferUsages::UNIFORM,
@@ -604,6 +700,10 @@ impl Pipeline {
                     wgpu::BindGroupEntry {
                         binding: 2,
                         resource: wgpu::BindingResource::TextureView(&source.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&below.unwrap_or(source).view),
                     },
                 ],
             })

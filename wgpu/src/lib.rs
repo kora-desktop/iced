@@ -329,7 +329,7 @@ impl Renderer {
         // - WASM: render to offscreen texture, blur from that (no COPY_SRC on swapchain)
         #[cfg(target_arch = "wasm32")]
         {
-            if self.blur_state.has_regions() {
+            if self.blur_state.has_regions() || self.groups.blends_frame() {
                 // WASM path: render background to scene_copy, blur, then render to swapchain
                 self.draw_with_offscreen_blur(&mut encoder, target, clear_color, viewport);
             } else {
@@ -342,9 +342,11 @@ impl Renderer {
         {
             // A frame that cannot be a copy source (any GL surface) is blurred
             // offscreen, as on WebGL; copying from it is a validation error.
+            // So is one that a group blends with, which is sampled too.
+            let blends = self.groups.blends_frame();
             let copyable = target_texture
                 .is_some_and(|texture| texture.usage().contains(wgpu::TextureUsages::COPY_SRC));
-            if self.blur_state.has_regions() && !copyable {
+            if (self.blur_state.has_regions() && !copyable) || blends {
                 self.draw_with_offscreen_blur(&mut encoder, target, clear_color, viewport);
             } else {
                 // Render to the swapchain (gradient fades applied inline at
@@ -855,7 +857,12 @@ impl Renderer {
 
         // Composited opacity groups: each draws into its own texture, which
         // is composited once onto the target below it when the group ends.
-        let mut groups = group::Pass::new(self.groups.regions(), frame, viewport);
+        let mut groups = group::Pass::new(
+            self.groups.regions(),
+            frame,
+            self.groups.blends_frame(),
+            viewport,
+        );
         let mut current = frame.clone();
 
         // Use index-based loop so we can call &mut self methods for gradient
@@ -1717,7 +1724,7 @@ impl Renderer {
                 multiview_mask: None,
             }));
 
-        let mut groups = group::Pass::new(self.groups.regions(), frame, viewport);
+        let mut groups = group::Pass::new(self.groups.regions(), frame, false, viewport);
         let mut target = frame.clone();
 
         for (layer_index, layer) in self.layers.as_slice().iter().enumerate() {
@@ -2132,7 +2139,8 @@ impl Renderer {
             #[cfg(any(feature = "svg", feature = "image"))]
             let mut image_layer = image_offset;
 
-            let mut groups = group::Pass::new(self.groups.regions(), offscreen_view, viewport);
+            let mut groups =
+                group::Pass::new(self.groups.regions(), offscreen_view, true, viewport);
 
             for (layer_index, layer) in layers_slice
                 .iter()
@@ -2336,7 +2344,8 @@ impl Renderer {
             #[cfg(any(feature = "svg", feature = "image"))]
             let mut image_layer = image_offset;
 
-            let mut groups = group::Pass::new(self.groups.regions(), offscreen_view, viewport);
+            let mut groups =
+                group::Pass::new(self.groups.regions(), offscreen_view, true, viewport);
 
             for (layer_index, layer) in layers_slice
                 .iter()
@@ -2566,7 +2575,7 @@ impl Renderer {
             #[cfg(any(feature = "svg", feature = "image"))]
             let mut image_layer = image_offset;
 
-            let mut groups = group::Pass::new(self.groups.regions(), view, viewport);
+            let mut groups = group::Pass::new(self.groups.regions(), view, true, viewport);
 
             for (layer_index, layer) in layers_slice.iter().enumerate().take(end).skip(start) {
                 if groups.changes_at(layer_index) {

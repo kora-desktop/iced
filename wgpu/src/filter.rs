@@ -148,7 +148,7 @@ impl Filters<'_, '_> {
                     offset,
                     sigma,
                 } => {
-                    let copy = self.pass(&source, &source, size, size, copy(1.0));
+                    let copy = self.pass(source.view(), source.view(), size, size, copy(1.0));
                     let cast = self.blur(copy, size, sigma * scale);
                     let [r, g, b, a] = color::pack(color).components();
                     let offset = offset * scale;
@@ -158,7 +158,7 @@ impl Filters<'_, '_> {
                         params: [SHADOW, 1.0, 0.0, 0.0],
                         ..Uniforms::default()
                     };
-                    let out = self.pass(&source, &cast, size, size, uniforms);
+                    let out = self.pass(source.view(), cast.view(), size, size, uniforms);
                     self.pool.release(cast);
                     self.pool.release(source);
                     source = out;
@@ -167,6 +167,11 @@ impl Filters<'_, '_> {
         }
 
         source
+    }
+
+    /// Copies the top left corner of a texture.
+    pub fn copy(&mut self, source: &wgpu::TextureView, size: Size<u32>) -> Target {
+        self.pass(source, source, size, size, copy(1.0))
     }
 
     /// Blurs by a Gaussian. A large one is blurred at a smaller size.
@@ -213,15 +218,15 @@ impl Filters<'_, '_> {
         size: Size<u32>,
         uniforms: Uniforms,
     ) -> Target {
-        let out = self.pass(&source, &source, source_size, size, uniforms);
+        let out = self.pass(source.view(), source.view(), source_size, size, uniforms);
         self.pool.release(source);
         out
     }
 
     fn pass(
         &mut self,
-        source: &Target,
-        shadow: &Target,
+        source: &wgpu::TextureView,
+        shadow: &wgpu::TextureView,
         source_size: Size<u32>,
         size: Size<u32>,
         mut uniforms: Uniforms,
@@ -251,11 +256,11 @@ impl Filters<'_, '_> {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::TextureView(source.view()),
+                    resource: wgpu::BindingResource::TextureView(source),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: wgpu::BindingResource::TextureView(shadow.view()),
+                    resource: wgpu::BindingResource::TextureView(shadow),
                 },
             ],
         });

@@ -12,7 +12,7 @@
 use crate::core::Rectangle;
 use crate::core::css;
 use crate::core::renderer::Group;
-use crate::group::{self, Picture, Placement};
+use crate::group::{self, Picture, Place, Placement};
 use crate::layer;
 use crate::stretch::Stretch;
 
@@ -214,11 +214,14 @@ impl Groups {
         bounds: Rectangle,
         scale_factor: f32,
     ) {
+        let at = Place {
+            in_picture: self.in_picture(),
+            ..layers.place(scale_factor)
+        };
         let Some(pictures) = self.pictures.get_mut() else {
             self.open.push(Open::Pass);
             return;
         };
-        let at = layers.place(scale_factor);
 
         match group::place(group, bounds, at, &mut pictures.budget) {
             Placement::Direct(transformation) => {
@@ -268,6 +271,25 @@ impl Groups {
     /// The pictures of the groups of the frame.
     pub fn pictures(&self) -> &[Picture] {
         self.pictures.get().map_or(&[], |pictures| &pictures.all)
+    }
+
+    /// Whether a group blends with the frame itself.
+    pub fn blends_frame(&self) -> bool {
+        let pictures = self.pictures();
+        if pictures.is_empty() {
+            return false;
+        }
+
+        self.regions.iter().enumerate().any(|(index, region)| {
+            let blends = region
+                .picture()
+                .is_some_and(|picture| group::blends(pictures[picture].blend));
+            // The regions around one come after it.
+            blends
+                && !self.regions[index + 1..]
+                    .iter()
+                    .any(|outer| outer.start <= region.start && outer.end >= region.end)
+        })
     }
 
     /// Whether a group started with [`start_group`](Self::start_group) is open.
