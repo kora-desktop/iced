@@ -9,7 +9,7 @@ mod panel;
 pub use blend::Blend;
 pub use filter::Filter;
 pub use group::{Group, Tile};
-pub use panel::{Panel, Side, Style as SideStyle};
+pub use panel::{Line, LineStyle, Panel, Side, Style as SideStyle};
 
 use crate::image;
 use crate::{

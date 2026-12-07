@@ -1,10 +1,12 @@
 //! Draws a [`Panel`] pixel by pixel, as `quad/panel.wgsl` of `iced_wgpu` does.
 use crate::core::renderer::{Panel, SideStyle as Style};
-use crate::core::{Color, Rectangle, Transformation};
+use crate::core::{Color, Rectangle};
+use crate::graphics::panel::{Mark, Shape};
 
-use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_4, PI};
+use std::f32::consts::FRAC_1_SQRT_2;
 
 type Vec2 = [f32; 2];
+type Vec4 = [f32; 4];
 
 pub fn draw(
     panel: Panel,
@@ -13,7 +15,7 @@ pub fn draw(
     clip_mask: &tiny_skia::Mask,
     clip_bounds: Rectangle,
 ) {
-    let Some(shape) = Shape::new(panel * Transformation::scale(scale_factor)) else {
+    let Some(shape) = Shape::new(panel, scale_factor) else {
         return;
     };
     let frame = Rectangle::with_size(crate::core::Size::new(
@@ -39,10 +41,11 @@ pub fn draw(
         return;
     };
 
+    let painter = Painter::new(shape);
     for (index, pixel) in picture.pixels_mut().iter_mut().enumerate() {
         let x = left + (index as u32 % width) as f32 + 0.5;
         let y = top + (index as u32 / width) as f32 + 0.5;
-        let [r, g, b, a] = shape.color_at([x, y]).map(byte);
+        let [r, g, b, a] = painter.color_at([x, y]).map(byte);
 
         // The pixels have blue first.
         if let Some(color) =
@@ -66,279 +69,223 @@ fn byte(value: f32) -> u8 {
     (value * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
-/// A panel in pixels.
-struct Shape {
-    lo: Vec2,
-    hi: Vec2,
-    radii: [Vec2; 4],
-    widths: [f32; 4],
-    padding: Option<(Vec2, Vec2, [Vec2; 4])>,
-    shades: [[[f32; 4]; 2]; 4],
-    styles: [Style; 4],
-    fill: [f32; 4],
+struct Painter {
+    shape: Shape,
+    shades: [[Vec4; 2]; 4],
+    fill: Vec4,
+    marks: [Vec<Mark>; 4],
 }
 
-impl Shape {
-    fn new(panel: Panel) -> Option<Self> {
-        let panel = panel.fitted();
-        let Rectangle {
-            x,
-            y,
-            width,
-            height,
-        } = panel.bounds;
-        let snap = |value: f32| (value + 0.001).round_ties_even();
-        let lo = [snap(x), snap(y)];
-        let hi = [snap(x + width), snap(y + height)];
-        if !(lo[0] < hi[0] && lo[1] < hi[1]) {
-            return None;
+impl Painter {
+    fn new(shape: Shape) -> Self {
+        Self {
+            shades: shape.shades.map(|shades| shades.map(premultiplied)),
+            fill: premultiplied(shape.fill),
+            marks: [0, 1, 2, 3].map(|corner| shape.marks(corner)),
+            shape,
         }
-
-        let widths = panel.sides.map(|side| {
-            if side.width > 0.0 && side.width < 1.0 {
-                1.0
-            } else {
-                (side.width + 1.0e-5).floor().max(0.0)
-            }
-        });
-        let [top, right, bottom, left] = widths;
-        let radii = panel.radii.map(|radius| [radius.width, radius.height]);
-        let padding_lo = [lo[0] + left, lo[1] + top];
-        let padding_hi = [hi[0] - right, hi[1] - bottom];
-        let corners = [[left, top], [right, top], [right, bottom], [left, bottom]];
-        let padding_radii = [0, 1, 2, 3].map(|corner| {
-            [0, 1].map(|axis| f32::max(radii[corner][axis] - corners[corner][axis], 0.0))
-        });
-
-        Some(Self {
-            lo,
-            hi,
-            radii,
-            widths,
-            padding: (padding_lo[0] < padding_hi[0] && padding_lo[1] < padding_hi[1]).then_some((
-                padding_lo,
-                padding_hi,
-                padding_radii,
-            )),
-            shades: panel.shades().map(|shades| shades.map(premultiplied)),
-            styles: panel.sides.map(|side| side.style),
-            fill: premultiplied(panel.color),
-        })
     }
 
     /// The premultiplied color of a pixel.
-    fn color_at(&self, p: Vec2) -> [f32; 4] {
-        let outer = distance(p, self.lo, self.hi, &self.radii);
-        let inner = self
-            .padding
-            .as_ref()
-            .map_or(1.0e4, |(lo, hi, radii)| distance(p, *lo, *hi, radii));
-        let coverage = edge(outer);
-        let border = (coverage - edge(inner)).max(0.0) / coverage.max(0.001);
-        if border <= 0.0 {
-            return self.fill.map(|value| value * coverage);
-        }
-
-        // The side whose border the point is the least deep in, and the next.
-        let mut depth = [
-            p[1] - self.lo[1],
-            self.hi[0] - p[0],
-            self.hi[1] - p[1],
-            p[0] - self.lo[0],
+    fn color_at(&self, p: Vec2) -> Vec4 {
+        let Shape { lo, hi, radii, .. } = self.shape;
+        let inwards = [
+            [p[0] - lo[0], p[1] - lo[1]],
+            [hi[0] - p[0], p[1] - lo[1]],
+            [hi[0] - p[0], hi[1] - p[1]],
+            [p[0] - lo[0], hi[1] - p[1]],
         ];
-        let (mut side, mut other) = (None, None);
-        for i in 0..4 {
-            if self.widths[i] > 0.0 {
-                depth[i] /= self.widths[i];
-                if side.is_none_or(|side: usize| depth[i] < depth[side]) {
-                    other = side;
-                    side = Some(i);
-                } else if other.is_none_or(|other: usize| depth[i] < depth[other]) {
-                    other = Some(i);
-                }
+
+        let mut color = self.fill;
+        for (q, r) in inwards.into_iter().zip(radii) {
+            if q[0] < r[0] && q[1] < r[1] {
+                color = color.map(|value| value * edge(ellipse([q[0] - r[0], q[1] - r[1]], r)));
             }
         }
-        let Some(side) = side else {
-            return self.fill.map(|value| value * coverage);
-        };
 
-        // Away from a curve each side keeps to its own width.
-        let deep = |side: usize| {
-            if in_corner(p, self.lo, self.hi, &self.radii) {
-                (-outer, inner)
+        let corner = (0..4).find(|corner| {
+            let size = self.shape.corner_size(*corner);
+            inwards[*corner][0] < size[0] && inwards[*corner][1] < size[1]
+        });
+        let Some(corner) = corner else {
+            return over(self.side(p), color);
+        };
+        let marks = &self.marks[corner];
+        if marks.is_empty() {
+            return over(self.corner(corner, inwards[corner], None), color);
+        }
+        for mark in marks {
+            color = over(self.corner(corner, inwards[corner], Some(*mark)), color);
+        }
+        color
+    }
+
+    /// The border in a corner, `q` inwards from its outer corner.
+    fn corner(&self, corner: usize, q: Vec2, mark: Option<Mark>) -> Vec4 {
+        let r = self.shape.radii[corner];
+        let w = self.shape.corner_widths(corner);
+        let size = self.shape.corner_size(corner);
+        let q = [0, 1].map(|axis| q[axis] * size[axis].round_ties_even().max(1.0) / size[axis]);
+        let in_curve = (q[0] < r[0] && q[1] < r[1]).then(|| [q[0] - r[0], q[1] - r[1]]);
+
+        let mut distance = match mark {
+            None => -1.0,
+            Some(Mark::Dot { center, radius }) => {
+                (q[0] - center[0]).hypot(q[1] - center[1]) - radius
+            }
+            Some(Mark::Dash { ends }) => {
+                let [from, to] = ends
+                    .map(|(at, way)| (at[0] - q[0]) * way[0] + (at[1] - q[1]) * way[1]);
+                from.max(-to)
+            }
+        };
+        if let Some(c) = in_curve {
+            let inner = [0, 1].map(|axis| (r[axis] - w[axis]).max(0.0));
+            distance = distance.max(ellipse(c, r)).max(-ellipse(c, inner));
+        }
+
+        let color = |upright: bool| {
+            let (side, axis) = if upright {
+                ([3, 1, 1, 3][corner], 0)
             } else {
-                let deep = depth[side] * self.widths[side];
-                (deep, self.widths[side] - deep)
+                ([0, 0, 2, 2][corner], 1)
+            };
+            let [outer, inner] = self.shades[side];
+            let inset = |part: f32| [r[0] - w[0] * part, r[1] - w[1] * part];
+            match (self.shape.styles[side], in_curve) {
+                (Style::Double, Some(c)) => {
+                    let gap = (-ellipse(c, inset(1.0 / 3.0))).min(ellipse(c, inset(2.0 / 3.0)));
+                    outer.map(|value| value * edge(gap))
+                }
+                (Style::Groove | Style::Ridge, Some(c)) => {
+                    mix(outer, inner, edge(ellipse(c, inset(0.5))))
+                }
+                (style, _) => self.across(side, style, q[axis], w[axis]),
             }
         };
-        let mut line = self.side_color(side, p, deep(side));
-        if let Some(other) = other {
-            let away = (depth[other] - depth[side])
-                / (1.0 / self.widths[side]).hypot(1.0 / self.widths[other]);
-            if away < 0.5 {
-                line = mix(self.side_color(other, p, deep(other)), line, 0.5 + away);
-            }
-        }
-
-        let under = 1.0 - line[3] * border;
-        [0, 1, 2, 3].map(|i| (line[i] * border + self.fill[i] * under) * coverage)
+        let level = 0.5 + (q[0] * w[1] - q[1] * w[0]) / w[0].hypot(w[1]).max(1.0e-6);
+        let level = level.clamp(0.0, 1.0);
+        mix(color(true), color(false), level).map(|value| value * edge(distance))
     }
 
-    fn side_color(&self, side: usize, p: Vec2, (outer, inner): (f32, f32)) -> [f32; 4] {
-        let shade = (0.5 + (outer - inner) * 0.5).clamp(0.0, 1.0);
-        let color = mix(self.shades[side][0], self.shades[side][1], shade);
-        let coverage = self.style_coverage(side, p, outer, inner);
-        color.map(|value| value * coverage)
-    }
-
-    /// How much of a pixel a side covers, given how far it is from the outer
-    /// and the inner edge of the border.
-    fn style_coverage(&self, side: usize, p: Vec2, outer: f32, inner: f32) -> f32 {
-        let width = self.widths[side].max(1.0);
-        let across = (outer - inner) * 0.5;
-        let dash = match self.styles[side] {
-            Style::Solid | Style::Groove | Style::Ridge | Style::Inset | Style::Outset => {
-                return 1.0;
-            }
+    /// A straight side, some way from its outer edge.
+    fn across(&self, side: usize, style: Style, deep: f32, width: f32) -> Vec4 {
+        let [outer, inner] = self.shades[side];
+        match style {
             Style::Double => {
-                let third = ((outer + inner) / 3.0).round_ties_even().max(1.0);
-                return (edge(outer - third) + edge(inner - third)).min(1.0);
+                let third = width / 3.0;
+                let gap = (deep - third).min(width - third - deep);
+                outer.map(|value| value * edge(gap))
             }
-            Style::Wavy => {
-                let (at, _) = self.along(side, p);
-                let turn = PI / width * at;
-                let high = width / 3.0;
-                let slope = high * PI / width * turn.cos();
-                let away = (across - high * turn.sin()).abs();
-                return edge(away / (1.0 + slope * slope).sqrt() - width / 6.0);
-            }
-            Style::Dashed => 2.0 * width,
-            Style::Dotted => width,
-        };
-
-        let (at, length) = self.along(side, p);
-        let period = length / (length / (2.0 * dash)).round_ties_even().max(1.0);
-        let away = (at - (at / period).round_ties_even() * period).abs();
-        if self.styles[side] == Style::Dashed {
-            edge(away - period * 0.25)
-        } else {
-            edge(away.hypot(across) - width * 0.5)
+            Style::Groove | Style::Ridge => mix(inner, outer, edge(deep - width * 0.5)),
+            _ => outer,
         }
     }
 
-    /// How far along a side a point is, and how long the side is, both down the
-    /// middle of the border between the middles of its corners.
-    fn along(&self, side: usize, p: Vec2) -> (f32, f32) {
-        let from = [p[0] - self.lo[0], p[1] - self.lo[1]];
-        let to = [self.hi[0] - p[0], self.hi[1] - p[1]];
-        let size = [self.hi[0] - self.lo[0], self.hi[1] - self.lo[1]];
-        let [tl, tr, br, bl] = self.radii;
-        let [top, right, bottom, left] = self.widths;
-        let turned = |[x, y]: Vec2| [y, x];
-
-        let (at, length, deep, start, end, next) = match side {
-            0 => (from[0], size[0], from[1], tl, tr, [left, right]),
-            1 => (
-                from[1],
-                size[1],
-                to[0],
-                turned(tr),
-                turned(br),
-                [top, bottom],
-            ),
-            2 => (from[0], size[0], to[1], bl, br, [left, right]),
-            _ => (
-                from[1],
-                size[1],
-                from[0],
-                turned(tl),
-                turned(bl),
-                [top, bottom],
-            ),
-        };
-
-        let width = self.widths[side];
-        let lead = match self.styles[side] {
-            Style::Dashed => width,
-            Style::Dotted => width * 0.5,
-            _ => 0.0,
-        };
-        let first = half_corner(start, width, next[0], lead);
-        let last = half_corner(end, width, next[1], lead);
-        let total = (first[1] + length - first[0] - last[0] + last[1]).max(0.01);
-
-        let at = if first[1] > 0.0 && at < first[0] {
-            let q = [first[0] - at, start[1] - deep];
-            first[1] * (1.0 - into_corner(q, start, width, next[0]))
-        } else if last[1] > 0.0 && at > length - last[0] {
-            let q = [at - length + last[0], end[1] - deep];
-            total - last[1] * (1.0 - into_corner(q, end, width, next[1]))
-        } else {
-            first[1] + at - first[0]
-        };
-        (at, total)
-    }
-}
-
-/// Half of a corner of the line down the middle of a border, given the radius
-/// along and across that side, and the widths of it and of the next side. With
-/// no next side it ends `lead` from the edge.
-fn half_corner(radius: Vec2, width: f32, next: f32, lead: f32) -> Vec2 {
-    if radius[0] <= 0.0 || radius[1] <= 0.0 {
-        return [if next > 0.0 { next * 0.5 } else { lead }, 0.0];
-    }
-    let x = (radius[0] - next * 0.5).max(0.0);
-    let y = (radius[1] - width * 0.5).max(0.0);
-    [radius[0], FRAC_PI_4 * x.hypot(y) * FRAC_1_SQRT_2]
-}
-
-/// How far into a half corner a point `q` from its center is, from 0 where the
-/// side becomes straight to 1 in the middle of the corner.
-fn into_corner(q: Vec2, radius: Vec2, width: f32, next: f32) -> f32 {
-    let x = (radius[0] - next * 0.5).max(0.01);
-    let y = (radius[1] - width * 0.5).max(0.01);
-    (q[0] / x).atan2(q[1] / y) / FRAC_PI_4
-}
-
-fn in_corner(p: Vec2, lo: Vec2, hi: Vec2, radii: &[Vec2; 4]) -> bool {
-    let (left, top) = (p[0] - lo[0], p[1] - lo[1]);
-    let (right, bottom) = (hi[0] - p[0], hi[1] - p[1]);
-    let [tl, tr, br, bl] = radii;
-    (left < tl[0] && top < tl[1])
-        || (right < tr[0] && top < tr[1])
-        || (right < br[0] && bottom < br[1])
-        || (left < bl[0] && bottom < bl[1])
-}
-
-/// The signed distance from `p` to a box with elliptical corners: exact along
-/// the sides and on the curves.
-fn distance(p: Vec2, lo: Vec2, hi: Vec2, radii: &[Vec2; 4]) -> f32 {
-    let before = [lo[0] - p[0], lo[1] - p[1]];
-    let after = [p[0] - hi[0], p[1] - hi[1]];
-    let insets = [before, [after[0], before[1]], after, [before[0], after[1]]];
-
-    for (inset, r) in insets.into_iter().zip(radii) {
-        let q = [inset[0] + r[0], inset[1] + r[1]];
-        if r[0] > 0.0 && r[1] > 0.0 && q[0] > 0.0 && q[1] > 0.0 {
-            let k0 = (q[0] / r[0]).hypot(q[1] / r[1]);
-            let k1 = (q[0] / (r[0] * r[0])).hypot(q[1] / (r[1] * r[1]));
-            return k0 * (k0 - 1.0) / k1;
+    /// The border between two corners.
+    fn side(&self, p: Vec2) -> Vec4 {
+        let Shape { lo, hi, widths, styles, .. } = self.shape;
+        let deep = [p[1] - lo[1], hi[0] - p[0], hi[1] - p[1], p[0] - lo[0]];
+        if styles[0] == Style::Wavy {
+            let wave = wave([p[0] - lo[0], p[1] - lo[1]], hi[1] - lo[1], widths[0]);
+            return self.shades[0][0].map(|value| value * wave);
+        }
+        match (0..4).find(|side| deep[*side] < widths[*side]) {
+            Some(side) => self.straight(side, p, deep[side]),
+            None => [0.0; 4],
         }
     }
 
-    let d = [before[0].max(after[0]), before[1].max(after[1])];
-    d[0].max(d[1]).min(0.0) + d[0].max(0.0).hypot(d[1].max(0.0))
+    fn straight(&self, side: usize, p: Vec2, deep: f32) -> Vec4 {
+        let Shape { lo, hi, .. } = self.shape;
+        let axis = side % 2;
+        let (first, last) = [(0, 1), (1, 2), (3, 2), (0, 3)][side];
+        let start = lo[axis] + self.shape.corner_size(first)[axis];
+        let length = hi[axis] - self.shape.corner_size(last)[axis] - start;
+        let at = p[axis] - start;
+        let width = self.shape.widths[side];
+
+        let style = self.shape.styles[side];
+        let coverage = match style {
+            Style::Dashed => {
+                // Drawn once, in whole pixels, and stretched to fit.
+                let count = (length / (width * 1.5)).ceil();
+                let count = 4.0 * (count * 0.25).ceil();
+                let dash = (length / count * 4.0).round_ties_even().max(1.0);
+                let period = length / (length / dash).round_ties_even().max(1.0);
+                let x = at.rem_euclid(period) / period * dash - 0.5;
+                let on = |pixel: f32| {
+                    let x = pixel.clamp(0.0, dash - 1.0) + 0.5;
+                    f32::from(u8::from(x < dash * 0.25 || x > dash * 0.75))
+                };
+                let part = x - x.floor();
+                on(x.floor()) * (1.0 - part) + on(x.floor() + 1.0) * part
+            }
+            Style::Dotted => {
+                let period = 2.0 * width;
+                if length < period * 0.75 {
+                    return [0.0; 4];
+                }
+                let used = (length / period).floor().max(1.0) * period;
+                let at = at - ((length - used) * 0.5).round_ties_even();
+                if !(0.0..used).contains(&at) {
+                    return [0.0; 4];
+                }
+                edge((at.rem_euclid(period) - width).hypot(deep - width * 0.5) - width * 0.5)
+            }
+            Style::LineDashed => {
+                let dash = (3.0 * width).min(64.0);
+                f32::from(u8::from(at.rem_euclid(2.0 * dash) < dash))
+            }
+            Style::LineDotted => {
+                let radius = width * 0.5;
+                edge((at.rem_euclid(2.0 * width) - radius).hypot(deep - radius) - radius)
+            }
+            _ => return self.across(side, style, deep, width),
+        };
+        self.shades[side][0].map(|value| value * coverage)
+    }
+}
+
+/// How much of a pixel a wave covers: level at the top and at the bottom, with
+/// straight slopes in between.
+fn wave([x, y]: Vec2, height: f32, width: f32) -> f32 {
+    let slope = height - width;
+    let level = ((width - 1.0) * 2.0).max(1.0);
+    let half = slope + level;
+    let deep = if x.rem_euclid(2.0 * half) <= half { y } else { height - y } - width * 0.5;
+    let x = x.rem_euclid(half);
+    let away = (-deep)
+        .max((-x - deep) * FRAC_1_SQRT_2)
+        .max((x - level - deep) * FRAC_1_SQRT_2);
+    let coverage = edge(away.abs() - width * 0.5);
+    if width <= 2.0 {
+        f32::from(u8::from(coverage > 0.5))
+    } else {
+        coverage
+    }
+}
+
+/// About how far `p` is out of an ellipse around the origin.
+fn ellipse(p: Vec2, radii: Vec2) -> f32 {
+    let [x, y] = [0, 1].map(|axis| p[axis] / (radii[axis] * radii[axis]).max(1.0e-6));
+    let one = f32::from(u8::from(radii[0] > 0.0 && radii[1] > 0.0));
+    (p[0] * x + p[1] * y - one) / ((1.0 + one) * x.hypot(y)).max(1.0e-6)
 }
 
 fn edge(distance: f32) -> f32 {
     (0.5 - distance).clamp(0.0, 1.0)
 }
 
-fn mix(a: [f32; 4], b: [f32; 4], factor: f32) -> [f32; 4] {
+fn mix(a: Vec4, b: Vec4, factor: f32) -> Vec4 {
     [0, 1, 2, 3].map(|i| a[i] + (b[i] - a[i]) * factor)
 }
 
-fn premultiplied(color: Color) -> [f32; 4] {
+fn over(top: Vec4, under: Vec4) -> Vec4 {
+    [0, 1, 2, 3].map(|i| top[i] + under[i] * (1.0 - top[3]))
+}
+
+fn premultiplied(color: Color) -> Vec4 {
     [
         color.r * color.a,
         color.g * color.a,

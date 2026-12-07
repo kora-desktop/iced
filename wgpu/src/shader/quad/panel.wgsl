@@ -1,6 +1,7 @@
 struct PanelVertexInput {
     @builtin(vertex_index) vertex_index: u32,
-    @location(0) bounds: vec4<f32>,
+    // The top-left and the bottom-right corner, in pixels like the rest.
+    @location(0) edges: vec4<f32>,
     // Of the top-left, top-right, bottom-right and bottom-left corner.
     @location(1) rx: vec4<f32>,
     @location(2) ry: vec4<f32>,
@@ -11,8 +12,12 @@ struct PanelVertexInput {
     @location(5) right: vec4<u32>,
     @location(6) bottom: vec4<u32>,
     @location(7) left: vec4<u32>,
-    // The color, and the style of each side in four bits.
+    // The color, and flags: the style of each side in four bits, a bit for each
+    // corner that has marks, the kind of mark this is, and its corner.
     @location(8) fill: vec3<u32>,
+    // The center and the radius of a dot, or the ends of a dash.
+    @location(9) mark_from: vec4<f32>,
+    @location(10) mark_to: vec4<f32>,
 }
 
 struct PanelVertexOutput {
@@ -26,231 +31,299 @@ struct PanelVertexOutput {
     @location(6) @interpolate(flat) bottom: vec4<u32>,
     @location(7) @interpolate(flat) left: vec4<u32>,
     @location(8) @interpolate(flat) fill: vec3<u32>,
+    @location(9) @interpolate(flat) mark_from: vec4<f32>,
+    @location(10) @interpolate(flat) mark_to: vec4<f32>,
 }
+
+const PANEL_DOUBLE = 1u;
+const PANEL_DASHED = 2u;
+const PANEL_DOTTED = 3u;
+const PANEL_WAVY = 4u;
+const PANEL_GROOVE = 5u;
+const PANEL_LINE_DASHED = 6u;
+const PANEL_LINE_DOTTED = 7u;
+
+const PANEL_DOT = 1u;
+const PANEL_DASH = 2u;
 
 @vertex
 fn panel_vs_main(input: PanelVertexInput) -> PanelVertexOutput {
     var out: PanelVertexOutput;
-
-    let lo = round(input.bounds.xy * globals.scale + 0.001);
-    let hi = round((input.bounds.xy + input.bounds.zw) * globals.scale + 0.001);
-    let at = mix(lo, hi, vertex_position(input.vertex_index));
-
-    out.position = globals.transform * vec4<f32>(at, 0.0, 1.0);
-    out.edges = vec4<f32>(lo, hi);
-    out.rx = input.rx * globals.scale;
-    out.ry = input.ry * globals.scale;
-    out.widths = snap_border_widths(input.widths * globals.scale);
+    out.edges = input.edges;
+    out.rx = input.rx;
+    out.ry = input.ry;
+    out.widths = input.widths;
     out.top = input.top;
     out.right = input.right;
     out.bottom = input.bottom;
     out.left = input.left;
     out.fill = input.fill;
+    out.mark_from = input.mark_from;
+    out.mark_to = input.mark_to;
+
+    var lo = input.edges.xy;
+    var hi = input.edges.zw;
+    let mark = (input.fill.z >> 20u) & 3u;
+    if (mark != 0u) {
+        // The part of its corner that a mark is in, from the outer corner.
+        let corner = i32(input.fill.z >> 22u);
+        let size = corner_size(corner, out);
+        var from_ = vec2<f32>(0.0);
+        var to_ = ceil(size);
+        if (mark == PANEL_DOT) {
+            let reach = input.mark_from.z + 2.0;
+            from_ = max(floor(input.mark_from.xy - reach), from_);
+            to_ = min(ceil(input.mark_from.xy + reach), to_);
+        }
+        let right = corner == 1 || corner == 2;
+        let below = corner >= 2;
+        lo = vec2<f32>(
+            select(input.edges.x + from_.x, input.edges.z - to_.x, right),
+            select(input.edges.y + from_.y, input.edges.w - to_.y, below)
+        );
+        hi = lo + to_ - from_;
+    }
+    let at = mix(lo, hi, vertex_position(input.vertex_index));
+    out.position = globals.transform * vec4<f32>(at, 0.0, 1.0);
     return out;
 }
 
-// The signed distance from `p` to a box with elliptical corners: exact along
-// the sides and on the curves.
-fn ellipse_box_distance(p: vec2<f32>, lo: vec2<f32>, hi: vec2<f32>, rx: vec4<f32>, ry: vec4<f32>) -> f32 {
-    let before = lo - p;
-    let after = p - hi;
-    var insets = array<vec2<f32>, 4>(
-        before,
-        vec2<f32>(after.x, before.y),
-        after,
-        vec2<f32>(before.x, after.y)
+// About how far `p` is out of an ellipse around the origin.
+fn ellipse_distance(p: vec2<f32>, radii: vec2<f32>) -> f32 {
+    let q = p / max(radii * radii, vec2<f32>(1.0e-6));
+    let one = select(0.0, 1.0, all(radii > vec2<f32>(0.0)));
+    return (dot(p, q) - one) / max((1.0 + one) * length(q), 1.0e-6);
+}
+
+// The widths of the upright and the level side at a corner.
+fn corner_widths(corner: i32, input: PanelVertexOutput) -> vec2<f32> {
+    return vec2<f32>(
+        select(input.widths.w, input.widths.y, corner == 1 || corner == 2),
+        select(input.widths.x, input.widths.z, corner >= 2)
     );
-
-    for (var i = 0; i < 4; i++) {
-        let r = vec2<f32>(rx[i], ry[i]);
-        let q = insets[i] + r;
-        if (r.x > 0.0 && r.y > 0.0 && q.x > 0.0 && q.y > 0.0) {
-            let k0 = length(q / r);
-            let k1 = length(q / (r * r));
-            return k0 * (k0 - 1.0) / k1;
-        }
-    }
-
-    let d = max(before, after);
-    return min(max(d.x, d.y), 0.0) + length(max(d, vec2<f32>(0.0)));
 }
 
-// Half of a corner of the line down the middle of a border, given the radius
-// along and across that side, and the widths of it and of the next side. With
-// no next side it ends `lead` from the edge.
-fn half_corner(radius: vec2<f32>, width: f32, next: f32, lead: f32) -> vec2<f32> {
-    if (radius.x <= 0.0 || radius.y <= 0.0) {
-        return vec2<f32>(select(lead, next * 0.5, next > 0.0), 0.0);
-    }
-    let r = max(radius - vec2<f32>(next, width) * 0.5, vec2<f32>(0.0));
-    return vec2<f32>(radius.x, 0.7853982 * length(r) * 0.70710678);
+fn corner_size(corner: i32, input: PanelVertexOutput) -> vec2<f32> {
+    return max(vec2<f32>(input.rx[corner], input.ry[corner]), corner_widths(corner, input));
 }
 
-// How far into a half corner a point `q` from its center is, from 0 where the
-// side becomes straight to 1 in the middle of the corner.
-fn into_corner(q: vec2<f32>, radius: vec2<f32>, width: f32, next: f32) -> f32 {
-    let r = max(radius - vec2<f32>(next, width) * 0.5, vec2<f32>(0.01));
-    return atan2(q.x / r.x, q.y / r.y) / 0.7853982;
+// How far `p` is from the outer corner, inwards.
+fn corner_position(corner: i32, p: vec2<f32>, edges: vec4<f32>) -> vec2<f32> {
+    return vec2<f32>(
+        select(p.x - edges.x, edges.z - p.x, corner == 1 || corner == 2),
+        select(p.y - edges.y, edges.w - p.y, corner >= 2)
+    );
 }
 
-// How far along a side a point is, and how long the side is, both down the
-// middle of the border between the middles of its corners.
-fn along_side(p: vec2<f32>, side: i32, style: u32, edges: vec4<f32>, rx: vec4<f32>, ry: vec4<f32>, widths: vec4<f32>) -> vec2<f32> {
-    let from_ = p - edges.xy;
-    let to_ = edges.zw - p;
-    let size = edges.zw - edges.xy;
+fn side_style(side: i32, input: PanelVertexOutput) -> u32 {
+    return (input.fill.z >> (4u * u32(side))) & 15u;
+}
 
-    // The point and the length along the side, how deep the point is, and the
-    // radii at each end.
-    var at: f32;
-    var len: f32;
-    var deep: f32;
-    var start: vec2<f32>;
-    var end: vec2<f32>;
-    var next: vec2<f32>;
+fn side_shades(side: i32, input: PanelVertexOutput) -> vec4<u32> {
     if (side == 0) {
-        at = from_.x; len = size.x; deep = from_.y;
-        start = vec2<f32>(rx.x, ry.x); end = vec2<f32>(rx.y, ry.y); next = widths.wy;
+        return input.top;
     } else if (side == 1) {
-        at = from_.y; len = size.y; deep = to_.x;
-        start = vec2<f32>(ry.y, rx.y); end = vec2<f32>(ry.z, rx.z); next = widths.xz;
+        return input.right;
     } else if (side == 2) {
-        at = from_.x; len = size.x; deep = to_.y;
-        start = vec2<f32>(rx.w, ry.w); end = vec2<f32>(rx.z, ry.z); next = widths.wy;
-    } else {
-        at = from_.y; len = size.y; deep = from_.x;
-        start = vec2<f32>(ry.x, rx.x); end = vec2<f32>(ry.w, rx.w); next = widths.xz;
+        return input.bottom;
     }
-
-    let width = widths[side];
-    var lead = 0.0;
-    if (style == 2u) {
-        lead = width;
-    } else if (style == 3u) {
-        lead = width * 0.5;
-    }
-    let first = half_corner(start, width, next.x, lead);
-    let last = half_corner(end, width, next.y, lead);
-    let total = max(first.y + len - first.x - last.x + last.y, 0.01);
-
-    var s = first.y + at - first.x;
-    if (first.y > 0.0 && at < first.x) {
-        s = first.y * (1.0 - into_corner(vec2<f32>(first.x - at, start.y - deep), start, width, next.x));
-    } else if (last.y > 0.0 && at > len - last.x) {
-        s = total - last.y * (1.0 - into_corner(vec2<f32>(at - len + last.x, end.y - deep), end, width, next.y));
-    }
-    return vec2<f32>(s, total);
+    return input.left;
 }
 
-// How much of a pixel a side covers, given how far it is from the outer and the
-// inner edge of the border.
-fn style_coverage(style: u32, p: vec2<f32>, side: i32, outer: f32, inner: f32, input: PanelVertexOutput) -> f32 {
-    if (style == 0u) {
-        return 1.0;
+// A straight side, some way from its outer edge.
+fn side_across(side: i32, deep: f32, width: f32, input: PanelVertexOutput) -> vec4<f32> {
+    let shades = side_shades(side, input);
+    let outer = unpack_color(shades.xy);
+    let style = side_style(side, input);
+    if (style == PANEL_DOUBLE) {
+        let third = width / 3.0;
+        return outer * edge_coverage(min(deep - third, width - third - deep));
+    } else if (style == PANEL_GROOVE) {
+        return mix(unpack_color(shades.zw), outer, edge_coverage(deep - width * 0.5));
     }
-    if (style == 1u) {
-        let third = max(round((outer + inner) / 3.0), 1.0);
-        return min(edge_coverage(outer - third) + edge_coverage(inner - third), 1.0);
-    }
-
-    let width = max(input.widths[side], 1.0);
-    let along = along_side(p, side, style, input.edges, input.rx, input.ry, input.widths);
-    if (style == 4u) {
-        let turn = 3.1415927 / width * along.x;
-        let high = width / 3.0;
-        let away = (outer - inner) * 0.5 - high * sin(turn);
-        let slope = high * 3.1415927 / width * cos(turn);
-        return edge_coverage(abs(away) / sqrt(1.0 + slope * slope) - width / 6.0);
-    }
-
-    let dash = select(width, 2.0 * width, style == 2u);
-    let period = along.y / max(round(along.y / (2.0 * dash)), 1.0);
-    let away = abs(along.x - round(along.x / period) * period);
-    if (style == 2u) {
-        return edge_coverage(away - period * 0.25);
-    }
-    return edge_coverage(length(vec2<f32>(away, (outer - inner) * 0.5)) - width * 0.5);
+    return outer;
 }
 
-fn side_color(side: i32, p: vec2<f32>, outer: f32, inner: f32, input: PanelVertexOutput) -> vec4<f32> {
-    var shades = input.top;
-    if (side == 1) {
-        shades = input.right;
-    } else if (side == 2) {
-        shades = input.bottom;
-    } else if (side == 3) {
-        shades = input.left;
+// One of the two sides at a corner.
+fn corner_side(corner: i32, upright: bool, q: vec2<f32>, r: vec2<f32>, w: vec2<f32>, input: PanelVertexOutput) -> vec4<f32> {
+    var side = select(0, 2, corner >= 2);
+    if (upright) {
+        side = select(3, 1, corner == 1 || corner == 2);
+    }
+    if (all(q < r)) {
+        let style = side_style(side, input);
+        let shades = side_shades(side, input);
+        let outer = unpack_color(shades.xy);
+        if (style == PANEL_DOUBLE) {
+            let gap = min(
+                -ellipse_distance(q - r, r - w / 3.0),
+                ellipse_distance(q - r, r - w * 2.0 / 3.0)
+            );
+            return outer * edge_coverage(gap);
+        } else if (style == PANEL_GROOVE) {
+            let inside = edge_coverage(ellipse_distance(q - r, r - w * 0.5));
+            return mix(outer, unpack_color(shades.zw), inside);
+        }
+        return outer;
+    }
+    if (upright) {
+        return side_across(side, q.x, w.x, input);
+    }
+    return side_across(side, q.y, w.y, input);
+}
+
+// The border in a corner, or a mark of it.
+fn corner_color(corner: i32, at: vec2<f32>, input: PanelVertexOutput) -> vec4<f32> {
+    let r = vec2<f32>(input.rx[corner], input.ry[corner]);
+    let w = corner_widths(corner, input);
+    let size = corner_size(corner, input);
+    let q = at * max(round(size), vec2<f32>(1.0)) / size;
+
+    var d = -1.0;
+    let mark = (input.fill.z >> 20u) & 3u;
+    if (mark == PANEL_DOT) {
+        d = distance(q, input.mark_from.xy) - input.mark_from.z;
+    } else if (mark == PANEL_DASH) {
+        d = max(
+            dot(input.mark_from.xy - q, input.mark_from.zw),
+            -dot(input.mark_to.xy - q, input.mark_to.zw)
+        );
+    }
+    if (all(q < r)) {
+        d = max(d, max(
+            ellipse_distance(q - r, r),
+            -ellipse_distance(q - r, max(r - w, vec2<f32>(0.0)))
+        ));
     }
 
-    let shade = clamp(0.5 + (outer - inner) * 0.5, 0.0, 1.0);
-    let color = mix(unpack_color(shades.xy), unpack_color(shades.zw), shade);
-    let style = (input.fill.z >> (4u * u32(side))) & 15u;
-    return color * style_coverage(style, p, side, outer, inner, input);
+    let level = clamp(0.5 + (q.x * w.y - q.y * w.x) / max(length(w), 1.0e-6), 0.0, 1.0);
+    let color = mix(
+        corner_side(corner, true, q, r, w, input),
+        corner_side(corner, false, q, r, w, input),
+        level
+    );
+    return color * edge_coverage(d);
+}
+
+fn panel_mod(value: f32, by: f32) -> f32 {
+    return value - floor(value / by) * by;
+}
+
+// How much of a pixel a wave covers: level at the top and at the bottom, with
+// straight slopes in between.
+fn wave_coverage(p: vec2<f32>, height: f32, width: f32) -> f32 {
+    let slope = height - width;
+    let level = max((width - 1.0) * 2.0, 1.0);
+    let half_ = slope + level;
+    let deep = select(height - p.y, p.y, panel_mod(p.x, 2.0 * half_) <= half_) - width * 0.5;
+    let x = panel_mod(p.x, half_);
+    let away = max(-deep, max((-x - deep) * 0.70710678, (x - level - deep) * 0.70710678));
+    let coverage = edge_coverage(abs(away) - width * 0.5);
+    if (width <= 2.0) {
+        return select(0.0, 1.0, coverage > 0.5);
+    }
+    return coverage;
+}
+
+fn dash_pixel(pixel: f32, dash: f32) -> f32 {
+    let x = clamp(pixel, 0.0, dash - 1.0) + 0.5;
+    return select(0.0, 1.0, x < dash * 0.25 || x > dash * 0.75);
+}
+
+// A side between two corners.
+fn straight_side(side: i32, p: vec2<f32>, deep: f32, input: PanelVertexOutput) -> vec4<f32> {
+    let style = side_style(side, input);
+    let width = input.widths[side];
+    if (style < PANEL_DASHED || style == PANEL_GROOVE) {
+        return side_across(side, deep, width, input);
+    }
+
+    let axis = side % 2;
+    // The corners at its two ends, down or to the right.
+    var ends = array<vec2<i32>, 4>(vec2(0, 1), vec2(1, 2), vec2(3, 2), vec2(0, 3));
+    let start = input.edges[axis] + corner_size(ends[side].x, input)[axis];
+    let length_ = input.edges[axis + 2] - corner_size(ends[side].y, input)[axis] - start;
+    var at = p[axis] - start;
+
+    var coverage = 1.0;
+    if (style == PANEL_DASHED) {
+        // Drawn once, in whole pixels, and stretched to fit.
+        let count = 4.0 * ceil(ceil(length_ / (width * 1.5)) * 0.25);
+        let dash = max(round(length_ / count * 4.0), 1.0);
+        let period = length_ / max(round(length_ / dash), 1.0);
+        let x = panel_mod(at, period) / period * dash - 0.5;
+        coverage = mix(dash_pixel(floor(x), dash), dash_pixel(floor(x) + 1.0, dash), fract(x));
+    } else if (style == PANEL_DOTTED) {
+        let period = 2.0 * width;
+        let used = max(floor(length_ / period), 1.0) * period;
+        at -= round((length_ - used) * 0.5);
+        if (length_ < period * 0.75 || at < 0.0 || at >= used) {
+            return vec4<f32>(0.0);
+        }
+        coverage = edge_coverage(
+            length(vec2<f32>(panel_mod(at, period) - width, deep - width * 0.5)) - width * 0.5
+        );
+    } else if (style == PANEL_LINE_DASHED) {
+        let dash = min(3.0 * width, 64.0);
+        coverage = select(0.0, 1.0, panel_mod(at, 2.0 * dash) < dash);
+    } else if (style == PANEL_LINE_DOTTED) {
+        let radius = width * 0.5;
+        coverage = edge_coverage(
+            length(vec2<f32>(panel_mod(at, 2.0 * width) - radius, deep - radius)) - radius
+        );
+    }
+    return unpack_color(side_shades(side, input).xy) * coverage;
 }
 
 @fragment
 fn panel_fs_main(input: PanelVertexOutput) -> @location(0) vec4<f32> {
     let p = input.position.xy;
-    let lo = input.edges.xy;
-    let hi = input.edges.zw;
-    let widths = input.widths;
-    let fill = unpack_color(input.fill.xy);
 
-    let outer = ellipse_box_distance(p, lo, hi, input.rx, input.ry);
-    let padding_lo = lo + widths.wx;
-    let padding_hi = hi - widths.yz;
-    var inner = 1.0e4;
-    if (all(padding_lo < padding_hi)) {
-        inner = ellipse_box_distance(
-            p,
-            padding_lo,
-            padding_hi,
-            max(input.rx - widths.wyyw, vec4<f32>(0.0)),
-            max(input.ry - widths.xxzz, vec4<f32>(0.0))
+    var corner = -1;
+    var fill = 1.0;
+    for (var i = 3; i >= 0; i--) {
+        let q = corner_position(i, p, input.edges);
+        let r = vec2<f32>(input.rx[i], input.ry[i]);
+        if (all(q < r)) {
+            fill *= edge_coverage(ellipse_distance(q - r, r));
+        }
+        if (all(q < corner_size(i, input))) {
+            corner = i;
+        }
+    }
+
+    if (((input.fill.z >> 20u) & 3u) != 0u) {
+        // A mark, which keeps to its own corner.
+        if (corner != i32(input.fill.z >> 22u)) {
+            return vec4<f32>(0.0);
+        }
+        return corner_color(corner, corner_position(corner, p, input.edges), input)
+            * layer_clip_alpha(p);
+    }
+
+    var line = vec4<f32>(0.0);
+    if (corner >= 0) {
+        if (((input.fill.z >> (16u + u32(corner))) & 1u) == 0u) {
+            line = corner_color(corner, corner_position(corner, p, input.edges), input);
+        }
+    } else if (side_style(0, input) == PANEL_WAVY) {
+        line = unpack_color(input.top.xy)
+            * wave_coverage(p - input.edges.xy, input.edges.w - input.edges.y, input.widths.x);
+    } else {
+        let deep = vec4<f32>(
+            p.y - input.edges.y,
+            input.edges.z - p.x,
+            input.edges.w - p.y,
+            p.x - input.edges.x
         );
-    }
-
-    let coverage = edge_coverage(outer);
-    let border = border_fraction(outer, inner);
-    var color = fill;
-    if (border > 0.0) {
-        // The side whose border the point is the least deep in, and the next.
-        var depth = array<f32, 4>(p.y - lo.y, hi.x - p.x, hi.y - p.y, p.x - lo.x);
-        var side = -1;
-        var other = -1;
         for (var i = 0; i < 4; i++) {
-            if (widths[i] > 0.0) {
-                depth[i] = depth[i] / widths[i];
-                if (side < 0 || depth[i] < depth[side]) {
-                    other = side;
-                    side = i;
-                } else if (other < 0 || depth[i] < depth[other]) {
-                    other = i;
-                }
+            if (deep[i] < input.widths[i]) {
+                line = straight_side(i, p, deep[i], input);
+                break;
             }
         }
-
-        // Away from a curve each side keeps to its own width.
-        var deep = vec2<f32>(-outer, inner);
-        let left = vec2<bool>(p.x - lo.x < input.rx.x && p.y - lo.y < input.ry.x, p.x - lo.x < input.rx.w && hi.y - p.y < input.ry.w);
-        let right = vec2<bool>(hi.x - p.x < input.rx.y && p.y - lo.y < input.ry.y, hi.x - p.x < input.rx.z && hi.y - p.y < input.ry.z);
-        let in_corner = any(left) || any(right);
-        if (!in_corner) {
-            deep = vec2<f32>(depth[side], 1.0 - depth[side]) * widths[side];
-        }
-        var line = side_color(side, p, deep.x, deep.y, input);
-        if (other >= 0) {
-            let away = (depth[other] - depth[side])
-                / length(vec2<f32>(1.0 / widths[side], 1.0 / widths[other]));
-            if (away < 0.5) {
-                if (!in_corner) {
-                    deep = vec2<f32>(depth[other], 1.0 - depth[other]) * widths[other];
-                }
-                line = mix(side_color(other, p, deep.x, deep.y, input), line, 0.5 + away);
-            }
-        }
-        color = line * border + fill * (1.0 - line.a * border);
     }
 
-    return color * coverage * layer_clip_alpha(p);
+    let color = line + unpack_color(input.fill.xy) * fill * (1.0 - line.a);
+    return color * layer_clip_alpha(p);
 }
