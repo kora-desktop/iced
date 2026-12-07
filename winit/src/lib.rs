@@ -1777,6 +1777,7 @@ async fn run_instance<P>(
                             }
 
                             window.surface_version = window.state.surface_version();
+                            window.surface_errors.reset_outdated();
                         }
 
                         let redraw_event =
@@ -2150,6 +2151,7 @@ async fn run_instance<P>(
                         ) {
                             Ok(()) => {
                                 present_span.finish();
+                                window.surface_errors.reset_outdated();
                                 launch::presented(&window.raw);
                                 frame_log::frame(
                                     frame_start,
@@ -2312,11 +2314,9 @@ async fn run_instance<P>(
                                 | compositor::SurfaceError::Other => {
                                     present_span.finish();
 
-                                    if window::recover_surface(
-                                        &error,
-                                        &mut window.surface_error_at,
-                                        Instant::now(),
-                                    ) {
+                                    let now = Instant::now();
+
+                                    if window.surface_errors.recover(&error, now) {
                                         log::warn!(
                                             "Error {error:?} when presenting surface. Recovering it."
                                         );
@@ -2364,6 +2364,12 @@ async fn run_instance<P>(
                                         }
 
                                         window.request_frame();
+                                    } else if error == compositor::SurfaceError::Outdated {
+                                        window.request_redraw(
+                                            crate::core::window::RedrawRequest::At(
+                                                now + Duration::from_secs(1),
+                                            ),
+                                        );
                                     }
                                 }
                             },
