@@ -1275,7 +1275,7 @@ dependencies = [
 [[package]]
 name = "cosmic-text"
 version = "0.18.0"
-source = "git+https://github.com/playtron-os/cosmic-text.git?rev=0796c0a071fb37cb6489cd9e75b6ecd7be76236c#0796c0a071fb37cb6489cd9e75b6ecd7be76236c"
+source = "git+https://github.com/playtron-os/cosmic-text.git?rev=bc90792d775b130a90978b5812094e28cd127496#bc90792d775b130a90978b5812094e28cd127496"
 dependencies = [
  "bitflags 2.13.1",
  "font-types 0.11.3",
@@ -1402,7 +1402,7 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 [[package]]
 name = "cryoglyph"
 version = "0.1.0"
-source = "git+https://github.com/playtron-os/cryoglyph.git?rev=bb588197c32f2569ee460f7e24abe68c6bdcf202#bb588197c32f2569ee460f7e24abe68c6bdcf202"
+source = "git+https://github.com/playtron-os/cryoglyph.git?rev=9c8b2c9d83d1b5f33293f08e23f81163d0a3416a#9c8b2c9d83d1b5f33293f08e23f81163d0a3416a"
 dependencies = [
  "bincode 1.3.3",
  "cosmic-text",
