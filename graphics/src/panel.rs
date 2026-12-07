@@ -48,7 +48,7 @@ const MOST: usize = 256;
 impl Shape {
     /// Puts a [`Panel`] on the pixel grid, or nothing if it covers no pixel.
     pub fn new(panel: Panel, scale_factor: f32) -> Option<Self> {
-        let mut panel = panel.fitted() * Transformation::scale(scale_factor);
+        let panel = panel.fitted() * Transformation::scale(scale_factor);
         let bounds = panel.bounds;
         let snap = |value: f32| (value + 0.001).round_ties_even();
         let lo = [snap(bounds.x), snap(bounds.y)];
@@ -56,11 +56,6 @@ impl Shape {
         if !(lo[0] < hi[0] && lo[1] < hi[1]) {
             return None;
         }
-
-        // What fits may not once it is on whole pixels.
-        panel.bounds.width = hi[0] - lo[0];
-        panel.bounds.height = hi[1] - lo[1];
-        let panel = panel.fitted();
 
         let widths = panel.sides.map(|side| {
             if side.style == Style::None {
@@ -293,12 +288,31 @@ impl Arc {
         self.lengths[Self::STEPS]
     }
 
-    /// The angle at some length.
+    /// The length up to an angle.
+    fn length_at(&self, angle: f32) -> f32 {
+        let at = angle / std::f32::consts::FRAC_PI_2 * Self::STEPS as f32;
+        let before = (at as usize).min(Self::STEPS - 1);
+        let (from, to) = (self.lengths[before], self.lengths[before + 1]);
+        from + (to - from) * (at - before as f32)
+    }
+
+    /// The angle at some length, as far off as Firefox lets it be: where a dot
+    /// is between two pixels, that picks the same one.
     fn angle(&self, length: f32) -> f32 {
-        let next = self.lengths.partition_point(|to| *to < length).clamp(1, Self::STEPS);
-        let (from, to) = (self.lengths[next - 1], self.lengths[next]);
-        let along = ((length - from) / (to - from).max(1.0e-6)).clamp(0.0, 1.0);
-        (next as f32 - 1.0 + along) / Self::STEPS as f32 * std::f32::consts::FRAC_PI_2
+        let length = length.clamp(0.0, self.length());
+        let (mut angle, mut step) = (0.0, std::f32::consts::FRAC_PI_4);
+        for _ in 0..24 {
+            let middle = angle + step;
+            let off = self.length_at(middle) - length;
+            if off.abs() < 0.01 {
+                return middle;
+            }
+            if off < 0.0 {
+                angle = middle;
+            }
+            step *= 0.5;
+        }
+        angle
     }
 }
 
