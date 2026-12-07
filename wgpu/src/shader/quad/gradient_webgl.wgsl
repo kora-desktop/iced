@@ -124,7 +124,7 @@ fn gradient_vs_main(input: GradientVertexInput) -> GradientVertexOutput {
     
     // For conic gradients (type 2), direction.z is angle in radians - don't scale it
     // For linear/radial, all components are coordinates that need scaling
-    if (input.gradient_type == 2u) {
+    if ((input.gradient_type & 3u) == 2u) {
         out.direction = vec4<f32>(input.direction.xy * globals.scale, input.direction.z, input.direction.w);
     } else {
         out.direction = input.direction * globals.scale;
@@ -146,7 +146,7 @@ fn gradient_vs_main(input: GradientVertexInput) -> GradientVertexOutput {
     out.border_dash = pack2x16float(input.border_dash * globals.scale);
     
     // Pack gradient_type (bits 0-15) + shadow_inset (bit 16) + border_only (bit 17) into flags
-    out.flags = input.gradient_type | (input.flags.x << 16u) | (border_only << 17u);
+    out.flags = (input.gradient_type & 3u) | (input.flags.x << 16u) | (border_only << 17u);
 
     return out;
 }

@@ -6,6 +6,7 @@ mod backdrop;
 mod blend;
 mod engine;
 mod filter;
+mod gradient;
 mod group;
 mod layer;
 mod primitive;
