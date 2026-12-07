@@ -206,6 +206,10 @@ pub fn rect(x: f32, y: f32, width: f32, height: f32) -> Rectangle {
 }
 
 pub fn fill(renderer: &mut impl Renderer, bounds: Rectangle, background: impl Into<Background>) {
+    let background = match background.into() {
+        Background::Gradient(gradient) => Background::Gradient(gradient.premultiplied()),
+        color => color,
+    };
     renderer.fill_quad(
         Quad {
             bounds,

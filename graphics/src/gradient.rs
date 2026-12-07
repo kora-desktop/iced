@@ -480,6 +480,7 @@ fn flags(gradient: &core::Gradient) -> u32 {
         repeat,
         mix,
         clockwise,
+        ..
     } = gradient.mode();
     let mix = match mix {
         Mix::Rgb => 0,
