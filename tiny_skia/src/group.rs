@@ -1,0 +1,219 @@
+//! Groups drawn into a pixmap of their own (see [`crate::graphics::group`]).
+use crate::core::{Rectangle, Size, Transformation};
+use crate::engine;
+use crate::graphics::group::Picture;
+
+/// A pixmap a group draws into, and the mask that clips its layers.
+#[derive(Debug)]
+pub struct Canvas {
+    pub pixmap: tiny_skia::Pixmap,
+    pub mask: tiny_skia::Mask,
+}
+
+impl Canvas {
+    fn new(size: Size<u32>) -> Self {
+        let (width, height) = (size.width.max(1), size.height.max(1));
+        Self {
+            pixmap: tiny_skia::Pixmap::new(width, height).expect("Create group pixmap"),
+            mask: tiny_skia::Mask::new(width, height).expect("Create group mask"),
+        }
+    }
+
+    fn holds(&self, size: Size<u32>) -> bool {
+        self.pixmap.width() >= size.width && self.pixmap.height() >= size.height
+    }
+
+    fn is(&self, size: Size<u32>) -> bool {
+        self.pixmap.width() == size.width.max(1) && self.pixmap.height() == size.height.max(1)
+    }
+}
+
+/// The canvases of the groups open at once, reused from frame to frame.
+#[derive(Debug, Default)]
+pub struct Canvases(Vec<Canvas>);
+
+impl Canvases {
+    /// Readies the canvas at `depth` to be exactly `size`.
+    pub fn exactly(&mut self, depth: usize, size: Size<u32>) {
+        self.ready(depth, size, |canvas| canvas.is(size));
+    }
+
+    /// Readies the canvas at `depth` to be at least `size`.
+    pub fn at_least(&mut self, depth: usize, size: Size<u32>) {
+        self.ready(depth, size, |canvas| canvas.holds(size));
+    }
+
+    fn ready(&mut self, depth: usize, size: Size<u32>, fits: impl Fn(&Canvas) -> bool) {
+        match self.0.get_mut(depth) {
+            Some(canvas) if fits(canvas) => {}
+            Some(canvas) => *canvas = Canvas::new(size),
+            None => self.0.push(Canvas::new(size)),
+        }
+    }
+
+    pub fn get_mut(&mut self, depth: usize) -> &mut Canvas {
+        &mut self.0[depth]
+    }
+
+    /// The canvas at `depth`, and the one below it.
+    pub fn pair(&mut self, depth: usize) -> (&Canvas, Option<&mut Canvas>) {
+        let (below, above) = self.0.split_at_mut(depth);
+        (&above[0], below.last_mut())
+    }
+
+    /// Frees every canvas.
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// The size of a picture in whole pixels.
+pub fn physical_size(picture: &Picture, scale_factor: f32, frame: Size<u32>) -> Size<u32> {
+    if picture.full {
+        return frame;
+    }
+    // The size is a whole number of pixels already, but for rounding.
+    let pixels = |length: f32| (length * scale_factor - 1.0e-2).ceil().max(1.0) as u32;
+
+    Size::new(pixels(picture.size.width), pixels(picture.size.height))
+}
+
+/// Draws a finished picture onto what is below it, within `damage`.
+pub fn composite(
+    target: &mut tiny_skia::PixmapMut<'_>,
+    mask: &mut tiny_skia::Mask,
+    source: tiny_skia::PixmapRef<'_>,
+    size: Size<u32>,
+    picture: &Picture,
+    scale_factor: f32,
+    damage: Rectangle,
+) {
+    let clip = picture.clip * scale_factor;
+    let frame = Rectangle::with_size(Size::new(target.width() as f32, target.height() as f32));
+    let Some(area) = (picture.area() * scale_factor)
+        .expand(1.0)
+        .intersection(&clip)
+        .and_then(|area| area.intersection(&damage))
+        .and_then(|area| area.intersection(&frame))
+    else {
+        return;
+    };
+
+    // Half a pixel decides, as it does for a layer's clip.
+    let columns = area.x.round() as usize..(area.x + area.width).round() as usize;
+    let rows = area.y.round() as usize..(area.y + area.height).round() as usize;
+    let width = target.width() as usize;
+
+    let mask = picture.clip_radius.map(|radius| {
+        engine::adjust_clip_mask_rounded(mask, clip, radius * scale_factor, damage);
+        mask.data()
+    });
+
+    let sampler = match picture.aligned(scale_factor) {
+        Some((x, y)) => Sampler::Aligned(x, y),
+        None => {
+            let Some(inverse) = picture
+                .matrix
+                .within(Transformation::scale(scale_factor))
+                .inverse()
+            else {
+                return;
+            };
+            Sampler::Projected(inverse.to_columns())
+        }
+    };
+
+    let source = Source {
+        data: source.data(),
+        stride: source.width() as usize,
+        width: size.width.min(source.width()) as i32,
+        height: size.height.min(source.height()) as i32,
+    };
+    let target = target.data_mut();
+
+    for y in rows {
+        for x in columns.clone() {
+            let at = y * width + x;
+            let mut opacity = picture.opacity;
+            if let Some(mask) = mask {
+                opacity *= f32::from(mask[at]) / 255.0;
+            }
+            if opacity <= 0.0 {
+                continue;
+            }
+            let color = match &sampler {
+                Sampler::Aligned(left, top) => source.pixel(x as i32 - left, y as i32 - top),
+                Sampler::Projected(m) => source.projected(m, x as f32 + 0.5, y as f32 + 0.5),
+            };
+            if color[3] > 0.0 {
+                over(&mut target[at * 4..at * 4 + 4], color.map(|c| c * opacity));
+            }
+        }
+    }
+}
+
+enum Sampler {
+    Aligned(i32, i32),
+    Projected([f32; 16]),
+}
+
+struct Source<'a> {
+    data: &'a [u8],
+    stride: usize,
+    width: i32,
+    height: i32,
+}
+
+impl Source<'_> {
+    /// The pixel at a place, clear outside the picture.
+    fn pixel(&self, x: i32, y: i32) -> [f32; 4] {
+        if x < 0 || y < 0 || x >= self.width || y >= self.height {
+            return [0.0; 4];
+        }
+        let at = (y as usize * self.stride + x as usize) * 4;
+        let [r, g, b, a] = self.data[at..at + 4] else {
+            return [0.0; 4];
+        };
+        [r, g, b, a].map(f32::from)
+    }
+
+    /// The colour the inverse of a picture's matrix finds for a point below.
+    fn projected(&self, m: &[f32; 16], x: f32, y: f32) -> [f32; 4] {
+        let w = m[3] * x + m[7] * y + m[15];
+        if w <= 1.0e-6 {
+            return [0.0; 4];
+        }
+        let u = (m[0] * x + m[4] * y + m[12]) / w - 0.5;
+        let v = (m[1] * x + m[5] * y + m[13]) / w - 0.5;
+        if !(u > -1.0 && v > -1.0 && u < self.width as f32 && v < self.height as f32) {
+            return [0.0; 4];
+        }
+        let (left, top) = (u.floor(), v.floor());
+        let (right, bottom) = (u - left, v - top);
+        let (left, top) = (left as i32, top as i32);
+
+        let mut color = [0.0; 4];
+        for (dx, dy, weight) in [
+            (0, 0, (1.0 - right) * (1.0 - bottom)),
+            (1, 0, right * (1.0 - bottom)),
+            (0, 1, (1.0 - right) * bottom),
+            (1, 1, right * bottom),
+        ] {
+            if weight > 0.0 {
+                let pixel = self.pixel(left + dx, top + dy);
+                for (sum, value) in color.iter_mut().zip(pixel) {
+                    *sum += value * weight;
+                }
+            }
+        }
+        color
+    }
+}
+
+/// Premultiplied source over.
+fn over(target: &mut [u8], color: [f32; 4]) {
+    let keep = 1.0 - color[3] / 255.0;
+    for (out, value) in target.iter_mut().zip(color) {
+        *out = (value + f32::from(*out) * keep).round().min(255.0) as u8;
+    }
+}

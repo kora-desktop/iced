@@ -184,7 +184,7 @@ pub fn present(
                 damage::diff(
                     &last_frame.layers,
                     renderer.layers(),
-                    |layer| vec![layer.bounds],
+                    |layer| vec![layer.drawn_area()],
                     Layer::damage,
                 )
             })

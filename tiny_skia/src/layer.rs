@@ -22,10 +22,31 @@ pub struct Layer {
     /// The stretch of the innermost stretched group this layer is drawn in;
     /// kept so damage tracking sees a stretch move or end.
     pub group_stretch: Option<graphics::stretch::Stretch>,
+    /// The pictures of the groups this layer is drawn in, innermost first;
+    /// kept so damage tracking sees a group change.
+    pub pictures: core::css::Only<Vec<graphics::group::Picture>>,
     pub quads: Vec<(Quad, Background)>,
     pub primitives: Vec<Item<Primitive>>,
     pub images: Vec<Image>,
     pub text: Vec<Item<Text>>,
+}
+
+/// A quad whose border and shadow are `scale` times as large.
+pub fn scaled(mut quad: Quad, scale: f32) -> Quad {
+    if scale != 1.0 {
+        let Quad { border, shadow, .. } = &mut quad;
+        border.width *= scale;
+        border.radius = border.radius * scale;
+        border.sides = border.sides.map(|sides| sides.map(|side| side * scale));
+        if let Some(dash) = &mut border.dash {
+            dash.on *= scale;
+            dash.off *= scale;
+        }
+        shadow.offset *= scale;
+        shadow.blur_radius *= scale;
+        shadow.spread_radius *= scale;
+    }
+    quad
 }
 
 impl Layer {
@@ -268,6 +289,32 @@ impl Layer {
     }
 
     pub fn damage(previous: &Self, current: &Self) -> Vec<Rectangle> {
+        if previous.pictures().is_empty() && current.pictures().is_empty() {
+            return Self::content_damage(previous, current);
+        }
+
+        // What changes inside a group can show anywhere the group draws.
+        if previous.pictures == current.pictures
+            && Self::content_damage(previous, current).is_empty()
+        {
+            return vec![];
+        }
+
+        vec![previous.drawn_area(), current.drawn_area()]
+    }
+
+    fn pictures(&self) -> &[graphics::group::Picture] {
+        self.pictures.get().map_or(&[], Vec::as_slice)
+    }
+
+    /// Everywhere this layer can draw on the frame.
+    pub fn drawn_area(&self) -> Rectangle {
+        self.pictures()
+            .last()
+            .map_or(self.bounds, graphics::group::Picture::area)
+    }
+
+    fn content_damage(previous: &Self, current: &Self) -> Vec<Rectangle> {
         if previous.bounds != current.bounds {
             return vec![previous.bounds, current.bounds];
         }
@@ -396,6 +443,7 @@ impl Default for Layer {
             backdrop: None,
             group_opacity: 1.0,
             group_stretch: None,
+            pictures: core::css::Only::default(),
             quads: Vec::new(),
             primitives: Vec::new(),
             text: Vec::new(),
@@ -430,6 +478,9 @@ impl graphics::Layer for Layer {
         self.backdrop = None;
         self.group_opacity = 1.0;
         self.group_stretch = None;
+        if let Some(pictures) = self.pictures.get_mut() {
+            pictures.clear();
+        }
         self.quads.clear();
         self.primitives.clear();
         self.text.clear();

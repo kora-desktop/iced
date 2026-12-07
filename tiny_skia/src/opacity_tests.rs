@@ -166,7 +166,7 @@ fn a_changing_fade_is_damage() {
     let damage = crate::graphics::damage::diff(
         &before,
         &after,
-        |layer| vec![layer.bounds],
+        |layer| vec![layer.drawn_area()],
         crate::Layer::damage,
     );
     assert!(!damage.is_empty());

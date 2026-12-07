@@ -21,6 +21,7 @@ pub mod error;
 pub mod file;
 pub mod frame_stats;
 pub mod gradient;
+pub mod group;
 pub mod image;
 pub mod layer;
 pub mod mesh;
