@@ -40,6 +40,7 @@ pub fn sample(
         repeat,
         mix,
         clockwise,
+        premultiplied,
     } = gradient.mode();
     let stops = match gradient {
         Gradient::Linear(linear) => &linear.stops,
@@ -47,7 +48,14 @@ pub fn sample(
         Gradient::Conic(conic) => &conic.stops,
     };
     let special = repeat || mix != Mix::Rgb;
-    if !special && !matches!(gradient, Gradient::Conic(_)) {
+    let fades = || {
+        let alpha = |stop: &ColorStop| stop.color.a;
+        let mut stops = stops.iter().flatten().map(alpha);
+        stops
+            .next()
+            .is_some_and(|first| stops.any(|other| other != first))
+    };
+    if !special && !matches!(gradient, Gradient::Conic(_)) && !(premultiplied && fades()) {
         return None;
     }
 

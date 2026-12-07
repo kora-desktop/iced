@@ -29,6 +29,9 @@ pub struct Mode {
     /// its last color, as CSS's `conic-gradient` does, rather than
     /// counterclockwise and back to its first color.
     pub clockwise: bool,
+    /// Whether a color fades without showing the one it fades to, as in CSS.
+    /// Only the tiny-skia renderer does anything else.
+    pub premultiplied: bool,
 }
 
 impl Gradient {
@@ -60,6 +63,11 @@ macro_rules! modes {
                 self.with_mode(|mode| mode.repeat = true)
             }
 
+            /// Fades a color without showing the one it fades to, as CSS does.
+            pub fn premultiplied(self) -> Self {
+                self.with_mode(|mode| mode.premultiplied = true)
+            }
+
             /// Sets how colors mix between stops.
             pub fn mix(self, mix: Mix) -> Self {
                 self.with_mode(|mode| mode.mix = mix)
@@ -70,6 +78,18 @@ macro_rules! modes {
 
 #[cfg(feature = "css")]
 modes!(Linear, Radial, Conic);
+
+#[cfg(feature = "css")]
+impl Gradient {
+    /// Fades a color without showing the one it fades to, as CSS does.
+    pub fn premultiplied(self) -> Self {
+        match self {
+            Gradient::Linear(linear) => linear.premultiplied().into(),
+            Gradient::Radial(radial) => radial.premultiplied().into(),
+            Gradient::Conic(conic) => conic.premultiplied().into(),
+        }
+    }
+}
 
 #[cfg(feature = "css")]
 impl Conic {
