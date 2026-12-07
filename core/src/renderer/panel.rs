@@ -32,8 +32,10 @@ pub struct Side {
 /// What a [`Side`] looks like.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Style {
-    /// One line.
+    /// Nothing, so a corner looks like its other side.
     #[default]
+    None,
+    /// One line.
     Solid,
     /// Two lines, with a third of the width between them.
     Double,

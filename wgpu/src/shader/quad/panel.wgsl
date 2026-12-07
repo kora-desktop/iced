@@ -69,7 +69,7 @@ fn panel_vs_main(input: PanelVertexInput) -> PanelVertexOutput {
         let corner = i32(input.fill.z >> 22u);
         let size = corner_size(corner, out);
         var from_ = vec2<f32>(0.0);
-        var to_ = ceil(size);
+        var to_ = size;
         if (mark == PANEL_DOT) {
             let reach = input.mark_from.z + 2.0;
             from_ = max(floor(input.mark_from.xy - reach), from_);
@@ -107,6 +107,18 @@ fn corner_size(corner: i32, input: PanelVertexOutput) -> vec2<f32> {
     return max(vec2<f32>(input.rx[corner], input.ry[corner]), corner_widths(corner, input));
 }
 
+fn corner_far(corner: i32) -> vec2<bool> {
+    return vec2<bool>(corner == 1 || corner == 2, corner >= 2);
+}
+
+// How far a point is out of a dot. The smallest dots are a single pixel.
+fn dot_distance(away: vec2<f32>, radius: f32) -> f32 {
+    if (radius <= 0.5 && (any(away <= vec2<f32>(-radius)) || any(away > vec2<f32>(radius)))) {
+        return 1.0;
+    }
+    return length(away) - radius;
+}
+
 // How far `p` is from the outer corner, inwards.
 fn corner_position(corner: i32, p: vec2<f32>, edges: vec4<f32>) -> vec2<f32> {
     return vec2<f32>(
@@ -137,6 +149,9 @@ fn side_across(side: i32, deep: f32, width: f32, input: PanelVertexOutput) -> ve
     let style = side_style(side, input);
     if (style == PANEL_DOUBLE) {
         let third = width / 3.0;
+        if (third < 1.0) {
+            return outer;
+        }
         return outer * edge_coverage(min(deep - third, width - third - deep));
     } else if (style == PANEL_GROOVE) {
         return mix(unpack_color(shades.zw), outer, edge_coverage(deep - width * 0.5));
@@ -173,16 +188,18 @@ fn corner_side(corner: i32, upright: bool, q: vec2<f32>, r: vec2<f32>, w: vec2<f
 }
 
 // The border in a corner, or a mark of it.
-fn corner_color(corner: i32, at: vec2<f32>, input: PanelVertexOutput) -> vec4<f32> {
+fn corner_color(corner: i32, q: vec2<f32>, input: PanelVertexOutput) -> vec4<f32> {
     let r = vec2<f32>(input.rx[corner], input.ry[corner]);
     let w = corner_widths(corner, input);
-    let size = corner_size(corner, input);
-    let q = at * max(round(size), vec2<f32>(1.0)) / size;
+    if (all(w == vec2<f32>(0.0))) {
+        return vec4<f32>(0.0);
+    }
 
     var d = -1.0;
     let mark = (input.fill.z >> 20u) & 3u;
     if (mark == PANEL_DOT) {
-        d = distance(q, input.mark_from.xy) - input.mark_from.z;
+        let away = q - input.mark_from.xy;
+        d = dot_distance(select(away, -away, corner_far(corner)), input.mark_from.z);
     } else if (mark == PANEL_DASH) {
         d = max(
             dot(input.mark_from.xy - q, input.mark_from.zw),
@@ -249,19 +266,20 @@ fn straight_side(side: i32, p: vec2<f32>, deep: f32, input: PanelVertexOutput) -
     if (style == PANEL_DASHED) {
         // Drawn once, in whole pixels, and stretched to fit.
         let count = 4.0 * ceil(ceil(length_ / (width * 1.5)) * 0.25);
-        let dash = max(round(length_ / count * 4.0), 1.0);
-        let period = length_ / max(round(length_ / dash), 1.0);
+        let dash = max(floor(length_ / count * 4.0 + 0.5), 1.0);
+        let period = length_ / max(floor(length_ / dash + 0.5), 1.0);
         let x = panel_mod(at, period) / period * dash - 0.5;
         coverage = mix(dash_pixel(floor(x), dash), dash_pixel(floor(x) + 1.0, dash), fract(x));
     } else if (style == PANEL_DOTTED) {
         let period = 2.0 * width;
         let used = max(floor(length_ / period), 1.0) * period;
-        at -= round((length_ - used) * 0.5);
+        at -= floor((length_ - used) * 0.5 + 0.5);
         if (length_ < period * 0.75 || at < 0.0 || at >= used) {
             return vec4<f32>(0.0);
         }
+        let across = select(deep - width * 0.5, width * 0.5 - deep, side == 1 || side == 2);
         coverage = edge_coverage(
-            length(vec2<f32>(panel_mod(at, period) - width, deep - width * 0.5)) - width * 0.5
+            dot_distance(vec2<f32>(panel_mod(at, period) - width, across), width * 0.5)
         );
     } else if (style == PANEL_LINE_DASHED) {
         let dash = min(3.0 * width, 64.0);

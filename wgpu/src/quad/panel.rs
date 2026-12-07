@@ -26,7 +26,7 @@ impl Instance {
     fn new(shape: &Shape) -> Self {
         let flags = shape.styles.iter().rev().fold(0, |styles, style| {
             let style = match style {
-                Style::Solid | Style::Inset | Style::Outset => 0,
+                Style::None | Style::Solid | Style::Inset | Style::Outset => 0,
                 Style::Double => 1,
                 Style::Dashed => 2,
                 Style::Dotted => 3,

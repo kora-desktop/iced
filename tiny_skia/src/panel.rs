@@ -1,7 +1,7 @@
 //! Draws a [`Panel`] pixel by pixel, as `quad/panel.wgsl` of `iced_wgpu` does.
 use crate::core::renderer::{Panel, SideStyle as Style};
 use crate::core::{Color, Rectangle};
-use crate::graphics::panel::{Mark, Shape};
+use crate::graphics::panel::{FAR, Mark, Shape};
 
 use std::f32::consts::FRAC_1_SQRT_2;
 
@@ -124,14 +124,19 @@ impl Painter {
     fn corner(&self, corner: usize, q: Vec2, mark: Option<Mark>) -> Vec4 {
         let r = self.shape.radii[corner];
         let w = self.shape.corner_widths(corner);
-        let size = self.shape.corner_size(corner);
-        let q = [0, 1].map(|axis| q[axis] * size[axis].round_ties_even().max(1.0) / size[axis]);
+        if w == [0.0; 2] {
+            return [0.0; 4];
+        }
         let in_curve = (q[0] < r[0] && q[1] < r[1]).then(|| [q[0] - r[0], q[1] - r[1]]);
 
         let mut distance = match mark {
             None => -1.0,
             Some(Mark::Dot { center, radius }) => {
-                (q[0] - center[0]).hypot(q[1] - center[1]) - radius
+                let away = [0, 1].map(|axis| {
+                    let away = q[axis] - center[axis];
+                    if FAR[corner][axis] { -away } else { away }
+                });
+                dot(away, radius)
             }
             Some(Mark::Dash { ends }) => {
                 let [from, to] = ends
@@ -174,6 +179,9 @@ impl Painter {
         match style {
             Style::Double => {
                 let third = width / 3.0;
+                if third < 1.0 {
+                    return outer;
+                }
                 let gap = (deep - third).min(width - third - deep);
                 outer.map(|value| value * edge(gap))
             }
@@ -211,8 +219,8 @@ impl Painter {
                 // Drawn once, in whole pixels, and stretched to fit.
                 let count = (length / (width * 1.5)).ceil();
                 let count = 4.0 * (count * 0.25).ceil();
-                let dash = (length / count * 4.0).round_ties_even().max(1.0);
-                let period = length / (length / dash).round_ties_even().max(1.0);
+                let dash = snap(length / count * 4.0).max(1.0);
+                let period = length / snap(length / dash).max(1.0);
                 let x = at.rem_euclid(period) / period * dash - 0.5;
                 let on = |pixel: f32| {
                     let x = pixel.clamp(0.0, dash - 1.0) + 0.5;
@@ -227,11 +235,12 @@ impl Painter {
                     return [0.0; 4];
                 }
                 let used = (length / period).floor().max(1.0) * period;
-                let at = at - ((length - used) * 0.5).round_ties_even();
+                let at = at - snap((length - used) * 0.5);
                 if !(0.0..used).contains(&at) {
                     return [0.0; 4];
                 }
-                edge((at.rem_euclid(period) - width).hypot(deep - width * 0.5) - width * 0.5)
+                let deep = if side == 1 || side == 2 { width - deep } else { deep };
+                edge(dot([at.rem_euclid(period) - width, deep - width * 0.5], width * 0.5))
             }
             Style::LineDashed => {
                 let dash = (3.0 * width).min(64.0);
@@ -271,6 +280,18 @@ fn ellipse(p: Vec2, radii: Vec2) -> f32 {
     let [x, y] = [0, 1].map(|axis| p[axis] / (radii[axis] * radii[axis]).max(1.0e-6));
     let one = f32::from(u8::from(radii[0] > 0.0 && radii[1] > 0.0));
     (p[0] * x + p[1] * y - one) / ((1.0 + one) * x.hypot(y)).max(1.0e-6)
+}
+
+/// How far a point is out of a dot. The smallest dots are a single pixel.
+fn dot(away: Vec2, radius: f32) -> f32 {
+    if radius <= 0.5 && away.iter().any(|away| *away <= -radius || *away > radius) {
+        return 1.0;
+    }
+    away[0].hypot(away[1]) - radius
+}
+
+fn snap(value: f32) -> f32 {
+    (value + 0.5).floor()
 }
 
 fn edge(distance: f32) -> f32 {
