@@ -39,7 +39,7 @@ pub const HEAD: &str = "<!DOCTYPE html><meta charset=utf-8><style>
 body { background: white; width: 320px; height: 200px; position: relative; overflow: hidden }
 div { position: absolute }
 .card { width: 80px; height: 60px; border-radius: 10px;
-  background: linear-gradient(90deg, #3478f6, #af52de); border: 2px solid #1c1c1e }
+  background: linear-gradient(90deg, #3478f6, #af52de); background-origin: border-box; border: 2px solid #1c1c1e }
 .text { font: 16px/20px F; color: white; left: 10px; top: 16px }
 .dot { width: 12px; height: 12px; border-radius: 6px; background: #ffcc00; left: 60px; top: 40px }
 </style>";
