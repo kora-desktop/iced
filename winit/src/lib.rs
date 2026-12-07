@@ -595,19 +595,11 @@ where
                                 self.deferred.push(control);
                             }
                             Control::ChangeFlow(flow) => {
-                                use winit::event_loop::ControlFlow;
-
-                                match (event_loop.control_flow(), flow) {
-                                    (
-                                        ControlFlow::WaitUntil(current),
-                                        ControlFlow::WaitUntil(new),
-                                    ) if current < new => {}
-                                    (ControlFlow::WaitUntil(target), ControlFlow::Wait)
-                                        if target > Instant::now() => {}
-                                    _ => {
-                                        event_loop.set_control_flow(flow);
-                                    }
-                                }
+                                event_loop.set_control_flow(merge_control_flow(
+                                    event_loop.control_flow(),
+                                    flow,
+                                    Instant::now(),
+                                ));
                             }
                             Control::CreateWindow {
                                 id,
@@ -5063,6 +5055,31 @@ fn a11y_window_bounds(
     ))
 }
 
+/// Picks the control flow to apply when `new` is requested while `current` is set.
+///
+/// A pending `WaitUntil` that is still in the future is kept when it is earlier than
+/// `new`, or when `new` is `Wait`. One that has already passed is replaced: winit
+/// keeps waking the loop until its time is reached again.
+fn merge_control_flow(
+    current: winit::event_loop::ControlFlow,
+    new: winit::event_loop::ControlFlow,
+    now: Instant,
+) -> winit::event_loop::ControlFlow {
+    use winit::event_loop::ControlFlow;
+
+    match (current, new) {
+        (ControlFlow::WaitUntil(current), ControlFlow::WaitUntil(new))
+            if current > now && current < new =>
+        {
+            ControlFlow::WaitUntil(current)
+        }
+        (ControlFlow::WaitUntil(current), ControlFlow::Wait) if current > now => {
+            ControlFlow::WaitUntil(current)
+        }
+        _ => new,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5127,5 +5144,44 @@ mod tests {
             "released when the loop exits, not when the runner is dropped"
         );
         assert!(program.poll(&mut context).is_ready());
+    }
+
+    #[test]
+    fn a_passed_wait_is_replaced_by_a_later_one() {
+        use winit::event_loop::ControlFlow::{Poll, Wait, WaitUntil};
+
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+
+        // Tap at 0 s waits until 4 s; the tap at 3 s wants 7 s. The 4 s wait is
+        // still pending then, so it stays.
+        assert_eq!(
+            merge_control_flow(WaitUntil(t0 + s(4)), WaitUntil(t0 + s(7)), t0 + s(3)),
+            WaitUntil(t0 + s(4)),
+        );
+        // At 5 s the 4 s wait has passed: the later request replaces it.
+        assert_eq!(
+            merge_control_flow(WaitUntil(t0 + s(4)), WaitUntil(t0 + s(7)), t0 + s(5)),
+            WaitUntil(t0 + s(7)),
+        );
+        // A later wait is replaced by an earlier request, passed or not.
+        assert_eq!(
+            merge_control_flow(WaitUntil(t0 + s(7)), WaitUntil(t0 + s(4)), t0 + s(3)),
+            WaitUntil(t0 + s(4)),
+        );
+        // `Wait` keeps a pending wait and replaces a passed one.
+        assert_eq!(
+            merge_control_flow(WaitUntil(t0 + s(4)), Wait, t0 + s(3)),
+            WaitUntil(t0 + s(4)),
+        );
+        assert_eq!(
+            merge_control_flow(WaitUntil(t0 + s(4)), Wait, t0 + s(5)),
+            Wait
+        );
+        // Anything else is taken as requested.
+        assert_eq!(merge_control_flow(Poll, WaitUntil(t0), t0), WaitUntil(t0));
+        assert_eq!(merge_control_flow(Wait, WaitUntil(t0), t0), WaitUntil(t0));
+        assert_eq!(merge_control_flow(Wait, Poll, t0), Poll);
+        assert_eq!(merge_control_flow(WaitUntil(t0 + s(4)), Poll, t0), Poll);
     }
 }
