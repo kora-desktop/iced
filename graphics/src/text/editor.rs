@@ -821,7 +821,10 @@ impl editor::Editor for Editor {
             / buffer.metrics().line_height)
             .ceil() as i32;
 
-        let last_visible_line = buffer.lines[scroll.line..]
+        let last_visible_line = buffer
+            .lines
+            .get(scroll.line..)
+            .unwrap_or_default()
             .iter()
             .enumerate()
             .find_map(|(i, line)| {
@@ -1159,7 +1162,9 @@ fn line_layout_height(buffer: &cosmic_text::Buffer, line: &cosmic_text::BufferLi
 /// The top and the height of a buffer line's `visual_line`, measured from the
 /// top of the viewport, in buffer pixels.
 fn visual_line_bounds(buffer: &cosmic_text::Buffer, line: usize, visual_line: usize) -> (f32, f32) {
-    let scroll = buffer.scroll();
+    let mut scroll = buffer.scroll();
+    // Until the next layout, an edit can leave the scroll past the text.
+    scroll.line = scroll.line.min(buffer.lines.len());
 
     let mut top = -scroll.vertical;
 
@@ -1231,10 +1236,12 @@ fn caret_point(
 
     let (visual_line, offset) = lines
         .find_map(|(i, line)| {
-            let start = line.glyphs.first().map(|glyph| glyph.start).unwrap_or(0);
-            let end = line.glyphs.last().map(|glyph| glyph.end).unwrap_or(0);
+            // In mixed-direction text the first glyph may not start the line.
+            let glyphs = line.glyphs.iter();
+            let start = glyphs.clone().map(|glyph| glyph.start).min().unwrap_or(0);
+            let end = glyphs.map(|glyph| glyph.end).max().unwrap_or(0);
 
-            let is_cursor_before_start = start > cursor.index;
+            let is_cursor_before_start = i > 0 && start > cursor.index;
 
             let is_cursor_before_end = match cursor.affinity {
                 cosmic_text::Affinity::Before => cursor.index <= end,
@@ -1247,9 +1254,6 @@ fn caret_point(
                 // on a space.
                 // In that case, we can assume the cursor is at the
                 // end of the previous line.
-                // i is guaranteed to be > 0 because `start` is always
-                // 0 for the first line, so there is no way for the
-                // cursor to be before it.
                 Some((i - 1, layout[i - 1].w))
             } else if is_cursor_before_end {
                 let offset = line
@@ -1789,5 +1793,63 @@ mod tests {
         let at = caret(&editor);
         let expected = -(70.0 + 9.0 * LINE_HEIGHT) - scroll.vertical;
         assert!((at.y - expected).abs() < 0.5, "{at:?}, expected {expected}");
+    }
+
+    #[test]
+    fn deleting_everything_while_scrolled_leaves_a_caret() {
+        let viewport = Size::new(WIDE, 3.0 * LINE_HEIGHT);
+        let mut highlighter = PlainText::new(&());
+        let mut editor = Editor::with_text(&format!("{0}\n{0}", twenty_lines()));
+
+        update(&mut editor, viewport, &mut highlighter);
+        editor.perform(Action::Scroll { lines: 30 });
+        update(&mut editor, viewport, &mut highlighter);
+        assert_eq!(editor.buffer().scroll().line, 30);
+
+        editor.perform(Action::SelectAll);
+        editor.perform(Action::Edit(Edit::Delete));
+
+        // Read before the next layout, the scroll is past the text.
+        assert_eq!(caret(&editor).x, 0.0);
+        assert_eq!(editor.char_boxes().len(), 1);
+        editor.highlight(Font::DEFAULT, &mut highlighter, |_| {
+            highlighter::Format::default()
+        });
+
+        update(&mut editor, viewport, &mut highlighter);
+        assert_eq!(caret(&editor), Point::ORIGIN);
+    }
+
+    #[test]
+    fn a_caret_anywhere_in_mixed_direction_text() {
+        for text in [
+            "12 \u{5e9}\u{5dc}\u{5d5}\u{5dd}",
+            "\u{5e9}\u{5dc}\u{5d5}\u{5dd} 12 abc",
+            "(12) abc \u{5e9}\u{5dc}\u{5d5}\u{5dd} 34",
+            "\u{202e}abc",
+        ] {
+            for width in [40.0, WIDE] {
+                let mut editor = Editor::with_text(text);
+                update(
+                    &mut editor,
+                    Size::new(width, 10.0 * LINE_HEIGHT),
+                    &mut PlainText::new(&()),
+                );
+
+                let position = |column| Position { line: 0, column };
+                let end = position(text.len());
+                let columns = || text.char_indices().map(|(column, _)| position(column));
+
+                for selection in [None, Some(end)] {
+                    for position in columns().chain([end]) {
+                        editor.move_to(Cursor {
+                            position,
+                            selection,
+                        });
+                        let _ = editor.selection();
+                    }
+                }
+            }
+        }
     }
 }
