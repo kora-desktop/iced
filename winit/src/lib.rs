@@ -1094,6 +1094,8 @@ async fn run_instance<P>(
     #[cfg(feature = "a11y")]
     let mut a11y_tree_dirty = true;
     #[cfg(feature = "a11y")]
+    let mut a11y_pacing = a11y::Pacing::default();
+    #[cfg(feature = "a11y")]
     let mut a11y_focus = a11y::Focus::default();
     #[cfg(feature = "a11y")]
     let mut a11y_spoken = a11y::Spoken::default();
@@ -1617,7 +1619,16 @@ async fn run_instance<P>(
                             }
                         }
 
-                        if let Some(redraw_at) = window_manager.redraw_at() {
+                        // Keeps the wake for a tree rebuild that motion left waiting.
+                        #[cfg(feature = "a11y")]
+                        let redraw_at = [window_manager.redraw_at(), a11y_pacing.next_due()]
+                            .into_iter()
+                            .flatten()
+                            .min();
+                        #[cfg(not(feature = "a11y"))]
+                        let redraw_at = window_manager.redraw_at();
+
+                        if let Some(redraw_at) = redraw_at {
                             let _ = control_sender
                                 .start_send(Control::ChangeFlow(ControlFlow::WaitUntil(redraw_at)));
                         } else {
@@ -1789,6 +1800,9 @@ async fn run_instance<P>(
 
                         let redraw_event =
                             core::Event::Window(window::Event::RedrawRequested(Instant::now()));
+
+                        #[cfg(feature = "a11y")]
+                        a11y_pacing.drew(Instant::now());
 
                         let cursor = window.state.cursor();
 
@@ -2732,7 +2746,9 @@ async fn run_instance<P>(
                         }
 
                         #[cfg(feature = "a11y")]
-                        let a11y_pending = !pending_announcements.is_empty() || a11y_tree_dirty;
+                        let a11y_pending = !pending_announcements.is_empty()
+                            || a11y_tree_dirty
+                            || a11y_pacing.is_due(Instant::now());
                         #[cfg(not(feature = "a11y"))]
                         let a11y_pending = false;
 
@@ -2766,11 +2782,9 @@ async fn run_instance<P>(
                             }
 
                             // Input can change what a screen reader reads (focus, a
-                            // pressed toggle) without a message.
+                            // pressed toggle) without a message; motion only moves it.
                             #[cfg(feature = "a11y")]
-                            {
-                                a11y_tree_dirty = true;
-                            }
+                            a11y_pacing.input(&window_events, Instant::now());
 
                             let (ui_state, statuses) = user_interfaces
                                 .get_mut(&id)
@@ -3143,7 +3157,7 @@ async fn run_instance<P>(
                         }
 
                         #[cfg(feature = "a11y")]
-                        if a11y_tree_dirty {
+                        if a11y_tree_dirty || a11y_pacing.is_due(Instant::now()) {
                             for (id, ui) in user_interfaces.iter_mut() {
                                 if let Some(window) = window_manager.get_mut(*id)
                                     && let Some(ref mut adapter) = window.adapter
@@ -3173,9 +3187,18 @@ async fn run_instance<P>(
                                 }
                             }
                             a11y_tree_dirty = false;
+                            a11y_pacing.rebuilt(Instant::now());
                         }
 
-                        if let Some(redraw_at) = window_manager.redraw_at() {
+                        #[cfg(feature = "a11y")]
+                        let redraw_at = [window_manager.redraw_at(), a11y_pacing.next_due()]
+                            .into_iter()
+                            .flatten()
+                            .min();
+                        #[cfg(not(feature = "a11y"))]
+                        let redraw_at = window_manager.redraw_at();
+
+                        if let Some(redraw_at) = redraw_at {
                             let _ = control_sender
                                 .start_send(Control::ChangeFlow(ControlFlow::WaitUntil(redraw_at)));
                         } else {

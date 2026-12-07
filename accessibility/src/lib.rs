@@ -12,9 +12,11 @@
 pub use accesskit;
 
 mod focus;
+mod pacing;
 mod spoken;
 
 pub use focus::Focus;
+pub use pacing::Pacing;
 pub use spoken::Spoken;
 
 /// Names the Android activity whose view TalkBack explores, as the JNI
