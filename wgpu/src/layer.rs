@@ -54,6 +54,7 @@ impl Layer {
             .add(to_gpu_quad(quad, transformation), &background);
     }
 
+    #[cfg(feature = "css")]
     pub fn draw_panel(&mut self, panel: renderer::Panel, transformation: Transformation) {
         self.quads.add_panel(panel * transformation);
     }

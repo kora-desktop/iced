@@ -39,6 +39,17 @@ const SHADERS: &[(&str, &[&str])] = &[
         &["color.wgsl", "quad.wgsl", "vertex.wgsl", "quad/panel.wgsl"],
     ),
     (
+        "QUAD_GRADIENT_CSS",
+        &[
+            "quad.wgsl",
+            "vertex.wgsl",
+            "quad/gradient.wgsl",
+            "quad/gradient_css.wgsl",
+            "color.wgsl",
+            "color/linear_rgb.wgsl",
+        ],
+    ),
+    (
         "TRIANGLE_SOLID",
         &["triangle.wgsl", "triangle/solid.wgsl", "color.wgsl"],
     ),
@@ -76,6 +87,15 @@ fn main() {
             println!("cargo::rerun-if-changed={}", path.display());
             source.push_str(&fs::read_to_string(&path).expect("read the shader"));
             source.push('\n');
+        }
+
+        if *name == "QUAD_GRADIENT_CSS" && !web {
+            let plain = "gradient_linear(input.position.xy, input.direction,";
+            assert!(source.contains(plain), "no gradient to replace in {name}");
+            source = source.replace(
+                plain,
+                "gradient_flagged(input.position.xy, input.direction, input.gradient_type,",
+            );
         }
 
         let stem = name.to_lowercase();

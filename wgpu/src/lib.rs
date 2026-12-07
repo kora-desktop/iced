@@ -261,7 +261,6 @@ impl Renderer {
     /// the frames that need them.
     pub fn release_memory(&mut self) {
         self.engine.raster.wait();
-        self.group_pool.trim();
         self.recall_belt = false;
         self.blur_cache = blur::TextureCache::new();
         self.group_pool = group::Pool::default();
@@ -310,6 +309,7 @@ impl Renderer {
     ) -> wgpu::CommandEncoder {
         // Writes to the queue now would go out with the frame in flight.
         self.engine.raster.wait();
+        self.group_pool.trim();
 
         if std::mem::take(&mut self.recall_belt) {
             self.staging_belt.recall();
@@ -2666,6 +2666,7 @@ impl core::Renderer for Renderer {
         layer.draw_quad(quad, background.into(), transformation);
     }
 
+    #[cfg(feature = "css")]
     fn fill_panel(&mut self, panel: core::renderer::Panel) {
         let (layer, transformation) = self.layers.current_mut();
         layer.draw_panel(panel, transformation);
@@ -2728,6 +2729,7 @@ impl core::Renderer for Renderer {
         }
     }
 
+    #[cfg(feature = "css")]
     fn start_group(&mut self, bounds: Rectangle, group: &core::renderer::Group) {
         self.groups.start_group(
             &mut self.layers,
@@ -2737,6 +2739,7 @@ impl core::Renderer for Renderer {
         );
     }
 
+    #[cfg(feature = "css")]
     fn end_group(&mut self) {
         let _ = self.groups.end_group(&mut self.layers);
     }
