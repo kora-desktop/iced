@@ -10,6 +10,7 @@
 //! are scaled one by one instead, and a stretch is dropped. Both renderers
 //! decide this here, so they draw the same picture.
 use crate::core::Rectangle;
+use crate::core::css;
 use crate::core::renderer::Group;
 use crate::group::{self, Picture, Place, Placement};
 use crate::layer;
@@ -27,9 +28,15 @@ pub struct Region {
     pub opacity: f32,
     /// The stretch the group is composited through, if any.
     pub stretch: Option<Stretch>,
+    picture: css::Only<Option<usize>>,
+}
+
+impl Region {
     /// The picture the group is drawn in, if it is a group of
     /// [`Groups::start_group`]: an index into [`Groups::pictures`].
-    pub picture: Option<usize>,
+    pub fn picture(&self) -> Option<usize> {
+        self.picture.get().copied().flatten()
+    }
 }
 
 /// What a renderer does when a group starts.
@@ -73,7 +80,12 @@ enum Open {
 pub struct Groups {
     open: Vec<Open>,
     regions: Vec<Region>,
-    pictures: Vec<Picture>,
+    pictures: css::Only<Pictures>,
+}
+
+#[derive(Debug, Default)]
+struct Pictures {
+    all: Vec<Picture>,
     budget: group::Budget,
 }
 
@@ -177,7 +189,7 @@ impl Groups {
                 end,
                 opacity,
                 stretch,
-                picture: None,
+                picture: css::Only::default(),
             });
         }
 
@@ -206,8 +218,12 @@ impl Groups {
             in_picture: self.in_picture(),
             ..layers.place(scale_factor)
         };
+        let Some(pictures) = self.pictures.get_mut() else {
+            self.open.push(Open::Pass);
+            return;
+        };
 
-        match group::place(group, bounds, at, &mut self.budget) {
+        match group::place(group, bounds, at, &mut pictures.budget) {
             Placement::Direct(transformation) => {
                 layers.push_transformation(transformation);
                 self.open.push(Open::Moved);
@@ -215,9 +231,9 @@ impl Groups {
             Placement::Picture(picture, transformation) => {
                 self.open.push(Open::Picture {
                     start: layers.push_picture(picture.size, transformation),
-                    picture: self.pictures.len(),
+                    picture: pictures.all.len(),
                 });
-                self.pictures.push(picture);
+                pictures.all.push(picture);
             }
         }
     }
@@ -235,12 +251,13 @@ impl Groups {
                     end: layers.pop_picture(),
                     opacity: 1.0,
                     stretch: None,
-                    picture: Some(picture),
+                    picture: css::Only::new(Some(picture)),
                 };
                 self.regions.push(region);
 
-                let picture = &self.pictures[picture];
-                self.budget.close(picture);
+                let Pictures { all, budget } = self.pictures.get_mut()?;
+                let picture = &all[picture];
+                budget.close(picture);
                 Some((region, picture))
             }
             Open::Moved => {
@@ -253,15 +270,20 @@ impl Groups {
 
     /// The pictures of the groups of the frame.
     pub fn pictures(&self) -> &[Picture] {
-        &self.pictures
+        self.pictures.get().map_or(&[], |pictures| &pictures.all)
     }
 
     /// Whether a group blends with the frame itself.
     pub fn blends_frame(&self) -> bool {
+        let pictures = self.pictures();
+        if pictures.is_empty() {
+            return false;
+        }
+
         self.regions.iter().enumerate().any(|(index, region)| {
             let blends = region
-                .picture
-                .is_some_and(|picture| group::blends(self.pictures[picture].blend));
+                .picture()
+                .is_some_and(|picture| group::blends(pictures[picture].blend));
             // The regions around one come after it.
             blends
                 && !self.regions[index + 1..]
@@ -272,27 +294,34 @@ impl Groups {
 
     /// Whether a group started with [`start_group`](Self::start_group) is open.
     pub fn in_group(&self) -> bool {
-        self.open
-            .iter()
-            .any(|open| matches!(open, Open::Moved | Open::Picture { .. }))
+        css::ENABLED
+            && self
+                .open
+                .iter()
+                .any(|open| matches!(open, Open::Moved | Open::Picture { .. }))
     }
 
     /// Whether what is drawn now goes into a group's picture.
     pub fn in_picture(&self) -> bool {
-        self.open
-            .iter()
-            .any(|open| matches!(open, Open::Picture { .. }))
+        css::ENABLED
+            && self
+                .open
+                .iter()
+                .any(|open| matches!(open, Open::Picture { .. }))
     }
 
     /// Makes the picture being drawn as large as the frame, for what can only
     /// draw on a target of that size.
     pub fn fill_picture(&mut self) {
+        let Some(pictures) = self.pictures.get_mut() else {
+            return;
+        };
         let picture = self.open.iter().rev().find_map(|open| match open {
             Open::Picture { picture, .. } => Some(*picture),
             _ => None,
         });
         if let Some(picture) = picture {
-            self.pictures[picture].full = true;
+            pictures.all[picture].full = true;
         }
     }
 
@@ -320,8 +349,10 @@ impl Groups {
     pub fn clear(&mut self) {
         self.open.clear();
         self.regions.clear();
-        self.pictures.clear();
-        self.budget = group::Budget::default();
+        if let Some(pictures) = self.pictures.get_mut() {
+            pictures.all.clear();
+            pictures.budget = group::Budget::default();
+        }
     }
 }
 
@@ -382,7 +413,7 @@ mod tests {
                 end: 6,
                 opacity: 0.4,
                 stretch: None,
-                picture: None
+                picture: css::Only::default()
             }]
         );
     }
@@ -464,14 +495,14 @@ mod tests {
                 end: 3,
                 opacity: 0.5,
                 stretch: None,
-                picture: None,
+                picture: css::Only::default(),
             },
             Region {
                 start: 2,
                 end: 5,
                 opacity: 0.5,
                 stretch: None,
-                picture: None,
+                picture: css::Only::default(),
             },
         ]);
         let ends: Vec<usize> = walk.opening(2).map(|region| region.end).collect();

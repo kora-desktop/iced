@@ -9,7 +9,6 @@ use crate::core::widget::operation::{self, Operation};
 use crate::core::window;
 use crate::core::{Element, Length, Pixels, Size, Widget};
 use crate::float::{self, Float};
-use crate::group::Group;
 use crate::keyed;
 use crate::overlay;
 use crate::pane_grid::{self, PaneGrid};
@@ -2064,11 +2063,12 @@ where
     Float::new(content)
 }
 
-/// Creates a new [`Group`] that draws the given content as one picture.
+/// Creates a new [`Group`](crate::Group) that draws the given content as one picture.
+#[cfg(feature = "css")]
 pub fn group<'a, Message, Theme, Renderer>(
     content: impl Into<Element<'a, Message, Theme, Renderer>>,
-) -> Group<'a, Message, Theme, Renderer> {
-    Group::new(content)
+) -> crate::Group<'a, Message, Theme, Renderer> {
+    crate::Group::new(content)
 }
 
 /// Creates a new [`Responsive`] widget with a closure that produces its
