@@ -170,6 +170,13 @@ where
         self.cursor = mouse::Cursor::Available(position.into());
     }
 
+    /// Points a finger at the given position in the [`Simulator`], which presses but does not hover.
+    ///
+    /// This does _not_ produce touch events!
+    pub fn touch_at(&mut self, position: impl Into<Point>) {
+        self.cursor = mouse::Cursor::Levitating(position.into());
+    }
+
     /// Clicks the [`Bounded`] target found by the given [`Selector`], if any.
     ///
     /// This consists in:

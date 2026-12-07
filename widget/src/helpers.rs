@@ -864,7 +864,8 @@ where
             let (base_layout, base_tree) = children.next().unwrap();
             let (top_layout, top_tree) = children.next().unwrap();
 
-            let is_hovered = cursor.is_over(layout.bounds());
+            // A finger does not hover, so what it lands on is the base.
+            let is_hovered = !matches!(event, Event::Touch(_)) && cursor.is_over(layout.bounds());
 
             if matches!(event, Event::Window(window::Event::RedrawRequested(_))) {
                 let mut count_focused = operation::focusable::count();
