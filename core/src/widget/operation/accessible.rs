@@ -194,4 +194,7 @@ pub struct Accessible<'a> {
     /// Use this instead of [`description`](Self::description) when
     /// the description comes from a separate widget in the tree.
     pub described_by: Option<&'a widget::Id>,
+    /// Whether the widget reads as one node, standing for the text and static
+    /// nodes inside it. The controls inside are read after it.
+    pub merged: bool,
 }
