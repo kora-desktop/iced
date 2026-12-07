@@ -31,10 +31,16 @@ fn physical_size(scale: f32) -> Size<u32> {
 }
 
 fn load_font() {
-    iced_graphics::text::font_system()
-        .write()
-        .expect("Write font system")
-        .load_font(std::borrow::Cow::Borrowed(scenes::FONT));
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let mut fonts = iced_graphics::text::font_system().write().expect("Write font system");
+        // The system may have another version of it.
+        let db = fonts.raw().db_mut();
+        for id in db.faces().map(|face| face.id).collect::<Vec<_>>() {
+            db.remove_face(id);
+        }
+        fonts.load_font(std::borrow::Cow::Borrowed(scenes::FONT));
+    });
 }
 
 fn paint<R: Target + Headless>(name: &str, scale: f32, scene: impl FnOnce(&mut R)) -> Vec<u8> {

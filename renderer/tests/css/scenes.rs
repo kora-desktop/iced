@@ -225,25 +225,35 @@ thread_local! {
     pub static NO_TEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+fn text(content: &str, size: f32) -> Text<&str> {
+    Text {
+        content,
+        bounds: Size::new(400.0, 100.0),
+        size: size.into(),
+        line_height: LineHeight::Relative(1.25),
+        font: Font::with_name("Fira Sans"),
+        align_x: text::Alignment::Left,
+        align_y: alignment::Vertical::Top,
+        shaping: text::Shaping::Advanced,
+        wrapping: text::Wrapping::None,
+        ellipsis: text::Ellipsis::None,
+        hint_factor: None,
+        letter_spacing: None,
+    }
+}
+
+/// How wide some text is.
+fn width(content: &str, size: f32) -> f32 {
+    use iced_graphics::core::text::Paragraph as _;
+    iced_graphics::text::Paragraph::with_text(text(content, size)).min_bounds().width
+}
+
 pub fn label(renderer: &mut impl Target, content: &str, at: Point, size: f32, color: Color) {
     if NO_TEXT.get() {
         return;
     }
     renderer.fill_text(
-        Text {
-            content: content.to_owned(),
-            bounds: Size::new(400.0, 100.0),
-            size: size.into(),
-            line_height: LineHeight::Relative(1.25),
-            font: Font::with_name("Fira Sans"),
-            align_x: text::Alignment::Left,
-            align_y: alignment::Vertical::Top,
-            shaping: text::Shaping::Basic,
-            wrapping: text::Wrapping::None,
-            ellipsis: text::Ellipsis::None,
-            hint_factor: None,
-            letter_spacing: None,
-        },
+        text(content, size).with_content(content.to_owned()),
         at,
         color,
         rect(-1000.0, -1000.0, 3000.0, 3000.0),
@@ -869,15 +879,15 @@ thread_local! {
 /// Lines under text.
 fn lines(renderer: &mut impl Target) {
     let lines = [
-        ("Dotted line", 10.0, 120.0, LineStyle::Dotted),
-        ("Dashed line", 60.0, 127.0, LineStyle::Dashed),
-        ("Double line", 110.0, 124.0, LineStyle::Double),
-        ("Waves", 150.0, 68.0, LineStyle::Wavy),
+        ("Dotted line", 10.0, LineStyle::Dotted),
+        ("Dashed line", 60.0, LineStyle::Dashed),
+        ("Double line", 110.0, LineStyle::Double),
+        ("Waves", 150.0, LineStyle::Wavy),
     ];
-    for (content, top, length, style) in lines {
+    for (content, top, style) in lines {
         let line = Line {
             position: Point::new(20.0, top + 32.0),
-            length,
+            length: width(content, 24.0),
             thickness: 3.0,
             style,
             color: hex(0xff2d55),
