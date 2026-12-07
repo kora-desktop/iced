@@ -1,6 +1,7 @@
 use crate::Primitive;
 use crate::core::renderer::Quad;
 use crate::core::{Background, Color, Gradient, Point, Rectangle, Size, Transformation, Vector};
+use crate::gradient;
 use crate::graphics::{Image, Text};
 use crate::shadow;
 use crate::text;
@@ -112,8 +113,19 @@ impl Engine {
         let mask: &tiny_skia::Mask = clip_mask;
         let clip_mask = (force_clip || !physical_bounds.is_within(&clip_bounds)).then_some(mask);
 
+        let sampled = match background {
+            Background::Gradient(gradient) => {
+                gradient::sample(gradient, quad.bounds, transformation, clip_bounds)
+            }
+            Background::Color(_) => None,
+        };
+
         let paint = tiny_skia::Paint {
             shader: match background {
+                Background::Gradient(_) if sampled.is_some() => sampled.as_ref().map_or(
+                    tiny_skia::Shader::SolidColor(tiny_skia::Color::TRANSPARENT),
+                    gradient::Sampled::shader,
+                ),
                 Background::Color(color) => tiny_skia::Shader::SolidColor(into_color(*color)),
                 Background::Gradient(Gradient::Linear(linear)) => {
                     let (start, end) = linear.angle.to_distance(&quad.bounds);
@@ -167,18 +179,9 @@ impl Engine {
                         .flatten()
                         .map(|stop| (stop.offset, stop.color)),
                 ),
-                Background::Gradient(Gradient::Conic(conic)) => {
-                    // tiny_skia doesn't support conic gradients natively.
-                    // Fall back to a solid color from the first stop.
-                    let color = conic
-                        .stops
-                        .iter()
-                        .flatten()
-                        .next()
-                        .map(|stop| stop.color)
-                        .unwrap_or(Color::TRANSPARENT);
-
-                    tiny_skia::Shader::SolidColor(into_color(color))
+                // Nothing of it shows.
+                Background::Gradient(Gradient::Conic(_)) => {
+                    tiny_skia::Shader::SolidColor(tiny_skia::Color::TRANSPARENT)
                 }
             },
             anti_alias: true,
