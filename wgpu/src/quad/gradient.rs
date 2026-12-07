@@ -67,6 +67,7 @@ impl Pipeline {
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         constants_layout: &wgpu::BindGroupLayout,
+        shader: crate::shader::Prepared,
     ) -> Self {
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("iced_wgpu.quad.gradient.pipeline"),
@@ -75,7 +76,7 @@ impl Pipeline {
         });
 
         // On the web this is the WebGL variant, with fewer inter-stage varyings (see build.rs).
-        let shader = crate::shader::QUAD_GRADIENT.create(device, "iced_wgpu.quad.gradient.shader");
+        let shader = shader.create(device, "iced_wgpu.quad.gradient.shader");
 
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("iced_wgpu.quad.gradient.pipeline"),

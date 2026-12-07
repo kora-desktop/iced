@@ -1,0 +1,273 @@
+//! The gradients tiny-skia cannot draw, worked out pixel by pixel as the
+//! shaders of `iced_wgpu` do.
+use crate::core::css;
+use crate::core::gradient::{ColorStop, Conic, Gradient, Mix, Mode};
+use crate::core::{Color, Point, Rectangle, Transformation};
+
+use std::f32::consts::TAU;
+
+/// The colors of a gradient, and where they go.
+pub struct Sampled {
+    pixmap: tiny_skia::Pixmap,
+    /// From a pixel to the quad's own coordinates.
+    transform: tiny_skia::Transform,
+}
+
+impl Sampled {
+    pub fn shader(&self) -> tiny_skia::Shader<'_> {
+        tiny_skia::Pattern::new(
+            self.pixmap.as_ref(),
+            tiny_skia::SpreadMode::Pad,
+            tiny_skia::FilterQuality::Nearest,
+            1.0,
+            self.transform,
+        )
+    }
+}
+
+/// Works out a gradient over the part of `bounds` that shows. Returns `None` if
+/// tiny-skia can draw it, none of it shows, or the `css` feature is off.
+pub fn sample(
+    gradient: &Gradient,
+    bounds: Rectangle,
+    transformation: Transformation,
+    clip: Rectangle,
+) -> Option<Sampled> {
+    if !css::ENABLED {
+        return None;
+    }
+    let Mode {
+        repeat,
+        mix,
+        clockwise,
+    } = gradient.mode();
+    let stops = match gradient {
+        Gradient::Linear(linear) => &linear.stops,
+        Gradient::Radial(radial) => &radial.stops,
+        Gradient::Conic(conic) => &conic.stops,
+    };
+    let special = repeat || mix != Mix::Rgb;
+    if !special && !matches!(gradient, Gradient::Conic(_)) {
+        return None;
+    }
+
+    // Past the edges, for what antialiasing touches.
+    let shown = (bounds * transformation)
+        .expand(1.0)
+        .intersection(&clip.expand(1.0))?;
+    let (left, top) = (shown.x.floor(), shown.y.floor());
+    let width = ((shown.x + shown.width).ceil() - left) as u32;
+    let height = ((shown.y + shown.height).ceil() - top) as u32;
+    let mut pixmap = tiny_skia::Pixmap::new(width, height)?;
+
+    let stops: Vec<ColorStop> = stops.iter().copied().flatten().collect();
+    let place = along(gradient, bounds);
+    let inverse = transformation.inverse();
+    let wheel = matches!(gradient, Gradient::Conic(_)) && !clockwise && !special;
+
+    for (index, pixel) in pixmap.pixels_mut().iter_mut().enumerate() {
+        let x = left + (index as u32 % width) as f32 + 0.5;
+        let y = top + (index as u32 / width) as f32 + 0.5;
+        let at = place(Point::new(x, y) * inverse);
+        let [r, g, b, a] = if wheel {
+            on_wheel(&stops, at)
+        } else {
+            color_at(&stops, at, repeat, mix)
+        };
+        let byte = |value: f32| (value * 255.0).round().clamp(0.0, 255.0) as u8;
+        let a = byte(a);
+
+        // The pixels have blue first.
+        if let Some(color) = tiny_skia::PremultipliedColorU8::from_rgba(
+            byte(b).min(a),
+            byte(g).min(a),
+            byte(r).min(a),
+            a,
+        ) {
+            *pixel = color;
+        }
+    }
+
+    let corner = Point::new(left, top) * inverse;
+    let scale = inverse.scale_factor();
+    Some(Sampled {
+        pixmap,
+        transform: tiny_skia::Transform::from_row(scale, 0.0, 0.0, scale, corner.x, corner.y),
+    })
+}
+
+/// How far along a gradient each point is.
+fn along(gradient: &Gradient, bounds: Rectangle) -> Box<dyn Fn(Point) -> f32> {
+    let part = |center: Point| {
+        Point::new(
+            bounds.x + center.x * bounds.width,
+            bounds.y + center.y * bounds.height,
+        )
+    };
+
+    match *gradient {
+        Gradient::Linear(linear) => {
+            let (start, end) = linear.angle.to_distance(&bounds);
+            let line = end - start;
+            let length = (line.x * line.x + line.y * line.y).max(f32::EPSILON);
+            Box::new(move |point| {
+                let from = point - start;
+                (from.x * line.x + from.y * line.y) / length
+            })
+        }
+        Gradient::Radial(radial) => {
+            let center = part(radial.center);
+            let x = (radial.radius_x * bounds.width).max(f32::EPSILON);
+            let y = (radial.radius_y * bounds.height).max(f32::EPSILON);
+            Box::new(move |point| ((point.x - center.x) / x).hypot((point.y - center.y) / y))
+        }
+        Gradient::Conic(Conic { center, angle, .. }) => {
+            let center = part(center);
+            let clockwise = gradient.mode().clockwise;
+            Box::new(move |point| {
+                let from = point - center;
+                let y = if clockwise { from.y } else { -from.y };
+                ((y.atan2(from.x) - angle.0) / TAU).rem_euclid(1.0)
+            })
+        }
+    }
+}
+
+/// The premultiplied color of a gradient.
+fn color_at(stops: &[ColorStop], at: f32, repeat: bool, mix: Mix) -> [f32; 4] {
+    let (Some(first), Some(last)) = (stops.first(), stops.last()) else {
+        return [0.0; 4];
+    };
+    let length = last.offset - first.offset;
+    let at = if repeat && length > 0.0 {
+        first.offset + (at - first.offset).rem_euclid(length)
+    } else {
+        at
+    };
+
+    if at <= first.offset {
+        return premultiplied(first.color);
+    }
+    stops
+        .windows(2)
+        .find(|pair| pair[0].offset <= at && at < pair[1].offset)
+        .map_or(premultiplied(last.color), |pair| {
+            let factor = (at - pair[0].offset) / (pair[1].offset - pair[0].offset);
+            mixed(pair[0].color, pair[1].color, factor, mix)
+        })
+}
+
+/// The premultiplied color of a conic gradient that goes back to its first
+/// stop.
+fn on_wheel(stops: &[ColorStop], at: f32) -> [f32; 4] {
+    let (Some(first), Some(last)) = (stops.first(), stops.last()) else {
+        return [0.0; 4];
+    };
+    if at >= last.offset || at <= first.offset {
+        let length = (1.0 - last.offset + first.offset).max(f32::EPSILON);
+        let past = (at - last.offset).rem_euclid(1.0);
+        return mixed(last.color, first.color, (past / length).min(1.0), Mix::Rgb);
+    }
+    stops
+        .windows(2)
+        .find(|pair| pair[0].offset <= at && at <= pair[1].offset)
+        .map_or([0.0; 4], |pair| {
+            let length = (pair[1].offset - pair[0].offset).max(f32::EPSILON);
+            let t = ((at - pair[0].offset) / length).clamp(0.0, 1.0);
+            let eased = t * t * (3.0 - 2.0 * t);
+            mixed(pair[0].color, pair[1].color, eased, Mix::Rgb)
+        })
+}
+
+fn premultiplied(color: Color) -> [f32; 4] {
+    [
+        color.r * color.a,
+        color.g * color.a,
+        color.b * color.a,
+        color.a,
+    ]
+}
+
+fn lerp(from: f32, to: f32, factor: f32) -> f32 {
+    from + (to - from) * factor
+}
+
+fn mixed(from: Color, to: Color, factor: f32, mix: Mix) -> [f32; 4] {
+    if mix == Mix::Rgb {
+        let (from, to) = (premultiplied(from), premultiplied(to));
+        return [0, 1, 2, 3].map(|i| lerp(from[i], to[i], factor));
+    }
+
+    let alpha = lerp(from.a, to.a, factor);
+    // Premultiplied, mixed, and back.
+    let blend = |a: f32, b: f32| lerp(a * from.a, b * to.a, factor) / alpha.max(1.0e-4);
+    let (a, b) = (oklab(from), oklab(to));
+    let color = if mix == Mix::Oklch {
+        let chroma = [a[1].hypot(a[2]), b[1].hypot(b[2])];
+        let mut hue = [a[2].atan2(a[1]), b[2].atan2(b[1])];
+        // A gray has no hue of its own.
+        if chroma[0] < 0.002 {
+            hue[0] = hue[1];
+        }
+        if chroma[1] < 0.002 {
+            hue[1] = hue[0];
+        }
+        let turn = hue[1] - hue[0];
+        let hue = hue[0] + (turn - TAU * (turn / TAU).round()) * factor;
+        let chroma = blend(chroma[0], chroma[1]);
+        [blend(a[0], b[0]), chroma * hue.cos(), chroma * hue.sin()]
+    } else {
+        [0, 1, 2].map(|i| blend(a[i], b[i]))
+    };
+
+    premultiplied(from_oklab(color, alpha))
+}
+
+fn oklab(color: Color) -> [f32; 3] {
+    let [r, g, b, _] = color.into_linear();
+    let l = (0.412_221_47 * r + 0.536_332_5 * g + 0.051_445_995 * b).cbrt();
+    let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
+    let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
+    [
+        0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s,
+        1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
+        0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s,
+    ]
+}
+
+fn from_oklab([l, a, b]: [f32; 3], alpha: f32) -> Color {
+    let long = (l + 0.396_337_78 * a + 0.215_803_76 * b).powi(3);
+    let medium = (l - 0.105_561_346 * a - 0.063_854_17 * b).powi(3);
+    let short = (l - 0.089_484_18 * a - 1.291_485_5 * b).powi(3);
+    let unit = |value: f32| value.clamp(0.0, 1.0);
+
+    Color::from_linear_rgba(
+        unit(4.076_741_7 * long - 3.307_711_6 * medium + 0.230_969_94 * short),
+        unit(-1.268_438 * long + 2.609_757_4 * medium - 0.341_319_38 * short),
+        unit(-0.004_196_086_3 * long - 0.703_418_6 * medium + 1.707_614_7 * short),
+        alpha,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oklab_goes_there_and_back() {
+        let color = Color::from_rgb(0.2, 0.5, 0.9);
+        let back = from_oklab(oklab(color), 1.0);
+        assert!((back.r - 0.2).abs() < 1.0e-3 && (back.g - 0.5).abs() < 1.0e-3);
+        assert!((back.b - 0.9).abs() < 1.0e-3);
+    }
+
+    #[test]
+    fn a_repeating_gradient_starts_over() {
+        let stop = |offset, color| ColorStop { offset, color };
+        let stops = [stop(0.2, Color::BLACK), stop(0.4, Color::WHITE)];
+        let gray = |at| color_at(&stops, at, true, Mix::Rgb)[0];
+        for at in [0.1, 0.3, 0.5, 2.3] {
+            assert!((gray(at) - 0.5).abs() < 1.0e-3, "{at}: {}", gray(at));
+        }
+    }
+}

@@ -4,6 +4,7 @@ mod solid;
 use gradient::Gradient;
 use solid::Solid;
 
+use crate::core::css;
 use crate::core::{Background, Rectangle, Transformation};
 use crate::graphics;
 use crate::graphics::{Shell, color};
@@ -88,6 +89,7 @@ pub struct Pipeline {
     /// Built when a gradient is first drawn: its shader is the costliest to compile, and most
     /// first frames have none.
     gradient: Arc<OnceLock<gradient::Pipeline>>,
+    css_gradient: css::Only<Arc<OnceLock<gradient::Pipeline>>>,
     constant_layout: wgpu::BindGroupLayout,
     device: wgpu::Device,
     format: wgpu::TextureFormat,
@@ -120,8 +122,16 @@ impl State {
                 .push(Layer::new(device, &pipeline.constant_layout));
         }
 
-        if !quads.gradients.is_empty() {
-            let _ = pipeline.gradient();
+        for (kind, _) in &quads.order {
+            match kind {
+                Kind::Gradient => {
+                    let _ = pipeline.gradient();
+                }
+                Kind::CssGradient => {
+                    let _ = pipeline.css_gradient();
+                }
+                Kind::Solid => {}
+            }
         }
         if quads.effects {
             let _ = pipeline.solid.effects();
@@ -200,6 +210,17 @@ impl State {
 
                         gradient_offset += count;
                     }
+                    Kind::CssGradient => {
+                        if let Some(pipeline) = pipeline.css_gradient() {
+                            pipeline.render(
+                                render_pass,
+                                &layer.constants,
+                                &layer.gradient,
+                                gradient_offset..(gradient_offset + count),
+                            );
+                        }
+                        gradient_offset += count;
+                    }
                 }
             }
         }
@@ -232,6 +253,7 @@ impl Pipeline {
         Self {
             solid: solid::Pipeline::new(device, format, &constant_layout, shell),
             gradient: Arc::default(),
+            css_gradient: css::Only::default(),
             constant_layout,
             device: device.clone(),
             format,
@@ -242,11 +264,33 @@ impl Pipeline {
         crate::pipeline_cache::used(crate::pipeline_cache::QUAD_GRADIENT);
         self.gradient.get_or_init(|| {
             let pipeline = crate::debug::trace::with("quad gradient pipeline", || {
-                gradient::Pipeline::new(&self.device, self.format, &self.constant_layout)
+                gradient::Pipeline::new(
+                    &self.device,
+                    self.format,
+                    &self.constant_layout,
+                    crate::shader::QUAD_GRADIENT,
+                )
             });
             crate::pipeline_cache::built(&self.device);
             pipeline
         })
+    }
+
+    pub(crate) fn css_gradient(&self) -> Option<&gradient::Pipeline> {
+        let pipeline = self.css_gradient.get()?;
+        crate::pipeline_cache::used(crate::pipeline_cache::QUAD_GRADIENT_CSS);
+        Some(pipeline.get_or_init(|| {
+            let pipeline = crate::debug::trace::with("quad CSS gradient pipeline", || {
+                gradient::Pipeline::new(
+                    &self.device,
+                    self.format,
+                    &self.constant_layout,
+                    crate::shader::QUAD_GRADIENT_CSS,
+                )
+            });
+            crate::pipeline_cache::built(&self.device);
+            pipeline
+        }))
     }
 
     #[cfg(any(
@@ -398,15 +442,18 @@ impl Batch {
                 Kind::Solid
             }
             Background::Gradient(gradient) => {
-                self.gradients.push(Gradient {
-                    gradient: graphics::gradient::pack(
-                        gradient,
-                        Rectangle::new(quad.position.into(), quad.size.into()),
-                    ),
-                    quad,
-                });
+                let gradient = graphics::gradient::pack(
+                    gradient,
+                    Rectangle::new(quad.position.into(), quad.size.into()),
+                );
+                let is_css = gradient.is_css();
+                self.gradients.push(Gradient { gradient, quad });
 
-                Kind::Gradient
+                if is_css {
+                    Kind::CssGradient
+                } else {
+                    Kind::Gradient
+                }
             }
         };
 
@@ -442,6 +489,8 @@ enum Kind {
     Solid,
     /// A gradient quad
     Gradient,
+    /// A gradient quad only the `css` feature draws
+    CssGradient,
 }
 
 fn color_target_state(format: wgpu::TextureFormat) -> [Option<wgpu::ColorTargetState>; 1] {

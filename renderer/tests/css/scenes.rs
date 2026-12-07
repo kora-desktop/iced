@@ -128,6 +128,18 @@ pub const SCENES: &[Scene] = &[
 <div style='left:220px;top:110px;width:90px;height:80px;background:linear-gradient(90deg,#34c75980 50%,transparent 50%) 0 0 / 16px 16px,linear-gradient(180deg,#3478f680 50%,transparent 50%) 0 0 / 16px 16px'></div>",
         tolerance: 0.01,
     },
+    Scene {
+        name: "gradients",
+        html: "<style>.g{width:90px;height:80px;border-radius:12px}</style>
+<div class=g style='left:10px;top:10px;background:conic-gradient(from 30deg,#ff2d55,#ffcc00 30%,#34c759 60%,#3478f6)'></div>
+<div class=g style='left:115px;top:10px;background:repeating-linear-gradient(45deg,#1c1c1e 0 5%,#ffcc00 5% 10%)'></div>
+<div class=g style='left:220px;top:10px;background:repeating-radial-gradient(45px 40px,#3478f6 10%,white 30%)'></div>
+<div class=g style='left:10px;top:110px;background:linear-gradient(90deg in oklch,#ff2d55,#3478f6)'></div>
+<div class=g style='left:115px;top:110px;background:linear-gradient(90deg in oklab,#ffcc00,#3478f6 70%,transparent)'></div>
+<div class=g style='left:220px;top:110px;background:repeating-conic-gradient(#8e8e93 0 12.5%,#e5e5ea 12.5% 25%)'></div>",
+        // A pixel on a sharp edge may fall on either side.
+        tolerance: 0.02,
+    },
 ];
 
 pub fn draw<R: Target>(name: &str, renderer: &mut R) {
@@ -142,6 +154,7 @@ pub fn draw<R: Target>(name: &str, renderer: &mut R) {
         "blends" => blends(renderer),
         "masks" => masks(renderer),
         "tiles" => tiles(renderer),
+        "gradients" => gradients(renderer),
         _ => unreachable!("{name} is not drawn"),
     }
 }
@@ -659,5 +672,69 @@ fn tiles(renderer: &mut impl Target) {
         tiled(renderer, tile, area, tile.size(), |renderer| {
             fill(renderer, half, color);
         });
+    }
+}
+
+/// Stops that may share an offset, for a sharp edge.
+fn stops<const N: usize>(stops: [(f32, Color); N]) -> [Option<gradient::ColorStop>; 8] {
+    let mut all = [None; 8];
+    for (slot, (offset, color)) in all.iter_mut().zip(stops) {
+        *slot = Some(gradient::ColorStop { offset, color });
+    }
+    all
+}
+
+fn gradients(renderer: &mut impl Target) {
+    let center = Point::new(0.5, 0.5);
+    let quarter = std::f32::consts::FRAC_PI_2;
+    let (red, yellow, green, blue) = (hex(0xff2d55), hex(0xffcc00), hex(0x34c759), hex(0x3478f6));
+    let (dark, light) = (hex(0x8e8e93), hex(0xe5e5ea));
+    let black = hex(0x1c1c1e);
+
+    let mut striped = gradient::Linear::new(Degrees(45.0)).repeating();
+    striped.stops = stops([(0.0, black), (0.05, black), (0.05, yellow), (0.1, yellow)]);
+    let mut pie = gradient::Conic::new(center, -quarter)
+        .clockwise()
+        .repeating();
+    pie.stops = stops([(0.0, dark), (0.125, dark), (0.125, light), (0.25, light)]);
+
+    let gradients: [Gradient; 6] = [
+        gradient::Conic::new(center, Radians::from(Degrees(30.0 - 90.0)))
+            .clockwise()
+            .add_stop(0.0, red)
+            .add_stop(0.3, yellow)
+            .add_stop(0.6, green)
+            .add_stop(1.0, blue)
+            .into(),
+        striped.into(),
+        gradient::Radial::new(center, 0.5)
+            .add_stop(0.1, blue)
+            .add_stop(0.3, Color::WHITE)
+            .repeating()
+            .into(),
+        gradient::Linear::new(Degrees(90.0))
+            .add_stop(0.0, red)
+            .add_stop(1.0, blue)
+            .mix(gradient::Mix::Oklch)
+            .into(),
+        gradient::Linear::new(Degrees(90.0))
+            .add_stop(0.0, yellow)
+            .add_stop(0.7, blue)
+            .add_stop(1.0, Color::TRANSPARENT)
+            .mix(gradient::Mix::Oklab)
+            .into(),
+        pie.into(),
+    ];
+
+    for (index, gradient) in gradients.into_iter().enumerate() {
+        let (column, row) = ((index % 3) as f32, (index / 3) as f32);
+        renderer.fill_quad(
+            Quad {
+                bounds: rect(10.0 + column * 105.0, 10.0 + row * 100.0, 90.0, 80.0),
+                border: border::rounded(12.0),
+                ..Quad::default()
+            },
+            Background::Gradient(gradient),
+        );
     }
 }
