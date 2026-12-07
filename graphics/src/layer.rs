@@ -459,19 +459,13 @@ mod tests {
 
         for (under, over) in [(0.0, 12.0), (12.0, 0.0), (8.0, 12.0)] {
             assert_eq!(
-                merged(&[
-                    (a, under, &[(QUAD, "under")]),
-                    (a, over, &[(QUAD, "over")])
-                ]),
+                merged(&[(a, under, &[(QUAD, "under")]), (a, over, &[(QUAD, "over")])]),
                 [(a, under, vec!["under"]), (a, over, vec!["over"])]
             );
         }
 
         assert_eq!(
-            merged(&[
-                (a, 12.0, &[(QUAD, "under")]),
-                (a, 12.0, &[(QUAD, "over")])
-            ]),
+            merged(&[(a, 12.0, &[(QUAD, "under")]), (a, 12.0, &[(QUAD, "over")])]),
             [(a, 12.0, vec!["under", "over"])]
         );
     }
