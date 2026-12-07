@@ -261,7 +261,6 @@ impl Renderer {
     /// the frames that need them.
     pub fn release_memory(&mut self) {
         self.engine.raster.wait();
-        self.group_pool.trim();
         self.recall_belt = false;
         self.blur_cache = blur::TextureCache::new();
         self.group_pool = group::Pool::default();
@@ -310,6 +309,7 @@ impl Renderer {
     ) -> wgpu::CommandEncoder {
         // Writes to the queue now would go out with the frame in flight.
         self.engine.raster.wait();
+        self.group_pool.trim();
 
         if std::mem::take(&mut self.recall_belt) {
             self.staging_belt.recall();

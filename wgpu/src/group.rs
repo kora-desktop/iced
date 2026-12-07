@@ -88,8 +88,15 @@ impl Pool {
         });
     }
 
-    /// A texture that holds at least `size`, and not much more.
-    pub fn acquire(&mut self, compositor: Compositor<'_>, size: Size<u32>, exact: bool) -> Target {
+    /// A texture that holds at least `size`, and not much more. One pixel of
+    /// it, if it is a `picture` there is no room for.
+    pub fn acquire(
+        &mut self,
+        compositor: Compositor<'_>,
+        size: Size<u32>,
+        exact: bool,
+        picture: bool,
+    ) -> Target {
         let frame = compositor.viewport.physical_size();
         let size = Size::new(size.width.max(1), size.height.max(1));
         let wanted = if exact {
@@ -131,7 +138,7 @@ impl Pool {
                 if held(self) > limit {
                     self.free.retain(|target| target.unused == 0);
                 }
-                let wanted = if held(self) > limit {
+                let wanted = if picture && held(self) > limit {
                     Size::new(1, 1)
                 } else {
                     wanted
@@ -378,8 +385,14 @@ impl Pass {
                     compositor,
                     physical_size(picture, compositor.viewport.scale_factor()),
                     false,
+                    true,
                 ),
-                None => pool.acquire(compositor, compositor.viewport.physical_size(), true),
+                None => pool.acquire(
+                    compositor,
+                    compositor.viewport.physical_size(),
+                    true,
+                    region.picture().is_some(),
+                ),
             };
             self.open.push(Open {
                 region: *region,
