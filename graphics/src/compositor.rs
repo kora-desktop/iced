@@ -148,6 +148,10 @@ pub enum SurfaceError {
     /// The underlying surface has changed, and therefore the surface must be updated.
     #[error("The underlying surface has changed, and therefore the surface must be updated.")]
     Outdated,
+    /// Presenting panicked, as a broken connection to the display server makes it. The
+    /// surface must be updated, but may well fail again.
+    #[error("Presenting the surface panicked")]
+    Panicked,
     /// The swap chain has been lost and needs to be recreated.
     #[error("The surface has been lost and needs to be recreated")]
     Lost,
