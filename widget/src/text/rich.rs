@@ -493,17 +493,22 @@ where
                 let layout_width = layout.bounds().width;
                 let is_truncated = state.paragraph.is_truncated();
 
-                for highlight in span
+                // The focus goes around the link, clear of its letters.
+                let around = focus_highlight.map(|highlight| (highlight, highlight.border.width));
+
+                for (highlight, margin) in span
                     .highlight
                     .into_iter()
                     .chain(hover_highlight)
-                    .chain(focus_highlight)
+                    .map(|highlight| (highlight, 0.0))
+                    .chain(around)
                 {
                     for bounds in &regions {
                         let bounds = Rectangle::new(
                             bounds.position() - Vector::new(span.padding.left, span.padding.top),
                             bounds.size() + Size::new(span.padding.x(), span.padding.y()),
-                        );
+                        )
+                        .expand(margin);
 
                         renderer.fill_quad(
                             renderer::Quad {
