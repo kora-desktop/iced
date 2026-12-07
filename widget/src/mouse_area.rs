@@ -350,6 +350,10 @@ fn update_hover<Message: Clone, Theme, Renderer>(
     let was_hovered = state.is_hovered;
 
     if matches!(event, Event::Touch(_)) {
+        if state.is_tapped == state.tap.is_lit() {
+            return;
+        }
+
         // The finger's own place is not hover; only a tap is.
         state.is_hovered = state.tap.is_lit();
         state.cursor_position = None;

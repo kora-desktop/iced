@@ -959,6 +959,18 @@ where
                 if shell.is_event_captured() {
                     return;
                 }
+
+                // As in a `Stack`, a finger on the top is not on the base.
+                if is_visible
+                    && matches!(event, Event::Touch(touch::Event::FingerPressed { .. }))
+                    && self
+                        .top
+                        .as_widget()
+                        .mouse_interaction(top_tree, top_layout, cursor, viewport, renderer)
+                        != mouse::Interaction::None
+                {
+                    return;
+                }
             };
 
             self.base.as_widget_mut().update(
