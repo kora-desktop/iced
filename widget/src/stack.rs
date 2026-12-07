@@ -428,9 +428,12 @@ where
                     .mouse_interaction(tree, layout, cursor, viewport, renderer);
 
                 if interaction != mouse::Interaction::None {
-                    // A covered layer would still read the press's own position, so
-                    // the press stops here. It is not captured: an enclosing
-                    // scrollable can still turn it into a drag.
+                    // A finger has no hover: it lands on the layer that shows a cursor
+                    // under it, even one that takes no press, and a covered layer would
+                    // still read the press's own position. So the press stops here,
+                    // where a mouse press goes on with the cursor levitating (a field
+                    // below then sees it as a press outside). It is not captured: an
+                    // enclosing scrollable can still turn it into a drag.
                     if matches!(event, Event::Touch(touch::Event::FingerPressed { .. })) {
                         return;
                     }

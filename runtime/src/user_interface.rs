@@ -895,21 +895,24 @@ impl State {
     }
 }
 
-/// Where the finger of a touch event is.
+/// Where a finger came down or left, for the cursor of that event.
+///
+/// One batch can hold several fingers, and the batch's cursor is where the last
+/// one was, so a press or a lift is judged at its own finger. A move keeps the
+/// batch's cursor: hover follows one pointer as before, and a widget that follows
+/// one finger reads that finger's own moves.
 fn finger_position(event: &Event) -> Option<Point> {
     match event {
         Event::Touch(
-            touch::Event::FingerPressed { position, .. }
-            | touch::Event::FingerMoved { position, .. }
-            | touch::Event::FingerLifted { position, .. }
-            | touch::Event::FingerLost { position, .. },
-        ) => Some(*position),
+            touch @ (touch::Event::FingerPressed { .. }
+            | touch::Event::FingerLifted { .. }
+            | touch::Event::FingerLost { .. }),
+        ) => Some(touch.position()),
         _ => None,
     }
 }
 
-/// The cursor a widget sees for an event. A touch event brings its own finger, since
-/// one batch can hold several fingers and the batch's cursor is where the last one was.
+/// The cursor a widget sees for an event.
 fn finger_cursor(event: &Event, cursor: mouse::Cursor) -> mouse::Cursor {
     finger_position(event).map_or(cursor, mouse::Cursor::Available)
 }
