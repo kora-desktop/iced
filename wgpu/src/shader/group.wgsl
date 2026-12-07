@@ -12,6 +12,10 @@ struct Uniforms {
     // xy: the part of the texture the picture fills. z: the opacity. w: how it
     // is blended.
     params: vec4<f32>,
+    // Where the tiles show: left, top, right and bottom, in tiles.
+    area: vec4<f32>,
+    // xy: how far a tile is from the next, in tiles. zw: half a pixel.
+    step: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -95,6 +99,22 @@ fn fs_mask(input: VertexOutput) -> @location(0) vec4<f32> {
     let kept = select(0.0, color.a * u.params.z, inside);
     // Outside a rounded clip, nothing is masked.
     return vec4<f32>(0.0, 0.0, 0.0, mix(1.0, kept, inside_clip(input.position.xy)));
+}
+
+// Repeats the picture all over its area.
+@fragment
+fn fs_tiles(input: VertexOutput) -> @location(0) vec4<f32> {
+    let at = u.inverse * vec4<f32>(input.position.xy, 0.0, 1.0);
+    let uv = at.xy / at.w;
+    let tile = uv - u.step.xy * floor(uv / u.step.xy);
+    let shows = at.w > 0.0
+        && all(uv >= u.area.xy)
+        && all(uv < u.area.zw)
+        && all(tile < vec2<f32>(1.0));
+    // A tile's edge does not fade into the next one.
+    let inside = clamp(tile, u.step.zw, max(1.0 - u.step.zw, u.step.zw));
+    let color = textureSampleLevel(u_texture, u_sampler, inside * u.params.xy, 0.0);
+    return select(vec4<f32>(0.0), color, shows) * u.params.z * inside_clip(input.position.xy);
 }
 
 fn luminosity(color: vec3<f32>) -> f32 {

@@ -4,7 +4,7 @@
 //! and composited at its opacity, or through its stretch. A group with a
 //! [`Picture`] (see [`crate::graphics::group`]) is drawn in the corner of a
 //! texture no larger than the picture, and composited through its matrix.
-use crate::core::renderer::Blend;
+use crate::core::renderer::{Blend, Tile};
 use crate::core::{Matrix, Rectangle, Size, Transformation};
 use crate::filter::Filters;
 use crate::graphics::Viewport;
@@ -356,8 +356,11 @@ impl Pass {
     ) {
         let scale_factor = compositor.viewport.scale_factor();
         let frame = Rectangle::<f32>::from(Rectangle::with_size(self.frame));
-        let Some(scissor) = (picture.clip * scale_factor)
-            .intersection(&frame)
+        // A tiled picture covers its whole area, and a mask its whole clip.
+        let Some(scissor) = (picture.area() * scale_factor)
+            .expand(1.0)
+            .intersection(&(picture.clip * scale_factor))
+            .and_then(|area| area.intersection(&frame))
             .and_then(Rectangle::snap)
             .map(|scissor| self.clip(scissor))
             .filter(|scissor| scissor.width > 0 && scissor.height > 0)
@@ -383,6 +386,7 @@ impl Pass {
 
         pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
         pass.set_pipeline(match picture.blend {
+            _ if picture.tile.is_some() => &pipeline.tiles,
             Blend::Mask => &pipeline.mask,
             Blend::PlusLighter => &pipeline.lighter,
             _ if below.is_some() => &pipeline.blend,
@@ -488,6 +492,10 @@ struct Uniforms {
     /// xy: the part of the texture the picture fills. z: the opacity. w: how
     /// it is blended.
     params: [f32; 4],
+    /// Where the tiles show: left, top, right and bottom, in tiles.
+    area: [f32; 4],
+    /// xy: how far a tile is from the next, in tiles. zw: half a pixel.
+    step: [f32; 4],
 }
 
 /// The pipeline that composites a picture.
@@ -496,6 +504,7 @@ pub struct Pipeline {
     over: wgpu::RenderPipeline,
     lighter: wgpu::RenderPipeline,
     mask: wgpu::RenderPipeline,
+    tiles: wgpu::RenderPipeline,
     blend: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -605,6 +614,11 @@ impl Pipeline {
                 Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             ),
             lighter: pipeline("vs_main", "fs_main", Some(both(component(One, One)))),
+            tiles: pipeline(
+                "vs_mask",
+                "fs_tiles",
+                Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            ),
             mask: pipeline("vs_mask", "fs_mask", Some(both(component(Zero, SrcAlpha)))),
             blend: pipeline("vs_main", "fs_blend", None),
             layout,
@@ -640,8 +654,18 @@ impl Pipeline {
         matrix[4..8].copy_from_slice(&column(4, size.height as f32 / scale_factor));
         matrix[12..16].copy_from_slice(&column(12, 1.0));
 
+        // A tile repeats at its own size, and any other picture on whole pixels.
+        let across = if picture.tile.is_some() {
+            picture.size * scale_factor
+        } else {
+            Size::new(size.width as f32, size.height as f32)
+        };
+        let tile = picture.tile.unwrap_or(Tile {
+            area: Rectangle::with_size(picture.size),
+            step: picture.size,
+        });
         let inverse = (picture.matrix.within(Transformation::scale(scale_factor))
-            * Matrix::scale(size.width as f32, size.height as f32))
+            * Matrix::scale(across.width, across.height))
         .inverse()
         .unwrap_or(Matrix::translate(-1.0, -1.0) * Matrix::scale(0.0, 0.0));
 
@@ -661,10 +685,22 @@ impl Pipeline {
                     clip: [clip.x, clip.y, clip.width, clip.height],
                     radii,
                     params: [
-                        size.width as f32 / source.size.width as f32,
-                        size.height as f32 / source.size.height as f32,
+                        across.width / source.size.width as f32,
+                        across.height / source.size.height as f32,
                         picture.opacity,
                         picture.blend as u32 as f32,
+                    ],
+                    area: [
+                        tile.area.x / picture.size.width,
+                        tile.area.y / picture.size.height,
+                        (tile.area.x + tile.area.width) / picture.size.width,
+                        (tile.area.y + tile.area.height) / picture.size.height,
+                    ],
+                    step: [
+                        tile.step.width / picture.size.width,
+                        tile.step.height / picture.size.height,
+                        0.5 / across.width,
+                        0.5 / across.height,
                     ],
                 }),
                 usage: wgpu::BufferUsages::UNIFORM,

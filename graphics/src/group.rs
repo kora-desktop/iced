@@ -5,7 +5,7 @@
 //! picture of their own, no larger than the frame, that holds only what can
 //! show. Every renderer then draws them as it draws a frame, and composites
 //! the picture with [`Picture::matrix`].
-use crate::core::renderer::{Blend, Group};
+use crate::core::renderer::{Blend, Group, Tile};
 use crate::core::{Matrix, Point, Rectangle, Size, Transformation, border};
 use crate::filter;
 
@@ -38,6 +38,8 @@ pub struct Picture {
     pub opacity: f32,
     /// How it is put onto what is below.
     pub blend: Blend,
+    /// How it is repeated, in its own lengths.
+    pub tile: Option<Tile>,
     /// Whether the picture must be as large as the frame, because something
     /// in it can only draw on a target of that size.
     pub full: bool,
@@ -51,8 +53,11 @@ impl Picture {
             return self.clip;
         }
 
+        let drawn = self
+            .tile
+            .map_or(Rectangle::with_size(self.size), |tile| tile.area);
         self.matrix
-            .bounds(Rectangle::with_size(self.size))
+            .bounds(drawn)
             .map_or(Some(self.clip), |bounds| bounds.intersection(&self.clip))
             .unwrap_or(Rectangle::new(self.clip.position(), Size::ZERO))
     }
@@ -147,6 +152,7 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
         && group.filters.is_empty()
         && group.blend == Blend::Normal
         && !group.isolated
+        && group.tile.is_none()
         && let Some(transformation) = moved
     {
         return Placement::Direct(transformation);
@@ -166,11 +172,28 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
     let filters = filter::steps(&group.filters, transformation.scale_factor());
     let reach = filter::reach(&filters).min(at.frame.width.max(at.frame.height));
     let drawn = bounds * transformation;
-    let region = region(drawn, reach, matrix, at);
+    let region = if group.tile.is_some() {
+        whole(drawn, matrix, at)
+    } else {
+        region(drawn, reach, matrix, at)
+    };
     let scale = raster_scale(matrix, region)
         .min(at.frame.width / region.width)
         .min(at.frame.height / region.height);
     let size = Size::new(region.width * scale, region.height * scale);
+
+    let tile = group.tile.map(|tile| {
+        let corner = Transformation::translate(-region.x, -region.y);
+        let shrink = Transformation::scale(scale) * corner;
+        let apart = |step: f32, length: f32| (step * transformation.scale_factor()).max(length);
+        Tile {
+            area: tile.area * transformation * shrink,
+            step: Size::new(
+                apart(tile.step.width, drawn.width) * scale,
+                apart(tile.step.height, drawn.height) * scale,
+            ),
+        }
+    });
 
     // Every filter draws the picture again.
     let area = size.width * size.height;
@@ -198,10 +221,32 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
             clip_radius: at.clip_radius,
             filters: filter::steps(&group.filters, transformation.scale_factor() * scale),
             opacity,
-            blend: group.blend,
+            blend: if tile.is_some() {
+                Blend::Normal
+            } else {
+                group.blend
+            },
+            tile,
             full: false,
         },
         to_picture * transformation,
+    )
+}
+
+/// All of a tile, starting on a whole pixel if it can.
+fn whole(drawn: Rectangle, matrix: Matrix, at: Place) -> Rectangle {
+    let pixel = 1.0 / at.scale_factor;
+    let snap = |value: f32| {
+        if matrix == Matrix::IDENTITY {
+            (value * at.scale_factor).round() * pixel
+        } else {
+            value
+        }
+    };
+
+    Rectangle::new(
+        Point::new(snap(drawn.x), snap(drawn.y)),
+        Size::new(drawn.width.max(pixel), drawn.height.max(pixel)),
     )
 }
 
@@ -359,6 +404,31 @@ mod tests {
             };
             assert!(picture.size.width <= 400.0 && picture.size.height <= 300.0);
         }
+    }
+
+    #[test]
+    fn a_tile_is_drawn_once_and_whole() {
+        let area = Rectangle::new(Point::new(-1000.0, 0.0), Size::new(5000.0, 100.0));
+        let group = Group {
+            tile: Some(Tile {
+                area,
+                step: Size::new(10.0, 30.0),
+            }),
+            ..Group::default()
+        };
+        let bounds = Rectangle::new(Point::new(-400.0, 0.0), Size::new(20.0, 20.0));
+        let Placement::Picture(picture, _) = place(&group, bounds, at(), &mut Budget::default())
+        else {
+            panic!("a picture");
+        };
+        assert_eq!(picture.size, Size::new(20.0, 20.0));
+        let tile = picture.tile.expect("a tile");
+        assert_eq!(tile.step, Size::new(20.0, 30.0));
+        assert_eq!(tile.area.x, -600.0);
+        assert_eq!(
+            picture.area(),
+            Rectangle::new(Point::ORIGIN, Size::new(400.0, 100.0))
+        );
     }
 
     #[test]
