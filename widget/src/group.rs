@@ -1,4 +1,4 @@
-//! Draw a widget as one picture: transformed and faded as a whole.
+//! Draw a widget as one picture: transformed, faded and filtered as a whole.
 use crate::core::layout;
 use crate::core::mouse;
 use crate::core::overlay;
@@ -12,7 +12,7 @@ use crate::core::{
 };
 
 /// A widget that draws its content as one picture, like a CSS element with a
-/// `transform` or an `opacity`.
+/// `transform`, an `opacity` or a `filter`.
 ///
 /// It is laid out where it would be without them. The mouse and fingers reach
 /// the content where it is drawn; its overlays open untransformed, next to it.
@@ -53,6 +53,13 @@ impl<'a, Message, Theme, Renderer> Group<'a, Message, Theme, Renderer> {
     #[must_use]
     pub fn opacity(mut self, opacity: f32) -> Self {
         self.effect.opacity = opacity;
+        self
+    }
+
+    /// Sets what is done to the pixels of the content, in order.
+    #[must_use]
+    pub fn filters(mut self, filters: impl IntoIterator<Item = renderer::Filter>) -> Self {
+        self.effect.filters = filters.into_iter().collect();
         self
     }
 

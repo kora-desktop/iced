@@ -38,6 +38,7 @@ pub mod geometry;
 mod buffer;
 mod color;
 mod engine;
+mod filter;
 mod group;
 mod metal;
 mod pipeline_cache;

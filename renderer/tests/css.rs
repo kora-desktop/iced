@@ -136,6 +136,7 @@ fn crowd(renderer: &mut impl Target) {
     let group = Group {
         transform: Matrix::rotate(Degrees(1.0)),
         opacity: 0.9,
+        ..Group::default()
     };
     for _ in 0..1500 {
         renderer.start_group(bounds, &group);
