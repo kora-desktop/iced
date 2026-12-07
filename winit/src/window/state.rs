@@ -5,9 +5,7 @@ use crate::graphics::Viewport;
 use crate::program::{self, Program};
 
 use winit::event::{Touch, WindowEvent};
-use winit::keyboard::ModifiersState;
-#[cfg(any(target_os = "android", test))]
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::Window;
 
 use std::fmt::{Debug, Formatter};
@@ -210,13 +208,11 @@ where
                 self.modifiers = new_modifiers.state();
             }
             // winit reports a hardware keyboard's modifiers there only as the keys they are.
-            #[cfg(target_os = "android")]
-            WindowEvent::KeyboardInput { event, .. } => {
+            WindowEvent::KeyboardInput { event, .. } if cfg!(target_os = "android") => {
                 let pressed = event.state.is_pressed();
                 self.modifiers = held_modifiers(self.modifiers, &event.logical_key, pressed);
             }
-            #[cfg(target_os = "android")]
-            WindowEvent::Focused(false) => {
+            WindowEvent::Focused(false) if cfg!(target_os = "android") => {
                 self.modifiers = ModifiersState::empty();
             }
             WindowEvent::ThemeChanged(theme) => {
@@ -312,7 +308,6 @@ fn moves_surface(viewport: &Viewport, size: Size<u32>, scale_factor: f32) -> boo
 }
 
 /// The modifiers held once `key` is `pressed` or released.
-#[cfg(any(target_os = "android", test))]
 fn held_modifiers(mut held: ModifiersState, key: &Key, pressed: bool) -> ModifiersState {
     let modifier = match key {
         Key::Named(NamedKey::Shift) => ModifiersState::SHIFT,
