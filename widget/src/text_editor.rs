@@ -901,6 +901,9 @@ pub struct State<Highlighter: text::Highlighter> {
     highlighter: RefCell<Highlighter>,
     highlighter_settings: Highlighter::Settings,
     highlighter_format_address: usize,
+    /// Whether text will be selected once the app performs the actions of the keys pressed
+    /// since the last view, all of which may come before it performs the first.
+    has_selection: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -975,7 +978,14 @@ where
             highlighter: RefCell::new(Highlighter::new(&self.highlighter_settings)),
             highlighter_settings: self.highlighter_settings.clone(),
             highlighter_format_address: self.highlighter_format as usize,
+            has_selection: None,
         })
+    }
+
+    fn diff(&self, tree: &mut widget::Tree) {
+        let state = tree.state.downcast_mut::<State<Highlighter>>();
+
+        state.has_selection = None;
     }
 
     fn size(&self) -> Size<Length> {
@@ -1249,7 +1259,22 @@ where
                         by_word: bool,
                         shell: &mut Shell<'_, Message>,
                     ) {
-                        let mut publish = |action| shell.publish(on_edit(action));
+                        let has_selection = state
+                            .has_selection
+                            .unwrap_or_else(|| content.cursor().selection.is_some());
+
+                        let mut publish = |action| {
+                            state.has_selection = match action {
+                                Action::Move(_) | Action::Edit(_) => Some(false),
+                                Action::Select(_)
+                                | Action::SelectWord
+                                | Action::SelectLine
+                                | Action::SelectAll => Some(true),
+                                _ => state.has_selection,
+                            };
+
+                            shell.publish(on_edit(action));
+                        };
 
                         match binding {
                             Binding::Unfocus => {
@@ -1299,10 +1324,18 @@ where
                                 publish(Action::Edit(Edit::Enter));
                             }
                             Binding::Backspace => {
-                                publish(Action::Edit(deletion(content, Edit::Backspace, by_word)));
+                                if by_word && !has_selection {
+                                    publish(Action::Select(Motion::PreviousWord));
+                                }
+
+                                publish(Action::Edit(Edit::Backspace));
                             }
                             Binding::Delete => {
-                                publish(Action::Edit(deletion(content, Edit::Delete, by_word)));
+                                if by_word && !has_selection {
+                                    publish(Action::Select(Motion::NextWord));
+                                }
+
+                                publish(Action::Edit(Edit::Delete));
                             }
                             Binding::Sequence(sequence) => {
                                 for binding in sequence {
@@ -2041,45 +2074,6 @@ impl<Message> Update<Message> {
             }
             _ => None,
         }
-    }
-}
-
-/// Widens `edit`, which deletes one character of `content`, to a word when `by_word`. A
-/// selection or a line break is still deleted alone.
-fn deletion<R: text::Renderer>(content: &Content<R>, edit: Edit, by_word: bool) -> Edit {
-    let cursor = content.cursor();
-
-    if !by_word || cursor.selection.is_some() {
-        return edit;
-    }
-
-    let line = content.line(cursor.position.line);
-    let Some((left, right)) = line
-        .as_ref()
-        .and_then(|line| line.text.split_at_checked(cursor.position.column))
-    else {
-        return edit;
-    };
-
-    let (before, after) = match edit {
-        Edit::Backspace => {
-            let left = crate::text_input::Value::new(left);
-            let start = left.previous_start_of_word(left.len());
-
-            (left.byte_offset(left.len()) - left.byte_offset(start), 0)
-        }
-        Edit::Delete => {
-            let right = crate::text_input::Value::new(right);
-
-            (0, right.byte_offset(right.next_end_of_word(0)))
-        }
-        _ => (0, 0),
-    };
-
-    if before == 0 && after == 0 {
-        edit
-    } else {
-        Edit::DeleteSurrounding { before, after }
     }
 }
 

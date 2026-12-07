@@ -2489,8 +2489,21 @@ async fn run_instance<P>(
                         } else {
                             let surface_version = window.state.surface_version();
 
+                            let modifiers = window.state.modifiers();
+
                             if window.state.update(&program, &window.raw, &window_event) {
                                 window.request_frame();
+                            }
+
+                            // winit tells every other platform's widgets itself.
+                            if cfg!(target_os = "android") && modifiers != window.state.modifiers()
+                            {
+                                events.push((
+                                    id,
+                                    core::Event::Keyboard(core::keyboard::Event::ModifiersChanged(
+                                        conversion::modifiers(window.state.modifiers()),
+                                    )),
+                                ));
                             }
 
                             // A resize to the size it already has, as Android reports when only
