@@ -1,5 +1,5 @@
 //! Several fingers at once: a drag follows only the finger that started it,
-//! hover follows one pointer, an open menu takes one finger, and a finger on a
+//! no finger hovers, an open menu takes one finger, and a finger on a
 //! layer that shows a cursor stays on that layer.
 //!
 //! Each `wake` sends one batch of events, as one wake of the event loop does,
@@ -51,7 +51,7 @@ fn wake(ui: &mut Ui, events: &[Event]) {
     });
 
     if let Some(at) = last {
-        ui.point_at(at);
+        ui.touch_at(at);
     }
 
     let _ = ui.simulate(events.iter().cloned());
@@ -223,7 +223,7 @@ fn another_finger_lifting_does_not_end_a_scroll() {
 }
 
 #[test]
-fn hover_follows_one_pointer_with_two_fingers_down() {
+fn fingers_do_not_hover() {
     let mut ui = simulator(row![
         mouse_area(Space::new().width(100).height(40))
             .on_enter(Message::Enter)
@@ -246,7 +246,7 @@ fn hover_follows_one_pointer_with_two_fingers_down() {
         );
     }
 
-    assert_eq!(messages(ui), [Message::Enter, Message::Exit]);
+    assert_eq!(messages(ui), []);
 }
 
 /// A closed pick list, opened by a tap, and two fingers coming down at once:

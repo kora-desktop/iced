@@ -63,7 +63,7 @@ fn finger_at(event: &Event) -> Option<Point> {
 /// Sends one batch, with the cursor at the last finger in it.
 fn wake(simulator: &mut Simulator<'static, Message, Theme, Renderer>, events: &[Event]) {
     if let Some(at) = events.iter().rev().find_map(finger_at) {
-        simulator.point_at(at);
+        simulator.touch_at(at);
     }
 
     let _ = simulator.simulate(events.iter().cloned());
