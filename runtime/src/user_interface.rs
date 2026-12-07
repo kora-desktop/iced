@@ -6,6 +6,7 @@ use crate::core::mouse;
 use crate::core::overlay;
 use crate::core::renderer;
 use crate::core::text;
+use crate::core::touch;
 use crate::core::widget;
 use crate::core::widget::operation::{self, Operation};
 use crate::core::window;
@@ -214,7 +215,9 @@ where
             )
             .map(overlay::Nested::new);
 
-        let (base_cursor, overlay_statuses, overlay_interaction) = if maybe_overlay.is_some() {
+        let (base_cursor, covered, overlay_statuses, overlay_interaction) = if maybe_overlay
+            .is_some()
+        {
             let bounds = self.bounds;
 
             let mut overlay = maybe_overlay.as_mut().unwrap();
@@ -224,7 +227,13 @@ where
             for event in events {
                 let mut shell = Shell::new(messages);
 
-                overlay.update(event, Layout::new(&layout), cursor, renderer, &mut shell);
+                overlay.update(
+                    event,
+                    Layout::new(&layout),
+                    finger_cursor(event, cursor),
+                    renderer,
+                    &mut shell,
+                );
 
                 event_statuses.push(shell.event_status());
                 redraw_request = redraw_request.min(shell.redraw_request());
@@ -275,25 +284,34 @@ where
                 }
             }
 
-            let (base_cursor, interaction) = if let Some(overlay) = maybe_overlay.as_mut() {
-                let interaction = cursor
-                    .position()
-                    .map(|cursor_position| {
-                        overlay.mouse_interaction(
-                            Layout::new(&layout),
-                            mouse::Cursor::Available(cursor_position),
-                            renderer,
-                        )
+            let (base_cursor, covered, interaction) = if let Some(overlay) = maybe_overlay.as_mut()
+            {
+                let mut interaction_at = |position: Point| {
+                    overlay.mouse_interaction(
+                        Layout::new(&layout),
+                        mouse::Cursor::Available(position),
+                        renderer,
+                    )
+                };
+
+                // The overlay hides a finger from the base where it would hide the cursor.
+                let covered = events
+                    .iter()
+                    .map(|event| {
+                        finger_position(event)
+                            .is_some_and(|at| interaction_at(at) != mouse::Interaction::None)
                     })
-                    .unwrap_or_default();
+                    .collect();
+
+                let interaction = cursor.position().map(interaction_at).unwrap_or_default();
 
                 if interaction == mouse::Interaction::None {
-                    (cursor, mouse::Interaction::None)
+                    (cursor, covered, mouse::Interaction::None)
                 } else {
-                    (mouse::Cursor::Unavailable, interaction)
+                    (mouse::Cursor::Unavailable, covered, interaction)
                 }
             } else {
-                (cursor, mouse::Interaction::None)
+                (cursor, vec![false; events.len()], mouse::Interaction::None)
             };
 
             self.overlay = maybe_overlay.as_ref().map(|_| Overlay {
@@ -301,12 +319,13 @@ where
                 interaction,
             });
 
-            (base_cursor, event_statuses, interaction)
+            (base_cursor, covered, event_statuses, interaction)
         } else {
             self.overlay = None;
 
             (
                 cursor,
+                vec![false; events.len()],
                 vec![event::Status::Ignored; events.len()],
                 mouse::Interaction::None,
             )
@@ -323,18 +342,25 @@ where
         let event_statuses = events
             .iter()
             .zip(overlay_statuses)
-            .map(|(event, overlay_status)| {
+            .zip(covered)
+            .map(|((event, overlay_status), covered)| {
                 if matches!(overlay_status, event::Status::Captured) {
                     return overlay_status;
                 }
 
                 let mut shell = Shell::new(messages);
 
+                let event_cursor = if covered {
+                    mouse::Cursor::Unavailable
+                } else {
+                    finger_cursor(event, base_cursor)
+                };
+
                 self.root.as_widget_mut().update(
                     &mut self.state,
                     event,
                     Layout::new(&self.base),
-                    base_cursor,
+                    event_cursor,
                     renderer,
                     &mut shell,
                     &viewport,
@@ -867,6 +893,25 @@ impl State {
             } => *auto_focus_pending,
         }
     }
+}
+
+/// Where the finger of a touch event is.
+fn finger_position(event: &Event) -> Option<Point> {
+    match event {
+        Event::Touch(
+            touch::Event::FingerPressed { position, .. }
+            | touch::Event::FingerMoved { position, .. }
+            | touch::Event::FingerLifted { position, .. }
+            | touch::Event::FingerLost { position, .. },
+        ) => Some(*position),
+        _ => None,
+    }
+}
+
+/// The cursor a widget sees for an event. A touch event brings its own finger, since
+/// one batch can hold several fingers and the batch's cursor is where the last one was.
+fn finger_cursor(event: &Event, cursor: mouse::Cursor) -> mouse::Cursor {
+    finger_position(event).map_or(cursor, mouse::Cursor::Available)
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@ use crate::core::layout;
 use crate::core::mouse;
 use crate::core::overlay;
 use crate::core::renderer;
+use crate::core::touch;
 use crate::core::widget::{Operation, Tree};
 use crate::core::{
     Alignment, Element, Event, Layout, Length, Rectangle, Shell, Size, Vector, Widget,
@@ -427,6 +428,13 @@ where
                     .mouse_interaction(tree, layout, cursor, viewport, renderer);
 
                 if interaction != mouse::Interaction::None {
+                    // A covered layer would still read the press's own position, so
+                    // the press stops here. It is not captured: an enclosing
+                    // scrollable can still turn it into a drag.
+                    if matches!(event, Event::Touch(touch::Event::FingerPressed { .. })) {
+                        return;
+                    }
+
                     cursor = cursor.levitate();
                 }
             }
