@@ -2,7 +2,7 @@
 //!
 //! For a gradient that you can use as a background variant for a widget, see [`Gradient`].
 use crate::color;
-use crate::core::gradient::ColorStop;
+use crate::core::gradient::{ColorStop, Mix};
 use crate::core::{self, Color, Point, Rectangle};
 
 use bytemuck::{Pod, Zeroable};
@@ -337,7 +337,7 @@ pub struct Packed {
     // For radial: center.x, center.y, radius.x, radius.y
     // For conic: center.x, center.y, angle, 0.0
     direction: [f32; 4],
-    // Gradient type: 0 = linear, 1 = radial, 2 = conic
+    // Gradient type: 0 = linear, 1 = radial, 2 = conic, and the `flags` over it
     gradient_type: u32,
     // Padding to maintain 16-byte alignment (3 u32s)
     _padding: [u32; 3],
@@ -388,7 +388,7 @@ pub fn pack(gradient: &core::Gradient, bounds: Rectangle) -> Packed {
                 colors,
                 offsets,
                 direction,
-                gradient_type: 0, // Linear
+                gradient_type: flags(linear.repeat, linear.mix, false),
                 _padding: [0; 3],
             }
         }
@@ -426,7 +426,7 @@ pub fn pack(gradient: &core::Gradient, bounds: Rectangle) -> Packed {
                 offsets,
                 // Pack radial params into direction: center.xy, radius.xy
                 direction: [center_x, center_y, radius_x, radius_y],
-                gradient_type: 1, // Radial
+                gradient_type: 1 | flags(radial.repeat, radial.mix, false),
                 _padding: [0; 3],
             }
         }
@@ -462,11 +462,26 @@ pub fn pack(gradient: &core::Gradient, bounds: Rectangle) -> Packed {
                 offsets,
                 // Pack conic params into direction: center.xy, angle.z (w unused)
                 direction: [center_x, center_y, conic.angle.0, 0.0],
-                gradient_type: 2, // Conic
+                gradient_type: 2 | flags(conic.repeat, conic.mix, conic.clockwise),
                 _padding: [0; 3],
             }
         }
     }
+}
+
+/// What a gradient does differently, in the bits over its type.
+fn flags(repeat: bool, mix: Mix, clockwise: bool) -> u32 {
+    let mix = match mix {
+        Mix::Rgb => 0,
+        Mix::Oklab => 1,
+        Mix::Oklch => 2,
+    };
+    let flags = u32::from(repeat) | mix << 1 | u32::from(clockwise) << 3;
+    if flags == 0 {
+        return 0;
+    }
+
+    (flags | u32::from(color::GAMMA_CORRECTION) << 4) << 2
 }
 
 /// Packs two f16s into one u32.
