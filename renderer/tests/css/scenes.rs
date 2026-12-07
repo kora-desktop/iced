@@ -562,7 +562,7 @@ fn masks(renderer: &mut impl Target) {
         |renderer| {
             label(
                 renderer,
-                "Background",
+                "Clip text",
                 bounds.position(),
                 60.0,
                 Color::BLACK,
