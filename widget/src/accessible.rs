@@ -31,6 +31,7 @@ use std::any::Any;
 #[allow(missing_debug_implementations)]
 pub struct Accessible<'a, Message, Theme = crate::Theme, Renderer = crate::Renderer> {
     content: Element<'a, Message, Theme, Renderer>,
+    id: Option<Id>,
     role: Option<Role>,
     merged: bool,
     overrides: Overrides,
@@ -73,10 +74,20 @@ impl<'a, Message, Theme, Renderer> Accessible<'a, Message, Theme, Renderer> {
     pub fn new(content: impl Into<Element<'a, Message, Theme, Renderer>>) -> Self {
         Self {
             content: content.into(),
+            id: None,
             role: None,
             merged: false,
             overrides: Overrides::default(),
         }
+    }
+
+    /// Sets the [`Id`] of the node the wrapper reports, with a
+    /// [`role`](Self::role) or when [`merged`](Self::merged). A row of a list
+    /// whose rows come and go keeps its node by it, with the controls read
+    /// after it; without one, a node is known by its place among its siblings.
+    pub fn id(mut self, id: impl Into<Id>) -> Self {
+        self.id = Some(id.into());
+        self
     }
 
     /// Reports a node of this [`Role`] for the content, instead of amending
@@ -158,21 +169,35 @@ fn is_control(role: Role) -> bool {
 /// focus, scrolling and text input need.
 struct ControlsOnly<'a> {
     inner: &'a mut dyn Operation,
-    /// A control was just reported: its own traversal passes through whole.
-    in_control: bool,
+    /// The control just reported, until its content is traversed: that
+    /// traversal passes through whole.
+    control: Option<(Option<Id>, Rectangle)>,
+}
+
+impl<'a> ControlsOnly<'a> {
+    fn new(inner: &'a mut dyn Operation) -> Self {
+        Self {
+            inner,
+            control: None,
+        }
+    }
+
+    /// Ends a control that had no content to traverse, as a slider, so the
+    /// next widget's content is not taken for its own.
+    fn end_control(&mut self) {
+        if self.control.take().is_some() {
+            self.inner.traverse(&mut |_| {});
+        }
+    }
 }
 
 impl Operation for ControlsOnly<'_> {
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
-        if std::mem::take(&mut self.in_control) {
+        if self.control.take().is_some() {
             self.inner.traverse(operate);
         } else {
-            self.inner.traverse(&mut |inner| {
-                operate(&mut ControlsOnly {
-                    inner,
-                    in_control: false,
-                });
-            });
+            self.inner
+                .traverse(&mut |inner| operate(&mut ControlsOnly::new(inner)));
         }
     }
 
@@ -182,15 +207,23 @@ impl Operation for ControlsOnly<'_> {
         bounds: Rectangle,
         accessible: &info::Accessible<'_>,
     ) {
-        self.in_control = is_control(accessible.role);
-        if self.in_control {
+        self.end_control();
+        if is_control(accessible.role) {
+            self.control = Some((id.cloned(), bounds));
             self.inner.accessible(id, bounds, accessible);
         }
     }
 
     fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
-        if self.in_control {
+        // A control reports its own container before its content.
+        if self
+            .control
+            .as_ref()
+            .is_some_and(|(control, at)| control.as_ref() == id && *at == bounds)
+        {
             self.inner.container(id, bounds);
+        } else {
+            self.end_control();
         }
     }
 
@@ -235,7 +268,7 @@ impl Operation for ControlsOnly<'_> {
     }
 
     fn text(&mut self, _id: Option<&Id>, _bounds: Rectangle, _text: &str) {
-        self.in_control = false;
+        self.end_control();
     }
 
     fn selectable_text(&mut self, id: Option<&Id>, bounds: Rectangle, state: &mut dyn Selectable) {
@@ -398,7 +431,7 @@ where
 
         if self.merged {
             operation.accessible(
-                None,
+                self.id.as_ref(),
                 bounds,
                 &self.overrides.apply(info::Accessible {
                     role: self.role.unwrap_or(Role::Group),
@@ -413,24 +446,21 @@ where
                 tree,
                 layout,
                 renderer,
-                &mut ControlsOnly {
-                    inner: operation,
-                    in_control: false,
-                },
+                &mut ControlsOnly::new(operation),
             );
             return;
         }
 
         if let Some(role) = self.role {
             operation.accessible(
-                None,
+                self.id.as_ref(),
                 bounds,
                 &self.overrides.apply(info::Accessible {
                     role,
                     ..info::Accessible::default()
                 }),
             );
-            operation.container(None, bounds);
+            operation.container(self.id.as_ref(), bounds);
             operation.traverse(&mut |operation| {
                 content
                     .as_widget_mut()
@@ -543,19 +573,33 @@ mod tests {
     struct Recorder {
         seen: Vec<(Role, Option<String>, bool, Option<bool>)>,
         texts: Vec<String>,
+        ids: Vec<Option<Id>>,
+        /// The node each node is inside, as the accessibility tree nests them.
+        parents: Vec<Option<usize>>,
+        current: Option<usize>,
+        inside: Vec<usize>,
     }
 
     impl Operation for Recorder {
         fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            let parent = self.current.take();
+            self.inside.extend(parent);
             operate(self);
+            self.current = None;
+            if parent.is_some() {
+                let _ = self.inside.pop();
+            }
         }
 
         fn accessible(
             &mut self,
-            _id: Option<&Id>,
+            id: Option<&Id>,
             _bounds: Rectangle,
             accessible: &info::Accessible<'_>,
         ) {
+            self.current = Some(self.seen.len());
+            self.parents.push(self.inside.last().copied());
+            self.ids.push(id.cloned());
             self.seen.push((
                 accessible.role,
                 accessible.label.map(str::to_owned),
@@ -575,6 +619,21 @@ mod tests {
         let node =
             layout::Node::with_children(bounds.size(), vec![layout::Node::new(bounds.size())])
                 .move_to(bounds.position());
+        let mut recorder = Recorder::default();
+
+        widget.operate(&mut tree, Layout::new(&node), &(), &mut recorder);
+
+        recorder
+    }
+
+    fn laid_out(widget: &mut Accessible<'_, (), crate::Theme, ()>) -> Recorder {
+        let mut tree = Tree::new(&*widget as &dyn Widget<(), crate::Theme, ()>);
+        let node = Widget::<(), crate::Theme, ()>::layout(
+            widget,
+            &mut tree,
+            &(),
+            &layout::Limits::new(Size::ZERO, Size::new(400.0, 400.0)),
+        );
         let mut recorder = Recorder::default();
 
         widget.operate(&mut tree, Layout::new(&node), &(), &mut recorder);
@@ -626,18 +685,10 @@ mod tests {
         ];
         let mut message = accessible(message)
             .merged()
+            .id("message-1")
             .label("Mira, 10:42: The shadow flickers on the second load.");
-        let mut tree = Tree::new(&message as &dyn Widget<(), crate::Theme, ()>);
-        let renderer = ();
-        let node = Widget::<(), crate::Theme, ()>::layout(
-            &mut message,
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, Size::new(400.0, 400.0)),
-        );
-        let mut recorder = Recorder::default();
 
-        message.operate(&mut tree, Layout::new(&node), &renderer, &mut recorder);
+        let recorder = laid_out(&mut message);
 
         assert_eq!(
             recorder.seen,
@@ -652,6 +703,46 @@ mod tests {
             ]
         );
         assert_eq!(recorder.texts, ["Open picture"], "only the control's text");
+        assert_eq!(recorder.ids, [Some(Id::new("message-1")), None]);
+        assert_eq!(recorder.parents, [None, None], "read after it, not inside");
+    }
+
+    #[test]
+    fn a_control_with_no_content_does_not_let_the_next_words_through() {
+        let message = crate::column![
+            crate::slider(0.0..=1.0, 0.5, |_| ()),
+            crate::column![
+                crate::text("Volume"),
+                button(crate::text("Mute")).on_press(()),
+            ],
+        ];
+        let mut message = accessible(message).merged().label("Volume");
+
+        let recorder = laid_out(&mut message);
+
+        let roles: Vec<_> = recorder.seen.iter().map(|(role, ..)| *role).collect();
+        assert_eq!(roles, [Role::Group, Role::Slider, Role::Button]);
+        assert_eq!(recorder.texts, ["Mute"]);
+        assert_eq!(
+            recorder.parents,
+            [None, None, None],
+            "the button is not inside the slider"
+        );
+    }
+
+    #[test]
+    fn a_control_inside_a_scrollable_stays() {
+        let code = crate::scrollable(crate::column![
+            crate::text("nix build"),
+            button(crate::text("Copy code")).on_press(()),
+        ]);
+        let mut message = accessible(code).merged().label("Kora, Run: nix build");
+
+        let recorder = laid_out(&mut message);
+
+        let roles: Vec<_> = recorder.seen.iter().map(|(role, ..)| *role).collect();
+        assert_eq!(roles, [Role::Group, Role::Button]);
+        assert_eq!(recorder.texts, ["Copy code"]);
     }
 
     #[test]
