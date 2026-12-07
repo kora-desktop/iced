@@ -2,7 +2,7 @@
 use super::scenes::{SCALE, Scene, Target, across, fill, fill_tiled, hex, rect, stops};
 use iced_graphics::core::border;
 use iced_graphics::core::renderer::{
-    Blend, Filter, Group, Line, LineStyle, Panel, Quad, Renderer, Side, SideStyle as Style,
+    Blend, Filter, Group, Line, LineStyle, Panel, Quad, Renderer, Side, SideStyle as Style, Tile,
 };
 use iced_graphics::core::{
     Background, Color, Degrees, Gradient, Matrix, Point, Rectangle, Size, Vector, gradient,
@@ -555,6 +555,25 @@ const BLENDS: [(&str, Blend); 16] = [
     ("luminosity", Blend::Luminosity),
 ];
 
+/// What tile `index` repeats.
+fn tile_picture(index: usize) -> Gradient {
+    if index % 2 == 0 {
+        let mut linear = gradient::Linear::new(Degrees(90.0));
+        linear.stops = stops([
+            (0.0, hex(BLUE)),
+            (0.5, hex(BLUE)),
+            (0.5, hex(YELLOW)),
+            (1.0, hex(YELLOW)),
+        ]);
+        linear.into()
+    } else {
+        gradient::Radial::elliptical(Point::new(0.5, 0.5), 0.5, 0.5)
+            .add_stop(0.6, hex(RED))
+            .add_stop(0.8, Color::TRANSPARENT)
+            .into()
+    }
+}
+
 /// Where the first tile is.
 fn every_tile() -> Vec<Rectangle> {
     (0..12_u8)
@@ -655,30 +674,30 @@ pub fn scenes() -> Vec<Scene> {
         })
         .collect(),
     ));
-    all.push(html(
-        "tiles-more",
-        every_tile()
-            .iter()
-            .enumerate()
-            .map(|(i, tile)| {
-                let area = cell(i);
-                let at = tile.position() - area.position();
-                let picture = if i % 2 == 0 {
-                    "linear-gradient(90deg,#3478f6 50%,#ffcc00 50%)"
-                } else {
-                    "radial-gradient(closest-side,#ff2d55 60%,transparent 80%)"
-                };
-                format!(
-                    "<div style='{}background:{picture} {}px {}px / {}px {}px'></div>",
-                    place(area),
-                    at.x,
-                    at.y,
-                    tile.width,
-                    tile.height
-                )
-            })
-            .collect(),
-    ));
+    let tiles: String = every_tile()
+        .iter()
+        .enumerate()
+        .map(|(i, tile)| {
+            let area = cell(i);
+            let at = tile.position() - area.position();
+            let picture = if i % 2 == 0 {
+                "linear-gradient(90deg,#3478f6 50%,#ffcc00 50%)"
+            } else {
+                "radial-gradient(closest-side,#ff2d55 60%,transparent 80%)"
+            };
+            format!(
+                "<div style='{}background:{picture} {}px {}px / {}px {}px'></div>",
+                place(area),
+                at.x,
+                at.y,
+                tile.width,
+                tile.height
+            )
+        })
+        .collect();
+    all.push(html("tiles-more", tiles.clone()));
+    // The same tiles through a group, the path pictures take.
+    all.push(html("tiles-group", tiles));
     all
 }
 
@@ -791,22 +810,21 @@ pub fn draw(name: &str, renderer: &mut impl Target) {
             "masks-more" => masks(renderer),
             "tiles-more" => {
                 for (i, tile) in every_tile().into_iter().enumerate() {
-                    let picture: Gradient = if i % 2 == 0 {
-                        let mut linear = gradient::Linear::new(Degrees(90.0));
-                        linear.stops = stops([
-                            (0.0, hex(BLUE)),
-                            (0.5, hex(BLUE)),
-                            (0.5, hex(YELLOW)),
-                            (1.0, hex(YELLOW)),
-                        ]);
-                        linear.into()
-                    } else {
-                        gradient::Radial::elliptical(Point::new(0.5, 0.5), 0.5, 0.5)
-                            .add_stop(0.6, hex(RED))
-                            .add_stop(0.8, Color::TRANSPARENT)
-                            .into()
+                    fill_tiled(renderer, tile, cell(i), tile_picture(i));
+                }
+            }
+            "tiles-group" => {
+                for (i, tile) in every_tile().into_iter().enumerate() {
+                    let group = Group {
+                        tile: Some(Tile {
+                            area: cell(i),
+                            step: tile.size(),
+                        }),
+                        ..Group::default()
                     };
-                    fill_tiled(renderer, tile, cell(i), picture);
+                    renderer.with_group(tile, &group, |renderer| {
+                        fill(renderer, tile, tile_picture(i));
+                    });
                 }
             }
             _ => unreachable!("{name} is not drawn"),
