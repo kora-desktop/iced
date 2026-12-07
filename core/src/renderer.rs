@@ -1,9 +1,10 @@
 //! Write your own renderer.
+mod filter;
+mod group;
 #[cfg(debug_assertions)]
 mod null;
 
-mod group;
-
+pub use filter::Filter;
 pub use group::Group;
 
 use crate::image;
@@ -126,8 +127,8 @@ pub trait Renderer {
     }
 
     /// Starts recording a group: everything drawn until
-    /// [`end_group`](Self::end_group) is transformed and faded as if it were
-    /// one picture.
+    /// [`end_group`](Self::end_group) is transformed, faded and filtered as if it
+    /// were one picture.
     ///
     /// `bounds` is where the group draws, before its transform and with any
     /// overflow; what it draws outside is cut. The layers of the group are

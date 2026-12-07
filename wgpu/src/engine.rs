@@ -2,6 +2,7 @@ use crate::blur;
 use crate::cached_draw;
 use crate::cached_scale;
 use crate::debug::trace;
+use crate::filter;
 use crate::gradient_fade;
 use crate::graphics::{Antialiasing, Shell};
 use crate::group;
@@ -152,6 +153,11 @@ impl Engine {
         self.lazy.cached_draw(&self.device, self.format)
     }
 
+    pub(crate) fn filter_pipeline(&self) -> &filter::Pipeline {
+        pipeline_cache::used(pipeline_cache::FILTER);
+        self.lazy.filter(&self.device, self.format)
+    }
+
     pub(crate) fn group_pipeline(&self) -> &group::Pipeline {
         pipeline_cache::used(pipeline_cache::GROUP);
         self.lazy.group(&self.device, self.format)
@@ -289,6 +295,7 @@ struct Lazy {
     cached_scale: OnceLock<cached_scale::Pipeline>,
     cached_draw: OnceLock<cached_draw::Pipeline>,
     blur: OnceLock<blur::Pipeline>,
+    filter: OnceLock<filter::Pipeline>,
     group: OnceLock<group::Pipeline>,
 }
 
@@ -332,6 +339,12 @@ impl Lazy {
         })
     }
 
+    fn filter(&self, device: &wgpu::Device, format: wgpu::TextureFormat) -> &filter::Pipeline {
+        build(&self.filter, "filter pipeline", device, || {
+            filter::Pipeline::new(device, format)
+        })
+    }
+
     fn group(&self, device: &wgpu::Device, format: wgpu::TextureFormat) -> &group::Pipeline {
         build(&self.group, "group pipeline", device, || {
             group::Pipeline::new(device, format)
@@ -357,6 +370,9 @@ impl Lazy {
             }
             pipeline_cache::BLUR => {
                 let _ = self.blur(device, format);
+            }
+            pipeline_cache::FILTER => {
+                let _ = self.filter(device, format);
             }
             pipeline_cache::GROUP => {
                 let _ = self.group(device, format);

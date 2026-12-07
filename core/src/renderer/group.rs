@@ -1,3 +1,4 @@
+use super::Filter;
 use crate::Matrix;
 
 /// What is done to everything a group draws, as if it were one picture.
@@ -9,6 +10,9 @@ pub struct Group {
     pub transform: Matrix,
     /// How opaque the group is, from `0.0` to `1.0`.
     pub opacity: f32,
+    /// What is done to its pixels, in order, before its opacity and its
+    /// transform.
+    pub filters: Vec<Filter>,
 }
 
 impl Default for Group {
@@ -16,6 +20,7 @@ impl Default for Group {
         Self {
             transform: Matrix::IDENTITY,
             opacity: 1.0,
+            filters: Vec::new(),
         }
     }
 }
@@ -24,6 +29,15 @@ impl From<Matrix> for Group {
     fn from(transform: Matrix) -> Self {
         Self {
             transform,
+            ..Self::default()
+        }
+    }
+}
+
+impl From<Filter> for Group {
+    fn from(filter: Filter) -> Self {
+        Self {
+            filters: vec![filter],
             ..Self::default()
         }
     }

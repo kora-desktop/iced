@@ -7,6 +7,7 @@
 //! the picture with [`Picture::matrix`].
 use crate::core::renderer::Group;
 use crate::core::{Matrix, Point, Rectangle, Size, Transformation, border};
+use crate::filter;
 
 /// How many groups one frame may composite.
 const MAX_GROUPS: usize = 1024;
@@ -31,6 +32,8 @@ pub struct Picture {
     pub clip: Rectangle,
     /// How the clip's corners are rounded.
     pub clip_radius: Option<border::Radius>,
+    /// What is done to its pixels first, in its own lengths.
+    pub filters: Vec<filter::Step>,
     /// The opacity the picture is composited with.
     pub opacity: f32,
     /// Whether the picture must be as large as the frame, because something
@@ -94,16 +97,17 @@ pub struct Budget {
 }
 
 impl Budget {
-    /// Takes what a picture of the given area needs, if there is enough left.
-    fn take(&mut self, area: f32, frame: f32) -> bool {
+    /// Takes what a picture of the given area needs to be held and drawn, if
+    /// there is enough left.
+    fn take(&mut self, area: f32, drawn: f32, frame: f32) -> bool {
         let fits = self.groups < MAX_GROUPS
             && self.open + area <= frame * MAX_OPEN_FRAMES
-            && self.drawn + area <= frame * MAX_DRAWN_FRAMES;
+            && self.drawn + drawn <= frame * MAX_DRAWN_FRAMES;
 
         if fits {
             self.groups += 1;
             self.open += area;
-            self.drawn += area;
+            self.drawn += drawn;
         }
 
         fits
@@ -121,6 +125,7 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
     let moved = group.transform.as_transformation();
 
     if opacity >= 1.0
+        && group.filters.is_empty()
         && let Some(transformation) = moved
     {
         return Placement::Direct(transformation);
@@ -132,14 +137,22 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
         None => (at.transformation, group.transform.within(at.transformation)),
     };
 
+    let filters = filter::steps(&group.filters, transformation.scale_factor());
+    let reach = filter::reach(&filters).min(at.frame.width.max(at.frame.height));
     let drawn = bounds * transformation;
-    let region = region(drawn, matrix, at);
+    let region = region(drawn, reach, matrix, at);
     let scale = raster_scale(matrix, region)
         .min(at.frame.width / region.width)
         .min(at.frame.height / region.height);
     let size = Size::new(region.width * scale, region.height * scale);
 
-    if !budget.take(size.width * size.height, at.frame.area().max(1.0)) {
+    // Every filter draws the picture again.
+    let area = size.width * size.height;
+    if !budget.take(
+        area,
+        area * (1 + filters.len()) as f32,
+        at.frame.area().max(1.0),
+    ) {
         return Placement::Direct(approximate(group, bounds));
     }
 
@@ -153,6 +166,7 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
             matrix: matrix * from_picture,
             clip: at.clip,
             clip_radius: at.clip_radius,
+            filters: filter::steps(&group.filters, transformation.scale_factor() * scale),
             opacity,
             full: false,
         },
@@ -160,24 +174,31 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
     )
 }
 
-/// The part of `drawn` that can show through `matrix`, on whole pixels.
-fn region(drawn: Rectangle, matrix: Matrix, at: Place) -> Rectangle {
+/// The part of `drawn` that can show through `matrix` with filters that reach
+/// this far, on whole pixels.
+fn region(drawn: Rectangle, reach: f32, matrix: Matrix, at: Place) -> Rectangle {
     let pixel = 1.0 / at.scale_factor;
     let moves = matrix.as_transformation().is_some();
     let visible = at.clip.intersection(&at.frame);
 
     // A picture that is resampled needs a clear edge to fade into.
     let edge = if moves { 0.0 } else { 2.0 * pixel };
-    let drawn = drawn.expand(edge);
+    let drawn = drawn.expand(edge + reach);
 
     let region = visible.and_then(|visible| {
         match matrix.inverse() {
             // Everything lands on a line, which has no area to show.
             None => None,
-            Some(inverse) => inverse
-                .bounds(visible)
-                .map_or(Some(drawn), |seen| seen.expand(edge).intersection(&drawn)),
+            Some(inverse) => inverse.bounds(visible).map_or(Some(drawn), |seen| {
+                seen.expand(edge + reach).intersection(&drawn)
+            }),
         }
+    });
+
+    // What is off the frame is left out of a blur rather than shrinking it all.
+    let region = region.map(|region| match visible {
+        Some(visible) if moves => fit(region, visible, at.frame.size()),
+        _ => region,
     });
 
     let region = region.unwrap_or(Rectangle::new(drawn.position(), Size::new(pixel, pixel)));
@@ -191,6 +212,27 @@ fn region(drawn: Rectangle, matrix: Matrix, at: Place) -> Rectangle {
         Point::new(left * pixel, top * pixel),
         Size::new((right - left) * pixel, (bottom - top) * pixel),
     )
+}
+
+/// The part of `region` that fits `size`, around `visible`.
+fn fit(region: Rectangle, visible: Rectangle, size: Size) -> Rectangle {
+    let along = |start: f32, length: f32, seen: f32, seen_length: f32, most: f32| {
+        if length <= most {
+            return (start, length);
+        }
+        let start = (seen + (seen_length - most) / 2.0).clamp(start, start + length - most);
+        (start, most)
+    };
+    let (x, width) = along(region.x, region.width, visible.x, visible.width, size.width);
+    let (y, height) = along(
+        region.y,
+        region.height,
+        visible.y,
+        visible.height,
+        size.height,
+    );
+
+    Rectangle::new(Point::new(x, y), Size::new(width, height))
 }
 
 /// How far to enlarge the contents of a picture so that `matrix` does not
@@ -292,6 +334,7 @@ mod tests {
         let group = Group {
             transform: Matrix::translate(0.3, 0.2),
             opacity: 0.5,
+            ..Group::default()
         };
         let Placement::Picture(picture, _) = place(&group, BOUNDS, at(), &mut Budget::default())
         else {

@@ -19,6 +19,7 @@ pub mod damage;
 pub mod disk_cache;
 pub mod error;
 pub mod file;
+pub mod filter;
 pub mod frame_stats;
 pub mod gradient;
 pub mod group;
