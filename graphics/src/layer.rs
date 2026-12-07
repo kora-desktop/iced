@@ -203,6 +203,7 @@ impl<T: Layer> Stack<T> {
             transformation: self.transformation(),
             clip: layer.bounds(),
             clip_radius: layer.clip_radius(),
+            in_picture: false,
         }
     }
 
