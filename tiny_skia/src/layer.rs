@@ -1,5 +1,5 @@
 use crate::Primitive;
-use crate::core::renderer::Quad;
+use crate::core::renderer::{Panel, Quad};
 use crate::core::{self, Background, Color, Point, Rectangle, Svg, Transformation};
 use crate::graphics::damage;
 use crate::graphics::layer;
@@ -26,6 +26,8 @@ pub struct Layer {
     /// kept so damage tracking sees a group change.
     pub pictures: Vec<graphics::group::Picture>,
     pub quads: Vec<(Quad, Background)>,
+    /// The panels, each with how many quads are drawn before it.
+    pub panels: Vec<(usize, Panel)>,
     pub primitives: Vec<Item<Primitive>>,
     pub images: Vec<Image>,
     pub text: Vec<Item<Text>>,
@@ -58,6 +60,10 @@ impl Layer {
     ) {
         quad.bounds = quad.bounds * transformation;
         self.quads.push((quad, background));
+    }
+
+    pub fn draw_panel(&mut self, panel: Panel, transformation: Transformation) {
+        self.panels.push((self.quads.len(), panel * transformation));
     }
 
     pub fn draw_paragraph(
@@ -251,6 +257,11 @@ impl Layer {
             }
         });
 
+        let panels = self
+            .panels
+            .iter()
+            .map(|(_, panel)| panel.bounds.expand(1.0));
+
         // Glyphs can overhang the laid out bounds by a little.
         let text = self.text.iter().flat_map(|item| {
             let transformation = item.transformation();
@@ -280,6 +291,7 @@ impl Layer {
             .map(|(filter, _)| filter.bounds.expand(1.0));
 
         quads
+            .chain(panels)
             .chain(text)
             .chain(primitives)
             .chain(images)
@@ -412,6 +424,19 @@ impl Layer {
             Image::eq,
         );
 
+        damage.extend(damage::list(
+            &previous.panels,
+            &current.panels,
+            |(_, panel)| {
+                panel
+                    .bounds
+                    .expand(1.0)
+                    .intersection(&layer_bounds)
+                    .into_iter()
+                    .collect()
+            },
+            |panel_a, panel_b| panel_a == panel_b,
+        ));
         damage.extend(text);
         damage.extend(primitives);
         damage.extend(images);
@@ -441,6 +466,7 @@ impl Default for Layer {
             group_stretch: None,
             pictures: Vec::new(),
             quads: Vec::new(),
+            panels: Vec::new(),
             primitives: Vec::new(),
             text: Vec::new(),
             images: Vec::new(),
@@ -476,6 +502,7 @@ impl graphics::Layer for Layer {
         self.group_stretch = None;
         self.pictures.clear();
         self.quads.clear();
+        self.panels.clear();
         self.primitives.clear();
         self.text.clear();
         self.images.clear();
@@ -493,7 +520,7 @@ impl graphics::Layer for Layer {
         if self.backdrop.is_some() {
             return 0;
         }
-        if !self.quads.is_empty() {
+        if !self.quads.is_empty() || !self.panels.is_empty() {
             return 1;
         }
 
@@ -528,7 +555,7 @@ impl graphics::Layer for Layer {
             return 2;
         }
 
-        if !self.quads.is_empty() {
+        if !self.quads.is_empty() || !self.panels.is_empty() {
             return 1;
         }
 
@@ -536,6 +563,13 @@ impl graphics::Layer for Layer {
     }
 
     fn merge(&mut self, layer: &mut Self) {
+        let below = self.quads.len();
+        self.panels.extend(
+            layer
+                .panels
+                .drain(..)
+                .map(|(quads, panel)| (below + quads, panel)),
+        );
         self.quads.append(&mut layer.quads);
         self.primitives.append(&mut layer.primitives);
         self.text.append(&mut layer.text);
@@ -573,5 +607,32 @@ impl<T> Item<T> {
             Item::Group(group, _, _) => group.as_slice(),
             Item::Cached(cache, _, _) => cache,
         }
+    }
+}
+
+#[cfg(test)]
+mod panel_tests {
+    use super::*;
+    use graphics::Layer as _;
+
+    #[test]
+    fn merging_layers_keeps_panels_between_their_quads() {
+        let mut below = Layer::default();
+        below.draw_quad(
+            Quad::default(),
+            Color::WHITE.into(),
+            Transformation::IDENTITY,
+        );
+        let mut above = Layer::default();
+        above.draw_panel(Panel::default(), Transformation::IDENTITY);
+        above.draw_quad(
+            Quad::default(),
+            Color::WHITE.into(),
+            Transformation::IDENTITY,
+        );
+
+        below.merge(&mut above);
+        assert_eq!(below.quads.len(), 2);
+        assert_eq!(below.panels[0].0, 1);
     }
 }

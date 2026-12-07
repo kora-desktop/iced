@@ -35,6 +35,10 @@ const SHADERS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "QUAD_PANEL",
+        &["color.wgsl", "quad.wgsl", "vertex.wgsl", "quad/panel.wgsl"],
+    ),
+    (
         "TRIANGLE_SOLID",
         &["triangle.wgsl", "triangle/solid.wgsl", "color.wgsl"],
     ),
