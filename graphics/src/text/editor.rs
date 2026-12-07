@@ -669,6 +669,58 @@ impl editor::Editor for Editor {
         bounds * (1.0 / internal.hint_factor)
     }
 
+    fn visual_line_count(
+        &mut self,
+        width: f32,
+        font: Font,
+        size: Pixels,
+        line_height: LineHeight,
+        wrapping: Wrapping,
+    ) -> usize {
+        self.with_internal_mut(|internal| {
+            let mut font_system = text::font_system().write().expect("Write font system");
+
+            // The hinting stays as the last layout left it: it follows the
+            // window's scale, which only a layout knows.
+            let hint_factor = internal.hint.then_some(internal.hint_factor);
+            let hinting_changed = restyle(
+                internal,
+                &mut font_system,
+                font,
+                size,
+                line_height,
+                wrapping,
+                hint_factor,
+            );
+            debug_assert!(!hinting_changed);
+
+            // Lay out at this width as the next layout will, so that layout
+            // finds every line ready. The buffer's own width is the one to
+            // compare with: `internal.bounds` starts at zero, which would
+            // read as already set on an editor never laid out. The next
+            // layout sets the bounds, and costs nothing for a width it finds set.
+            let buffer = buffer_mut_from_editor(&mut internal.editor);
+            let width = Some(width * internal.hint_factor);
+
+            if buffer.size().0 != width {
+                let height = buffer.size().1;
+
+                buffer.set_size(font_system.raw(), width, height);
+            }
+
+            let buffer = buffer_mut_from_editor(&mut internal.editor);
+
+            (0..buffer.lines.len())
+                .map(|line| {
+                    buffer
+                        .line_layout(font_system.raw(), line)
+                        .map_or(1, |layout| layout.len().max(1))
+                })
+                .sum::<usize>()
+                .max(1)
+        })
+    }
+
     fn hint_factor(&self) -> Option<f32> {
         let internal = self.internal();
 
@@ -694,84 +746,17 @@ impl editor::Editor for Editor {
         self.with_internal_mut(|internal| {
             let mut font_system = text::font_system().write().expect("Write font system");
 
+            let hinting_changed = restyle(
+                internal,
+                &mut font_system,
+                new_font,
+                new_size,
+                new_line_height,
+                new_wrapping,
+                text::hint_factor(new_size, new_hint_factor),
+            );
+
             let buffer = buffer_mut_from_editor(&mut internal.editor);
-
-            if font_system.version() != internal.version {
-                log::trace!("Updating `FontSystem` of `Editor`...");
-
-                for line in buffer.lines.iter_mut() {
-                    line.reset();
-                }
-
-                internal.version = font_system.version();
-                internal.topmost_line_changed = Some(0);
-            }
-
-            // Letter spacing is held in EM, which is what cosmic-text takes
-            // and what stays true when hinting scales the size.
-            let new_letter_spacing = internal
-                .letter_spacing_px
-                .filter(|_| new_size.0 > 0.0)
-                .map(|spacing| spacing / new_size.0);
-
-            if new_font != internal.font || new_letter_spacing != internal.letter_spacing {
-                log::trace!("Updating font of `Editor`...");
-
-                let attributes = to_attributes(new_font, new_letter_spacing);
-
-                for line in buffer.lines.iter_mut() {
-                    let _ = line.set_attrs_list(cosmic_text::AttrsList::new(&attributes));
-                }
-
-                internal.font = new_font;
-                internal.letter_spacing = new_letter_spacing;
-                internal.topmost_line_changed = Some(0);
-            }
-
-            let metrics = buffer.metrics();
-            let new_line_height = new_line_height.to_absolute(new_size);
-            let mut hinting_changed = false;
-
-            let new_hint_factor = text::hint_factor(new_size, new_hint_factor);
-
-            if new_hint_factor != internal.hint.then_some(internal.hint_factor) {
-                internal.hint = new_hint_factor.is_some();
-                internal.hint_factor = new_hint_factor.unwrap_or(1.0);
-
-                buffer.set_hinting(
-                    font_system.raw(),
-                    if internal.hint {
-                        cosmic_text::Hinting::Enabled
-                    } else {
-                        cosmic_text::Hinting::Disabled
-                    },
-                );
-
-                hinting_changed = true;
-            }
-
-            if new_size.0 != metrics.font_size
-                || new_line_height.0 != metrics.line_height
-                || hinting_changed
-            {
-                log::trace!("Updating `Metrics` of `Editor`...");
-
-                buffer.set_metrics(
-                    font_system.raw(),
-                    cosmic_text::Metrics::new(
-                        new_size.0 * internal.hint_factor,
-                        new_line_height.0 * internal.hint_factor,
-                    ),
-                );
-            }
-
-            let new_wrap = text::to_wrap(new_wrapping);
-
-            if new_wrap != buffer.wrap() {
-                log::trace!("Updating `Wrap` strategy of `Editor`...");
-
-                buffer.set_wrap(font_system.raw(), new_wrap);
-            }
 
             if new_bounds != internal.bounds || hinting_changed {
                 log::trace!("Updating size of `Editor`...");
@@ -933,6 +918,97 @@ impl editor::Editor for Editor {
 
         self.0 = Some(Arc::new(internal));
     }
+}
+
+/// Gives the editor's text the font, size, line height and wrapping it is
+/// shown with, and whether that changed its hinting.
+fn restyle(
+    internal: &mut Internal,
+    font_system: &mut text::FontSystem,
+    new_font: Font,
+    new_size: Pixels,
+    new_line_height: LineHeight,
+    new_wrapping: Wrapping,
+    new_hint_factor: Option<f32>,
+) -> bool {
+    let buffer = buffer_mut_from_editor(&mut internal.editor);
+
+    if font_system.version() != internal.version {
+        log::trace!("Updating `FontSystem` of `Editor`...");
+
+        for line in buffer.lines.iter_mut() {
+            line.reset();
+        }
+
+        internal.version = font_system.version();
+        internal.topmost_line_changed = Some(0);
+    }
+
+    // Letter spacing is held in EM, which is what cosmic-text takes
+    // and what stays true when hinting scales the size.
+    let new_letter_spacing = internal
+        .letter_spacing_px
+        .filter(|_| new_size.0 > 0.0)
+        .map(|spacing| spacing / new_size.0);
+
+    if new_font != internal.font || new_letter_spacing != internal.letter_spacing {
+        log::trace!("Updating font of `Editor`...");
+
+        let attributes = to_attributes(new_font, new_letter_spacing);
+
+        for line in buffer.lines.iter_mut() {
+            let _ = line.set_attrs_list(cosmic_text::AttrsList::new(&attributes));
+        }
+
+        internal.font = new_font;
+        internal.letter_spacing = new_letter_spacing;
+        internal.topmost_line_changed = Some(0);
+    }
+
+    let metrics = buffer.metrics();
+    let new_line_height = new_line_height.to_absolute(new_size);
+    let mut hinting_changed = false;
+
+    if new_hint_factor != internal.hint.then_some(internal.hint_factor) {
+        internal.hint = new_hint_factor.is_some();
+        internal.hint_factor = new_hint_factor.unwrap_or(1.0);
+
+        buffer.set_hinting(
+            font_system.raw(),
+            if internal.hint {
+                cosmic_text::Hinting::Enabled
+            } else {
+                cosmic_text::Hinting::Disabled
+            },
+        );
+
+        hinting_changed = true;
+    }
+
+    if new_size.0 != metrics.font_size
+        || new_line_height.0 != metrics.line_height
+        || hinting_changed
+    {
+        log::trace!("Updating `Metrics` of `Editor`...");
+
+        buffer.set_metrics(
+            font_system.raw(),
+            cosmic_text::Metrics::new(
+                new_size.0 * internal.hint_factor,
+                new_line_height.0 * internal.hint_factor,
+            ),
+        );
+    }
+
+    let new_wrap = text::to_wrap(new_wrapping);
+
+    if new_wrap != buffer.wrap() {
+        log::trace!("Updating `Wrap` strategy of `Editor`...");
+
+        buffer.set_wrap(font_system.raw(), new_wrap);
+    }
+
+    hinting_changed
 }
 
 /// The attributes of a font with letter spacing in EM, which is how the
@@ -1332,6 +1408,110 @@ mod tests {
 
     fn scroll(editor: &Editor) -> f32 {
         editor.buffer().scroll().vertical
+    }
+
+    fn visual_lines(editor: &mut Editor, width: f32) -> usize {
+        editor.visual_line_count(
+            width,
+            Font::DEFAULT,
+            Pixels(14.0),
+            LineHeight::Absolute(Pixels(LINE_HEIGHT)),
+            Wrapping::WordOrGlyph,
+        )
+    }
+
+    #[test]
+    fn visual_lines_match_the_layout_at_that_width() {
+        let mut editor = Editor::with_text(&format!("{SENTENCE}\n\n{SENTENCE}"));
+        let mut highlighter = PlainText::new(&());
+
+        let narrow = visual_lines(&mut editor, NARROW);
+        assert_eq!(visual_lines(&mut editor, WIDE), 3);
+        assert_eq!(visual_lines(&mut editor, NARROW), narrow);
+
+        update(&mut editor, Size::new(NARROW, 10_000.0), &mut highlighter);
+        assert_eq!(editor.buffer().layout_runs().count(), narrow);
+        assert!(narrow > 3, "{narrow} lines at {NARROW} px");
+    }
+
+    #[test]
+    fn empty_text_takes_one_visual_line() {
+        assert_eq!(visual_lines(&mut Editor::with_text(""), NARROW), 1);
+    }
+
+    /// The lines of a fresh editor laid out at `width`, with the arguments of
+    /// `visual_lines`.
+    fn laid_out_lines(text: &str, width: f32) -> usize {
+        let mut editor = Editor::with_text(text);
+
+        update(
+            &mut editor,
+            Size::new(width, 10_000.0),
+            &mut PlainText::new(&()),
+        );
+
+        editor.buffer().layout_runs().count()
+    }
+
+    #[test]
+    fn a_never_laid_out_editor_counts_width_zero_as_layout_does() {
+        // `internal.bounds` starts at zero, so a width of zero must not be read
+        // as already set.
+        let text = "hello world";
+        let laid_out = laid_out_lines(text, 0.0);
+
+        assert!(laid_out > 1, "{laid_out} lines at 0 px");
+        assert_eq!(visual_lines(&mut Editor::with_text(text), 0.0), laid_out);
+    }
+
+    #[test]
+    fn visual_lines_match_the_layout_for_other_widths_and_texts() {
+        let long_word = "a".repeat(200);
+        let texts = [
+            format!("x {long_word} y"),
+            "a\tb\tc\td\te\tf".to_owned(),
+            "abc\n".to_owned(),
+            "\n\n".to_owned(),
+            "one two three four five six\r\nseven".to_owned(),
+            "one two three\nfour".to_owned(),
+        ];
+
+        for text in &texts {
+            for width in [0.5, 40.0, 50.0, NARROW, f32::INFINITY] {
+                assert_eq!(
+                    visual_lines(&mut Editor::with_text(text), width),
+                    laid_out_lines(text, width).max(1),
+                    "{text:?} at {width} px",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn counting_before_layout_leaves_the_layout_unchanged() {
+        let text = format!("{SENTENCE} {SENTENCE} {SENTENCE}");
+        let mut plain = Editor::with_text(&text);
+        let mut counted = Editor::with_text(&text);
+
+        for editor in [&mut plain, &mut counted] {
+            update(editor, Size::new(WIDE, 60.0), &mut PlainText::new(&()));
+            editor.perform(Action::Move(Motion::DocumentEnd));
+        }
+
+        // A view counts at the new width, then layout follows at that width.
+        let _ = visual_lines(&mut counted, NARROW);
+
+        for editor in [&mut plain, &mut counted] {
+            update(editor, Size::new(NARROW, 60.0), &mut PlainText::new(&()));
+        }
+
+        assert_eq!(plain.cursor().position.line, counted.cursor().position.line);
+        assert_eq!(
+            plain.cursor().position.column,
+            counted.cursor().position.column
+        );
+        assert_eq!(plain.buffer().scroll(), counted.buffer().scroll());
+        assert_eq!(plain.bounds(), counted.bounds());
     }
 
     #[test]
