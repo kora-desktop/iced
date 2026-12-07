@@ -346,7 +346,9 @@ impl State {
     /// because a range that no longer resolves is indistinguishable from one
     /// that was never recorded.
     pub fn tracks_layers(&self) -> bool {
-        !self.completed_regions.is_empty() || self.active.is_some()
+        !self.completed_regions.is_empty()
+            || !self.composite_requests.is_empty()
+            || self.active.is_some()
     }
 
     /// Returns whether a cached draw is currently being recorded.
@@ -495,6 +497,20 @@ fn create_texture(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn a_composite_keeps_its_place_between_layers() {
+        let mut state = State::new();
+        assert!(!state.tracks_layers());
+
+        state.request_composite(1, Rectangle::with_size(crate::core::Size::INFINITE), 0.5, 2);
+        assert!(state.tracks_layers());
+
+        let _ = state.take_composites();
+        assert!(!state.tracks_layers());
+    }
+
     #[test]
     fn shader_parses_and_validates() {
         use wgpu::naga::{front::wgsl, valid};

@@ -517,7 +517,7 @@ pub fn align(
 
             needs_relayout = true;
         } else if let Some(line) = buffer.lines.first_mut() {
-            needs_relayout = line.set_align(None);
+            needs_relayout |= line.set_align(None);
         }
     }
 
@@ -950,5 +950,48 @@ mod tests {
         let max_width = advance("Turn a personal idea", Font::DEFAULT);
         assert_eq!(wrap(broken, Wrapping::Balanced, max_width).0, max_width);
         assert_eq!(wrap(broken, Wrapping::Pretty, max_width).0, max_width);
+    }
+
+    #[test]
+    fn right_to_left_text_stays_inside_its_own_width() {
+        use crate::core::text::{LineHeight, Paragraph as _};
+
+        for align_x in [
+            Alignment::Default,
+            Alignment::Left,
+            Alignment::Center,
+            Alignment::Right,
+        ] {
+            let paragraph = Paragraph::with_text(crate::core::Text {
+                content: "\u{5e9}\u{5dc}\u{5d5}\u{5dd}",
+                bounds: Size::new(400.0, f32::INFINITY),
+                size: Pixels(16.0),
+                line_height: LineHeight::default(),
+                font: Font::DEFAULT,
+                align_x,
+                align_y: crate::core::alignment::Vertical::Top,
+                shaping: Shaping::Auto,
+                wrapping: Wrapping::default(),
+                ellipsis: Ellipsis::default(),
+                hint_factor: None,
+                letter_spacing: None,
+            });
+
+            let run = paragraph.buffer().layout_runs().next().expect("a line");
+            assert!(run.rtl);
+
+            let left = run
+                .glyphs
+                .iter()
+                .map(|glyph| glyph.x)
+                .fold(f32::MAX, f32::min);
+            let width = paragraph.min_bounds().width;
+
+            // A renderer places `width` by the alignment, so the glyphs start at its left.
+            assert!(
+                left.abs() < 1.0,
+                "{align_x:?}: {width} wide, drawn from {left}"
+            );
+        }
     }
 }
