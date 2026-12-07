@@ -94,11 +94,15 @@ fn main() {
             for (plain, css) in [
                 (
                     plain,
-                    "gradient_flagged(in_tile(input), input.direction, input.gradient_type,",
+                    "gradient_css(input, input.direction, input.gradient_type,",
                 ),
                 (
                     "out.direction = input.direction * globals.scale;",
                     "out.direction = snapped_direction(input, box_pos, box_size, pos_snap, scale_snap);",
+                ),
+                (
+                    "out.gradient_type = input.gradient_type;",
+                    "out.gradient_type = smoothed_type(input);",
                 ),
                 (
                     "out.shadow_offset = input.shadow.xy * globals.scale;",

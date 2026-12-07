@@ -2,7 +2,7 @@
 //! shaders of `iced_wgpu` do.
 use crate::core::css;
 use crate::core::gradient::{ColorStop, Conic, Gradient, Mix, Mode, Tile};
-use crate::core::{Color, Point, Rectangle, Size, Transformation};
+use crate::core::{Color, Point, Rectangle, Size, Transformation, Vector};
 
 use std::f32::consts::TAU;
 
@@ -45,7 +45,9 @@ pub fn sample(
         clockwise,
         premultiplied,
         tile,
+        ..
     } = gradient.mode();
+    let stretch = gradient.mode().stretch();
     let stops = match gradient {
         Gradient::Linear(linear) => &linear.stops,
         Gradient::Radial(radial) => &radial.stops,
@@ -63,6 +65,7 @@ pub fn sample(
         && !matches!(gradient, Gradient::Conic(_))
         && !(premultiplied && fades())
         && tile.is_none()
+        && stretch == Vector::new(1.0, 1.0)
     {
         return None;
     }
@@ -77,9 +80,10 @@ pub fn sample(
     let mut pixmap = tiny_skia::Pixmap::new(width, height)?;
 
     let stops: Vec<ColorStop> = stops.iter().copied().flatten().collect();
-    let tile =
-        tile.map(|tile| first_tile(tile, bounds, placed, snap, transformation.scale_factor()));
-    let place = along(gradient, tile.map_or(bounds, |tile| tile.bounds));
+    let scale = transformation.scale_factor();
+    let copies = crate::graphics::gradient::copies(gradient, placed);
+    let tile = tile.map(|tile| first_tile(tile, bounds, placed, snap, scale));
+    let place = along(gradient, tile.map_or(bounds, |tile| tile.bounds), stretch);
     let in_tile = |point: Point| {
         let Some(tile) = tile else {
             return Some(point);
@@ -91,17 +95,47 @@ pub fn sample(
     };
     let inverse = transformation.inverse();
     let wheel = matches!(gradient, Gradient::Conic(_)) && !clockwise && !special;
+    let color = |point: Point| {
+        let at = place(point);
+        if wheel {
+            on_wheel(&stops, at)
+        } else {
+            color_at(&stops, at, repeat, mix)
+        }
+    };
+    // Browsers draw such a tile once, into whole pixels, and stretch that.
+    let texels = tile
+        .filter(|tile| crate::graphics::gradient::smoothed(copies, tile.bounds.size() * scale))
+        .map(|tile| {
+            let texels = |length: f32| (length * scale).round().max(1.0);
+            (tile, texels(tile.bounds.width), texels(tile.bounds.height))
+        });
 
     for (index, pixel) in pixmap.pixels_mut().iter_mut().enumerate() {
         let x = left + (index as u32 % width) as f32 + 0.5;
         let y = top + (index as u32 / width) as f32 + 0.5;
-        let Some(at) = in_tile(Point::new(x, y) * inverse).map(&place) else {
+        let Some(point) = in_tile(Point::new(x, y) * inverse) else {
             continue;
         };
-        let [r, g, b, a] = if wheel {
-            on_wheel(&stops, at)
-        } else {
-            color_at(&stops, at, repeat, mix)
+        let [r, g, b, a] = match texels {
+            None => color(point),
+            Some((tile, across, down)) => {
+                let taps = |from: f32, length: f32, texels: f32| {
+                    let at = ((from / length) * texels).clamp(0.5, texels - 0.5) - 0.5;
+                    let first = at.floor();
+                    let second = (first + 1.0).min(texels - 1.0);
+                    ((first + 0.5) / scale, (second + 0.5) / scale, at - first)
+                };
+                let corner = tile.bounds.position();
+                let (left, right, across) = taps(point.x - corner.x, tile.bounds.width, across);
+                let (top, bottom, down) = taps(point.y - corner.y, tile.bounds.height, down);
+                let at = |x: f32, y: f32| color(Point::new(corner.x + x, corner.y + y));
+                let (a, b) = (at(left, top), at(right, top));
+                let (c, d) = (at(left, bottom), at(right, bottom));
+                std::array::from_fn(|i| {
+                    lerp(lerp(a[i], b[i], across), lerp(c[i], d[i], across), down)
+                })
+            }
         };
         let byte = |value: f32| (value * 255.0).round().clamp(0.0, 255.0) as u8;
         let a = byte(a);
@@ -162,17 +196,24 @@ fn first_tile(tile: Tile, bounds: Rectangle, placed: Rectangle, snap: bool, scal
 }
 
 /// How far along a gradient each point is.
-fn along(gradient: &Gradient, bounds: Rectangle) -> Box<dyn Fn(Point) -> f32> {
-    let part = |center: Point| {
+fn along(gradient: &Gradient, bounds: Rectangle, stretch: Vector) -> Box<dyn Fn(Point) -> f32> {
+    let stretched = move |point: Point| {
         Point::new(
+            bounds.x + (point.x - bounds.x) * stretch.x,
+            bounds.y + (point.y - bounds.y) * stretch.y,
+        )
+    };
+    let part = |center: Point| {
+        stretched(Point::new(
             bounds.x + center.x * bounds.width,
             bounds.y + center.y * bounds.height,
-        )
+        ))
     };
 
     match *gradient {
         Gradient::Linear(linear) => {
             let (start, end) = linear.angle.to_distance(&bounds);
+            let (start, end) = (stretched(start), stretched(end));
             let line = end - start;
             let length = (line.x * line.x + line.y * line.y).max(f32::EPSILON);
             Box::new(move |point| {
@@ -182,8 +223,8 @@ fn along(gradient: &Gradient, bounds: Rectangle) -> Box<dyn Fn(Point) -> f32> {
         }
         Gradient::Radial(radial) => {
             let center = part(radial.center);
-            let x = (radial.radius_x * bounds.width).max(f32::EPSILON);
-            let y = (radial.radius_y * bounds.height).max(f32::EPSILON);
+            let x = (radial.radius_x * bounds.width * stretch.x).max(f32::EPSILON);
+            let y = (radial.radius_y * bounds.height * stretch.y).max(f32::EPSILON);
             Box::new(move |point| ((point.x - center.x) / x).hypot((point.y - center.y) / y))
         }
         Gradient::Conic(Conic { center, angle, .. }) => {
@@ -203,6 +244,8 @@ fn color_at(stops: &[ColorStop], at: f32, repeat: bool, mix: Mix) -> [f32; 4] {
     let (Some(first), Some(last)) = (stops.first(), stops.last()) else {
         return [0.0; 4];
     };
+    // A pixel right on a hard stop takes the color before it, as in browsers.
+    let at = if repeat { at } else { at - 2.0e-6 };
     let length = last.offset - first.offset;
     let at = if repeat && length > 0.0 {
         first.offset + (at - first.offset).rem_euclid(length)

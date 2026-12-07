@@ -190,15 +190,18 @@ mod tests {
 
 #[cfg(feature = "css")]
 impl Background {
-    /// Moves and scales what does not follow the quad it fills: where a gradient
-    /// is tiled.
+    /// Moves and scales what does not follow the quad of `bounds` it fills:
+    /// where a gradient is tiled, and how far a rounded one stretches.
     #[doc(hidden)]
-    pub fn moved(self, transformation: crate::Transformation) -> Self {
+    pub fn moved(self, bounds: crate::Rectangle, transformation: crate::Transformation) -> Self {
         match self {
-            Background::Gradient(gradient) => match gradient.mode().tile {
-                Some(tile) => gradient.tiled(tile * transformation).into(),
-                None => self,
-            },
+            Background::Gradient(gradient) => {
+                let gradient = gradient.sized(bounds.size());
+                match gradient.mode().tile {
+                    Some(tile) => gradient.tiled(tile * transformation).into(),
+                    None => gradient.into(),
+                }
+            }
             Background::Color(_) => self,
         }
     }
