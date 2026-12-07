@@ -53,6 +53,7 @@ mod tests {
             IMAGE,
             QUAD_SOLID,
             QUAD_GRADIENT,
+            QUAD_GRADIENT_CSS,
             TRIANGLE_SOLID,
             TRIANGLE_GRADIENT,
         ] {

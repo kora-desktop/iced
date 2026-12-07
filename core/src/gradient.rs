@@ -1,4 +1,9 @@
 //! Colors that transition progressively.
+mod mode;
+
+pub use mode::{Mix, Mode};
+
+use crate::css;
 use crate::{Color, Point, Radians};
 
 use std::cmp::Ordering;
@@ -126,6 +131,8 @@ pub struct Linear {
     pub angle: Radians,
     /// [`ColorStop`]s along the linear gradient path.
     pub stops: [Option<ColorStop>; 8],
+    /// What it does differently.
+    pub mode: css::Only<Mode>,
 }
 
 impl Linear {
@@ -134,6 +141,7 @@ impl Linear {
         Self {
             angle: angle.into(),
             stops: [None; 8],
+            mode: css::Only::default(),
         }
     }
 
@@ -186,6 +194,7 @@ impl Linear {
         Some(Self {
             angle: lerp_angle(self.angle, other.angle, amount),
             stops: lerp_stops(&self.stops, &other.stops, amount)?,
+            ..self
         })
     }
 }
@@ -204,6 +213,8 @@ pub struct Radial {
     pub radius_y: f32,
     /// [`ColorStop`]s along the radial gradient path.
     pub stops: [Option<ColorStop>; 8],
+    /// What it does differently.
+    pub mode: css::Only<Mode>,
 }
 
 impl Radial {
@@ -218,6 +229,7 @@ impl Radial {
             radius_x: radius,
             radius_y: radius,
             stops: [None; 8],
+            mode: css::Only::default(),
         }
     }
 
@@ -233,6 +245,7 @@ impl Radial {
             radius_x,
             radius_y,
             stops: [None; 8],
+            mode: css::Only::default(),
         }
     }
 
@@ -286,6 +299,7 @@ impl Radial {
             radius_x: lerp(self.radius_x, other.radius_x, amount),
             radius_y: lerp(self.radius_y, other.radius_y, amount),
             stops: lerp_stops(&self.stops, &other.stops, amount)?,
+            ..self
         })
     }
 }
@@ -304,6 +318,8 @@ pub struct Conic {
     pub angle: Radians,
     /// [`ColorStop`]s along the conic gradient path (0.0 = start angle, 1.0 = full rotation back to start).
     pub stops: [Option<ColorStop>; 8],
+    /// What it does differently.
+    pub mode: css::Only<Mode>,
 }
 
 impl Conic {
@@ -317,6 +333,7 @@ impl Conic {
             center,
             angle: angle.into(),
             stops: [None; 8],
+            mode: css::Only::default(),
         }
     }
 
@@ -371,6 +388,7 @@ impl Conic {
             center: lerp_point(self.center, other.center, amount),
             angle: lerp_angle(self.angle, other.angle, amount),
             stops: lerp_stops(&self.stops, &other.stops, amount)?,
+            ..self
         })
     }
 }
