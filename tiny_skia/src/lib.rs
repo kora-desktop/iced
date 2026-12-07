@@ -187,7 +187,7 @@ impl Renderer {
                     let below = open.last().map_or(damage_bounds, |group| group.damage);
                     let shown = open.iter().all(|group| group.area.is_some());
 
-                    let (area, damage) = if let Some(picture) = region.picture {
+                    let (area, damage) = if let Some(picture) = region.picture() {
                         let picture = &pictures[picture];
                         let size = group::physical_size(picture, scale_factor, size);
                         let shows = shown
@@ -257,7 +257,7 @@ impl Renderer {
                         continue;
                     };
                     let below = open.last().map_or(damage_bounds, |group| group.damage);
-                    if let Some(picture) = group.region.picture {
+                    if let Some(picture) = group.region.picture() {
                         let picture = &pictures[picture];
                         filter::apply(
                             &mut canvases.get_mut(open.len()).pixmap,
@@ -270,7 +270,7 @@ impl Renderer {
                     let source = canvas.pixmap.as_ref();
                     let finish = |target: &mut tiny_skia::PixmapMut<'_>, mask: &mut _| match group
                         .region
-                        .picture
+                        .picture()
                     {
                         Some(picture) => group::composite(
                             target,
@@ -447,7 +447,7 @@ fn group_area(
         // The layers of a picture draw where the picture lands.
         let inner = walk
             .opening(index)
-            .find_map(|inner| Some((inner.end, inner.picture?)));
+            .find_map(|inner| Some((inner.end, inner.picture()?)));
         let (next, bounds) = match inner {
             Some((end, picture)) => (end.max(index + 1), Some(pictures[picture].area())),
             None => (index + 1, layers[index].content_bounds()),
@@ -776,6 +776,7 @@ impl core::Renderer for Renderer {
         }
     }
 
+    #[cfg(feature = "css")]
     fn start_group(&mut self, bounds: Rectangle, group: &renderer::Group) {
         self.groups.start_group(
             &mut self.layers,
@@ -785,12 +786,15 @@ impl core::Renderer for Renderer {
         );
     }
 
+    #[cfg(feature = "css")]
     fn end_group(&mut self) {
         if let Some((region, picture)) = self.groups.end_group(&mut self.layers) {
             let layers = self.layers.as_mut_slice();
             let end = region.end.min(layers.len());
             for layer in &mut layers[region.start.min(end)..end] {
-                layer.pictures.push(picture.clone());
+                if let Some(pictures) = layer.pictures.get_mut() {
+                    pictures.push(picture.clone());
+                }
             }
         }
     }
