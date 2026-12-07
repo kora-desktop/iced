@@ -75,10 +75,102 @@ fn mix_oklab(from_: vec4<f32>, to_: vec4<f32>, factor: f32, polar: bool, is_line
     return vec4<f32>(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)) * alpha, alpha);
 }
 
+fn is_tiled(flagged_type: u32) -> bool {
+    return ((flagged_type >> 7u) & 1u) == 1u;
+}
+
+/// The first tile that shows, in pixels: it starts on a whole one, and the tiles
+/// stretch to end on the edge of the quad that moved to one.
+struct FirstTile {
+    corner: vec2<f32>,
+    size: vec2<f32>,
+    step: vec2<f32>,
+    from_corner: vec2<f32>,
+    grown: vec2<f32>,
+}
+
+fn first_tile(input: GradientVertexInput) -> FirstTile {
+    let box_pos = input.position_and_scale.xy * globals.scale;
+    let end = box_pos + input.position_and_scale.zw * globals.scale;
+    let corner = input.shadow.xy * globals.scale;
+    let size = vec2<f32>(input.shadow.z, bitcast<f32>(input.flags.y)) * globals.scale;
+    let step = max(input.border_dash * globals.scale, size);
+    let first = corner + floor((box_pos - corner) / step + 0.0001) * step;
+
+    var snapped = first;
+    var grown = vec2<f32>(1.0);
+    if (bool(input.flags.z)) {
+        snapped = floor(first + 0.501);
+        grown = (floor(end + 0.501) - snapped) / max(end - first, vec2<f32>(0.0001));
+    }
+    return FirstTile(snapped, size * grown, size * grown + step - size, corner, grown);
+}
+
+fn tile_corner(input: GradientVertexInput, shadow_offset: vec2<f32>) -> vec2<f32> {
+    if (!is_tiled(input.gradient_type)) {
+        return shadow_offset;
+    }
+    return first_tile(input).corner;
+}
+
+fn tile_size(input: GradientVertexInput, shadow: vec4<f32>) -> vec4<f32> {
+    if (!is_tiled(input.gradient_type)) {
+        return shadow;
+    }
+    let tile = first_tile(input);
+    return vec4<f32>(tile.size, tile.step);
+}
+
+/// Where a gradient goes on a quad that moves to whole pixels.
+fn snapped_direction(
+    input: GradientVertexInput,
+    box_pos: vec2<f32>,
+    box_size: vec2<f32>,
+    pos_snap: vec2<f32>,
+    scale_snap: vec2<f32>
+) -> vec4<f32> {
+    let kind = input.gradient_type & 3u;
+    let direction = input.direction * globals.scale;
+    var from_corner = box_pos;
+    var corner = box_pos + pos_snap;
+    var grown = (box_size + scale_snap) / max(box_size, vec2<f32>(0.0001));
+    if (is_tiled(input.gradient_type)) {
+        let tile = first_tile(input);
+        from_corner = tile.from_corner;
+        corner = tile.corner;
+        grown = tile.grown;
+    }
+    let first = corner + (direction.xy - from_corner) * grown;
+    var second = corner + (direction.zw - from_corner) * grown;
+    if (kind == 1u) {
+        second = direction.zw * grown;
+    } else if (kind == 2u) {
+        // An angle, whatever the scale.
+        second = input.direction.zw;
+    }
+    return vec4<f32>(first, second);
+}
+
+/// Where a pixel is in the first tile, if it is in any: the tile is packed as a
+/// shadow, which a tiled gradient does not have (see `Batch::add`).
+fn in_tile(input: GradientVertexOutput) -> vec3<f32> {
+    let at = input.position.xy;
+    if (!is_tiled(input.gradient_type)) {
+        return vec3<f32>(at, 1.0);
+    }
+    let corner = input.shadow_offset;
+    let size = input.shadow_blur_spread_dash.xy;
+    let step = max(input.shadow_blur_spread_dash.zw, size);
+    let from_corner = at - corner;
+    let in_step = from_corner - floor(from_corner / step) * step;
+    let shown = all(in_step < size);
+    return vec3<f32>(corner + in_step, select(0.0, 1.0, shown));
+}
+
 /// A gradient that repeats, mixes its colors in another space or turns
 /// clockwise.
 fn gradient_flagged(
-    raw_position: vec2<f32>,
+    tile: vec3<f32>,
     direction: vec4<f32>,
     flagged_type: u32,
     colors: array<vec4<f32>, 8>,
@@ -91,7 +183,8 @@ fn gradient_flagged(
     let clockwise = ((flagged_type >> 5u) & 1u) == 1u;
     let is_linear = ((flagged_type >> 6u) & 1u) == 1u;
 
-    if (last_index < 0) {
+    let raw_position = tile.xy;
+    if (last_index < 0 || tile.z == 0.0) {
         return vec4<f32>(0.0);
     }
 
@@ -102,8 +195,7 @@ fn gradient_flagged(
     if (kind == 2u) {
         let diff = raw_position - direction.xy;
         let angle = atan2(select(-diff.y, diff.y, clockwise), diff.x);
-        // The vertices scale all but the angle of the types they know.
-        at = fract((angle - direction.z / globals.scale) / 6.283185307 + 2.0);
+        at = fract((angle - direction.z) / 6.283185307 + 2.0);
     } else if (kind == 1u) {
         at = length((raw_position - direction.xy) / direction.zw);
     } else {

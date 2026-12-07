@@ -538,12 +538,15 @@ fn large_blur(renderer: &mut impl Target) {
     });
 }
 
+pub fn between(degrees: f32, from: Color, to: Color) -> Gradient {
+    gradient::Linear::new(Degrees(degrees))
+        .add_stop(0.0, from)
+        .add_stop(1.0, to)
+        .into()
+}
+
 pub fn across(degrees: f32, from: Color, to: Color) -> Background {
-    Background::Gradient(Gradient::Linear(
-        gradient::Linear::new(Radians::from(Degrees(degrees)))
-            .add_stop(0.0, from)
-            .add_stop(1.0, to),
-    ))
+    between(degrees, from, to).into()
 }
 
 fn blends(renderer: &mut impl Target) {
@@ -675,26 +678,31 @@ fn tiled<R: Renderer>(
     renderer.with_group(tile, &group, draw);
 }
 
+/// Fills `area` with a gradient that repeats.
+pub fn fill_tiled(
+    renderer: &mut impl Renderer,
+    tile: Rectangle,
+    area: Rectangle,
+    picture: impl Into<Gradient>,
+) {
+    let tile = gradient::Tile {
+        bounds: tile,
+        step: tile.size(),
+    };
+    fill(renderer, area, picture.into().tiled(tile));
+}
+
 fn tiles(renderer: &mut impl Target) {
     let gray = hex(0x8e8e93);
     let tile = rect(10.0, 10.0, 10.0, 10.0);
-    tiled(
+    fill_tiled(
         renderer,
         tile,
         rect(10.0, 10.0, 90.0, 80.0),
-        tile.size(),
-        |renderer| {
-            fill(
-                renderer,
-                tile,
-                Background::Gradient(Gradient::Radial(
-                    gradient::Radial::new(Point::new(0.5, 0.5), 0.5)
-                        .add_stop(0.0, gray)
-                        .add_stop(0.4, gray)
-                        .add_stop(0.5, Color { a: 0.0, ..gray }),
-                )),
-            );
-        },
+        gradient::Radial::new(Point::new(0.5, 0.5), 0.5)
+            .add_stop(0.0, gray)
+            .add_stop(0.4, gray)
+            .add_stop(0.5, Color { a: 0.0, ..gray }),
     );
 
     let (pixels, width, height) = picture();
@@ -718,18 +726,16 @@ fn tiles(renderer: &mut impl Target) {
 
     let tile = rect(10.0, 110.0, 30.0, 20.0);
     let row = rect(10.0, 110.0, 90.0, 20.0);
-    tiled(renderer, tile, row, tile.size(), |renderer| {
-        fill(renderer, tile, across(90.0, hex(0x3478f6), hex(0xaf52de)));
-    });
+    let picture = between(90.0, hex(0x3478f6), hex(0xaf52de));
+    fill_tiled(renderer, tile, row, picture);
 
     let bounds = rect(125.0, 110.0, 80.0, 70.0);
     let turned = Matrix::rotate(Degrees(15.0)).around(bounds.center());
     renderer.with_group(bounds, &turned.into(), |renderer| {
         renderer.with_layer_rounded(bounds, 20.0.into(), |renderer| {
             let tile = rect(125.0, 110.0, 20.0, 14.0);
-            tiled(renderer, tile, bounds, tile.size(), |renderer| {
-                fill(renderer, tile, across(180.0, hex(0xffcc00), hex(0xff2d55)));
-            });
+            let picture = between(180.0, hex(0xffcc00), hex(0xff2d55));
+            fill_tiled(renderer, tile, bounds, picture);
         });
     });
 

@@ -1,8 +1,8 @@
 //! The gradients tiny-skia cannot draw, worked out pixel by pixel as the
 //! shaders of `iced_wgpu` do.
 use crate::core::css;
-use crate::core::gradient::{ColorStop, Conic, Gradient, Mix, Mode};
-use crate::core::{Color, Point, Rectangle, Transformation};
+use crate::core::gradient::{ColorStop, Conic, Gradient, Mix, Mode, Tile};
+use crate::core::{Color, Point, Rectangle, Size, Transformation};
 
 use std::f32::consts::TAU;
 
@@ -25,11 +25,14 @@ impl Sampled {
     }
 }
 
-/// Works out a gradient over the part of `bounds` that shows. Returns `None` if
+/// Works out a gradient over the part of `bounds` that shows, for a quad that was
+/// `placed` before it moved to whole pixels. Returns `None` if
 /// tiny-skia can draw it, none of it shows, or the `css` feature is off.
 pub fn sample(
     gradient: &Gradient,
     bounds: Rectangle,
+    placed: Rectangle,
+    snap: bool,
     transformation: Transformation,
     clip: Rectangle,
 ) -> Option<Sampled> {
@@ -41,6 +44,7 @@ pub fn sample(
         mix,
         clockwise,
         premultiplied,
+        tile,
     } = gradient.mode();
     let stops = match gradient {
         Gradient::Linear(linear) => &linear.stops,
@@ -55,7 +59,11 @@ pub fn sample(
             .next()
             .is_some_and(|first| stops.any(|other| other != first))
     };
-    if !special && !matches!(gradient, Gradient::Conic(_)) && !(premultiplied && fades()) {
+    if !special
+        && !matches!(gradient, Gradient::Conic(_))
+        && !(premultiplied && fades())
+        && tile.is_none()
+    {
         return None;
     }
 
@@ -69,14 +77,27 @@ pub fn sample(
     let mut pixmap = tiny_skia::Pixmap::new(width, height)?;
 
     let stops: Vec<ColorStop> = stops.iter().copied().flatten().collect();
-    let place = along(gradient, bounds);
+    let tile =
+        tile.map(|tile| first_tile(tile, bounds, placed, snap, transformation.scale_factor()));
+    let place = along(gradient, tile.map_or(bounds, |tile| tile.bounds));
+    let in_tile = |point: Point| {
+        let Some(tile) = tile else {
+            return Some(point);
+        };
+        let (corner, size) = (tile.bounds.position(), tile.bounds.size());
+        let x = (point.x - corner.x).rem_euclid(tile.step.width.max(size.width));
+        let y = (point.y - corner.y).rem_euclid(tile.step.height.max(size.height));
+        (x < size.width && y < size.height).then_some(Point::new(corner.x + x, corner.y + y))
+    };
     let inverse = transformation.inverse();
     let wheel = matches!(gradient, Gradient::Conic(_)) && !clockwise && !special;
 
     for (index, pixel) in pixmap.pixels_mut().iter_mut().enumerate() {
         let x = left + (index as u32 % width) as f32 + 0.5;
         let y = top + (index as u32 / width) as f32 + 0.5;
-        let at = place(Point::new(x, y) * inverse);
+        let Some(at) = in_tile(Point::new(x, y) * inverse).map(&place) else {
+            continue;
+        };
         let [r, g, b, a] = if wheel {
             on_wheel(&stops, at)
         } else {
@@ -102,6 +123,42 @@ pub fn sample(
         pixmap,
         transform: tiny_skia::Transform::from_row(scale, 0.0, 0.0, scale, corner.x, corner.y),
     })
+}
+
+/// The first tile that shows on a quad that moved from `placed` to `bounds`: it
+/// starts on a whole pixel, and the tiles stretch to end on the quad's edge.
+fn first_tile(tile: Tile, bounds: Rectangle, placed: Rectangle, snap: bool, scale: f32) -> Tile {
+    let along = |start: f32, length: f32, step: f32, from: f32, size: f32, end: f32| {
+        let step = step.max(length);
+        let first = start + ((from - start) / step + 1.0e-4).floor() * step;
+        if !snap {
+            return (first, length, step);
+        }
+        let snapped = (first * scale + 0.501).floor() / scale;
+        let grown = (end - snapped) / (from + size - first).max(1.0e-4);
+        (snapped, length * grown, length * grown + step - length)
+    };
+    let (x, width, across) = along(
+        tile.bounds.x,
+        tile.bounds.width,
+        tile.step.width,
+        placed.x,
+        placed.width,
+        bounds.x + bounds.width,
+    );
+    let (y, height, down) = along(
+        tile.bounds.y,
+        tile.bounds.height,
+        tile.step.height,
+        placed.y,
+        placed.height,
+        bounds.y + bounds.height,
+    );
+
+    Tile {
+        bounds: Rectangle::new(Point::new(x, y), Size::new(width, height)),
+        step: Size::new(across, down),
+    }
 }
 
 /// How far along a gradient each point is.

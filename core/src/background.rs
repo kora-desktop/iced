@@ -187,3 +187,19 @@ mod tests {
         assert_eq!(Background::lerp_maybe(None, None, 0.5), None);
     }
 }
+
+#[cfg(feature = "css")]
+impl Background {
+    /// Moves and scales what does not follow the quad it fills: where a gradient
+    /// is tiled.
+    #[doc(hidden)]
+    pub fn moved(self, transformation: crate::Transformation) -> Self {
+        match self {
+            Background::Gradient(gradient) => match gradient.mode().tile {
+                Some(tile) => gradient.tiled(tile * transformation).into(),
+                None => self,
+            },
+            Background::Color(_) => self,
+        }
+    }
+}

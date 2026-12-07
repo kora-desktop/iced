@@ -91,11 +91,31 @@ fn main() {
 
         if *name == "QUAD_GRADIENT_CSS" && !web {
             let plain = "gradient_linear(input.position.xy, input.direction,";
-            assert!(source.contains(plain), "no gradient to replace in {name}");
-            source = source.replace(
-                plain,
-                "gradient_flagged(input.position.xy, input.direction, input.gradient_type,",
-            );
+            for (plain, css) in [
+                (
+                    plain,
+                    "gradient_flagged(in_tile(input), input.direction, input.gradient_type,",
+                ),
+                (
+                    "out.direction = input.direction * globals.scale;",
+                    "out.direction = snapped_direction(input, box_pos, box_size, pos_snap, scale_snap);",
+                ),
+                (
+                    "out.shadow_offset = input.shadow.xy * globals.scale;",
+                    "out.shadow_offset = tile_corner(input, input.shadow.xy * globals.scale);",
+                ),
+                (
+                    "out.shadow_inset = input.flags.x;",
+                    "out.shadow_blur_spread_dash = tile_size(input, out.shadow_blur_spread_dash);
+    out.shadow_inset = input.flags.x;",
+                ),
+            ] {
+                assert!(
+                    source.contains(plain),
+                    "nothing to replace in {name}: {plain}"
+                );
+                source = source.replace(plain, css);
+            }
         }
 
         let stem = name.to_lowercase();

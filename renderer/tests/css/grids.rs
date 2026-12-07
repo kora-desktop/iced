@@ -1,11 +1,11 @@
 //! Scenes drawn from data, which makes their HTML too.
-use super::scenes::{SCALE, Scene, Target, across, fill, hex, rect, stops};
+use super::scenes::{SCALE, Scene, Target, across, fill, fill_tiled, hex, rect, stops};
 use iced_graphics::core::border;
 use iced_graphics::core::renderer::{
-    Blend, Filter, Group, Line, LineStyle, Panel, Quad, Renderer, Side, SideStyle as Style, Tile,
+    Blend, Filter, Group, Line, LineStyle, Panel, Quad, Renderer, Side, SideStyle as Style,
 };
 use iced_graphics::core::{
-    Background, Color, Degrees, Gradient, Matrix, Point, Radians, Rectangle, Size, Vector, gradient,
+    Background, Color, Degrees, Gradient, Matrix, Point, Rectangle, Size, Vector, gradient,
 };
 
 const RED: u32 = 0xff2d55;
@@ -555,15 +555,15 @@ const BLENDS: [(&str, Blend); 16] = [
     ("luminosity", Blend::Luminosity),
 ];
 
-/// Where a tile is, how big it is, and how far apart the next one is.
-fn every_tile() -> Vec<(Rectangle, Size)> {
+/// Where the first tile is.
+fn every_tile() -> Vec<Rectangle> {
     (0..12_u8)
         .map(|index| {
             let area = cell(usize::from(index));
             let n = f32::from(index);
             let size = Size::new(7.0 + n * 1.3, 6.0 + n * 0.7);
             let at = Point::new(area.x + n * 0.9 - 3.0, area.y + n * 0.6);
-            (Rectangle::new(at, size), size)
+            Rectangle::new(at, size)
         })
         .collect()
 }
@@ -660,7 +660,7 @@ pub fn scenes() -> Vec<Scene> {
         every_tile()
             .iter()
             .enumerate()
-            .map(|(i, (tile, _))| {
+            .map(|(i, tile)| {
                 let area = cell(i);
                 let at = tile.position() - area.position();
                 let picture = if i % 2 == 0 {
@@ -790,39 +790,23 @@ pub fn draw(name: &str, renderer: &mut impl Target) {
             }
             "masks-more" => masks(renderer),
             "tiles-more" => {
-                for (i, (tile, step)) in every_tile().into_iter().enumerate() {
-                    let group = Group {
-                        tile: Some(Tile {
-                            area: cell(i),
-                            step,
-                        }),
-                        ..Group::default()
+                for (i, tile) in every_tile().into_iter().enumerate() {
+                    let picture: Gradient = if i % 2 == 0 {
+                        let mut linear = gradient::Linear::new(Degrees(90.0));
+                        linear.stops = stops([
+                            (0.0, hex(BLUE)),
+                            (0.5, hex(BLUE)),
+                            (0.5, hex(YELLOW)),
+                            (1.0, hex(YELLOW)),
+                        ]);
+                        linear.into()
+                    } else {
+                        gradient::Radial::elliptical(Point::new(0.5, 0.5), 0.5, 0.5)
+                            .add_stop(0.6, hex(RED))
+                            .add_stop(0.8, Color::TRANSPARENT)
+                            .into()
                     };
-                    renderer.with_group(tile, &group, |renderer| {
-                        let mut picture: Gradient = if i % 2 == 0 {
-                            let mut linear = gradient::Linear::new(Degrees(90.0));
-                            linear.stops = stops([
-                                (0.0, hex(BLUE)),
-                                (0.5, hex(BLUE)),
-                                (0.5, hex(YELLOW)),
-                                (1.0, hex(YELLOW)),
-                            ]);
-                            linear.into()
-                        } else {
-                            gradient::Radial::elliptical(Point::new(0.5, 0.5), 0.5, 0.5)
-                                .add_stop(0.6, hex(RED))
-                                .add_stop(0.8, Color::TRANSPARENT)
-                                .into()
-                        };
-                        fill(
-                            renderer,
-                            tile,
-                            Background::Gradient(std::mem::replace(
-                                &mut picture,
-                                gradient::Linear::new(Radians(0.0)).into(),
-                            )),
-                        );
-                    });
+                    fill_tiled(renderer, tile, cell(i), picture);
                 }
             }
             _ => unreachable!("{name} is not drawn"),
