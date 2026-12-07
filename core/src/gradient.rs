@@ -1,4 +1,9 @@
 //! Colors that transition progressively.
+mod mode;
+
+pub use mode::{Mix, Mode};
+
+use crate::css;
 use crate::{Color, Point, Radians};
 
 use std::cmp::Ordering;
@@ -119,19 +124,6 @@ pub struct ColorStop {
     pub color: Color,
 }
 
-/// How a gradient mixes the colors of two stops.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Mix {
-    /// By their red, green and blue.
-    #[default]
-    Rgb,
-    /// In the Oklab color space, which keeps the lightness even.
-    Oklab,
-    /// In the Oklch color space, which keeps the lightness and the color's
-    /// strength even, and turns the hue the shorter way.
-    Oklch,
-}
-
 /// A linear gradient.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Linear {
@@ -139,10 +131,8 @@ pub struct Linear {
     pub angle: Radians,
     /// [`ColorStop`]s along the linear gradient path.
     pub stops: [Option<ColorStop>; 8],
-    /// Whether the stops repeat past the first and the last one.
-    pub repeat: bool,
-    /// How colors mix between stops.
-    pub mix: Mix,
+    /// What it does differently.
+    pub mode: css::Only<Mode>,
 }
 
 impl Linear {
@@ -151,8 +141,7 @@ impl Linear {
         Self {
             angle: angle.into(),
             stops: [None; 8],
-            repeat: false,
-            mix: Mix::Rgb,
+            mode: css::Only::default(),
         }
     }
 
@@ -186,19 +175,6 @@ impl Linear {
             self = self.add_stop(stop.offset, stop.color);
         }
 
-        self
-    }
-
-    /// Repeats the stops past the first and the last one, as CSS's
-    /// `repeating-` gradients do.
-    pub fn repeating(mut self) -> Self {
-        self.repeat = true;
-        self
-    }
-
-    /// Sets how colors mix between stops.
-    pub fn mix(mut self, mix: Mix) -> Self {
-        self.mix = mix;
         self
     }
 
@@ -237,10 +213,8 @@ pub struct Radial {
     pub radius_y: f32,
     /// [`ColorStop`]s along the radial gradient path.
     pub stops: [Option<ColorStop>; 8],
-    /// Whether the stops repeat past the first and the last one.
-    pub repeat: bool,
-    /// How colors mix between stops.
-    pub mix: Mix,
+    /// What it does differently.
+    pub mode: css::Only<Mode>,
 }
 
 impl Radial {
@@ -255,8 +229,7 @@ impl Radial {
             radius_x: radius,
             radius_y: radius,
             stops: [None; 8],
-            repeat: false,
-            mix: Mix::Rgb,
+            mode: css::Only::default(),
         }
     }
 
@@ -272,8 +245,7 @@ impl Radial {
             radius_x,
             radius_y,
             stops: [None; 8],
-            repeat: false,
-            mix: Mix::Rgb,
+            mode: css::Only::default(),
         }
     }
 
@@ -307,19 +279,6 @@ impl Radial {
             self = self.add_stop(stop.offset, stop.color);
         }
 
-        self
-    }
-
-    /// Repeats the stops past the first and the last one, as CSS's
-    /// `repeating-` gradients do.
-    pub fn repeating(mut self) -> Self {
-        self.repeat = true;
-        self
-    }
-
-    /// Sets how colors mix between stops.
-    pub fn mix(mut self, mix: Mix) -> Self {
-        self.mix = mix;
         self
     }
 
@@ -359,14 +318,8 @@ pub struct Conic {
     pub angle: Radians,
     /// [`ColorStop`]s along the conic gradient path (0.0 = start angle, 1.0 = full rotation back to start).
     pub stops: [Option<ColorStop>; 8],
-    /// Whether the stops repeat past the first and the last one.
-    pub repeat: bool,
-    /// How colors mix between stops.
-    pub mix: Mix,
-    /// Whether it turns clockwise from its angle and stops at its last color,
-    /// as CSS's `conic-gradient` does, rather than counterclockwise and back
-    /// to its first color.
-    pub clockwise: bool,
+    /// What it does differently.
+    pub mode: css::Only<Mode>,
 }
 
 impl Conic {
@@ -380,9 +333,7 @@ impl Conic {
             center,
             angle: angle.into(),
             stops: [None; 8],
-            repeat: false,
-            mix: Mix::Rgb,
-            clockwise: false,
+            mode: css::Only::default(),
         }
     }
 
@@ -418,26 +369,6 @@ impl Conic {
             self = self.add_stop(stop.offset, stop.color);
         }
 
-        self
-    }
-
-    /// Turns clockwise from its angle, as CSS's `conic-gradient` does. CSS
-    /// counts the angle from the top, a quarter turn before this one.
-    pub fn clockwise(mut self) -> Self {
-        self.clockwise = true;
-        self
-    }
-
-    /// Repeats the stops past the first and the last one, as CSS's
-    /// `repeating-` gradients do.
-    pub fn repeating(mut self) -> Self {
-        self.repeat = true;
-        self
-    }
-
-    /// Sets how colors mix between stops.
-    pub fn mix(mut self, mix: Mix) -> Self {
-        self.mix = mix;
         self
     }
 
