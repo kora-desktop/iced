@@ -636,6 +636,9 @@ pub struct TreeBuilder {
     nodes: Vec<(NodeId, Node)>,
     node_map: HashMap<NodeId, (Option<widget::Id>, Rectangle)>,
     children: HashMap<NodeId, Vec<NodeId>>,
+    /// The last child of each node that has a widget id, and its place among
+    /// its siblings. Those after it are known by it.
+    anchors: HashMap<NodeId, (NodeId, usize)>,
     parent_stack: Vec<NodeId>,
     current_accessible: Option<NodeId>,
     focused: Option<NodeId>,
@@ -661,6 +664,7 @@ impl TreeBuilder {
             nodes: vec![(ROOT_ID, root)],
             node_map: HashMap::new(),
             children: HashMap::new(),
+            anchors: HashMap::new(),
             parent_stack: vec![ROOT_ID],
             current_accessible: None,
             focused: None,
@@ -700,9 +704,13 @@ impl TreeBuilder {
             wid.hash(&mut hasher);
         } else {
             let parent = self.current_parent();
-            parent.0.hash(&mut hasher);
-            let sibling_count = self.children.get(&parent).map_or(0, Vec::len) as u64;
-            sibling_count.hash(&mut hasher);
+            let siblings = self.children.get(&parent).map_or(0, Vec::len);
+            // Counted from the sibling before it that has an id, when there
+            // is one, so it stays with that sibling as others come and go.
+            match self.anchors.get(&parent) {
+                Some((anchor, at)) => ("after", anchor.0, siblings - at).hash(&mut hasher),
+                None => (parent.0, siblings).hash(&mut hasher),
+            }
         }
 
         let mut raw = hasher.finish();
@@ -754,8 +762,12 @@ impl TreeBuilder {
         self.parent_stack.last().copied().unwrap_or(ROOT_ID)
     }
 
-    fn add_child(&mut self, parent: NodeId, child: NodeId) {
-        self.children.entry(parent).or_default().push(child);
+    fn add_child(&mut self, parent: NodeId, child: NodeId, id: Option<&widget::Id>) {
+        let siblings = self.children.entry(parent).or_default();
+        if id.is_some() {
+            let _ = self.anchors.insert(parent, (child, siblings.len()));
+        }
+        siblings.push(child);
     }
 
     /// Consumes the builder and returns the finished [`A11yTree`].
@@ -774,7 +786,7 @@ impl TreeBuilder {
                 width: 0.0,
                 height: 0.0,
             }));
-            self.add_child(ROOT_ID, id);
+            self.add_child(ROOT_ID, id, None);
             self.nodes.push((id, node));
         }
 
@@ -867,7 +879,7 @@ impl Operation for TreeBuilder {
         let mut node = Node::new(Role::GenericContainer);
         node.set_bounds(to_accesskit_rect(adjusted));
         let parent = self.current_parent();
-        self.add_child(parent, node_id);
+        self.add_child(parent, node_id, id);
         self.nodes.push((node_id, node));
         let _ = self.node_map.insert(node_id, (id.cloned(), adjusted));
         self.current_accessible = Some(node_id);
@@ -1001,7 +1013,7 @@ impl Operation for TreeBuilder {
         }
 
         let parent = self.current_parent();
-        self.add_child(parent, node_id);
+        self.add_child(parent, node_id, id);
         self.nodes.push((node_id, node));
         let _ = self.node_map.insert(node_id, (id.cloned(), adjusted));
         self.current_accessible = Some(node_id);
@@ -1037,7 +1049,7 @@ impl Operation for TreeBuilder {
         node.set_value(text.to_string());
         node.set_bounds(to_accesskit_rect(adjusted));
 
-        self.add_child(parent, node_id);
+        self.add_child(parent, node_id, id);
         self.nodes.push((node_id, node));
         let _ = self.node_map.insert(node_id, (id.cloned(), adjusted));
     }
@@ -1083,7 +1095,7 @@ impl Operation for TreeBuilder {
                 let mut node = Node::new(Role::ScrollView);
                 node.set_bounds(to_accesskit_rect(viewport));
                 let parent = self.current_parent();
-                self.add_child(parent, node_id);
+                self.add_child(parent, node_id, id);
                 self.nodes.push((node_id, node));
                 let _ = self.node_map.insert(node_id, (id.cloned(), viewport));
                 self.current_accessible = Some(node_id);
@@ -1161,7 +1173,7 @@ impl Operation for TreeBuilder {
                 height: adjusted.height,
             };
             scrollbar.set_bounds(to_accesskit_rect(sb_bounds));
-            self.add_child(parent_id, scrollbar_id);
+            self.add_child(parent_id, scrollbar_id, None);
             self.nodes.push((scrollbar_id, scrollbar));
             let _ = self.node_map.insert(scrollbar_id, (None, sb_bounds));
         }
@@ -1479,6 +1491,100 @@ mod tests {
         assert_eq!(tree.update.nodes[0].1.children(), &[group_id]);
         assert_eq!(tree.update.nodes[1].1.children(), &[button_id]);
         assert_eq!(tree.update.nodes[2].1.role(), Role::Button);
+    }
+
+    /// A list showing the rows in `shown`, each a message with an id and a
+    /// button after it, as `(label, node id)`.
+    fn rows(shown: std::ops::Range<usize>) -> Vec<(String, NodeId)> {
+        let mut builder = TreeBuilder::new("Test Window");
+        builder.container(Some(&widget::Id::new("list")), UNIT);
+        builder.traverse(&mut |op| {
+            for i in shown.clone() {
+                let id = widget::Id::from(format!("message-{i}"));
+                // Each row is laid out in a container of its own.
+                op.container(None, UNIT);
+                op.traverse(&mut |op| {
+                    op.accessible(
+                        Some(&id),
+                        UNIT,
+                        &Accessible {
+                            role: IcedRole::Group,
+                            label: Some(&format!("Message {i}")),
+                            ..Accessible::default()
+                        },
+                    );
+                    op.traverse(&mut |_| {});
+                    op.accessible(
+                        None,
+                        UNIT,
+                        &Accessible {
+                            role: IcedRole::Button,
+                            label: Some(&format!("Copy {i}")),
+                            ..Accessible::default()
+                        },
+                    );
+                    op.traverse(&mut |_| {});
+                });
+            }
+        });
+
+        builder
+            .build()
+            .update
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() != Role::Window)
+            .filter_map(|(id, node)| Some((node.label()?.to_owned(), *id)))
+            .collect()
+    }
+
+    #[test]
+    fn rows_keep_their_nodes_as_the_list_scrolls() {
+        let before = rows(0..10);
+        let after = rows(3..13);
+
+        let kept: Vec<_> = before
+            .iter()
+            .filter(|(label, _)| after.iter().any(|(other, _)| other == label))
+            .collect();
+        assert_eq!(kept.len(), 14, "7 messages and their buttons stay");
+        for (label, id) in kept {
+            let now = after.iter().find(|(other, _)| other == label);
+            assert_eq!(now.map(|(_, id)| id), Some(id), "{label}");
+        }
+        for (label, id) in &after {
+            let was = before.iter().find(|(_, other)| other == id);
+            assert!(
+                was.is_none_or(|(other, _)| other == label),
+                "{label} took the node of {was:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn siblings_after_a_row_stay_with_it() {
+        // The same list with no containers: every row under one parent.
+        let list = |shown: std::ops::Range<usize>| {
+            let mut builder = TreeBuilder::new("Test Window");
+            for i in shown {
+                let id = widget::Id::from(format!("message-{i}"));
+                builder.accessible(Some(&id), UNIT, &Accessible::default());
+                builder.text(None, UNIT, &format!("words {i}"));
+            }
+            let tree = builder.build();
+            tree.update
+                .nodes
+                .iter()
+                .filter_map(|(id, node)| Some((node.value()?.to_owned(), *id)))
+                .collect::<HashMap<_, _>>()
+        };
+        let before = list(0..4);
+        let after = list(1..5);
+
+        for i in 1..4 {
+            let words = format!("words {i}");
+            assert_eq!(before[&words], after[&words]);
+        }
     }
 
     #[test]
