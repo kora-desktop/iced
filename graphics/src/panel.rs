@@ -52,7 +52,10 @@ impl Shape {
         let bounds = panel.bounds;
         let snap = |value: f32| (value + 0.001).round_ties_even();
         let lo = [snap(bounds.x), snap(bounds.y)];
-        let hi = [snap(bounds.x + bounds.width), snap(bounds.y + bounds.height)];
+        let hi = [
+            snap(bounds.x + bounds.width),
+            snap(bounds.y + bounds.height),
+        ];
         if !(lo[0] < hi[0] && lo[1] < hi[1]) {
             return None;
         }
@@ -122,7 +125,11 @@ impl Shape {
         let widths = self.corner_widths(corner);
         // The first of the two sides, going clockwise, unless there is none.
         let (first, second) = ((corner + 3) % 4, corner);
-        let side = if self.styles[first] == Style::None { second } else { first };
+        let side = if self.styles[first] == Style::None {
+            second
+        } else {
+            first
+        };
         if widths == [0.0; 2] {
             return Vec::new();
         }
@@ -241,8 +248,14 @@ fn dots(radii: Vec2, widths: Vec2) -> (Vec<Mark>, Vec2) {
     // What is left over goes between all of them.
     let spread = left / (ends[0].len() + ends[1].len() - 1) as f32;
     let [front, back] = ends;
-    let front = front.into_iter().enumerate().map(|(index, (at, diameter))| (at + index as f32 * spread, diameter));
-    let back = back.into_iter().enumerate().map(|(index, (at, diameter))| (at - index as f32 * spread, diameter));
+    let front = front
+        .into_iter()
+        .enumerate()
+        .map(|(index, (at, diameter))| (at + index as f32 * spread, diameter));
+    let back = back
+        .into_iter()
+        .enumerate()
+        .map(|(index, (at, diameter))| (at - index as f32 * spread, diameter));
     let dots = front
         .chain(back)
         .map(|(at, diameter)| {
@@ -273,7 +286,10 @@ impl Arc {
     const STEP: f32 = std::f32::consts::FRAC_PI_2 / Self::STEPS as f32;
 
     fn new(radii: Vec2) -> Self {
-        let mut arc = Self { radii, lengths: [0.0; Self::STEPS + 1] };
+        let mut arc = Self {
+            radii,
+            lengths: [0.0; Self::STEPS + 1],
+        };
         for step in 0..Self::STEPS {
             arc.lengths[step + 1] = arc.lengths[step] + arc.part(step, Self::STEP);
         }
@@ -335,7 +351,10 @@ mod tests {
     fn a_square_corner_has_one_dot_and_no_dashes() {
         assert_eq!(
             dots([0.0; 2], [4.0, 6.0]).0,
-            [Mark::Dot { center: [2.0, 3.0], radius: 2.5 }]
+            [Mark::Dot {
+                center: [2.0, 3.0],
+                radius: 2.5
+            }]
         );
         assert_eq!(dashes([0.0; 2], [4.0; 2]), []);
     }

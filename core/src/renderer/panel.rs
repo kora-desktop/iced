@@ -153,7 +153,10 @@ impl Line {
         let thickness = (self.thickness * scale_factor + 1.0e-3).floor().max(1.0);
         let (style, height) = match self.style {
             LineStyle::Solid => (Style::Solid, thickness),
-            LineStyle::Double => (Style::Solid, 2.0 * thickness + (thickness * 0.5).round().max(1.0)),
+            LineStyle::Double => (
+                Style::Solid,
+                2.0 * thickness + (thickness * 0.5).round().max(1.0),
+            ),
             LineStyle::Dashed => (Style::LineDashed, thickness),
             LineStyle::Dotted => (Style::LineDotted, thickness),
             LineStyle::Wavy if thickness > 2.0 => (Style::Wavy, 4.0 * thickness),
@@ -161,10 +164,7 @@ impl Line {
         };
         let side = Side::from((thickness / scale_factor, style, self.color));
         let mut panel = Panel {
-            bounds: Rectangle::new(
-                self.position,
-                Size::new(self.length, height / scale_factor),
-            ),
+            bounds: Rectangle::new(self.position, Size::new(self.length, height / scale_factor)),
             ..Panel::default()
         };
         panel.sides[0] = side;
