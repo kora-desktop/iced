@@ -7,6 +7,10 @@
 //! content beneath it: use that for content that reports no node, such as an
 //! icon standing for a status.
 //!
+//! [`Accessible::merged`] reads the whole content as that one node, as a chat
+//! message reads as its sender, words and time: the text and static nodes
+//! inside are hidden, and only the controls inside stay elements of their own.
+//!
 //! The wrapper is otherwise invisible: it draws, lays out, handles events and
 //! keeps state exactly as the widget it wraps.
 use crate::core::layout::{self, Layout};
@@ -28,6 +32,7 @@ use std::any::Any;
 pub struct Accessible<'a, Message, Theme = crate::Theme, Renderer = crate::Renderer> {
     content: Element<'a, Message, Theme, Renderer>,
     role: Option<Role>,
+    merged: bool,
     overrides: Overrides,
 }
 
@@ -69,6 +74,7 @@ impl<'a, Message, Theme, Renderer> Accessible<'a, Message, Theme, Renderer> {
         Self {
             content: content.into(),
             role: None,
+            merged: false,
             overrides: Overrides::default(),
         }
     }
@@ -77,6 +83,17 @@ impl<'a, Message, Theme, Renderer> Accessible<'a, Message, Theme, Renderer> {
     /// the content's own node.
     pub fn role(mut self, role: Role) -> Self {
         self.role = Some(role);
+        self
+    }
+
+    /// Reports the content as one node, named by [`label`](Self::label), with
+    /// the text and static nodes inside hidden. Controls inside (buttons,
+    /// links, fields) stay elements of their own, read after it. A screen
+    /// reader then stops once on the content instead of on each piece of it,
+    /// and has fewer nodes to read. Without a [`role`](Self::role), the node
+    /// is a [`Role::Group`].
+    pub fn merged(mut self) -> Self {
+        self.merged = true;
         self
     }
 
@@ -114,6 +131,123 @@ impl<'a, Message, Theme, Renderer> Accessible<'a, Message, Theme, Renderer> {
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.overrides.disabled = Some(disabled);
         self
+    }
+}
+
+/// Whether assistive technology must reach a node of this role on its own.
+fn is_control(role: Role) -> bool {
+    matches!(
+        role,
+        Role::Button
+            | Role::CheckBox
+            | Role::ComboBox
+            | Role::Link
+            | Role::MenuItem
+            | Role::MultilineTextInput
+            | Role::RadioButton
+            | Role::Slider
+            | Role::Switch
+            | Role::Tab
+            | Role::TextInput
+            | Role::TreeItem
+    )
+}
+
+/// Passes an operation through a merged wrapper's content, keeping only the
+/// controls (with everything inside them) and the state operations that
+/// focus, scrolling and text input need.
+struct ControlsOnly<'a> {
+    inner: &'a mut dyn Operation,
+    /// A control was just reported: its own traversal passes through whole.
+    in_control: bool,
+}
+
+impl Operation for ControlsOnly<'_> {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        if std::mem::take(&mut self.in_control) {
+            self.inner.traverse(operate);
+        } else {
+            self.inner.traverse(&mut |inner| {
+                operate(&mut ControlsOnly {
+                    inner,
+                    in_control: false,
+                });
+            });
+        }
+    }
+
+    fn accessible(
+        &mut self,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        accessible: &info::Accessible<'_>,
+    ) {
+        self.in_control = is_control(accessible.role);
+        if self.in_control {
+            self.inner.accessible(id, bounds, accessible);
+        }
+    }
+
+    fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+        if self.in_control {
+            self.inner.container(id, bounds);
+        }
+    }
+
+    fn focusable(&mut self, id: Option<&Id>, bounds: Rectangle, state: &mut dyn Focusable) {
+        self.inner.focusable(id, bounds, state);
+    }
+
+    fn auto_focusable(&mut self, id: Option<&Id>, bounds: Rectangle) {
+        self.inner.auto_focusable(id, bounds);
+    }
+
+    fn focus_order_hint(&mut self, order: u32) {
+        self.inner.focus_order_hint(order);
+    }
+
+    fn enter_focus_group(&mut self, group: FocusGroup) {
+        self.inner.enter_focus_group(group);
+    }
+
+    fn exit_focus_group(&mut self) {
+        self.inner.exit_focus_group();
+    }
+
+    fn action_hintable(&mut self, id: Option<&Id>, bounds: Rectangle, hints: &dyn Any) {
+        self.inner.action_hintable(id, bounds, hints);
+    }
+
+    fn scrollable(
+        &mut self,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+        translation: Vector,
+        state: &mut dyn Scrollable,
+    ) {
+        self.inner
+            .scrollable(id, bounds, content_bounds, translation, state);
+    }
+
+    fn text_input(&mut self, id: Option<&Id>, bounds: Rectangle, state: &mut dyn TextInput) {
+        self.inner.text_input(id, bounds, state);
+    }
+
+    fn text(&mut self, _id: Option<&Id>, _bounds: Rectangle, _text: &str) {
+        self.in_control = false;
+    }
+
+    fn selectable_text(&mut self, id: Option<&Id>, bounds: Rectangle, state: &mut dyn Selectable) {
+        self.inner.selectable_text(id, bounds, state);
+    }
+
+    fn custom(&mut self, id: Option<&Id>, bounds: Rectangle, state: &mut dyn Any) {
+        self.inner.custom(id, bounds, state);
+    }
+
+    fn finish(&self) -> Outcome<()> {
+        self.inner.finish()
     }
 }
 
@@ -262,6 +396,31 @@ where
         let bounds = layout.bounds();
         let content = &mut self.content;
 
+        if self.merged {
+            operation.accessible(
+                None,
+                bounds,
+                &self.overrides.apply(info::Accessible {
+                    role: self.role.unwrap_or(Role::Group),
+                    ..info::Accessible::default()
+                }),
+            );
+            // An empty traversal ends the node, so the controls inside are
+            // read after it rather than inside it: a node holding controls is
+            // a container on iOS, which reads none of its own label.
+            operation.traverse(&mut |_| {});
+            content.as_widget_mut().operate(
+                tree,
+                layout,
+                renderer,
+                &mut ControlsOnly {
+                    inner: operation,
+                    in_control: false,
+                },
+            );
+            return;
+        }
+
         if let Some(role) = self.role {
             operation.accessible(
                 None,
@@ -383,6 +542,7 @@ mod tests {
     #[derive(Default)]
     struct Recorder {
         seen: Vec<(Role, Option<String>, bool, Option<bool>)>,
+        texts: Vec<String>,
     }
 
     impl Operation for Recorder {
@@ -402,6 +562,10 @@ mod tests {
                 accessible.current,
                 accessible.selected,
             ));
+        }
+
+        fn text(&mut self, _id: Option<&Id>, _bounds: Rectangle, text: &str) {
+            self.texts.push(text.to_owned());
         }
     }
 
@@ -450,6 +614,44 @@ mod tests {
                 Some(false)
             )]
         );
+    }
+
+    #[test]
+    fn merged_reads_as_one_node_and_keeps_its_controls() {
+        let message = crate::column![
+            crate::text("Mira"),
+            crate::text("The shadow flickers on the second load."),
+            button(crate::text("Open picture")).on_press(()),
+            crate::text("10:42"),
+        ];
+        let mut message = accessible(message)
+            .merged()
+            .label("Mira, 10:42: The shadow flickers on the second load.");
+        let mut tree = Tree::new(&message as &dyn Widget<(), crate::Theme, ()>);
+        let renderer = ();
+        let node = Widget::<(), crate::Theme, ()>::layout(
+            &mut message,
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(400.0, 400.0)),
+        );
+        let mut recorder = Recorder::default();
+
+        message.operate(&mut tree, Layout::new(&node), &renderer, &mut recorder);
+
+        assert_eq!(
+            recorder.seen,
+            vec![
+                (
+                    Role::Group,
+                    Some("Mira, 10:42: The shadow flickers on the second load.".to_owned()),
+                    false,
+                    None
+                ),
+                (Role::Button, None, false, None),
+            ]
+        );
+        assert_eq!(recorder.texts, ["Open picture"], "only the control's text");
     }
 
     #[test]
