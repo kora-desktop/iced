@@ -11,10 +11,10 @@
 //! With `ICED_CSS_OUT` set to a directory, each scene is written there as it
 //! was drawn, next to the HTML that draws it in a browser.
 #![cfg(feature = "css")]
-#[path = "css/scenes.rs"]
-mod scenes;
 #[path = "css/grids.rs"]
 mod grids;
+#[path = "css/scenes.rs"]
+mod scenes;
 
 use iced_graphics::core::renderer::{Group, Headless};
 use iced_graphics::core::{Color, Degrees, Font, Matrix, Pixels, Rectangle, Size};
@@ -33,7 +33,9 @@ fn physical_size(scale: f32) -> Size<u32> {
 fn load_font() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let mut fonts = iced_graphics::text::font_system().write().expect("Write font system");
+        let mut fonts = iced_graphics::text::font_system()
+            .write()
+            .expect("Write font system");
         // The system may have another version of it.
         let db = fonts.raw().db_mut();
         for id in db.faces().map(|face| face.id).collect::<Vec<_>>() {
@@ -188,7 +190,10 @@ fn too_many_groups_still_draw_on_a_gpu() {
 fn write_pictures() {
     scenes::NO_TEXT.set(std::env::var_os("ICED_CSS_NO_TEXT").is_some());
     let only = std::env::var("ICED_CSS_ONLY").unwrap_or_default();
-    for scene in scenes::all().iter().filter(|scene| scene.name.contains(&only)) {
+    for scene in scenes::all()
+        .iter()
+        .filter(|scene| scene.name.contains(&only))
+    {
         for scale in SCALES {
             let _ = draw::<iced_tiny_skia::Renderer>(scene, "tiny-skia", scale);
             let _ = draw::<iced_wgpu::Renderer>(scene, "wgpu", scale);

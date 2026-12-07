@@ -139,8 +139,8 @@ impl Painter {
                 dot(away, radius)
             }
             Some(Mark::Dash { ends }) => {
-                let [from, to] = ends
-                    .map(|(at, way)| (at[0] - q[0]) * way[0] + (at[1] - q[1]) * way[1]);
+                let [from, to] =
+                    ends.map(|(at, way)| (at[0] - q[0]) * way[0] + (at[1] - q[1]) * way[1]);
                 from.max(-to)
             }
         };
@@ -200,7 +200,13 @@ impl Painter {
 
     /// The border between two corners.
     fn side(&self, p: Vec2) -> Vec4 {
-        let Shape { lo, hi, widths, styles, .. } = self.shape;
+        let Shape {
+            lo,
+            hi,
+            widths,
+            styles,
+            ..
+        } = self.shape;
         let deep = [p[1] - lo[1], hi[0] - p[0], hi[1] - p[1], p[0] - lo[0]];
         if styles[0] == Style::Wavy {
             let wave = wave([p[0] - lo[0], p[1] - lo[1]], hi[1] - lo[1], widths[0]);
@@ -247,8 +253,15 @@ impl Painter {
                 if !(0.0..used).contains(&at) {
                     return [0.0; 4];
                 }
-                let deep = if side == 1 || side == 2 { width - deep } else { deep };
-                edge(dot([at.rem_euclid(period) - width, deep - width * 0.5], width * 0.5))
+                let deep = if side == 1 || side == 2 {
+                    width - deep
+                } else {
+                    deep
+                };
+                edge(dot(
+                    [at.rem_euclid(period) - width, deep - width * 0.5],
+                    width * 0.5,
+                ))
             }
             Style::LineDashed => {
                 let dash = (3.0 * width).min(64.0);
@@ -270,7 +283,11 @@ fn wave([x, y]: Vec2, height: f32, width: f32) -> f32 {
     let slope = height - width;
     let level = ((width - 1.0) * 2.0).max(1.0);
     let half = slope + level;
-    let deep = if x.rem_euclid(2.0 * half) <= half { y } else { height - y } - width * 0.5;
+    let deep = if x.rem_euclid(2.0 * half) <= half {
+        y
+    } else {
+        height - y
+    } - width * 0.5;
     let x = x.rem_euclid(half);
     let away = (-deep)
         .max((-x - deep) * FRAC_1_SQRT_2)

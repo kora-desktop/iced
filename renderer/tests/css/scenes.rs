@@ -3,7 +3,8 @@ use iced_graphics::core::alignment;
 use iced_graphics::core::border::{self, Border};
 use iced_graphics::core::image;
 use iced_graphics::core::renderer::{
-    BackdropFilter, Blend, Filter, Group, Panel, Quad, Renderer, Side, Line, LineStyle, SideStyle, Tile,
+    BackdropFilter, Blend, Filter, Group, Line, LineStyle, Panel, Quad, Renderer, Side, SideStyle,
+    Tile,
 };
 use iced_graphics::core::text::{self, LineHeight, Text};
 use iced_graphics::core::{
@@ -209,7 +210,7 @@ pub fn fill(renderer: &mut impl Renderer, bounds: Rectangle, background: impl In
         Quad {
             bounds,
             snap: true,
-                ..Quad::default()
+            ..Quad::default()
         },
         background,
     );
@@ -242,10 +243,11 @@ fn text(content: &str, size: f32) -> Text<&str> {
     }
 }
 
-/// How wide some text is.
+/// How wide some text is, in whole sixtieths of a pixel as Firefox measures it.
 fn width(content: &str, size: f32) -> f32 {
     use iced_graphics::core::text::Paragraph as _;
-    iced_graphics::text::Paragraph::with_text(text(content, size)).min_bounds().width
+    let text = iced_graphics::text::Paragraph::with_text(text(content, size));
+    (text.min_bounds().width * 60.0).ceil() / 60.0
 }
 
 pub fn label(renderer: &mut impl Target, content: &str, at: Point, size: f32, color: Color) {
@@ -273,7 +275,7 @@ pub fn card(renderer: &mut impl Target, bounds: Rectangle, content: &str) {
                 ..Border::default()
             },
             snap: true,
-                ..Quad::default()
+            ..Quad::default()
         },
         Background::Gradient(Gradient::Linear(
             gradient::Linear::new(Radians::from(Degrees(90.0)))
@@ -297,7 +299,7 @@ pub fn dot(renderer: &mut impl Renderer, card: Rectangle) {
             bounds: rect(card.x + 62.0, card.y + 42.0, 12.0, 12.0),
             border: border::rounded(6.0),
             snap: true,
-                ..Quad::default()
+            ..Quad::default()
         },
         hex(0xffcc00),
     );
@@ -602,7 +604,7 @@ fn masks(renderer: &mut impl Target) {
                     bounds: rect(30.0, 25.0, 60.0, 60.0),
                     border: border::rounded(30.0),
                     snap: true,
-                ..Quad::default()
+                    ..Quad::default()
                 },
                 Color::BLACK,
             );
@@ -634,7 +636,7 @@ fn masks(renderer: &mut impl Target) {
                         bounds: bounds.shrink(10.0),
                         border: border::rounded(15.0),
                         snap: true,
-                ..Quad::default()
+                        ..Quad::default()
                     },
                     Color::BLACK,
                 );
