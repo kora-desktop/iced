@@ -559,14 +559,6 @@ fn masks(renderer: &mut impl Target) {
         |renderer| {
             fill(renderer, bounds, across(90.0, hex(0xff2d55), hex(0x3478f6)));
         },
-        |renderer| {
-            label(
-                renderer,
-                "Clip text",
-                bounds.position(),
-                60.0,
-                Color::BLACK,
-            )
-        },
+        |renderer| label(renderer, "Clip text", bounds.position(), 60.0, Color::BLACK),
     );
 }
