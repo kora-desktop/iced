@@ -1019,14 +1019,18 @@ mod shared {
     use std::hash::{Hash, Hasher};
     use std::sync::{Mutex, Weak};
 
-    /// Bytes of paragraphs no widget holds that stay shaped: a few screens
-    /// of text.
-    const RETIRED_BYTES: usize = 4 * 1024 * 1024;
+    /// Bytes of paragraphs no widget holds that stay shaped: about 80,000
+    /// characters, a chat thread of some 800 messages of 100 characters, or
+    /// 240 of 330. Measured with 200 long messages shown again: 4 MB keeps
+    /// 15% of the saving, 8 MB 30%, 16 MB 61%, 32 MB 99%. The
+    /// pool takes about what it counts in memory.
+    const RETIRED_BYTES: usize = 32 * 1024 * 1024;
 
-    /// Bytes a shaped paragraph holds per character of its text, its shaped
-    /// and laid-out glyphs: a copy of its buffer takes about 265 for Latin
-    /// text and 290 for CJK, and the buffer itself some spare capacity.
-    const BYTES_PER_CHAR: usize = 320;
+    /// Bytes a shaped paragraph holds per character of its text: its shaped
+    /// and laid-out glyphs, the text and the paragraph around them, as the
+    /// allocator counts them (400 to 410 for Latin text; 265 of it is the
+    /// buffer).
+    const BYTES_PER_CHAR: usize = 410;
 
     /// Everything but the bounds that decides how a paragraph looks.
     #[derive(Debug, PartialEq)]
@@ -1050,7 +1054,7 @@ mod shared {
         fn new(text: &Text<&str>) -> Self {
             Self {
                 hash: hash(text),
-                bytes: text.content.chars().count() * BYTES_PER_CHAR + 2048,
+                bytes: text.content.chars().count() * BYTES_PER_CHAR + 2560,
                 content: text.content.into(),
                 size: text.size.0,
                 line_height: text.line_height.to_absolute(text.size).0,
@@ -1351,7 +1355,7 @@ mod shared {
         #[test]
         fn a_large_paragraph_drops_for_good() {
             let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
-            let content = "a large paragraph drops for good ".repeat(18 * 1024 / 33);
+            let content = "a large paragraph drops for good ".repeat(24 * 1024 / 33);
 
             drop(Paragraph::with_text(text(&content)));
             assert!(!retired(&content));
