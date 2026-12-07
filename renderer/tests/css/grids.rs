@@ -1,8 +1,8 @@
 //! Scenes drawn from data, which makes their HTML too.
-use super::scenes::{Scene, Target, across, fill, hex, rect, stops};
+use super::scenes::{SCALE, Scene, Target, across, fill, hex, rect, stops};
 use iced_graphics::core::border;
 use iced_graphics::core::renderer::{
-    Blend, Filter, Group, Panel, Quad, Renderer, Side, SideStyle as Style, Tile,
+    Blend, Filter, Group, Line, LineStyle, Panel, Quad, Renderer, Side, SideStyle as Style, Tile,
 };
 use iced_graphics::core::{
     Background, Color, Degrees, Gradient, Matrix, Point, Radians, Rectangle, Size, Vector, gradient,
@@ -106,6 +106,69 @@ fn every_radius(width: f32) -> Vec<Panel> {
         }
     }
     panels
+}
+
+const LINES: [(&str, LineStyle); 5] = [
+    ("solid", LineStyle::Solid),
+    ("double", LineStyle::Double),
+    ("dashed", LineStyle::Dashed),
+    ("dotted", LineStyle::Dotted),
+    ("wavy", LineStyle::Wavy),
+];
+
+/// Lines under text of every size, thickness and distance from it.
+fn every_line() -> impl Iterator<Item = UnderLine> {
+    const THICKNESS: [f32; 5] = [1.0, 2.0, 3.0, 4.5, 7.0];
+    const SIZES: [f32; 4] = [12.0, 16.0, 21.0, 24.0];
+    const OFFSETS: [f32; 3] = [0.0, 1.5, 4.0];
+    (0..15).map(|index| UnderLine {
+        left: 8.0 + (index % 3) as f32 * 103.4,
+        top: 2.0 + (index / 3) as f32 * 33.3,
+        size: SIZES[index % 4],
+        thickness: THICKNESS[index / 3],
+        offset: OFFSETS[index % 3],
+    })
+}
+
+/// A line under a space that is followed by [`UnderLine::SPACING`].
+struct UnderLine {
+    left: f32,
+    top: f32,
+    size: f32,
+    thickness: f32,
+    offset: f32,
+}
+
+impl UnderLine {
+    const HEIGHT: f32 = 24.0;
+    const SPACING: f32 = 80.0;
+
+    fn html(&self, style: &str) -> String {
+        let Self { left, top, size, thickness, offset } = self;
+        format!(
+            "<div style='left:{left}px;top:{top}px;font:{size}px/{}px F;letter-spacing:{}px;white-space:pre;text-decoration:underline {style} {thickness}px #ff2d55;text-underline-offset:{offset}px'> </div>",
+            Self::HEIGHT,
+            Self::SPACING,
+        )
+    }
+
+    /// The line, as far down as Firefox puts it: it rounds what a font measures,
+    /// and the offset.
+    fn line(&self, style: LineStyle, scale: f32) -> Line {
+        let size = self.size * scale;
+        let (ascent, descent) = ((size * 0.935).round(), (size * 0.265).round());
+        let baseline = (Self::HEIGHT * scale - ascent - descent) * 0.5 + ascent;
+        Line {
+            position: Point::new(
+                self.left,
+                self.top + (baseline + (self.offset * scale - 0.5).ceil()) / scale,
+            ),
+            length: self.size * 0.265 + Self::SPACING,
+            thickness: self.thickness,
+            style,
+            color: hex(RED),
+        }
+    }
 }
 
 /// Sides that differ, in pairs and all at once.
@@ -284,6 +347,10 @@ pub fn scenes() -> Vec<Scene> {
         all.push(panels(format!("radii-{width}"), every_radius(width)));
     }
     all.push(panels("sides".to_owned(), mixed_sides()));
+    for (name, _) in LINES {
+        let lines = every_line().map(|line| line.html(name)).collect();
+        all.push(html(format!("lines-{name}").leak(), lines));
+    }
     all.push(html(
         "gradients-more",
         every_gradient()
@@ -367,6 +434,10 @@ pub fn draw(name: &str, renderer: &mut impl Target) {
         every_width(STYLES.iter().find(|(name, _)| *name == style).expect("a style").1)
     } else if let Some(width) = name.strip_prefix("radii-") {
         every_radius(width.parse().expect("a width"))
+    } else if let Some(name) = name.strip_prefix("lines-") {
+        let style = LINES.iter().find(|(other, _)| *other == name).expect("a style").1;
+        let scale = SCALE.get();
+        every_line().map(|line| line.line(style, scale).panel(scale)).collect()
     } else if name == "sides" {
         mixed_sides()
     } else {

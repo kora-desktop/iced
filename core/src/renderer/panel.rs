@@ -150,7 +150,7 @@ pub enum LineStyle {
 impl Line {
     /// The [`Panel`] that draws it at some scale factor.
     pub fn panel(self, scale_factor: f32) -> Panel {
-        let thickness = (self.thickness * scale_factor).round().max(1.0);
+        let thickness = (self.thickness * scale_factor + 1.0e-3).floor().max(1.0);
         let (style, height) = match self.style {
             LineStyle::Solid => (Style::Solid, thickness),
             LineStyle::Double => (Style::Solid, 2.0 * thickness + (thickness * 0.5).round().max(1.0)),
