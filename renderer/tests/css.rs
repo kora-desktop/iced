@@ -5,11 +5,12 @@
 //!
 //! ```sh
 //! VK_DRIVER_FILES=<lvp_icd.json> WGPU_BACKEND=vulkan \
-//!     cargo test -p iced_renderer --test css -- --ignored
+//!     cargo test -p iced_renderer --features css --test css -- --ignored
 //! ```
 //!
 //! With `ICED_CSS_OUT` set to a directory, each scene is written there as it
 //! was drawn, next to the HTML that draws it in a browser.
+#![cfg(feature = "css")]
 #[path = "css/scenes.rs"]
 mod scenes;
 

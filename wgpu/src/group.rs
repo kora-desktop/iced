@@ -89,8 +89,15 @@ impl Pool {
         });
     }
 
-    /// A texture that holds at least `size`, and not much more.
-    pub fn acquire(&mut self, compositor: Compositor<'_>, size: Size<u32>, exact: bool) -> Target {
+    /// A texture that holds at least `size`, and not much more. One pixel of
+    /// it, if it is a `picture` there is no room for.
+    pub fn acquire(
+        &mut self,
+        compositor: Compositor<'_>,
+        size: Size<u32>,
+        exact: bool,
+        picture: bool,
+    ) -> Target {
         let frame = compositor.viewport.physical_size();
         let size = Size::new(size.width.max(1), size.height.max(1));
         let wanted = if exact {
@@ -132,7 +139,7 @@ impl Pool {
                 if held(self) > limit {
                     self.free.retain(|target| target.unused == 0);
                 }
-                let wanted = if held(self) > limit {
+                let wanted = if picture && held(self) > limit {
                     Size::new(1, 1)
                 } else {
                     wanted
@@ -295,11 +302,11 @@ impl Pass {
             };
 
             // A group the pool had no room for is left out.
-            let lost = region.picture.is_some() && target.size == Size::new(1, 1);
+            let lost = region.picture().is_some() && target.size == Size::new(1, 1);
             // A mask with nothing in it clears everything.
             let empty = fresh
                 && region
-                    .picture
+                    .picture()
                     .is_none_or(|picture| compositor.pictures[picture].blend != Blend::Mask);
             if empty || lost {
                 pool.release(target);
@@ -307,7 +314,7 @@ impl Pass {
             }
 
             let mut target = target;
-            if let Some(picture) = region.picture {
+            if let Some(picture) = region.picture() {
                 let picture = &compositor.pictures[picture];
                 if fresh {
                     drop(begin_pass(
@@ -405,7 +412,7 @@ impl Pass {
     pub fn open(&mut self, layer: usize, pool: &mut Pool, compositor: Compositor<'_>) {
         for region in self.walk.opening(layer) {
             let picture = region
-                .picture
+                .picture()
                 .map(|picture| &compositor.pictures[picture])
                 .filter(|picture| !picture.full);
             let target = match picture {
@@ -413,8 +420,14 @@ impl Pass {
                     compositor,
                     physical_size(picture, compositor.viewport.scale_factor()),
                     false,
+                    true,
                 ),
-                None => pool.acquire(compositor, compositor.viewport.physical_size(), true),
+                None => pool.acquire(
+                    compositor,
+                    compositor.viewport.physical_size(),
+                    true,
+                    region.picture().is_some(),
+                ),
             };
             self.open.push(Open {
                 region: *region,
