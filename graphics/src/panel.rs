@@ -11,7 +11,7 @@ pub struct Shape {
     pub lo: Vec2,
     /// The bottom-right corner.
     pub hi: Vec2,
-    /// The radii of each corner.
+    /// The radii of each corner, also whole.
     pub radii: [Vec2; 4],
     /// The width of each side.
     pub widths: [f32; 4],
@@ -48,7 +48,7 @@ const MOST: usize = 256;
 impl Shape {
     /// Puts a [`Panel`] on the pixel grid, or nothing if it covers no pixel.
     pub fn new(panel: Panel, scale_factor: f32) -> Option<Self> {
-        let panel = panel.fitted() * Transformation::scale(scale_factor);
+        let mut panel = panel.fitted() * Transformation::scale(scale_factor);
         let bounds = panel.bounds;
         let snap = |value: f32| (value + 0.001).round_ties_even();
         let lo = [snap(bounds.x), snap(bounds.y)];
@@ -57,8 +57,15 @@ impl Shape {
             return None;
         }
 
+        // What fits may not once it is on whole pixels.
+        panel.bounds.width = hi[0] - lo[0];
+        panel.bounds.height = hi[1] - lo[1];
+        let panel = panel.fitted();
+
         let widths = panel.sides.map(|side| {
-            if side.width > 0.0 && side.width < 1.0 {
+            if side.style == Style::None {
+                0.0
+            } else if side.width > 0.0 && side.width < 1.0 {
                 1.0
             } else {
                 (side.width + 1.0e-3).floor().max(0.0)
@@ -67,12 +74,7 @@ impl Shape {
         let mut shades = panel.shades();
         let mut styles = panel.sides.map(|side| side.style);
         for side in 0..4 {
-            let thin = match styles[side] {
-                Style::Groove | Style::Ridge => widths[side] < 2.0,
-                Style::Double => widths[side] < 3.0,
-                _ => continue,
-            };
-            if thin {
+            if matches!(styles[side], Style::Groove | Style::Ridge) && widths[side] < 2.0 {
                 styles[side] = Style::Solid;
                 shades[side] = [panel.sides[side].color; 2];
             }
@@ -81,7 +83,9 @@ impl Shape {
         Some(Self {
             lo,
             hi,
-            radii: panel.radii.map(|radius| [radius.width, radius.height]),
+            radii: panel
+                .radii
+                .map(|radius| [radius.width, radius.height].map(|radius| (radius + 1.0e-3).floor())),
             widths,
             styles,
             shades,
@@ -109,17 +113,43 @@ impl Shape {
         let widths = self.corner_widths(corner);
         // The first of the two sides, going clockwise, unless there is none.
         let (first, second) = ((corner + 3) % 4, corner);
-        let side = if self.widths[first] > 0.0 { first } else { second };
-        if self.widths[side] <= 0.0 {
+        let side = if self.styles[first] == Style::None { second } else { first };
+        if widths == [0.0; 2] {
             return Vec::new();
         }
-        match self.styles[side] {
-            Style::Dashed => dashes(self.radii[corner], widths),
+        let (marks, radii) = match self.styles[side] {
+            Style::Dashed => (dashes(self.radii[corner], widths), self.radii[corner]),
             Style::Dotted => dots(self.radii[corner], widths),
-            _ => Vec::new(),
-        }
+            _ => return Vec::new(),
+        };
+
+        // Firefox counts from the end of the curve, not from the corner.
+        let size = self.corner_size(corner);
+        let shift = [0, 1].map(|axis| {
+            if FAR[corner][axis] {
+                size[axis] - radii[axis]
+            } else {
+                0.0
+            }
+        });
+        let moved = |[x, y]: Vec2| [x + shift[0], y + shift[1]];
+        marks
+            .into_iter()
+            .map(|mark| match mark {
+                Mark::Dot { center, radius } => Mark::Dot {
+                    center: moved(center),
+                    radius,
+                },
+                Mark::Dash { ends } => Mark::Dash {
+                    ends: ends.map(|(at, way)| (moved(at), way)),
+                },
+            })
+            .collect()
     }
 }
+
+/// Whether each corner is at the right, and at the bottom.
+pub const FAR: [[bool; 2]; 4] = [[false, false], [true, false], [true, true], [false, true]];
 
 fn dashes(radii: Vec2, widths: Vec2) -> Vec<Mark> {
     let arc = Arc::new(radii);
@@ -154,7 +184,8 @@ fn half_dash(width: f32, length: f32) -> (f32, usize) {
     (length / count.max(1) as f32, count)
 }
 
-fn dots(radii: Vec2, widths: Vec2) -> Vec<Mark> {
+/// The dots of a corner, and the size of the curve they are placed in.
+fn dots(radii: Vec2, widths: Vec2) -> (Vec<Mark>, Vec2) {
     let [wide, high] = widths;
     let radii = [0, 1].map(|axis| {
         if radii[axis] < widths[axis] * 0.5 {
@@ -168,13 +199,14 @@ fn dots(radii: Vec2, widths: Vec2) -> Vec<Mark> {
     let total = arc.length();
     let most = (total * 0.5 / wide.min(high)).ceil();
     if radii == [0.0; 2] || most == 1.0 {
-        return vec![Mark::Dot {
+        let dot = Mark::Dot {
             center: [wide * 0.5, high * 0.5],
             radius: (wide + high) * 0.25,
-        }];
+        };
+        return (vec![dot], widths);
     }
     if most == 0.0 {
-        return Vec::new();
+        return (Vec::new(), radii);
     }
 
     // From both ends in turn, each dot as far from the last as it is wide.
@@ -202,7 +234,7 @@ fn dots(radii: Vec2, widths: Vec2) -> Vec<Mark> {
     let [front, back] = ends;
     let front = front.into_iter().enumerate().map(|(index, (at, diameter))| (at + index as f32 * spread, diameter));
     let back = back.into_iter().enumerate().map(|(index, (at, diameter))| (at - index as f32 * spread, diameter));
-    front
+    let dots = front
         .chain(back)
         .map(|(at, diameter)| {
             let (sin, cos) = arc.angle(at).sin_cos();
@@ -211,7 +243,8 @@ fn dots(radii: Vec2, widths: Vec2) -> Vec<Mark> {
                 radius: diameter * 0.5,
             }
         })
-        .collect()
+        .collect();
+    (dots, radii)
 }
 
 fn unit([x, y]: Vec2) -> Vec2 {
@@ -269,7 +302,7 @@ mod tests {
     #[test]
     fn a_square_corner_has_one_dot_and_no_dashes() {
         assert_eq!(
-            dots([0.0; 2], [4.0, 6.0]),
+            dots([0.0; 2], [4.0, 6.0]).0,
             [Mark::Dot { center: [2.0, 3.0], radius: 2.5 }]
         );
         assert_eq!(dashes([0.0; 2], [4.0; 2]), []);
