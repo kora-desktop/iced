@@ -23,6 +23,7 @@ mod pin;
 mod responsive;
 mod shortcut;
 mod stack;
+mod tap;
 mod test_id;
 mod themer;
 

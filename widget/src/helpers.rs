@@ -736,7 +736,16 @@ where
     use crate::core::mouse;
     use crate::core::renderer;
     use crate::core::widget::tree::{self, Tree};
-    use crate::core::{Event, Rectangle, Shell, Size};
+    use crate::core::{Event, Rectangle, Shell, Size, touch};
+    use crate::tap::Tap;
+
+    /// What a finger does here: a tap shows the top.
+    #[derive(Default)]
+    struct State {
+        tap: Tap,
+        /// The finger that came down on the top, which gets the rest of its events.
+        finger: Option<touch::Finger>,
+    }
 
     struct Hover<'a, Message, Theme, Renderer> {
         base: Element<'a, Message, Theme, Renderer>,
@@ -752,8 +761,11 @@ where
         Renderer: core::Renderer,
     {
         fn tag(&self) -> tree::Tag {
-            struct Tag;
-            tree::Tag::of::<Tag>()
+            tree::Tag::of::<State>()
+        }
+
+        fn state(&self) -> tree::State {
+            tree::State::new(State::default())
         }
 
         fn children(&self) -> Vec<Tree> {
@@ -818,6 +830,7 @@ where
                 );
 
                 if cursor.is_over(layout.bounds())
+                    || tree.state.downcast_ref::<State>().tap.is_lit()
                     || self.is_top_focused
                     || self.is_top_overlay_active
                 {
@@ -860,11 +873,46 @@ where
             shell: &mut Shell<'_, Message>,
             viewport: &Rectangle,
         ) {
+            let state = tree.state.downcast_mut::<State>();
+            let was_lit = state.tap.is_lit();
+            state.tap.update(event, layout.bounds(), cursor, viewport);
+
+            if was_lit != state.tap.is_lit() {
+                shell.request_redraw();
+            }
+
+            // A finger does not hover: what it lands on is the base, unless a tap before it
+            // showed the top.
+            let (is_hovered, is_top_finger) = match event {
+                Event::Touch(event) => {
+                    let (touch::Event::FingerPressed { id, .. }
+                    | touch::Event::FingerMoved { id, .. }
+                    | touch::Event::FingerLifted { id, .. }
+                    | touch::Event::FingerLost { id, .. }) = *event;
+
+                    if matches!(event, touch::Event::FingerPressed { .. }) && state.tap.is_lit() {
+                        state.finger = Some(id);
+                    }
+
+                    let is_top_finger = state.finger == Some(id);
+
+                    if is_top_finger
+                        && let touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. } =
+                            event
+                    {
+                        state.finger = None;
+                    }
+
+                    (false, is_top_finger)
+                }
+                _ => (cursor.is_over(layout.bounds()), false),
+            };
+
+            let is_lit = state.tap.is_lit() && !matches!(event, Event::Touch(_));
+
             let mut children = layout.children().zip(&mut tree.children);
             let (base_layout, base_tree) = children.next().unwrap();
             let (top_layout, top_tree) = children.next().unwrap();
-
-            let is_hovered = cursor.is_over(layout.bounds());
 
             if matches!(event, Event::Window(window::Event::RedrawRequested(_))) {
                 let mut count_focused = operation::focusable::count();
@@ -886,7 +934,11 @@ where
                 shell.request_redraw();
             }
 
-            let is_visible = is_hovered || self.is_top_focused || self.is_top_overlay_active;
+            let is_visible = is_hovered
+                || is_lit
+                || is_top_finger
+                || self.is_top_focused
+                || self.is_top_overlay_active;
 
             if matches!(
                 event,
@@ -905,6 +957,18 @@ where
                 }
 
                 if shell.is_event_captured() {
+                    return;
+                }
+
+                // As in a `Stack`, a finger on the top is not on the base.
+                if is_visible
+                    && matches!(event, Event::Touch(touch::Event::FingerPressed { .. }))
+                    && self
+                        .top
+                        .as_widget()
+                        .mouse_interaction(top_tree, top_layout, cursor, viewport, renderer)
+                        != mouse::Interaction::None
+                {
                     return;
                 }
             };
