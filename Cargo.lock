@@ -1623,7 +1623,7 @@ dependencies = [
 [[package]]
 name = "dpi"
 version = "0.1.1"
-source = "git+https://github.com/playtron-os/winit.git?rev=99ada35511c18d879a3b61dc307e4bfc85f4b54b#99ada35511c18d879a3b61dc307e4bfc85f4b54b"
+source = "git+https://github.com/playtron-os/winit.git?rev=8ec593e67f634e44f8edce48443eeac04636c4e4#8ec593e67f634e44f8edce48443eeac04636c4e4"
 
 [[package]]
 name = "dtor"
@@ -2843,6 +2843,15 @@ version = "0.15.0-dev"
 dependencies = [
  "iced_core",
  "two-face",
+]
+
+[[package]]
+name = "iced_mobile"
+version = "0.15.0-dev"
+dependencies = [
+ "png 0.18.1",
+ "resvg",
+ "tiny-skia",
 ]
 
 [[package]]
@@ -8283,7 +8292,7 @@ checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
 [[package]]
 name = "winit"
 version = "0.30.12"
-source = "git+https://github.com/playtron-os/winit.git?rev=99ada35511c18d879a3b61dc307e4bfc85f4b54b#99ada35511c18d879a3b61dc307e4bfc85f4b54b"
+source = "git+https://github.com/playtron-os/winit.git?rev=8ec593e67f634e44f8edce48443eeac04636c4e4#8ec593e67f634e44f8edce48443eeac04636c4e4"
 dependencies = [
  "ahash",
  "android-activity",
