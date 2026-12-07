@@ -185,9 +185,19 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
     let tile = group.tile.map(|tile| {
         let corner = Transformation::translate(-region.x, -region.y);
         let shrink = Transformation::scale(scale) * corner;
+        let pixel = 1.0 / at.scale_factor;
+        let whole = |value: f32| (value * at.scale_factor).round() * pixel;
         let apart = |step: f32, length: f32| (step * transformation.scale_factor()).max(length);
+        let mut area = tile.area * transformation;
+        if matrix == Matrix::IDENTITY {
+            let (right, bottom) = (whole(area.x + area.width), whole(area.y + area.height));
+            area.x = whole(area.x);
+            area.y = whole(area.y);
+            area.width = right - area.x;
+            area.height = bottom - area.y;
+        }
         Tile {
-            area: tile.area * transformation * shrink,
+            area: area * shrink,
             step: Size::new(
                 apart(tile.step.width, drawn.width) * scale,
                 apart(tile.step.height, drawn.height) * scale,
@@ -209,7 +219,13 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
         });
     }
 
-    let to_picture = Transformation::scale(scale) * Transformation::translate(-region.x, -region.y);
+    // A tile fills its picture from the corner, wherever the first one lands.
+    let corner = if tile.is_some() {
+        drawn.position()
+    } else {
+        region.position()
+    };
+    let to_picture = Transformation::scale(scale) * Transformation::translate(-corner.x, -corner.y);
     let from_picture =
         Matrix::translate(region.x, region.y) * Matrix::scale(1.0 / scale, 1.0 / scale);
 
@@ -233,20 +249,20 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
     )
 }
 
-/// All of a tile, starting on a whole pixel if it can.
+/// All of a tile, as whole pixels that start on one if they can.
 fn whole(drawn: Rectangle, matrix: Matrix, at: Place) -> Rectangle {
     let pixel = 1.0 / at.scale_factor;
-    let snap = |value: f32| {
-        if matrix == Matrix::IDENTITY {
-            (value * at.scale_factor).round() * pixel
-        } else {
-            value
-        }
+    let round = |value: f32| (value * at.scale_factor).round() * pixel;
+    let up = |value: f32| (value * at.scale_factor - 0.01).ceil() * pixel;
+    let position = if matrix == Matrix::IDENTITY {
+        Point::new(round(drawn.x), round(drawn.y))
+    } else {
+        drawn.position()
     };
 
     Rectangle::new(
-        Point::new(snap(drawn.x), snap(drawn.y)),
-        Size::new(drawn.width.max(pixel), drawn.height.max(pixel)),
+        position,
+        Size::new(up(drawn.width).max(pixel), up(drawn.height).max(pixel)),
     )
 }
 
