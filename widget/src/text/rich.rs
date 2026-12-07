@@ -1,11 +1,11 @@
 use crate::core::alignment;
-use crate::core::keyboard;
+use crate::core::keyboard::{self, key};
 use crate::core::layout;
 use crate::core::mouse::{self, click};
 use crate::core::renderer;
-use crate::core::text::{ADVANCED_AUTO_SHAPING, Hit, Paragraph, Span, Target};
+use crate::core::text::{ADVANCED_AUTO_SHAPING, Highlight, Hit, Paragraph, Span, Target};
 use crate::core::widget::operation::accessible::{Accessible, Role};
-use crate::core::widget::operation::{self, Operation};
+use crate::core::widget::operation::{self, Focusable, Operation};
 use crate::core::widget::text::{
     self, Alignment, Catalog, Ellipsis, LineHeight, Shaping, Style, StyleFn, Wrapping,
 };
@@ -38,6 +38,7 @@ where
     class: Theme::Class<'a>,
     hovered_link: Option<usize>,
     on_link_click: Option<Box<dyn Fn(Link) -> Message + 'a>>,
+    link_focus: Option<Highlight>,
     /// Selection range (start_char, end_char)
     selection: Option<(usize, usize)>,
     /// Selection highlight color
@@ -86,6 +87,7 @@ where
             class: Theme::default(),
             hovered_link: None,
             on_link_click: None,
+            link_focus: None,
             selection: None,
             selection_color: None,
             on_selection_change: None,
@@ -290,6 +292,15 @@ where
         self
     }
 
+    /// Lets focus reach every link that can be clicked, and draws the one that has it on
+    /// `highlight`.
+    ///
+    /// Enter, and a [`press_focused`](operation::focusable::press_focused), click it.
+    pub fn link_focus(mut self, highlight: Highlight) -> Self {
+        self.link_focus = Some(highlight);
+        self
+    }
+
     /// Sets the default style of the [`Rich`] text.
     #[must_use]
     pub fn style(mut self, style: impl Fn(&Theme) -> Style + 'a) -> Self
@@ -339,9 +350,40 @@ where
     }
 }
 
+/// The focus of one link.
+struct LinkFocus<'a> {
+    index: usize,
+    focused: &'a mut Option<usize>,
+    pressed: &'a mut bool,
+}
+
+impl Focusable for LinkFocus<'_> {
+    fn is_focused(&self) -> bool {
+        *self.focused == Some(self.index)
+    }
+
+    fn focus(&mut self) {
+        *self.focused = Some(self.index);
+    }
+
+    fn unfocus(&mut self) {
+        if self.is_focused() {
+            *self.focused = None;
+        }
+    }
+
+    fn press(&mut self) -> bool {
+        *self.pressed |= self.is_focused();
+        self.is_focused()
+    }
+}
+
 struct State<Link, P: Paragraph> {
     spans: Vec<Span<'static, Link, P::Font>>,
     span_pressed: Option<usize>,
+    link_focused: Option<usize>,
+    /// Whether the focused link is to be clicked on the next event.
+    link_pressed: bool,
     paragraph: P,
     /// Selection anchor (start point when dragging)
     selection_anchor: Option<usize>,
@@ -366,6 +408,8 @@ where
         tree::State::new(State::<Link, _> {
             spans: Vec::new(),
             span_pressed: None,
+            link_focused: None,
+            link_pressed: false,
             paragraph: Renderer::Paragraph::default(),
             selection_anchor: None,
             is_selecting: false,
@@ -433,8 +477,13 @@ where
             let hover_highlight = is_hovered_link.then_some(span.hover_highlight).flatten();
             let underline_hovered_link = is_hovered_link && hover_highlight.is_none();
 
+            let focus_highlight = self
+                .link_focus
+                .filter(|_| state.link_focused == Some(index));
+
             if span.highlight.is_some()
                 || hover_highlight.is_some()
+                || focus_highlight.is_some()
                 || span.underline
                 || span.strikethrough
                 || is_hovered_link
@@ -444,12 +493,22 @@ where
                 let layout_width = layout.bounds().width;
                 let is_truncated = state.paragraph.is_truncated();
 
-                for highlight in span.highlight.into_iter().chain(hover_highlight) {
+                // The focus goes around the link, clear of its letters.
+                let around = focus_highlight.map(|highlight| (highlight, highlight.border.width));
+
+                for (highlight, margin) in span
+                    .highlight
+                    .into_iter()
+                    .chain(hover_highlight)
+                    .map(|highlight| (highlight, 0.0))
+                    .chain(around)
+                {
                     for bounds in &regions {
                         let bounds = Rectangle::new(
                             bounds.position() - Vector::new(span.padding.left, span.padding.top),
                             bounds.size() + Size::new(span.padding.x(), span.padding.y()),
-                        );
+                        )
+                        .expand(margin);
 
                         renderer.fill_quad(
                             renderer::Quad {
@@ -616,6 +675,36 @@ where
         if was_hovered != self.hovered_link.is_some() {
             shell.request_redraw();
         }
+
+        if let Some(index) = state.link_focused {
+            let is_enter = matches!(
+                event,
+                Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(key::Named::Enter),
+                    ..
+                })
+            );
+
+            if matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_))) {
+                state.link_focused = None;
+                shell.request_redraw();
+            } else if (state.link_pressed || (is_enter && !shell.is_event_captured()))
+                && let Some(on_link_click) = &self.on_link_click
+                && let Some(link) = self
+                    .spans
+                    .as_ref()
+                    .as_ref()
+                    .get(index)
+                    .and_then(|span| span.link.clone())
+            {
+                shell.publish(on_link_click(link));
+
+                if is_enter {
+                    shell.capture_event();
+                }
+            }
+        }
+        state.link_pressed = false;
 
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
@@ -934,6 +1023,18 @@ where
                         ..Accessible::default()
                     },
                 );
+
+                if self.link_focus.is_some() {
+                    operation.focusable(
+                        None,
+                        bounds + translation,
+                        &mut LinkFocus {
+                            index,
+                            focused: &mut state.link_focused,
+                            pressed: &mut state.link_pressed,
+                        },
+                    );
+                }
             }
         }
 
