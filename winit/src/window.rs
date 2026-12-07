@@ -11,10 +11,11 @@ use crate::core::mouse;
 use crate::core::renderer;
 use crate::core::text;
 use crate::core::theme;
-use crate::core::time::Instant;
+use crate::core::time::{Duration, Instant};
 use crate::core::{Color, InputMethod, Padding, Point, Rectangle, Size, Text, Vector};
 use crate::futures::futures::channel::oneshot;
 use crate::graphics::Compositor;
+use crate::graphics::compositor::SurfaceError;
 use crate::program::{self, Program};
 use crate::runtime::window::raw_window_handle;
 
@@ -546,5 +547,70 @@ fn safe_area(window: &winit::window::Window, scale_factor: f32) -> crate::core::
         right: insets.right as f32 / scale_factor,
         bottom: insets.bottom as f32 / scale_factor,
         left: insets.left as f32 / scale_factor,
+    }
+}
+
+/// Whether to recover a surface that failed to present with `error`, and draw again.
+///
+/// A window that changed under its surface gets a new frame at once. Any other failure
+/// may repeat, so it is recovered once a second, with no redraw in between: a surface
+/// that keeps failing must not spin the loop. `last` is when one was.
+pub fn recover_surface(error: &SurfaceError, last: &mut Option<Instant>, now: Instant) -> bool {
+    if *error == SurfaceError::Outdated {
+        return true;
+    }
+
+    let due = last.is_none_or(|last| now.saturating_duration_since(last) > Duration::from_secs(1));
+
+    if due {
+        *last = Some(now);
+    }
+
+    due
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_outdated_surface_is_recovered() {
+        let start = Instant::now();
+        let mut last = None;
+
+        for frame in 0..4 {
+            let now = start + Duration::from_millis(16 * frame);
+            assert!(recover_surface(&SurfaceError::Outdated, &mut last, now));
+        }
+    }
+
+    #[test]
+    fn a_surface_that_keeps_failing_is_recovered_once_a_second() {
+        for error in [
+            SurfaceError::Panicked,
+            SurfaceError::Lost,
+            SurfaceError::Other,
+        ] {
+            let start = Instant::now();
+            let mut last = None;
+
+            let recovered: Vec<_> = (0..200)
+                .filter(|frame| {
+                    let now = start + Duration::from_millis(16 * frame);
+                    recover_surface(&error, &mut last, now)
+                })
+                .collect();
+
+            assert_eq!(recovered, [0, 63, 126, 189], "{error:?}");
+        }
+    }
+
+    #[test]
+    fn an_outdated_surface_does_not_hold_up_a_lost_one() {
+        let now = Instant::now();
+        let mut last = None;
+
+        assert!(recover_surface(&SurfaceError::Outdated, &mut last, now));
+        assert!(recover_surface(&SurfaceError::Lost, &mut last, now));
     }
 }

@@ -197,8 +197,7 @@ pub fn load(handle: &image::Handle) -> Result<Buffer, image::Error> {
 
     let (width, height, pixels) = match handle {
         image::Handle::Path(_, path) => {
-            crate::file::regular(path)
-                .map_err(|error| image::Error::Inaccessible(std::sync::Arc::new(error)))?;
+            crate::file::regular(path)?;
 
             let image = open_image(path).map_err(to_error)?;
 
@@ -281,7 +280,9 @@ fn open_image(path: &std::path::Path) -> Result<::image::DynamicImage, ::image::
         return decode_jxl_file(path);
     }
 
-    ::image::open(path)
+    ::image::ImageReader::open(path)?
+        .with_guessed_format()?
+        .decode()
 }
 
 /// Load an image from memory bytes, with JPEG XL support.
@@ -335,6 +336,35 @@ mod tests {
 
     fn buffer(width: u32, height: u32, pixels: Vec<[u8; 4]>) -> Buffer {
         ::image::ImageBuffer::from_raw(width, height, Bytes::from(pixels.concat())).unwrap()
+    }
+
+    #[test]
+    fn a_picture_loads_by_its_contents_and_not_its_extension() {
+        #[rustfmt::skip]
+        const ONE_PIXEL: [u8; 70] = [
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82,
+            0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196,
+            137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 224, 18, 145, 251,
+            15, 0, 1, 164, 1, 60, 147, 139, 14, 183, 0, 0, 0, 0, 73, 69,
+            78, 68, 174, 66, 96, 130,
+        ];
+
+        let directory =
+            std::env::temp_dir().join(format!("iced-image-format-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+
+        for name in ["picture.png", "picture.jpg", "picture.txt", "picture"] {
+            let path = directory.join(name);
+            std::fs::write(&path, ONE_PIXEL).unwrap();
+
+            match open_image(&path) {
+                Ok(image) => assert_eq!(image.into_rgba8().into_raw(), [10, 20, 30, 255]),
+                // Without the codec, the error still names the format.
+                Err(error) => assert!(error.to_string().contains("Png"), "{name}: {error}"),
+            }
+        }
+
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]
