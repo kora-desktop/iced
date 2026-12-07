@@ -74,7 +74,7 @@ where
                 exit_on_close_request,
                 surface: Some(surface),
                 surface_version,
-                surface_error_at: None,
+                surface_errors: SurfaceErrors::default(),
                 safe_area: crate::core::Padding::ZERO,
                 occluded: false,
                 renderer,
@@ -176,7 +176,7 @@ where
     /// `None` while the app is suspended: Android destroys the native window then.
     pub surface: Option<C::Surface>,
     pub surface_version: u64,
-    pub surface_error_at: Option<Instant>,
+    pub surface_errors: SurfaceErrors,
     /// The last safe area the program was told about, in logical pixels.
     pub safe_area: crate::core::Padding,
     /// Whether the window is hidden; iOS stops an app that draws then.
@@ -550,38 +550,75 @@ fn safe_area(window: &winit::window::Window, scale_factor: f32) -> crate::core::
     }
 }
 
-/// Whether to recover a surface that failed to present with `error`, and draw again.
-///
-/// A window that changed under its surface gets a new frame at once. Any other failure
-/// may repeat, so it is recovered once a second, with no redraw in between: a surface
-/// that keeps failing must not spin the loop. `last` is when one was.
-pub fn recover_surface(error: &SurfaceError, last: &mut Option<Instant>, now: Instant) -> bool {
-    if *error == SurfaceError::Outdated {
-        return true;
+/// The surface of a window that failed to present, and when it was last recovered.
+#[derive(Debug, Default)]
+pub struct SurfaceErrors {
+    recovered_at: Option<Instant>,
+    outdated: u32,
+}
+
+impl SurfaceErrors {
+    /// How many times in a row an outdated surface is recovered at once.
+    const OUTDATED_IN_A_ROW: u32 = 5;
+
+    /// Whether to recover a surface that failed to present with `error`, and draw again.
+    ///
+    /// A window that changed under its surface gets a new frame at once, a few times in a
+    /// row. Any other failure may repeat, so it is recovered once a second: a surface that
+    /// keeps failing must not spin the loop.
+    pub fn recover(&mut self, error: &SurfaceError, now: Instant) -> bool {
+        if *error == SurfaceError::Outdated && self.outdated < Self::OUTDATED_IN_A_ROW {
+            self.outdated += 1;
+            return true;
+        }
+
+        let due = self
+            .recovered_at
+            .is_none_or(|last| now.saturating_duration_since(last) > Duration::from_secs(1));
+
+        if due {
+            self.recovered_at = Some(now);
+        }
+
+        due
     }
 
-    let due = last.is_none_or(|last| now.saturating_duration_since(last) > Duration::from_secs(1));
-
-    if due {
-        *last = Some(now);
+    /// The surface presented, or its window changed size: an outdated one is worth
+    /// recovering at once again.
+    pub fn reset_outdated(&mut self) {
+        self.outdated = 0;
     }
-
-    due
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn every_outdated_surface_is_recovered() {
+    /// The frames, of 200 that all fail 16 ms apart, that recover the surface.
+    fn recovered(errors: &mut SurfaceErrors, error: &SurfaceError) -> Vec<u64> {
         let start = Instant::now();
-        let mut last = None;
 
-        for frame in 0..4 {
-            let now = start + Duration::from_millis(16 * frame);
-            assert!(recover_surface(&SurfaceError::Outdated, &mut last, now));
+        (0..200)
+            .filter(|frame| errors.recover(error, start + Duration::from_millis(16 * frame)))
+            .collect()
+    }
+
+    #[test]
+    fn an_outdated_surface_is_recovered_at_once() {
+        let mut errors = SurfaceErrors::default();
+
+        for _ in 0..20 {
+            assert!(errors.recover(&SurfaceError::Outdated, Instant::now()));
+            errors.reset_outdated();
         }
+    }
+
+    #[test]
+    fn a_surface_that_stays_outdated_is_recovered_once_a_second() {
+        assert_eq!(
+            recovered(&mut SurfaceErrors::default(), &SurfaceError::Outdated),
+            [0, 1, 2, 3, 4, 5, 68, 131, 194]
+        );
     }
 
     #[test]
@@ -591,26 +628,20 @@ mod tests {
             SurfaceError::Lost,
             SurfaceError::Other,
         ] {
-            let start = Instant::now();
-            let mut last = None;
-
-            let recovered: Vec<_> = (0..200)
-                .filter(|frame| {
-                    let now = start + Duration::from_millis(16 * frame);
-                    recover_surface(&error, &mut last, now)
-                })
-                .collect();
-
-            assert_eq!(recovered, [0, 63, 126, 189], "{error:?}");
+            assert_eq!(
+                recovered(&mut SurfaceErrors::default(), &error),
+                [0, 63, 126, 189],
+                "{error:?}"
+            );
         }
     }
 
     #[test]
     fn an_outdated_surface_does_not_hold_up_a_lost_one() {
         let now = Instant::now();
-        let mut last = None;
+        let mut errors = SurfaceErrors::default();
 
-        assert!(recover_surface(&SurfaceError::Outdated, &mut last, now));
-        assert!(recover_surface(&SurfaceError::Lost, &mut last, now));
+        assert!(errors.recover(&SurfaceError::Outdated, now));
+        assert!(errors.recover(&SurfaceError::Lost, now));
     }
 }
