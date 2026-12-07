@@ -37,6 +37,9 @@ struct Internal {
     /// counts its glyphs from its own start; a hit or a selection range
     /// counts across the whole text.
     line_starts: Vec<usize>,
+    /// What the paragraph was made from, when it was made from plain text and
+    /// may be found again in [`shared`].
+    shape: Option<Arc<shared::Shape>>,
 }
 
 #[derive(Clone)]
@@ -83,10 +86,9 @@ impl Paragraph {
     }
 }
 
-impl core::text::Paragraph for Paragraph {
-    type Font = Font;
-
-    fn with_text(text: Text<&str>) -> Self {
+impl Paragraph {
+    /// Shapes and lays out `text` in a new paragraph.
+    fn shape(text: Text<&str>) -> Self {
         log::trace!("Allocating plain paragraph: {}", text.content);
 
         let mut font_system = text::font_system().write().expect("Write font system");
@@ -182,7 +184,28 @@ impl core::text::Paragraph for Paragraph {
             letter_spacing: text.letter_spacing,
             selection: None,
             line_starts,
+            shape: None,
         }))
+    }
+}
+
+impl core::text::Paragraph for Paragraph {
+    type Font = Font;
+
+    fn with_text(text: Text<&str>) -> Self {
+        let version = text::font_system()
+            .read()
+            .expect("Read font system")
+            .version();
+
+        if let Some(paragraph) = shared::find(&text, version) {
+            return paragraph;
+        }
+
+        let mut paragraph = Self::shape(text);
+        shared::insert(&text, &mut paragraph);
+
+        paragraph
     }
 
     fn with_spans<Link>(text: Text<&[Span<'_, Link>]>) -> Self {
@@ -303,6 +326,7 @@ impl core::text::Paragraph for Paragraph {
             letter_spacing: text.letter_spacing,
             selection: None,
             line_starts: rich_line_starts(text.content),
+            shape: None,
         }))
     }
 
@@ -849,7 +873,46 @@ impl Default for Internal {
             letter_spacing: None,
             selection: None,
             line_starts: Vec::new(),
+            shape: None,
         }
+    }
+}
+
+impl Drop for Internal {
+    fn drop(&mut self) {
+        let Some(shape) = self.shape.take() else {
+            return;
+        };
+
+        if !shared::keeps(&shape) {
+            return;
+        }
+
+        // Fixed metrics: new_empty panics on a zero line height.
+        let empty = cosmic_text::Buffer::new_empty(cosmic_text::Metrics::new(1.0, 1.0));
+        let buffer = std::mem::replace(&mut self.buffer, empty);
+
+        shared::retire(Internal {
+            buffer,
+            font: self.font,
+            shaping: self.shaping,
+            wrapping: self.wrapping,
+            ellipsis: self.ellipsis,
+            align_x: self.align_x,
+            align_y: self.align_y,
+            bounds: self.bounds,
+            min_bounds: self.min_bounds,
+            truncated: self.truncated,
+            version: self.version,
+            hint: self.hint,
+            hint_factor: self.hint_factor,
+            scale: self.scale,
+            letter_spacing: self.letter_spacing,
+            // A selection belongs to the widget that made it.
+            selection: None,
+            line_starts: std::mem::take(&mut self.line_starts),
+            shape: Some(shape),
+        });
     }
 }
 
@@ -873,11 +936,13 @@ impl Weak {
 }
 
 impl PartialEq for Weak {
+    /// The same paragraph, still alive. Paragraphs are shared by what they
+    /// show, so two alive ones can look alike to [`Internal`]'s equality and
+    /// still hold different text. A paragraph changed in place moves first,
+    /// as a weak reference to it exists, and the weak reference keeps the
+    /// old address from being reused.
     fn eq(&self, other: &Self) -> bool {
-        match (self.raw.upgrade(), other.raw.upgrade()) {
-            (Some(p1), Some(p2)) => p1 == p2,
-            _ => false,
-        }
+        self.raw.strong_count() > 0 && sync::Weak::ptr_eq(&self.raw, &other.raw)
     }
 }
 
@@ -929,4 +994,461 @@ fn regions(
     }
 
     regions
+}
+
+/// Paragraphs made from plain text, by what they show, so the same text is
+/// shaped once.
+///
+/// Two places keep them, after Rune's two-tier text cache
+/// (<https://github.com/anomalyco/rune>, MIT): paragraphs alive in a widget,
+/// by a weak reference, and paragraphs no widget holds any longer, kept within
+/// a memory budget. A view rebuilt with its widgets shifted, as a list with a
+/// new first row is, gives each text widget the text its neighbor had a moment
+/// ago; a view shown again after another gives its widgets new state. Either
+/// way the paragraph is found here, as it is or broken again at new bounds,
+/// instead of being shaped again.
+mod shared {
+    use super::{Arc, Internal, Paragraph};
+    use crate::core::text::Paragraph as _;
+    use crate::core::text::{Alignment, Ellipsis, Shaping, Text, Wrapping};
+    use crate::core::{Font, alignment};
+    use crate::text;
+
+    use rustc_hash::{FxHashMap, FxHasher};
+    use std::collections::VecDeque;
+    use std::hash::{Hash, Hasher};
+    use std::sync::{Mutex, Weak};
+
+    /// Bytes of paragraphs no widget holds that stay shaped: about 190
+    /// chat messages of 100 characters (20,000 characters), a screen or two
+    /// of text. A view shown again finds its paragraphs here only while they
+    /// fit, so the saving grows with this size (4 MB, 8 MB and 16 MB kept
+    /// 15%, 30% and 61% of it for 200 messages of 330 characters), and every
+    /// process holds the pool for good, so it stays small.
+    const RETIRED_BYTES: usize = 8 * 1024 * 1024;
+
+    /// Bytes a shaped paragraph holds per character of its text: its shaped
+    /// and laid-out glyphs, the text and the paragraph around them, as the
+    /// allocator counts them (400 to 410 for Latin text; 265 of it is the
+    /// buffer).
+    const BYTES_PER_CHAR: usize = 410;
+
+    /// Everything but the bounds that decides how a paragraph looks.
+    #[derive(Debug, PartialEq)]
+    pub(super) struct Shape {
+        hash: u64,
+        bytes: usize,
+        content: Box<str>,
+        size: f32,
+        line_height: f32,
+        font: Font,
+        align_x: Alignment,
+        align_y: alignment::Vertical,
+        shaping: Shaping,
+        wrapping: Wrapping,
+        ellipsis: Ellipsis,
+        hint_factor: Option<f32>,
+        letter_spacing: Option<f32>,
+    }
+
+    impl Shape {
+        fn new(text: &Text<&str>) -> Self {
+            Self {
+                hash: hash(text),
+                bytes: text.content.chars().count() * BYTES_PER_CHAR + 2560,
+                content: text.content.into(),
+                size: text.size.0,
+                line_height: text.line_height.to_absolute(text.size).0,
+                font: text.font,
+                align_x: text.align_x,
+                align_y: text.align_y,
+                shaping: text.shaping,
+                wrapping: text.wrapping,
+                ellipsis: text.ellipsis,
+                hint_factor: text.hint_factor,
+                letter_spacing: text.letter_spacing,
+            }
+        }
+
+        fn matches(&self, text: &Text<&str>) -> bool {
+            *self.content == *text.content
+                && self.size == text.size.0
+                && self.line_height == text.line_height.to_absolute(text.size).0
+                && self.font == text.font
+                && self.align_x == text.align_x
+                && self.align_y == text.align_y
+                && self.shaping == text.shaping
+                && self.wrapping == text.wrapping
+                && self.ellipsis == text.ellipsis
+                && self.hint_factor == text.hint_factor
+                && self.letter_spacing == text.letter_spacing
+        }
+    }
+
+    #[derive(Default)]
+    struct Cache {
+        /// Paragraphs that may be alive, by the hash of their shape.
+        alive: FxHashMap<u64, Vec<Weak<Internal>>>,
+        alive_len: usize,
+        /// How many to hold before dropping the dead ones.
+        prune_at: usize,
+        /// Paragraphs no widget holds, by the hash of their shape, oldest
+        /// first in `order`.
+        retired: FxHashMap<u64, Vec<Arc<Internal>>>,
+        order: VecDeque<(u64, usize)>,
+        retired_bytes: usize,
+    }
+
+    static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+
+    fn hash(text: &Text<&str>) -> u64 {
+        let mut hasher = FxHasher::default();
+        text.content.hash(&mut hasher);
+        text.size.0.to_bits().hash(&mut hasher);
+        text.font.hash(&mut hasher);
+        text.shaping.hash(&mut hasher);
+        text.wrapping.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn usable(internal: &Internal, text: &Text<&str>, version: text::Version) -> bool {
+        internal.version == version
+            && internal.selection.is_none()
+            && internal
+                .shape
+                .as_ref()
+                .is_some_and(|shape| shape.matches(text))
+    }
+
+    /// A paragraph showing `text`: one made for it, at these bounds or broken
+    /// again at them.
+    pub(super) fn find(text: &Text<&str>, version: text::Version) -> Option<Paragraph> {
+        let key = hash(text);
+
+        // No paragraph may drop while the cache is locked: its drop retires it here.
+        let (retired, alive) = {
+            let mut cache = CACHE.lock().ok()?;
+            let cache = cache.as_mut()?;
+
+            let retired = cache.retired.get_mut(&key).and_then(|retired| {
+                let index = retired
+                    .iter()
+                    .position(|internal| usable(internal, text, version))?;
+                Some(retired.swap_remove(index))
+            });
+
+            if let Some(internal) = &retired {
+                cache.retired_bytes -= internal.shape.as_ref().map_or(0, |shape| shape.bytes);
+            }
+
+            let alive: Vec<_> = if retired.is_some() {
+                Vec::new()
+            } else {
+                cache
+                    .alive
+                    .get(&key)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Weak::upgrade)
+                    .collect()
+            };
+
+            (retired, alive)
+        };
+
+        let found = match retired {
+            Some(internal) => internal,
+            None => {
+                let mut alive = alive
+                    .into_iter()
+                    .filter(|internal| usable(internal, text, version));
+                let first = alive.next()?;
+
+                // One at these bounds is shared as it is.
+                if first.bounds == text.bounds {
+                    return Some(Paragraph(first));
+                }
+
+                alive
+                    .find(|internal| internal.bounds == text.bounds)
+                    .map_or(first, |same| same)
+            }
+        };
+
+        let mut paragraph = Paragraph(found);
+
+        if paragraph.0.bounds != text.bounds {
+            // Lay it out from where a new paragraph starts.
+            for line in &mut Arc::make_mut(&mut paragraph.0).buffer.lines {
+                let _ = line.set_align(None);
+            }
+
+            paragraph.resize(text.bounds);
+        }
+
+        remember(key, &paragraph);
+
+        Some(paragraph)
+    }
+
+    /// Remembers `paragraph`, just made for `text`, while it is alive.
+    pub(super) fn insert(text: &Text<&str>, paragraph: &mut Paragraph) {
+        let shape = Shape::new(text);
+        let key = shape.hash;
+
+        if let Some(internal) = Arc::get_mut(&mut paragraph.0) {
+            internal.shape = Some(Arc::new(shape));
+        }
+
+        remember(key, paragraph);
+    }
+
+    fn remember(key: u64, paragraph: &Paragraph) {
+        let Ok(mut cache) = CACHE.lock() else {
+            return;
+        };
+        let cache = cache.get_or_insert_with(Cache::default);
+
+        cache
+            .alive
+            .entry(key)
+            .or_default()
+            .push(Arc::downgrade(&paragraph.0));
+        cache.alive_len += 1;
+
+        if cache.alive_len > cache.prune_at {
+            cache.alive.retain(|_, alive| {
+                alive.retain(|internal| internal.strong_count() > 0);
+                !alive.is_empty()
+            });
+
+            cache.alive_len = cache.alive.values().map(Vec::len).sum();
+            cache.prune_at = (cache.alive_len * 2).max(256);
+        }
+    }
+
+    /// Whether a paragraph of this shape may be kept once no widget holds it.
+    pub(super) fn keeps(shape: &Shape) -> bool {
+        shape.bytes <= RETIRED_BYTES / 4
+    }
+
+    /// Keeps `internal`, which no widget holds any longer, within the budget.
+    pub(super) fn retire(mut internal: Internal) {
+        // Taken out so that `internal` drops for good on every way out but
+        // the pool: dropping it with its shape would retire it again.
+        let Some(shape) = internal.shape.take() else {
+            return;
+        };
+        let (key, bytes) = (shape.hash, shape.bytes);
+
+        if !keeps(&shape) {
+            return;
+        }
+
+        let mut evicted = Vec::new();
+
+        {
+            let Ok(mut cache) = CACHE.lock() else {
+                return;
+            };
+            let cache = cache.get_or_insert_with(Cache::default);
+
+            internal.shape = Some(shape);
+            let internal = Arc::new(internal);
+            let address = Arc::as_ptr(&internal) as usize;
+
+            cache.retired.entry(key).or_default().push(internal);
+            cache.order.push_back((key, address));
+            cache.retired_bytes += bytes;
+
+            while cache.retired_bytes > RETIRED_BYTES {
+                let Some((key, address)) = cache.order.pop_front() else {
+                    break;
+                };
+                let Some(retired) = cache.retired.get_mut(&key) else {
+                    continue;
+                };
+                // Found again since, and alive in a widget.
+                let Some(index) = retired
+                    .iter()
+                    .position(|internal| Arc::as_ptr(internal) as usize == address)
+                else {
+                    continue;
+                };
+
+                let internal = retired.swap_remove(index);
+                if retired.is_empty() {
+                    let _ = cache.retired.remove(&key);
+                }
+
+                cache.retired_bytes -= internal.shape.as_ref().map_or(0, |shape| shape.bytes);
+                evicted.push(internal);
+            }
+
+            // Entries of paragraphs found again pile up behind live ones.
+            if cache.order.len() > 4 * cache.retired.values().map(Vec::len).sum::<usize>() + 64 {
+                let retired = &cache.retired;
+                cache.order.retain(|(key, address)| {
+                    retired.get(key).is_some_and(|retired| {
+                        retired
+                            .iter()
+                            .any(|internal| Arc::as_ptr(internal) as usize == *address)
+                    })
+                });
+            }
+        }
+
+        // Dropped for good, not retired again.
+        for internal in evicted {
+            if let Some(mut internal) = Arc::into_inner(internal) {
+                internal.shape = None;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::super::tests::text;
+        use super::*;
+
+        use std::sync::PoisonError;
+
+        /// Held by tests that look into the cache or poison it.
+        static SERIAL: Mutex<()> = Mutex::new(());
+
+        fn retired(content: &str) -> bool {
+            CACHE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(|cache| {
+                    cache.retired.values().flatten().any(|internal| {
+                        internal
+                            .shape
+                            .as_ref()
+                            .is_some_and(|shape| &*shape.content == content)
+                    })
+                })
+        }
+
+        #[test]
+        fn a_dropped_paragraph_is_found_again() {
+            let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+            let content = "a dropped paragraph is found again";
+
+            drop(Paragraph::with_text(text(content)));
+            assert!(retired(content));
+
+            let paragraph = Paragraph::with_text(text(content));
+            assert!(!retired(content));
+            assert_eq!(
+                paragraph
+                    .internal()
+                    .shape
+                    .as_ref()
+                    .unwrap()
+                    .content
+                    .as_ref(),
+                content
+            );
+        }
+
+        #[test]
+        fn a_large_paragraph_drops_for_good() {
+            let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+            let content = "a large paragraph drops for good ".repeat(18 * 1024 / 33);
+
+            drop(Paragraph::with_text(text(&content)));
+            assert!(!retired(&content));
+        }
+
+        #[test]
+        fn a_paragraph_drops_while_the_cache_is_poisoned() {
+            let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+
+            let _ = std::thread::spawn(|| {
+                let _cache = CACHE.lock();
+                panic!("poisoning the paragraph cache");
+            })
+            .join();
+            assert!(CACHE.is_poisoned());
+
+            drop(Paragraph::with_text(text("dropped while poisoned")));
+
+            CACHE.clear_poison();
+            assert!(!retired("dropped while poisoned"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::text::LineHeight;
+    use crate::core::{Color, Transformation};
+    use crate::damage;
+    use crate::text::Text as Primitive;
+
+    pub(super) fn text(content: &str) -> Text<&str> {
+        Text {
+            content,
+            bounds: Size::new(400.0, f32::INFINITY),
+            size: Pixels(16.0),
+            line_height: LineHeight::default(),
+            font: Font::default(),
+            align_x: Alignment::Default,
+            align_y: alignment::Vertical::Top,
+            shaping: Shaping::Advanced,
+            wrapping: Wrapping::Word,
+            ellipsis: Ellipsis::default(),
+            hint_factor: None,
+            letter_spacing: None,
+        }
+    }
+
+    fn rows(paragraphs: &[Paragraph]) -> Vec<Primitive> {
+        paragraphs
+            .iter()
+            .enumerate()
+            .map(|(i, paragraph)| Primitive::Paragraph {
+                paragraph: paragraph.downgrade(),
+                position: Point::new(0.0, i as f32 * 20.0),
+                color: Color::BLACK,
+                clip_bounds: Rectangle::with_size(Size::INFINITE),
+                transformation: Transformation::IDENTITY,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rows_that_shift_up_are_repainted() {
+        use crate::core::text::Paragraph as _;
+
+        // Each row widget holds its paragraph; the list then loses its first row.
+        let items: Vec<_> = ["Item 0", "Item 1", "Item 2"]
+            .into_iter()
+            .map(|content| Paragraph::with_text(text(content)))
+            .collect();
+
+        let before = rows(&items);
+        let after = rows(&items[1..]);
+
+        let damage = damage::list(
+            &before,
+            &after,
+            |text| text.visible_bounds().into_iter().collect(),
+            |a, b| a == b,
+        );
+
+        for row in &before {
+            let row = row.visible_bounds().expect("Visible row");
+
+            assert!(
+                damage.iter().any(|damage| damage.intersects(&row)),
+                "row at {row:?} is not repainted: {damage:?}"
+            );
+        }
+
+        assert!(before[1] == rows(&items)[1], "an unchanged row is equal");
+    }
 }
