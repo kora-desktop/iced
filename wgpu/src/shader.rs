@@ -54,6 +54,7 @@ mod tests {
             QUAD_SOLID,
             QUAD_GRADIENT,
             QUAD_PANEL,
+            QUAD_GRADIENT_CSS,
             TRIANGLE_SOLID,
             TRIANGLE_GRADIENT,
         ] {

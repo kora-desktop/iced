@@ -1,6 +1,7 @@
 //! The gradients tiny-skia cannot draw, worked out pixel by pixel as the
 //! shaders of `iced_wgpu` do.
-use crate::core::gradient::{ColorStop, Conic, Gradient, Mix};
+use crate::core::css;
+use crate::core::gradient::{ColorStop, Conic, Gradient, Mix, Mode};
 use crate::core::{Color, Point, Rectangle, Transformation};
 
 use std::f32::consts::TAU;
@@ -25,17 +26,25 @@ impl Sampled {
 }
 
 /// Works out a gradient over the part of `bounds` that shows. Returns `None` if
-/// tiny-skia can draw it, or none of it shows.
+/// tiny-skia can draw it, none of it shows, or the `css` feature is off.
 pub fn sample(
     gradient: &Gradient,
     bounds: Rectangle,
     transformation: Transformation,
     clip: Rectangle,
 ) -> Option<Sampled> {
-    let (stops, repeat, mix) = match gradient {
-        Gradient::Linear(linear) => (&linear.stops, linear.repeat, linear.mix),
-        Gradient::Radial(radial) => (&radial.stops, radial.repeat, radial.mix),
-        Gradient::Conic(conic) => (&conic.stops, conic.repeat, conic.mix),
+    if !css::ENABLED {
+        return None;
+    }
+    let Mode {
+        repeat,
+        mix,
+        clockwise,
+    } = gradient.mode();
+    let stops = match gradient {
+        Gradient::Linear(linear) => &linear.stops,
+        Gradient::Radial(radial) => &radial.stops,
+        Gradient::Conic(conic) => &conic.stops,
     };
     let special = repeat || mix != Mix::Rgb;
     if !special && !matches!(gradient, Gradient::Conic(_)) {
@@ -54,10 +63,7 @@ pub fn sample(
     let stops: Vec<ColorStop> = stops.iter().copied().flatten().collect();
     let place = along(gradient, bounds);
     let inverse = transformation.inverse();
-    let wheel = match gradient {
-        Gradient::Conic(conic) => !conic.clockwise && !special,
-        _ => false,
-    };
+    let wheel = matches!(gradient, Gradient::Conic(_)) && !clockwise && !special;
 
     for (index, pixel) in pixmap.pixels_mut().iter_mut().enumerate() {
         let x = left + (index as u32 % width) as f32 + 0.5;
@@ -115,13 +121,9 @@ fn along(gradient: &Gradient, bounds: Rectangle) -> Box<dyn Fn(Point) -> f32> {
             let y = (radial.radius_y * bounds.height).max(f32::EPSILON);
             Box::new(move |point| ((point.x - center.x) / x).hypot((point.y - center.y) / y))
         }
-        Gradient::Conic(Conic {
-            center,
-            angle,
-            clockwise,
-            ..
-        }) => {
+        Gradient::Conic(Conic { center, angle, .. }) => {
             let center = part(center);
+            let clockwise = gradient.mode().clockwise;
             Box::new(move |point| {
                 let from = point - center;
                 let y = if clockwise { from.y } else { -from.y };

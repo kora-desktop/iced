@@ -24,10 +24,10 @@ pub struct Layer {
     pub group_stretch: Option<graphics::stretch::Stretch>,
     /// The pictures of the groups this layer is drawn in, innermost first;
     /// kept so damage tracking sees a group change.
-    pub pictures: Vec<graphics::group::Picture>,
+    pub pictures: core::css::Only<Vec<graphics::group::Picture>>,
     pub quads: Vec<(Quad, Background)>,
     /// The panels, each with how many quads are drawn before it.
-    pub panels: Vec<(usize, Panel)>,
+    pub panels: core::css::Only<Vec<(usize, Panel)>>,
     pub primitives: Vec<Item<Primitive>>,
     pub images: Vec<Image>,
     pub text: Vec<Item<Text>>,
@@ -62,8 +62,15 @@ impl Layer {
         self.quads.push((quad, background));
     }
 
+    #[cfg(feature = "css")]
     pub fn draw_panel(&mut self, panel: Panel, transformation: Transformation) {
-        self.panels.push((self.quads.len(), panel * transformation));
+        if let Some(panels) = self.panels.get_mut() {
+            panels.push((self.quads.len(), panel * transformation));
+        }
+    }
+
+    pub fn panels(&self) -> &[(usize, Panel)] {
+        self.panels.get().map_or(&[], Vec::as_slice)
     }
 
     pub fn draw_paragraph(
@@ -258,7 +265,7 @@ impl Layer {
         });
 
         let panels = self
-            .panels
+            .panels()
             .iter()
             .map(|(_, panel)| panel.bounds.expand(1.0));
 
@@ -301,7 +308,7 @@ impl Layer {
     }
 
     pub fn damage(previous: &Self, current: &Self) -> Vec<Rectangle> {
-        if previous.pictures.is_empty() && current.pictures.is_empty() {
+        if previous.pictures().is_empty() && current.pictures().is_empty() {
             return Self::content_damage(previous, current);
         }
 
@@ -315,9 +322,13 @@ impl Layer {
         vec![previous.drawn_area(), current.drawn_area()]
     }
 
+    fn pictures(&self) -> &[graphics::group::Picture] {
+        self.pictures.get().map_or(&[], Vec::as_slice)
+    }
+
     /// Everywhere this layer can draw on the frame.
     pub fn drawn_area(&self) -> Rectangle {
-        self.pictures
+        self.pictures()
             .last()
             .map_or(self.bounds, graphics::group::Picture::area)
     }
@@ -425,8 +436,8 @@ impl Layer {
         );
 
         damage.extend(damage::list(
-            &previous.panels,
-            &current.panels,
+            previous.panels(),
+            current.panels(),
             |(_, panel)| {
                 panel
                     .bounds
@@ -464,9 +475,9 @@ impl Default for Layer {
             backdrop: None,
             group_opacity: 1.0,
             group_stretch: None,
-            pictures: Vec::new(),
+            pictures: core::css::Only::default(),
             quads: Vec::new(),
-            panels: Vec::new(),
+            panels: core::css::Only::default(),
             primitives: Vec::new(),
             text: Vec::new(),
             images: Vec::new(),
@@ -500,9 +511,13 @@ impl graphics::Layer for Layer {
         self.backdrop = None;
         self.group_opacity = 1.0;
         self.group_stretch = None;
-        self.pictures.clear();
+        if let Some(pictures) = self.pictures.get_mut() {
+            pictures.clear();
+        }
         self.quads.clear();
-        self.panels.clear();
+        if let Some(panels) = self.panels.get_mut() {
+            panels.clear();
+        }
         self.primitives.clear();
         self.text.clear();
         self.images.clear();
@@ -520,7 +535,7 @@ impl graphics::Layer for Layer {
         if self.backdrop.is_some() {
             return 0;
         }
-        if !self.quads.is_empty() || !self.panels.is_empty() {
+        if !self.quads.is_empty() || !self.panels().is_empty() {
             return 1;
         }
 
@@ -555,7 +570,7 @@ impl graphics::Layer for Layer {
             return 2;
         }
 
-        if !self.quads.is_empty() || !self.panels.is_empty() {
+        if !self.quads.is_empty() || !self.panels().is_empty() {
             return 1;
         }
 
@@ -563,13 +578,12 @@ impl graphics::Layer for Layer {
     }
 
     fn merge(&mut self, layer: &mut Self) {
-        let below = self.quads.len();
-        self.panels.extend(
-            layer
-                .panels
-                .drain(..)
-                .map(|(quads, panel)| (below + quads, panel)),
-        );
+        if let Some(panels) = self.panels.get_mut()
+            && let Some(added) = layer.panels.get_mut()
+        {
+            let below = self.quads.len();
+            panels.extend(added.drain(..).map(|(quads, panel)| (below + quads, panel)));
+        }
         self.quads.append(&mut layer.quads);
         self.primitives.append(&mut layer.primitives);
         self.text.append(&mut layer.text);
@@ -610,7 +624,7 @@ impl<T> Item<T> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "css"))]
 mod panel_tests {
     use super::*;
     use graphics::Layer as _;
@@ -633,6 +647,6 @@ mod panel_tests {
 
         below.merge(&mut above);
         assert_eq!(below.quads.len(), 2);
-        assert_eq!(below.panels[0].0, 1);
+        assert_eq!(below.panels()[0].0, 1);
     }
 }

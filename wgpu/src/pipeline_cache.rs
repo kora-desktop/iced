@@ -129,6 +129,7 @@ mod stub {
 // The pipelines built on first use, by the names a launch records.
 pub const QUAD_FULL: &str = "quad full";
 pub const QUAD_GRADIENT: &str = "quad gradient";
+pub const QUAD_GRADIENT_CSS: &str = "quad gradient css";
 pub const TRIANGLE_GRADIENT: &str = "triangle gradient";
 pub const GRADIENT_FADE: &str = "gradient fade";
 pub const CACHED_DRAW: &str = "cached draw";
@@ -143,7 +144,7 @@ pub const GROUP: &str = "group";
     target_os = "ios",
     all(test, target_os = "macos")
 ))]
-pub const LAZY: [&str; 9] = [
+pub const LAZY: [&str; 7] = [
     CACHED_DRAW,
     BLUR,
     QUAD_GRADIENT,
@@ -151,8 +152,6 @@ pub const LAZY: [&str; 9] = [
     TRIANGLE_GRADIENT,
     CACHED_SCALE,
     GRADIENT_FADE,
-    FILTER,
-    GROUP,
 ];
 
 /// How many callers hold back the save [`built`] makes.

@@ -233,7 +233,7 @@ impl Filters<'_, '_> {
     ) -> Target {
         let device = self.compositor.device;
         let pipeline = self.compositor.engine.filter_pipeline();
-        let target = self.pool.acquire(self.compositor, size, false);
+        let target = self.pool.acquire(self.compositor, size, false, true);
 
         uniforms.source[0] = source_size.width as f32;
         uniforms.source[1] = source_size.height as f32;

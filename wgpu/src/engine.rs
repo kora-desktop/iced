@@ -252,6 +252,9 @@ impl Engine {
             pipeline_cache::QUAD_GRADIENT => {
                 let _ = self.quad_pipeline.gradient();
             }
+            pipeline_cache::QUAD_GRADIENT_CSS => {
+                let _ = self.quad_pipeline.css_gradient();
+            }
             pipeline_cache::TRIANGLE_GRADIENT => self.triangle_pipeline.build_gradient(),
             _ => self.lazy.build(name, &self.device, self.format),
         }
@@ -371,10 +374,10 @@ impl Lazy {
             pipeline_cache::BLUR => {
                 let _ = self.blur(device, format);
             }
-            pipeline_cache::FILTER => {
+            pipeline_cache::FILTER if crate::core::css::ENABLED => {
                 let _ = self.filter(device, format);
             }
-            pipeline_cache::GROUP => {
+            pipeline_cache::GROUP if crate::core::css::ENABLED => {
                 let _ = self.group(device, format);
             }
             _ => {}

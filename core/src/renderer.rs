@@ -143,14 +143,19 @@ pub trait Renderer {
     /// memory: past it, a group is drawn without the rest of its effects.
     ///
     /// A backdrop blur inside a group does not blur.
+    ///
+    /// Needs the `css` feature.
+    #[cfg(feature = "css")]
     fn start_group(&mut self, _bounds: Rectangle, _group: &Group) {}
 
     /// Ends recording the current group.
+    #[cfg(feature = "css")]
     fn end_group(&mut self) {}
 
     /// Draws the primitives recorded in the given closure as a group.
     ///
     /// See [`start_group`](Self::start_group).
+    #[cfg(feature = "css")]
     fn with_group(&mut self, bounds: Rectangle, group: &Group, f: impl FnOnce(&mut Self)) {
         self.start_group(bounds, group);
         f(self);
@@ -161,6 +166,7 @@ pub trait Renderer {
     /// `mask` or `clip-path` of any shape.
     ///
     /// `bounds` is where both draw.
+    #[cfg(feature = "css")]
     fn with_mask(
         &mut self,
         bounds: Rectangle,
@@ -472,6 +478,9 @@ pub trait Renderer {
     /// Fills a [`Panel`].
     ///
     /// A renderer that cannot draws a [`Quad`] with the border of its top side.
+    ///
+    /// Needs the `css` feature.
+    #[cfg(feature = "css")]
     fn fill_panel(&mut self, panel: Panel) {
         let side = panel.sides[0];
         self.fill_quad(
