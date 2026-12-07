@@ -1245,6 +1245,9 @@ mod shared {
             return;
         }
 
+        // Each line's layout at the width before a resize, which `shape.bytes` leaves out.
+        internal.buffer.forget_previous_layouts();
+
         let mut evicted = Vec::new();
 
         {

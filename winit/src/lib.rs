@@ -1777,6 +1777,7 @@ async fn run_instance<P>(
                             }
 
                             window.surface_version = window.state.surface_version();
+                            window.surface_errors.reset_outdated();
                         }
 
                         let redraw_event =
@@ -2150,6 +2151,7 @@ async fn run_instance<P>(
                         ) {
                             Ok(()) => {
                                 present_span.finish();
+                                window.surface_errors.reset_outdated();
                                 launch::presented(&window.raw);
                                 frame_log::frame(
                                     frame_start,
@@ -2312,11 +2314,9 @@ async fn run_instance<P>(
                                 | compositor::SurfaceError::Other => {
                                     present_span.finish();
 
-                                    if window::recover_surface(
-                                        &error,
-                                        &mut window.surface_error_at,
-                                        Instant::now(),
-                                    ) {
+                                    let now = Instant::now();
+
+                                    if window.surface_errors.recover(&error, now) {
                                         log::warn!(
                                             "Error {error:?} when presenting surface. Recovering it."
                                         );
@@ -2364,6 +2364,12 @@ async fn run_instance<P>(
                                         }
 
                                         window.request_frame();
+                                    } else if error == compositor::SurfaceError::Outdated {
+                                        window.request_redraw(
+                                            crate::core::window::RedrawRequest::At(
+                                                now + Duration::from_secs(1),
+                                            ),
+                                        );
                                     }
                                 }
                             },
@@ -2489,8 +2495,21 @@ async fn run_instance<P>(
                         } else {
                             let surface_version = window.state.surface_version();
 
+                            let modifiers = window.state.modifiers();
+
                             if window.state.update(&program, &window.raw, &window_event) {
                                 window.request_frame();
+                            }
+
+                            // winit tells every other platform's widgets itself.
+                            if cfg!(target_os = "android") && modifiers != window.state.modifiers()
+                            {
+                                events.push((
+                                    id,
+                                    core::Event::Keyboard(core::keyboard::Event::ModifiersChanged(
+                                        conversion::modifiers(window.state.modifiers()),
+                                    )),
+                                ));
                             }
 
                             // A resize to the size it already has, as Android reports when only
