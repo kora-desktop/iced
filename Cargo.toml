@@ -63,6 +63,8 @@ sysinfo = ["iced_winit/sysinfo"]
 web-colors = ["iced_renderer/web-colors"]
 # Enables pixel snapping for crisp edges by default (can cause jitter!)
 crisp = ["iced_core/crisp"]
+# Enables what CSS draws with: filters, masks and blends of whole groups, more gradients and borders
+css = ["iced_renderer/css", "iced_widget/css"]
 # Enables the WebGL backend
 webgl = ["iced_renderer/webgl"]
 # Enables syntax highlighting

@@ -24,7 +24,7 @@ pub struct Layer {
     pub group_stretch: Option<graphics::stretch::Stretch>,
     /// The pictures of the groups this layer is drawn in, innermost first;
     /// kept so damage tracking sees a group change.
-    pub pictures: Vec<graphics::group::Picture>,
+    pub pictures: core::css::Only<Vec<graphics::group::Picture>>,
     pub quads: Vec<(Quad, Background)>,
     pub primitives: Vec<Item<Primitive>>,
     pub images: Vec<Image>,
@@ -289,7 +289,7 @@ impl Layer {
     }
 
     pub fn damage(previous: &Self, current: &Self) -> Vec<Rectangle> {
-        if previous.pictures.is_empty() && current.pictures.is_empty() {
+        if previous.pictures().is_empty() && current.pictures().is_empty() {
             return Self::content_damage(previous, current);
         }
 
@@ -303,9 +303,13 @@ impl Layer {
         vec![previous.drawn_area(), current.drawn_area()]
     }
 
+    fn pictures(&self) -> &[graphics::group::Picture] {
+        self.pictures.get().map_or(&[], Vec::as_slice)
+    }
+
     /// Everywhere this layer can draw on the frame.
     pub fn drawn_area(&self) -> Rectangle {
-        self.pictures
+        self.pictures()
             .last()
             .map_or(self.bounds, graphics::group::Picture::area)
     }
@@ -439,7 +443,7 @@ impl Default for Layer {
             backdrop: None,
             group_opacity: 1.0,
             group_stretch: None,
-            pictures: Vec::new(),
+            pictures: core::css::Only::default(),
             quads: Vec::new(),
             primitives: Vec::new(),
             text: Vec::new(),
@@ -474,7 +478,9 @@ impl graphics::Layer for Layer {
         self.backdrop = None;
         self.group_opacity = 1.0;
         self.group_stretch = None;
-        self.pictures.clear();
+        if let Some(pictures) = self.pictures.get_mut() {
+            pictures.clear();
+        }
         self.quads.clear();
         self.primitives.clear();
         self.text.clear();
