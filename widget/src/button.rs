@@ -241,8 +241,16 @@ where
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct State {
     is_pressed: bool,
+    /// The finger that pressed the button, or `None` for the mouse. Only this
+    /// finger moves, lifts or loses the press: others may rest on the screen.
+    finger: Option<touch::Finger>,
     /// Finger position where a touch press landed, for the tap-vs-drag slop.
     press_origin: Point,
+    /// How far the button's space is from the window's, seen at the press, so
+    /// the finger's own moves place it even when another finger moved last.
+    offset: Vector,
+    /// Whether the pressing finger is over the button, for its look.
+    finger_over: bool,
     is_focused: bool,
     /// Painted as focused on a parent's behalf (e.g. an enclosing focus ring),
     /// without becoming a focus target: styling only, never key activation.
@@ -378,6 +386,7 @@ where
                     let state = tree.state.downcast_mut::<State>();
 
                     state.is_pressed = true;
+                    state.finger = None;
 
                     shell.capture_event();
                 }
@@ -386,7 +395,7 @@ where
             // capture the event, so an enclosing scrollable can still turn the
             // same press into a drag-scroll. The tap fires on lift (below) and is
             // cancelled by `FingerMoved` once the finger travels past the slop.
-            Event::Touch(touch::Event::FingerPressed { position, .. })
+            Event::Touch(touch::Event::FingerPressed { id, position })
                 if self.on_press.is_some() =>
             {
                 let bounds = layout.bounds();
@@ -395,23 +404,35 @@ where
                     let state = tree.state.downcast_mut::<State>();
 
                     state.is_pressed = true;
+                    state.finger = Some(*id);
                     state.press_origin = *position;
+                    state.offset = cursor.position().map_or(Vector::ZERO, |at| at - *position);
+                    state.finger_over = true;
                 }
             }
-            Event::Touch(touch::Event::FingerMoved { position, .. }) => {
+            Event::Touch(touch::Event::FingerMoved { id, position }) => {
                 let state = tree.state.downcast_mut::<State>();
 
-                if state.is_pressed && state.press_origin.distance(*position) > TOUCH_DRAG_SLOP {
-                    // The gesture became a scroll/drag — no longer a tap.
-                    state.is_pressed = false;
+                if state.is_pressed && state.finger == Some(*id) {
+                    state.finger_over = layout.bounds().contains(*position + state.offset);
+
+                    if state.press_origin.distance(*position) > TOUCH_DRAG_SLOP {
+                        // The gesture became a scroll/drag — no longer a tap.
+                        state.is_pressed = false;
+                    }
                 }
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
             | Event::Touch(touch::Event::FingerLifted { .. }) => {
+                let pointer = match event {
+                    Event::Touch(touch::Event::FingerLifted { id, .. }) => Some(*id),
+                    _ => None,
+                };
+
                 if let Some(on_press) = &self.on_press {
                     let state = tree.state.downcast_mut::<State>();
 
-                    if state.is_pressed {
+                    if state.is_pressed && state.finger == pointer {
                         state.is_pressed = false;
 
                         let bounds = layout.bounds();
@@ -424,10 +445,12 @@ where
                     }
                 }
             }
-            Event::Touch(touch::Event::FingerLost { .. }) => {
+            Event::Touch(touch::Event::FingerLost { id, .. }) => {
                 let state = tree.state.downcast_mut::<State>();
 
-                state.is_pressed = false;
+                if state.finger == Some(*id) {
+                    state.is_pressed = false;
+                }
             }
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(key::Named::Enter | key::Named::Space),
@@ -448,9 +471,18 @@ where
             _ => {}
         }
 
+        let held_by_finger = {
+            let state = tree.state.downcast_ref::<State>();
+
+            (state.is_pressed && state.finger.is_some()).then_some(state.finger_over)
+        };
+
         let current_status = if self.on_press.is_none() {
             Status::Disabled
-        } else if cursor.is_over(layout.bounds()) {
+        } else if held_by_finger == Some(true) {
+            // The pressing finger, not the cursor, which may be another finger.
+            Status::Pressed
+        } else if held_by_finger.is_none() && cursor.is_over(layout.bounds()) {
             let state = tree.state.downcast_ref::<State>();
 
             if state.is_pressed {
@@ -1280,5 +1312,54 @@ mod tests {
         // The focused fill lands whole while the focused border is still growing.
         assert_eq!(background, Background::Color(Color::WHITE));
         assert!(border.width > 0.0 && border.width < 4.0, "mid-tween");
+    }
+
+    fn touch(
+        button: &mut TestButton<'_>,
+        tree: &mut Tree,
+        node: &layout::Node,
+        event: touch::Event,
+        cursor: Point,
+    ) {
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+
+        button.update(
+            tree,
+            &Event::Touch(event),
+            Layout::new(node),
+            mouse::Cursor::Available(cursor),
+            &Recorder::default(),
+            &mut shell,
+            &Rectangle::with_size(Size::new(200.0, 50.0)),
+        );
+    }
+
+    /// The frame's cursor is wherever the last finger moved; the look follows
+    /// the finger holding the button.
+    #[test]
+    fn a_held_button_looks_pressed_while_another_finger_moves() {
+        let mut button = button();
+        let mut tree = tree(&button);
+        let node = node(&mut button, &mut tree);
+        let on = node.bounds().center();
+        let off = Point::new(on.x, on.y + 200.0);
+
+        let pressed = touch::Event::FingerPressed {
+            id: touch::Finger(0),
+            position: on,
+        };
+        touch(&mut button, &mut tree, &node, pressed, on);
+
+        let other = touch::Event::FingerMoved {
+            id: touch::Finger(1),
+            position: off,
+        };
+        touch(&mut button, &mut tree, &node, other, off);
+
+        assert_eq!(
+            tree.state.downcast_ref::<State>().last_status,
+            Some(Status::Pressed)
+        );
     }
 }

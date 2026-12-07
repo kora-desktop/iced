@@ -30,6 +30,7 @@ pub use winit;
 pub mod android;
 pub mod clipboard;
 pub mod conversion;
+mod launch;
 mod platform;
 
 #[cfg(feature = "a11y")]
@@ -682,6 +683,8 @@ where
                                 let window = event_loop
                                     .create_window(window_attributes)
                                     .expect("Create window");
+
+                                launch::cover(&window);
 
                                 #[cfg(target_os = "macos")]
                                 if let Some(position) = position {
@@ -2155,6 +2158,7 @@ async fn run_instance<P>(
                         ) {
                             Ok(()) => {
                                 present_span.finish();
+                                launch::presented(&window.raw);
                                 frame_log::frame(
                                     frame_start,
                                     frame_events,
