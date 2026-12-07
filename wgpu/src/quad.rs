@@ -8,7 +8,7 @@ use solid::Solid;
 
 use crate::core::css;
 use crate::core::renderer;
-use crate::core::{Background, Rectangle, Transformation};
+use crate::core::{Background, Color, Rectangle, Transformation};
 use crate::graphics;
 use crate::graphics::{Shell, color};
 
@@ -481,7 +481,7 @@ impl Batch {
     }
 
     /// Adds a [`Quad`] with the provided `Background` type to the quad [`Layer`].
-    pub fn add(&mut self, quad: Quad, background: &Background) {
+    pub fn add(&mut self, mut quad: Quad, background: &Background) {
         let kind = match background {
             Background::Color(color) => {
                 self.effects |=
@@ -494,10 +494,20 @@ impl Batch {
                 Kind::Solid
             }
             Background::Gradient(gradient) => {
-                let gradient = graphics::gradient::pack(
-                    gradient,
-                    Rectangle::new(quad.position.into(), quad.size.into()),
-                );
+                let mut bounds = Rectangle::new(quad.position.into(), quad.size.into());
+                if css::ENABLED
+                    && let Some(tile) = gradient.mode().tile
+                {
+                    // It has no shadow, so the tile goes where one would.
+                    bounds = tile.bounds;
+                    quad.shadow_color = color::pack(Color::TRANSPARENT);
+                    quad.shadow_inset = 1;
+                    quad.shadow_offset = bounds.position().into();
+                    quad.shadow_blur_radius = bounds.width;
+                    quad.shadow_spread_radius = bounds.height;
+                    quad.border_dash = tile.step.into();
+                }
+                let gradient = graphics::gradient::pack(gradient, bounds);
                 let is_css = gradient.is_css();
                 self.gradients.push(Gradient { gradient, quad });
 

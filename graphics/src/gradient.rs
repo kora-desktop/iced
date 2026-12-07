@@ -480,14 +480,19 @@ fn flags(gradient: &core::Gradient) -> u32 {
         repeat,
         mix,
         clockwise,
-        ..
+        premultiplied,
+        tile,
     } = gradient.mode();
     let mix = match mix {
         Mix::Rgb => 0,
         Mix::Oklab => 1,
         Mix::Oklch => 2,
     };
-    let flags = u32::from(repeat) | mix << 1 | u32::from(clockwise) << 3;
+    let flags = u32::from(repeat)
+        | mix << 1
+        | u32::from(clockwise) << 3
+        | u32::from(tile.is_some()) << 5
+        | u32::from(premultiplied) << 6;
     // The shader of WebGL has none of these.
     if flags == 0 || cfg!(target_arch = "wasm32") {
         return 0;

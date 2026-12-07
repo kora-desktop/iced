@@ -1,5 +1,8 @@
 //! What CSS gradients do that others do not.
-use crate::Gradient;
+use crate::{Gradient, Rectangle, Size, Transformation};
+
+use std::ops::Mul;
+
 #[cfg(feature = "css")]
 use crate::css;
 #[cfg(feature = "css")]
@@ -18,8 +21,30 @@ pub enum Mix {
     Oklch,
 }
 
+/// How a gradient is repeated, like a CSS background.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tile {
+    /// One tile, where the gradient is drawn as if it filled a quad. The quad it
+    /// does fill is where the tiles show.
+    pub bounds: Rectangle,
+    /// How far each tile is from the next. Less than a tile's size counts as
+    /// its size.
+    pub step: Size,
+}
+
+impl Mul<Transformation> for Tile {
+    type Output = Self;
+
+    fn mul(self, transformation: Transformation) -> Self {
+        Self {
+            bounds: self.bounds * transformation,
+            step: self.step * transformation.scale_factor(),
+        }
+    }
+}
+
 /// What a gradient does differently. Needs the `css` feature.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Mode {
     /// Whether the stops repeat past the first and the last one.
     pub repeat: bool,
@@ -32,6 +57,8 @@ pub struct Mode {
     /// Whether a color fades without showing the one it fades to, as in CSS.
     /// Only the tiny-skia renderer does anything else.
     pub premultiplied: bool,
+    /// How it is repeated, if it is.
+    pub tile: Option<Tile>,
 }
 
 impl Gradient {
@@ -81,6 +108,16 @@ modes!(Linear, Radial, Conic);
 
 #[cfg(feature = "css")]
 impl Gradient {
+    /// Repeats the gradient over the quad it fills. Every tile is drawn where it
+    /// is, not where the nearest pixel is, for the cost of one gradient.
+    pub fn tiled(self, tile: Tile) -> Self {
+        match self {
+            Gradient::Linear(linear) => linear.with_mode(|mode| mode.tile = Some(tile)).into(),
+            Gradient::Radial(radial) => radial.with_mode(|mode| mode.tile = Some(tile)).into(),
+            Gradient::Conic(conic) => conic.with_mode(|mode| mode.tile = Some(tile)).into(),
+        }
+    }
+
     /// Fades a color without showing the one it fades to, as CSS does.
     pub fn premultiplied(self) -> Self {
         match self {

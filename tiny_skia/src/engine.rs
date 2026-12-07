@@ -37,6 +37,7 @@ impl Engine {
         clip_bounds: Rectangle,
         force_clip: bool,
     ) {
+        let placed = quad.bounds;
         let snapped;
         let quad = if quad.snap {
             snapped = Quad {
@@ -114,9 +115,14 @@ impl Engine {
         let clip_mask = (force_clip || !physical_bounds.is_within(&clip_bounds)).then_some(mask);
 
         let sampled = match background {
-            Background::Gradient(gradient) => {
-                gradient::sample(gradient, quad.bounds, transformation, clip_bounds)
-            }
+            Background::Gradient(gradient) => gradient::sample(
+                gradient,
+                quad.bounds,
+                placed,
+                quad.snap,
+                transformation,
+                clip_bounds,
+            ),
             Background::Color(_) => None,
         };
 
