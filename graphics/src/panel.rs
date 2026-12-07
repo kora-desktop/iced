@@ -263,25 +263,31 @@ fn unit([x, y]: Vec2) -> Vec2 {
 
 /// A quarter of an ellipse, from its upright end.
 struct Arc {
+    radii: Vec2,
     /// The length up to each of the angles that divide it evenly.
     lengths: [f32; Arc::STEPS + 1],
 }
 
 impl Arc {
-    const STEPS: usize = 64;
+    const STEPS: usize = 16;
+    const STEP: f32 = std::f32::consts::FRAC_PI_2 / Self::STEPS as f32;
 
-    fn new([x, y]: Vec2) -> Self {
-        let step = std::f32::consts::FRAC_PI_2 / Self::STEPS as f32;
-        let speed = |index: usize| {
-            let (sin, cos) = (index as f32 * step).sin_cos();
-            (x * sin).hypot(y * cos)
-        };
-        let mut lengths = [0.0; Self::STEPS + 1];
-        for index in 1..=Self::STEPS {
-            lengths[index] =
-                lengths[index - 1] + (speed(index - 1) + speed(index)) * 0.5 * step;
+    fn new(radii: Vec2) -> Self {
+        let mut arc = Self { radii, lengths: [0.0; Self::STEPS + 1] };
+        for step in 0..Self::STEPS {
+            arc.lengths[step + 1] = arc.lengths[step] + arc.part(step, Self::STEP);
         }
-        Self { lengths }
+        arc
+    }
+
+    /// The length of some of a step, by Simpson's rule.
+    fn part(&self, step: usize, angle: f32) -> f32 {
+        let from = step as f32 * Self::STEP;
+        let speed = |angle: f32| {
+            let (sin, cos) = angle.sin_cos();
+            (self.radii[0] * sin).hypot(self.radii[1] * cos)
+        };
+        (speed(from) + 4.0 * speed(from + angle * 0.5) + speed(from + angle)) * angle / 6.0
     }
 
     fn length(&self) -> f32 {
@@ -290,10 +296,8 @@ impl Arc {
 
     /// The length up to an angle.
     fn length_at(&self, angle: f32) -> f32 {
-        let at = angle / std::f32::consts::FRAC_PI_2 * Self::STEPS as f32;
-        let before = (at as usize).min(Self::STEPS - 1);
-        let (from, to) = (self.lengths[before], self.lengths[before + 1]);
-        from + (to - from) * (at - before as f32)
+        let step = ((angle / Self::STEP) as usize).min(Self::STEPS - 1);
+        self.lengths[step] + self.part(step, angle - step as f32 * Self::STEP)
     }
 
     /// The angle at some length, as far off as Firefox lets it be: where a dot
