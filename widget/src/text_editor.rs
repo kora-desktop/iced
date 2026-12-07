@@ -901,6 +901,9 @@ pub struct State<Highlighter: text::Highlighter> {
     highlighter: RefCell<Highlighter>,
     highlighter_settings: Highlighter::Settings,
     highlighter_format_address: usize,
+    /// Whether text will be selected once the app performs the actions of the keys pressed
+    /// since the last view, all of which may come before it performs the first.
+    has_selection: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -975,7 +978,14 @@ where
             highlighter: RefCell::new(Highlighter::new(&self.highlighter_settings)),
             highlighter_settings: self.highlighter_settings.clone(),
             highlighter_format_address: self.highlighter_format as usize,
+            has_selection: None,
         })
+    }
+
+    fn diff(&self, tree: &mut widget::Tree) {
+        let state = tree.state.downcast_mut::<State<Highlighter>>();
+
+        state.has_selection = None;
     }
 
     fn size(&self) -> Size<Length> {
@@ -1246,9 +1256,25 @@ where
                         content: &Content<R>,
                         state: &mut State<H>,
                         on_edit: &dyn Fn(Action) -> Message,
+                        by_word: bool,
                         shell: &mut Shell<'_, Message>,
                     ) {
-                        let mut publish = |action| shell.publish(on_edit(action));
+                        let has_selection = state
+                            .has_selection
+                            .unwrap_or_else(|| content.cursor().selection.is_some());
+
+                        let mut publish = |action| {
+                            state.has_selection = match action {
+                                Action::Move(_) | Action::Edit(_) => Some(false),
+                                Action::Select(_)
+                                | Action::SelectWord
+                                | Action::SelectLine
+                                | Action::SelectAll => Some(true),
+                                _ => state.has_selection,
+                            };
+
+                            shell.publish(on_edit(action));
+                        };
 
                         match binding {
                             Binding::Unfocus => {
@@ -1298,14 +1324,22 @@ where
                                 publish(Action::Edit(Edit::Enter));
                             }
                             Binding::Backspace => {
+                                if by_word && !has_selection {
+                                    publish(Action::Select(Motion::PreviousWord));
+                                }
+
                                 publish(Action::Edit(Edit::Backspace));
                             }
                             Binding::Delete => {
+                                if by_word && !has_selection {
+                                    publish(Action::Select(Motion::NextWord));
+                                }
+
                                 publish(Action::Edit(Edit::Delete));
                             }
                             Binding::Sequence(sequence) => {
                                 for binding in sequence {
-                                    apply_binding(binding, content, state, on_edit, shell);
+                                    apply_binding(binding, content, state, on_edit, by_word, shell);
                                 }
                             }
                             Binding::Custom(message) => {
@@ -1314,11 +1348,17 @@ where
                         }
                     }
 
+                    let by_word = matches!(
+                        event,
+                        Event::Keyboard(keyboard::Event::KeyPressed { modifiers, .. })
+                            if modifiers.jump()
+                    );
+
                     if !matches!(binding, Binding::Unfocus) {
                         shell.capture_event();
                     }
 
-                    apply_binding(binding, self.content, state, on_edit, shell);
+                    apply_binding(binding, self.content, state, on_edit, by_word, shell);
 
                     if let Some(focus) = &mut state.focus {
                         focus.updated_at = Instant::now();
