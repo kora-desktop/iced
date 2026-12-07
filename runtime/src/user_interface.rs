@@ -303,7 +303,11 @@ where
                     })
                     .collect();
 
-                let interaction = cursor.position().map(interaction_at).unwrap_or_default();
+                let interaction = cursor
+                    .land()
+                    .position()
+                    .map(interaction_at)
+                    .unwrap_or_default();
 
                 if interaction == mouse::Interaction::None {
                     (cursor, covered, mouse::Interaction::None)
@@ -899,8 +903,7 @@ impl State {
 ///
 /// One batch can hold several fingers, and the batch's cursor is where the last
 /// one was, so a press or a lift is judged at its own finger. A move keeps the
-/// batch's cursor: hover follows one pointer as before, and a widget that follows
-/// one finger reads that finger's own moves.
+/// batch's cursor: a widget that follows one finger reads that finger's own moves.
 fn finger_position(event: &Event) -> Option<Point> {
     match event {
         Event::Touch(
@@ -913,8 +916,15 @@ fn finger_position(event: &Event) -> Option<Point> {
 }
 
 /// The cursor a widget sees for an event.
+///
+/// A finger's cursor levitates, so nothing hovers under it. It lands for the finger's
+/// own events, which widgets hit-test with it.
 fn finger_cursor(event: &Event, cursor: mouse::Cursor) -> mouse::Cursor {
-    finger_position(event).map_or(cursor, mouse::Cursor::Available)
+    match finger_position(event) {
+        Some(position) => mouse::Cursor::Available(position),
+        None if matches!(event, Event::Touch(_)) => cursor.land(),
+        None => cursor,
+    }
 }
 
 #[cfg(test)]

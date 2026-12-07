@@ -3,17 +3,12 @@ use crate::core::layout;
 use crate::core::mouse;
 use crate::core::overlay;
 use crate::core::renderer;
-use crate::core::time::{Duration, Instant};
+use crate::core::time::Instant;
 use crate::core::touch;
 use crate::core::widget::{Operation, Tree, tree};
 use crate::core::window;
 use crate::core::{Element, Event, Layout, Length, Point, Rectangle, Shell, Size, Vector, Widget};
-
-/// A touch that stays pressed roughly still for this long fires `on_right_press`
-/// — the touchscreen equivalent of a right-click, which has no touch analog.
-const LONG_PRESS: Duration = Duration::from_millis(500);
-/// Movement (px) that cancels an in-progress long-press (treated as a drag/scroll).
-const LONG_PRESS_SLOP: f32 = 8.0;
+use crate::tap::{LONG_PRESS, Tap};
 
 /// Emit messages on mouse events.
 pub struct MouseArea<'a, Message, Theme = crate::Theme, Renderer = crate::Renderer> {
@@ -139,13 +134,14 @@ impl<'a, Message, Theme, Renderer> MouseArea<'a, Message, Theme, Renderer> {
 #[derive(Default)]
 struct State {
     is_hovered: bool,
+    is_tapped: bool,
     bounds: Rectangle,
     cursor_position: Option<Point>,
     previous_click: Option<mouse::Click>,
     drag_initiated: Option<Point>,
-    /// In-progress long-press candidate: `(press position, start time)`. Armed
-    /// only for touch and only when `on_right_press` is set.
-    long_press: Option<(Point, Instant)>,
+    tap: Tap,
+    /// A finger came down that fires `on_right_press` if it stays: a touch screen's right click.
+    is_holding: bool,
 }
 
 impl<'a, Message, Theme, Renderer> MouseArea<'a, Message, Theme, Renderer> {
@@ -229,6 +225,12 @@ where
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        let state: &mut State = tree.state.downcast_mut();
+
+        // Before the content, which may capture the event.
+        state.tap.update(event, layout.bounds(), cursor, viewport);
+        state.is_holding &= state.tap.is_down();
+
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -240,6 +242,17 @@ where
         );
 
         if shell.is_event_captured() {
+            if matches!(event, Event::Touch(_)) {
+                update_hover(
+                    self,
+                    tree.state.downcast_mut(),
+                    event,
+                    layout,
+                    cursor,
+                    shell,
+                );
+            }
+
             return;
         }
 
@@ -323,6 +336,64 @@ where
     }
 }
 
+/// Says what came over, moved on and left a [`MouseArea`]: the mouse, or a tap that stands in
+/// for it.
+fn update_hover<Message: Clone, Theme, Renderer>(
+    widget: &MouseArea<'_, Message, Theme, Renderer>,
+    state: &mut State,
+    event: &Event,
+    layout: Layout<'_>,
+    cursor: mouse::Cursor,
+    shell: &mut Shell<'_, Message>,
+) {
+    let bounds = layout.bounds();
+    let was_hovered = state.is_hovered;
+
+    if matches!(event, Event::Touch(_)) {
+        if state.is_tapped == state.tap.is_lit() {
+            return;
+        }
+
+        // The finger's own place is not hover; only a tap is.
+        state.is_hovered = state.tap.is_lit();
+        state.cursor_position = None;
+    } else {
+        let cursor_position = cursor.position();
+
+        if state.cursor_position == cursor_position
+            && state.bounds == bounds
+            && state.is_tapped == state.tap.is_lit()
+        {
+            return;
+        }
+
+        state.is_hovered = cursor.is_over(bounds) || state.tap.is_lit();
+        state.cursor_position = cursor_position;
+        state.bounds = bounds;
+    }
+
+    state.is_tapped = state.tap.is_lit();
+
+    match (
+        widget.on_enter.as_ref(),
+        widget.on_move.as_ref(),
+        widget.on_exit.as_ref(),
+    ) {
+        (Some(on_enter), _, _) if state.is_hovered && !was_hovered => {
+            shell.publish(on_enter.clone());
+        }
+        (_, Some(on_move), _) if state.is_hovered && !matches!(event, Event::Touch(_)) => {
+            if let Some(position) = cursor.position_in(bounds) {
+                shell.publish(on_move(position));
+            }
+        }
+        (_, _, Some(on_exit)) if !state.is_hovered && was_hovered => {
+            shell.publish(on_exit.clone());
+        }
+        _ => {}
+    }
+}
+
 /// Processes the given [`Event`] and updates the [`State`] of an [`MouseArea`]
 /// accordingly.
 fn update<Message: Clone, Theme, Renderer>(
@@ -336,32 +407,28 @@ fn update<Message: Clone, Theme, Renderer>(
     let state: &mut State = tree.state.downcast_mut();
 
     let cursor_position = cursor.position();
-    let bounds = layout.bounds();
 
-    if state.cursor_position != cursor_position || state.bounds != bounds {
-        let was_hovered = state.is_hovered;
+    update_hover(widget, state, event, layout, cursor, shell);
 
-        state.is_hovered = cursor.is_over(layout.bounds());
-        state.cursor_position = cursor_position;
-        state.bounds = bounds;
+    // A press says where it is, as the mouse has by then.
+    if let Event::Touch(touch::Event::FingerPressed { .. } | touch::Event::FingerMoved { .. }) =
+        event
+        && let Some(on_move) = widget.on_move.as_ref()
+        && let Some(position) = cursor.position_in(layout.bounds())
+    {
+        shell.publish(on_move(position));
+    }
 
-        match (
-            widget.on_enter.as_ref(),
-            widget.on_move.as_ref(),
-            widget.on_exit.as_ref(),
-        ) {
-            (Some(on_enter), _, _) if state.is_hovered && !was_hovered => {
-                shell.publish(on_enter.clone());
-            }
-            (_, Some(on_move), _) if state.is_hovered => {
-                if let Some(position) = cursor.position_in(layout.bounds()) {
-                    shell.publish(on_move(position));
-                }
-            }
-            (_, _, Some(on_exit)) if !state.is_hovered && was_hovered => {
-                shell.publish(on_exit.clone());
-            }
-            _ => {}
+    // Fire the context menu once the finger has been held still long enough.
+    if let Event::Window(window::Event::RedrawRequested(_)) = event
+        && state.is_holding
+        && state.tap.is_held(cursor)
+    {
+        state.is_holding = false;
+
+        if let Some(message) = widget.on_right_press.as_ref() {
+            shell.publish(message.clone());
+            shell.capture_event();
         }
     }
 
@@ -411,33 +478,16 @@ fn update<Message: Clone, Theme, Renderer>(
             // right-click, so `on_right_press` context menus are reachable
             // without a mouse. A still finger sends no further events, so ask
             // for a redraw at the deadline to re-check the timer.
-            if matches!(event, Event::Touch(touch::Event::FingerPressed { .. }))
-                && widget.on_right_press.is_some()
-                && let Some(position) = cursor_position
-            {
-                state.long_press = Some((position, Instant::now()));
+            if matches!(event, Event::Touch(_)) && widget.on_right_press.is_some() {
+                state.is_holding = true;
                 shell.request_redraw_at(Instant::now() + LONG_PRESS);
             }
         }
         Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
         | Event::Touch(touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. }) => {
             state.drag_initiated = None;
-            state.long_press = None;
             if let Some(message) = widget.on_release.as_ref() {
                 shell.publish(message.clone());
-            }
-        }
-        Event::Window(window::Event::RedrawRequested(_)) => {
-            // Fire the context menu once the finger has been held still long
-            // enough (see the long-press arm above).
-            if let Some((_, at)) = state.long_press
-                && at.elapsed() >= LONG_PRESS
-            {
-                state.long_press = None;
-                if let Some(message) = widget.on_right_press.as_ref() {
-                    shell.publish(message.clone());
-                    shell.capture_event();
-                }
             }
         }
         Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
@@ -479,15 +529,6 @@ fn update<Message: Clone, Theme, Renderer>(
         state.drag_initiated = None;
         shell.publish(message.clone());
         shell.capture_event();
-    }
-
-    // Cancel an armed long-press once the finger travels far enough to be a
-    // drag/scroll rather than a stationary hold.
-    if let Some((origin, _)) = state.long_press
-        && let Some(position) = cursor.position()
-        && position.distance(origin) > LONG_PRESS_SLOP
-    {
-        state.long_press = None;
     }
 }
 

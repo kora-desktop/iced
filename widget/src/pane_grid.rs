@@ -725,6 +725,14 @@ where
         viewport: &Rectangle,
     ) {
         let Memory { action, .. } = tree.state.downcast_ref();
+
+        // A finger's cursor levitates, also while it drags a pane.
+        let cursor = if action.picked_pane().is_some() {
+            cursor.land()
+        } else {
+            cursor
+        };
+
         let node = self.internal.layout();
         let resize_leeway = self.on_resize.as_ref().map(|(leeway, _)| *leeway);
 
