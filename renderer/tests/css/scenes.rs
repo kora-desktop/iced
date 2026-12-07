@@ -2,7 +2,7 @@
 use iced_graphics::core::alignment;
 use iced_graphics::core::border::{self, Border};
 use iced_graphics::core::image;
-use iced_graphics::core::renderer::{Blend, Filter, Group, Quad, Renderer};
+use iced_graphics::core::renderer::{Blend, Filter, Group, Quad, Renderer, Tile};
 use iced_graphics::core::text::{self, LineHeight, Text};
 use iced_graphics::core::{
     Background, Color, Degrees, Font, Gradient, Matrix, Point, Radians, Rectangle, Size, Vector,
@@ -118,6 +118,16 @@ pub const SCENES: &[Scene] = &[
 <div style='left:20px;top:110px;font:60px/75px F;background:linear-gradient(90deg,#ff2d55,#3478f6);background-clip:text;color:transparent;width:280px;height:75px'>Clip text</div>",
         tolerance: 0.01,
     },
+    Scene {
+        name: "tiles",
+        html: "<div style='left:10px;top:10px;width:90px;height:80px;background:radial-gradient(circle closest-side,#8e8e93 0 40%,transparent 50%) 0 0 / 10px 10px'></div>
+<div style='left:110px;top:10px;width:90px;height:80px;background:url(picture.png) 5px 5px / 30px 24px'></div>
+<div style='left:210px;top:10px;width:100px;height:80px;background:url(picture.png) 0 0 / 25px 20px space;'></div>
+<div style='left:10px;top:110px;width:90px;height:80px;background:linear-gradient(90deg,#3478f6,#af52de) 0 0 / 30px 20px repeat-x;'></div>
+<div style='left:125px;top:110px;width:80px;height:70px;border-radius:20px;background:linear-gradient(180deg,#ffcc00,#ff2d55) 0 0 / 20px 14px;transform:rotate(15deg)'></div>
+<div style='left:220px;top:110px;width:90px;height:80px;background:linear-gradient(90deg,#34c75980 50%,transparent 50%) 0 0 / 16px 16px,linear-gradient(180deg,#3478f680 50%,transparent 50%) 0 0 / 16px 16px'></div>",
+        tolerance: 0.01,
+    },
 ];
 
 pub fn draw<R: Target>(name: &str, renderer: &mut R) {
@@ -131,6 +141,7 @@ pub fn draw<R: Target>(name: &str, renderer: &mut R) {
         "large-blur" => large_blur(renderer),
         "blends" => blends(renderer),
         "masks" => masks(renderer),
+        "tiles" => tiles(renderer),
         _ => unreachable!("{name} is not drawn"),
     }
 }
@@ -559,14 +570,94 @@ fn masks(renderer: &mut impl Target) {
         |renderer| {
             fill(renderer, bounds, across(90.0, hex(0xff2d55), hex(0x3478f6)));
         },
+        |renderer| label(renderer, "Clip text", bounds.position(), 60.0, Color::BLACK),
+    );
+}
+
+fn tiled<R: Renderer>(
+    renderer: &mut R,
+    tile: Rectangle,
+    area: Rectangle,
+    step: Size,
+    draw: impl FnOnce(&mut R),
+) {
+    let group = Group {
+        tile: Some(Tile { area, step }),
+        ..Group::default()
+    };
+    renderer.with_group(tile, &group, draw);
+}
+
+fn tiles(renderer: &mut impl Target) {
+    let gray = hex(0x8e8e93);
+    let tile = rect(10.0, 10.0, 10.0, 10.0);
+    tiled(
+        renderer,
+        tile,
+        rect(10.0, 10.0, 90.0, 80.0),
+        tile.size(),
         |renderer| {
-            label(
+            fill(
                 renderer,
-                "Clip text",
-                bounds.position(),
-                60.0,
-                Color::BLACK,
-            )
+                tile,
+                Background::Gradient(Gradient::Radial(
+                    gradient::Radial::new(Point::new(0.5, 0.5), 0.5)
+                        .add_stop(0.0, gray)
+                        .add_stop(0.4, gray)
+                        .add_stop(0.5, Color { a: 0.0, ..gray }),
+                )),
+            );
         },
     );
+
+    let (pixels, width, height) = picture();
+    let handle = image::Handle::from_rgba(width, height, pixels);
+    for (tile, area, step) in [
+        (
+            rect(115.0, 15.0, 30.0, 24.0),
+            rect(110.0, 10.0, 90.0, 80.0),
+            Size::new(30.0, 24.0),
+        ),
+        (
+            rect(210.0, 10.0, 25.0, 20.0),
+            rect(210.0, 10.0, 100.0, 80.0),
+            Size::new(25.0, 20.0),
+        ),
+    ] {
+        tiled(renderer, tile, area, step, |renderer| {
+            renderer.draw_image(image::Image::new(handle.clone()), tile, tile);
+        });
+    }
+
+    let tile = rect(10.0, 110.0, 30.0, 20.0);
+    let row = rect(10.0, 110.0, 90.0, 20.0);
+    tiled(renderer, tile, row, tile.size(), |renderer| {
+        fill(renderer, tile, across(90.0, hex(0x3478f6), hex(0xaf52de)));
+    });
+
+    let bounds = rect(125.0, 110.0, 80.0, 70.0);
+    let turned = Matrix::rotate(Degrees(15.0)).around(bounds.center());
+    renderer.with_group(bounds, &turned.into(), |renderer| {
+        renderer.with_layer_rounded(bounds, 20.0.into(), |renderer| {
+            let tile = rect(125.0, 110.0, 20.0, 14.0);
+            tiled(renderer, tile, bounds, tile.size(), |renderer| {
+                fill(renderer, tile, across(180.0, hex(0xffcc00), hex(0xff2d55)));
+            });
+        });
+    });
+
+    let area = rect(220.0, 110.0, 90.0, 80.0);
+    let tile = rect(220.0, 110.0, 16.0, 16.0);
+    for (half, color) in [
+        (rect(220.0, 110.0, 16.0, 8.0), hex(0x3478f6)),
+        (rect(220.0, 110.0, 8.0, 16.0), hex(0x34c759)),
+    ] {
+        let color = Color {
+            a: f32::from(0x80_u8) / 255.0,
+            ..color
+        };
+        tiled(renderer, tile, area, tile.size(), |renderer| {
+            fill(renderer, half, color);
+        });
+    }
 }

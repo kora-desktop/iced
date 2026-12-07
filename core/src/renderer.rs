@@ -7,7 +7,7 @@ mod null;
 
 pub use blend::Blend;
 pub use filter::Filter;
-pub use group::Group;
+pub use group::{Group, Tile};
 
 use crate::image;
 use crate::{
