@@ -2,7 +2,9 @@
 use iced_graphics::core::alignment;
 use iced_graphics::core::border::{self, Border};
 use iced_graphics::core::image;
-use iced_graphics::core::renderer::{Blend, Filter, Group, Quad, Renderer, Tile};
+use iced_graphics::core::renderer::{
+    Blend, Filter, Group, Panel, Quad, Renderer, Side, SideStyle, Tile,
+};
 use iced_graphics::core::text::{self, LineHeight, Text};
 use iced_graphics::core::{
     Background, Color, Degrees, Font, Gradient, Matrix, Point, Radians, Rectangle, Size, Vector,
@@ -140,6 +142,29 @@ pub const SCENES: &[Scene] = &[
         // A pixel on a sharp edge may fall on either side.
         tolerance: 0.02,
     },
+    Scene {
+        name: "borders",
+        html: "<style>.b{box-sizing:border-box;width:90px;height:50px}</style>
+<div class=b style='left:10px;top:10px;border-radius:45px 20px / 25px 40px;background:#e5e5ea;border:4px solid #3478f6'></div>
+<div class=b style='left:115px;top:10px;border-radius:16px;border:solid;border-width:3px 8px 6px 12px;border-color:#ff2d55 #34c759 #3478f6 #ffcc00'></div>
+<div class=b style='left:220px;top:10px;border-radius:16px;border:9px double #af52de'></div>
+<div class=b style='left:10px;top:75px;border:8px groove #8e8e93'></div>
+<div class=b style='left:115px;top:75px;border-radius:14px;border:8px ridge #ffcc00'></div>
+<div class=b style='left:220px;top:75px;border:6px inset #3478f6;border-style:outset outset inset inset'></div>
+<div class=b style='left:10px;top:140px;border-radius:16px;border:4px dotted #ff2d55'></div>
+<div class=b style='left:115px;top:140px;border-radius:16px;border:4px dashed #34c759'></div>
+<div class=b style='left:220px;top:140px;border:4px dotted #3478f6;border-style:dotted dashed double solid;background:#e5e5ea'></div>",
+        tolerance: 0.01,
+    },
+    Scene {
+        name: "lines",
+        html: "<style>p{position:absolute;font-family:Fira Sans;margin:0;font-size:24px;line-height:40px;left:20px;text-decoration:underline 3px #ff2d55;text-underline-offset:4px;white-space:pre}</style>
+<p style='top:10px;text-decoration-style:dotted'>Dotted line</p>
+<p style='top:60px;text-decoration-style:dashed'>Dashed line</p>
+<p style='top:110px;text-decoration-style:double'>Double line</p>
+<p style='top:150px;text-decoration-style:wavy'>Waves</p>",
+        tolerance: 0.01,
+    },
 ];
 
 pub fn draw<R: Target>(name: &str, renderer: &mut R) {
@@ -155,6 +180,8 @@ pub fn draw<R: Target>(name: &str, renderer: &mut R) {
         "masks" => masks(renderer),
         "tiles" => tiles(renderer),
         "gradients" => gradients(renderer),
+        "borders" => borders(renderer),
+        "lines" => lines(renderer),
         _ => unreachable!("{name} is not drawn"),
     }
 }
@@ -735,6 +762,94 @@ fn gradients(renderer: &mut impl Target) {
                 ..Quad::default()
             },
             Background::Gradient(gradient),
+        );
+    }
+}
+
+fn borders(renderer: &mut impl Target) {
+    use SideStyle::*;
+
+    let (red, yellow, green, blue) = (hex(0xff2d55), hex(0xffcc00), hex(0x34c759), hex(0x3478f6));
+    let (gray, light, purple) = (hex(0x8e8e93), hex(0xe5e5ea), hex(0xaf52de));
+    let side = |width, style, color| Side {
+        width,
+        style,
+        color,
+    };
+    let circle = |radius| Size::new(radius, radius);
+    let (wide, tall) = (Size::new(45.0, 25.0), Size::new(20.0, 40.0));
+
+    let panels = [
+        Panel {
+            radii: [wide, tall, wide, tall],
+            color: light,
+            ..Panel::default()
+        }
+        .border((4.0, Solid, blue)),
+        Panel {
+            sides: [
+                side(3.0, Solid, red),
+                side(8.0, Solid, green),
+                side(6.0, Solid, blue),
+                side(12.0, Solid, yellow),
+            ],
+            ..Panel::default()
+        }
+        .rounded(circle(16.0)),
+        Panel::default()
+            .rounded(circle(16.0))
+            .border((9.0, Double, purple)),
+        Panel::default().border((8.0, Groove, gray)),
+        Panel::default()
+            .rounded(circle(14.0))
+            .border((8.0, Ridge, yellow)),
+        Panel {
+            sides: [Outset, Outset, Inset, Inset].map(|style| side(6.0, style, blue)),
+            ..Panel::default()
+        },
+        Panel::default()
+            .rounded(circle(16.0))
+            .border((4.0, Dotted, red)),
+        Panel::default()
+            .rounded(circle(16.0))
+            .border((4.0, Dashed, green)),
+        Panel {
+            sides: [Dotted, Dashed, Double, Solid].map(|style| side(4.0, style, blue)),
+            color: light,
+            ..Panel::default()
+        },
+    ];
+
+    for (index, panel) in panels.into_iter().enumerate() {
+        let (column, row) = ((index % 3) as f32, (index / 3) as f32);
+        renderer.fill_panel(Panel {
+            bounds: rect(10.0 + column * 105.0, 10.0 + row * 65.0, 90.0, 50.0),
+            ..panel
+        });
+    }
+}
+
+/// Lines under text, which are panels with one side.
+fn lines(renderer: &mut impl Target) {
+    let lines = [
+        ("Dotted line", 10.0, 120.0, 3.0, SideStyle::Dotted),
+        ("Dashed line", 60.0, 126.0, 3.0, SideStyle::Dashed),
+        ("Double line", 110.0, 123.0, 9.0, SideStyle::Double),
+        ("Waves", 150.0, 68.0, 9.0, SideStyle::Wavy),
+    ];
+    for (content, top, width, height, style) in lines {
+        let mut line = Panel {
+            bounds: rect(20.0, top + 32.0, width, height),
+            ..Panel::default()
+        };
+        line.sides[0] = Side::from((height, style, hex(0xff2d55)));
+        renderer.fill_panel(line);
+        label(
+            renderer,
+            content,
+            Point::new(20.0, top + 5.0),
+            24.0,
+            Color::BLACK,
         );
     }
 }

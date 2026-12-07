@@ -4,10 +4,12 @@ mod filter;
 mod group;
 #[cfg(debug_assertions)]
 mod null;
+mod panel;
 
 pub use blend::Blend;
 pub use filter::Filter;
 pub use group::{Group, Tile};
+pub use panel::{Panel, Side, Style as SideStyle};
 
 use crate::image;
 use crate::{
@@ -466,6 +468,26 @@ pub trait Renderer {
 
     /// Fills a [`Quad`] with the provided [`Background`].
     fn fill_quad(&mut self, quad: Quad, background: impl Into<Background>);
+
+    /// Fills a [`Panel`].
+    ///
+    /// A renderer that cannot draws a [`Quad`] with the border of its top side.
+    fn fill_panel(&mut self, panel: Panel) {
+        let side = panel.sides[0];
+        self.fill_quad(
+            Quad {
+                bounds: panel.bounds,
+                border: Border {
+                    color: side.color,
+                    width: side.width,
+                    radius: panel.radii[0].width.into(),
+                    ..Border::default()
+                },
+                ..Quad::default()
+            },
+            panel.color,
+        );
+    }
 
     /// Draws a focus outline ring around the given bounds.
     ///

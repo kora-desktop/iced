@@ -2949,6 +2949,7 @@ dependencies = [
  "futures",
  "glam",
  "guillotiere",
+ "half",
  "iced_debug",
  "iced_graphics",
  "log",
