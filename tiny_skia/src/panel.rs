@@ -235,7 +235,7 @@ impl Painter {
                     return [0.0; 4];
                 }
                 let used = (length / period).floor().max(1.0) * period;
-                let at = at - snap((length - used) * 0.5);
+                let at = at - ((length - used) * 0.5).round();
                 if !(0.0..used).contains(&at) {
                     return [0.0; 4];
                 }
