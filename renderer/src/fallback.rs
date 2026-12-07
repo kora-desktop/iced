@@ -75,6 +75,14 @@ where
         delegate!(self, renderer, renderer.end_opacity());
     }
 
+    fn start_group(&mut self, bounds: Rectangle, group: &renderer::Group) {
+        delegate!(self, renderer, renderer.start_group(bounds, group));
+    }
+
+    fn end_group(&mut self) {
+        delegate!(self, renderer, renderer.end_group());
+    }
+
     fn start_stretch(&mut self, bounds: Rectangle, intensity: Vector) {
         delegate!(self, renderer, renderer.start_stretch(bounds, intensity));
     }

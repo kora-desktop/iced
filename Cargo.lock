@@ -2866,9 +2866,11 @@ dependencies = [
 name = "iced_renderer"
 version = "0.15.0-dev"
 dependencies = [
+ "futures",
  "iced_graphics",
  "iced_tiny_skia",
  "iced_wgpu",
+ "image",
  "log",
  "thiserror 2.0.19",
 ]
