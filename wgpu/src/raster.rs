@@ -23,7 +23,7 @@ pub(crate) enum Failure {
     /// Part of the frame failed to allocate; it was dropped to keep the last good one on screen.
     OutOfMemory,
     /// Presenting panicked, as on a Wayland broken pipe; the surface needs configuring again.
-    Outdated,
+    Panicked,
 }
 
 #[derive(Default)]
@@ -142,7 +142,7 @@ impl Raster {
                         // Frees the program's thread even if presenting panics past its guard.
                         let mut done = Done {
                             shared: &shared,
-                            failure: Some(Failure::Outdated),
+                            failure: Some(Failure::Panicked),
                         };
 
                         done.failure = present(frame);
@@ -210,8 +210,8 @@ pub(crate) fn present(frame: Frame) -> Option<Failure> {
     crate::graphics::frame_stats::set(2, start.elapsed());
 
     result.unwrap_or_else(|_| {
-        log::error!("Present panicked (treating as outdated)");
-        Some(Failure::Outdated)
+        log::error!("Present panicked");
+        Some(Failure::Panicked)
     })
 }
 

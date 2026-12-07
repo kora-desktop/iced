@@ -2316,19 +2316,15 @@ async fn run_instance<P>(
                                 }
                                 compositor::SurfaceError::Lost
                                 | compositor::SurfaceError::Outdated
+                                | compositor::SurfaceError::Panicked
                                 | compositor::SurfaceError::Other => {
                                     present_span.finish();
 
-                                    // Recreate at most once a second, and do not request a redraw in
-                                    // between, so a surface that keeps failing cannot spin the loop.
-                                    let due = matches!(error, compositor::SurfaceError::Outdated)
-                                        || window
-                                            .surface_error_at
-                                            .is_none_or(|at| at.elapsed() > Duration::from_secs(1));
-
-                                    if due {
-                                        window.surface_error_at = Some(Instant::now());
-
+                                    if window::recover_surface(
+                                        &error,
+                                        &mut window.surface_error_at,
+                                        Instant::now(),
+                                    ) {
                                         log::warn!(
                                             "Error {error:?} when presenting surface. Recovering it."
                                         );
@@ -2339,7 +2335,11 @@ async fn run_instance<P>(
                                         // that can occur during rapid maximize/unmaximize.
                                         let recovered = std::panic::catch_unwind(
                                             std::panic::AssertUnwindSafe(|| {
-                                                if error == compositor::SurfaceError::Outdated {
+                                                if matches!(
+                                                    error,
+                                                    compositor::SurfaceError::Outdated
+                                                        | compositor::SurfaceError::Panicked
+                                                ) {
                                                     if let Some(surface) = window.surface.as_mut() {
                                                         current_compositor.configure_surface(
                                                             surface,
