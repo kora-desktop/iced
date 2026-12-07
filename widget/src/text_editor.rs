@@ -1246,6 +1246,7 @@ where
                         content: &Content<R>,
                         state: &mut State<H>,
                         on_edit: &dyn Fn(Action) -> Message,
+                        by_word: bool,
                         shell: &mut Shell<'_, Message>,
                     ) {
                         let mut publish = |action| shell.publish(on_edit(action));
@@ -1298,14 +1299,14 @@ where
                                 publish(Action::Edit(Edit::Enter));
                             }
                             Binding::Backspace => {
-                                publish(Action::Edit(Edit::Backspace));
+                                publish(Action::Edit(deletion(content, Edit::Backspace, by_word)));
                             }
                             Binding::Delete => {
-                                publish(Action::Edit(Edit::Delete));
+                                publish(Action::Edit(deletion(content, Edit::Delete, by_word)));
                             }
                             Binding::Sequence(sequence) => {
                                 for binding in sequence {
-                                    apply_binding(binding, content, state, on_edit, shell);
+                                    apply_binding(binding, content, state, on_edit, by_word, shell);
                                 }
                             }
                             Binding::Custom(message) => {
@@ -1314,11 +1315,17 @@ where
                         }
                     }
 
+                    let by_word = matches!(
+                        event,
+                        Event::Keyboard(keyboard::Event::KeyPressed { modifiers, .. })
+                            if modifiers.jump()
+                    );
+
                     if !matches!(binding, Binding::Unfocus) {
                         shell.capture_event();
                     }
 
-                    apply_binding(binding, self.content, state, on_edit, shell);
+                    apply_binding(binding, self.content, state, on_edit, by_word, shell);
 
                     if let Some(focus) = &mut state.focus {
                         focus.updated_at = Instant::now();
@@ -2034,6 +2041,45 @@ impl<Message> Update<Message> {
             }
             _ => None,
         }
+    }
+}
+
+/// Widens `edit`, which deletes one character of `content`, to a word when `by_word`. A
+/// selection or a line break is still deleted alone.
+fn deletion<R: text::Renderer>(content: &Content<R>, edit: Edit, by_word: bool) -> Edit {
+    let cursor = content.cursor();
+
+    if !by_word || cursor.selection.is_some() {
+        return edit;
+    }
+
+    let line = content.line(cursor.position.line);
+    let Some((left, right)) = line
+        .as_ref()
+        .and_then(|line| line.text.split_at_checked(cursor.position.column))
+    else {
+        return edit;
+    };
+
+    let (before, after) = match edit {
+        Edit::Backspace => {
+            let left = crate::text_input::Value::new(left);
+            let start = left.previous_start_of_word(left.len());
+
+            (left.byte_offset(left.len()) - left.byte_offset(start), 0)
+        }
+        Edit::Delete => {
+            let right = crate::text_input::Value::new(right);
+
+            (0, right.byte_offset(right.next_end_of_word(0)))
+        }
+        _ => (0, 0),
+    };
+
+    if before == 0 && after == 0 {
+        edit
+    } else {
+        Edit::DeleteSurrounding { before, after }
     }
 }
 
