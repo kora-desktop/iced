@@ -482,7 +482,10 @@ where
         } else if held_by_finger == Some(true) {
             // The pressing finger, not the cursor, which may be another finger.
             Status::Pressed
-        } else if held_by_finger.is_none() && cursor.is_over(layout.bounds()) {
+        } else if held_by_finger.is_none()
+            && !matches!(event, Event::Touch(_))
+            && cursor.is_over(layout.bounds())
+        {
             let state = tree.state.downcast_ref::<State>();
 
             if state.is_pressed {
