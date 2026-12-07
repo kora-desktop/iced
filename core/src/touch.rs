@@ -18,6 +18,28 @@ pub enum Event {
     FingerLost { id: Finger, position: Point },
 }
 
+impl Event {
+    /// The finger of the event.
+    pub fn finger(&self) -> Finger {
+        match *self {
+            Self::FingerPressed { id, .. }
+            | Self::FingerMoved { id, .. }
+            | Self::FingerLifted { id, .. }
+            | Self::FingerLost { id, .. } => id,
+        }
+    }
+
+    /// Where the finger of the event is.
+    pub fn position(&self) -> Point {
+        match *self {
+            Self::FingerPressed { position, .. }
+            | Self::FingerMoved { position, .. }
+            | Self::FingerLifted { position, .. }
+            | Self::FingerLost { position, .. } => position,
+        }
+    }
+}
+
 /// A unique identifier representing a finger on a touch interaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Finger(pub u64);
