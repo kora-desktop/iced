@@ -2,7 +2,7 @@
 //!
 //! For a gradient that you can use as a background variant for a widget, see [`Gradient`].
 use crate::color;
-use crate::core::gradient::{ColorStop, Mix};
+use crate::core::gradient::{ColorStop, Mix, Mode};
 use crate::core::{self, Color, Point, Rectangle};
 
 use bytemuck::{Pod, Zeroable};
@@ -344,6 +344,11 @@ pub struct Packed {
 }
 
 impl Packed {
+    /// Whether only the `css` feature's shader draws it.
+    pub fn is_css(&self) -> bool {
+        core::css::ENABLED && self.gradient_type > 3
+    }
+
     /// Scales the alpha of every color stop by `factor`.
     pub fn scale_alpha(&mut self, factor: f32) {
         for color in &mut self.colors {
@@ -388,7 +393,7 @@ pub fn pack(gradient: &core::Gradient, bounds: Rectangle) -> Packed {
                 colors,
                 offsets,
                 direction,
-                gradient_type: flags(linear.repeat, linear.mix, false),
+                gradient_type: flags(gradient), // Linear
                 _padding: [0; 3],
             }
         }
@@ -426,7 +431,7 @@ pub fn pack(gradient: &core::Gradient, bounds: Rectangle) -> Packed {
                 offsets,
                 // Pack radial params into direction: center.xy, radius.xy
                 direction: [center_x, center_y, radius_x, radius_y],
-                gradient_type: 1 | flags(radial.repeat, radial.mix, false),
+                gradient_type: 1 | flags(gradient), // Radial
                 _padding: [0; 3],
             }
         }
@@ -462,7 +467,7 @@ pub fn pack(gradient: &core::Gradient, bounds: Rectangle) -> Packed {
                 offsets,
                 // Pack conic params into direction: center.xy, angle.z (w unused)
                 direction: [center_x, center_y, conic.angle.0, 0.0],
-                gradient_type: 2 | flags(conic.repeat, conic.mix, conic.clockwise),
+                gradient_type: 2 | flags(gradient), // Conic
                 _padding: [0; 3],
             }
         }
@@ -470,14 +475,20 @@ pub fn pack(gradient: &core::Gradient, bounds: Rectangle) -> Packed {
 }
 
 /// What a gradient does differently, in the bits over its type.
-fn flags(repeat: bool, mix: Mix, clockwise: bool) -> u32 {
+fn flags(gradient: &core::Gradient) -> u32 {
+    let Mode {
+        repeat,
+        mix,
+        clockwise,
+    } = gradient.mode();
     let mix = match mix {
         Mix::Rgb => 0,
         Mix::Oklab => 1,
         Mix::Oklch => 2,
     };
     let flags = u32::from(repeat) | mix << 1 | u32::from(clockwise) << 3;
-    if flags == 0 {
+    // The shader of WebGL has none of these.
+    if flags == 0 || cfg!(target_arch = "wasm32") {
         return 0;
     }
 

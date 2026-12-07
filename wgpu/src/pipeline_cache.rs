@@ -129,6 +129,7 @@ mod stub {
 // The pipelines built on first use, by the names a launch records.
 pub const QUAD_FULL: &str = "quad full";
 pub const QUAD_GRADIENT: &str = "quad gradient";
+pub const QUAD_GRADIENT_CSS: &str = "quad gradient css";
 pub const TRIANGLE_GRADIENT: &str = "triangle gradient";
 pub const GRADIENT_FADE: &str = "gradient fade";
 pub const CACHED_DRAW: &str = "cached draw";
