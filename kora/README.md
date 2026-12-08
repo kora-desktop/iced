@@ -4,7 +4,7 @@ crates.io rejects git dependencies, so a library built on this fork, such as [ic
 
 ```toml
 [dependencies]
-iced = { package = "iced-kora", version = "0.15" }
+iced = { package = "iced-kora", version = "0.16" }
 ```
 
 ## Publishing
