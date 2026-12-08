@@ -80,6 +80,25 @@ fn snap_border_widths(widths: vec4<f32>) -> vec4<f32> {
     return select(floor(widths + vec4(1.0e-5)), vec4(1.0), hairline);
 }
 
+// The radii of a box's corners in pixels: a browser draws a corner between
+// two drawn sides of a solid border at a whole pixel of radius.
+fn corner_radii(radii: vec4<f32>, widths: vec4<f32>, color: vec4<f32>, dash: vec2<f32>) -> vec4<f32> {
+    var out = radii;
+    // css:begin
+    if globals.clip_count == 0u && color.a > 0.0 && dash.x <= 0.0 {
+        let drawn = widths > vec4(0.0); // [top, right, bottom, left]
+        let between = vec4<bool>(
+            drawn.x && drawn.w,
+            drawn.x && drawn.y,
+            drawn.z && drawn.y,
+            drawn.z && drawn.w,
+        );
+        out = select(radii, floor(radii + vec4(1.0e-4)), between);
+    }
+    // css:end
+    return out;
+}
+
 // Signed distance from `frag_pos` to the padding edge of the box at `pos` with
 // `size`: inset by `widths` [top, right, bottom, left], each corner shrunk on
 // each axis by the width of the side it meets, as CSS does, so a corner between
