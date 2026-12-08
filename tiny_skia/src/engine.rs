@@ -1922,7 +1922,7 @@ mod tests {
             .flat_map(|y| (10..22).map(move |x| (x, y)))
             .map(|(x, y)| pixmap.pixel(x, y).unwrap())
             .filter(|pixel| pixel.alpha() < 255)
-            .map(|pixel| pixel.green())
+            .map(tiny_skia::PremultipliedColorU8::green)
             .max()
             .unwrap_or(0);
         assert!(worst <= 2, "fill shows on the outline's edge: {worst}");
