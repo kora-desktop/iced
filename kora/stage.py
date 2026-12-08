@@ -214,6 +214,10 @@ def add_local_patches(out, fork):
     for dep_fork in earlier:
         for crate in FORKS[dep_fork][1]:
             patch[kora_name(crate)] = {"path": str(find_manifest(out / dep_fork, kora_name(crate)).parent)}
+    # The staged forks use their own copies of these, so crates.io's must give way too.
+    for crate, (dep_fork, _) in UPSTREAM.items():
+        if dep_fork in earlier:
+            patch[crate] = {"path": str(find_manifest(out / dep_fork, crate).parent)}
     root.write_text(tomlkit.dumps(doc))
 
 
