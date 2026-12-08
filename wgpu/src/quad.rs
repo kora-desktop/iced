@@ -715,6 +715,41 @@ impl Batch {
     }
 
     /// Returns true if there are no quads of any type in [`Quads`].
+    /// Around everything the quads draw, their shadows too.
+    #[cfg(feature = "css")]
+    pub fn bounds(&self) -> Option<Rectangle> {
+        let bounds = |quad: &Quad, shadow: bool| {
+            let at = Rectangle::new(quad.position.into(), quad.size.into());
+            if !shadow || quad.shadow_inset != 0 {
+                return at;
+            }
+            let reach = 1.5 * quad.shadow_blur_radius.max(0.0) + quad.shadow_spread_radius.max(0.0);
+            at.union(&Rectangle {
+                x: at.x + quad.shadow_offset[0] - reach,
+                y: at.y + quad.shadow_offset[1] - reach,
+                width: at.width + 2.0 * reach,
+                height: at.height + 2.0 * reach,
+            })
+        };
+        self.solids
+            .iter()
+            .map(|solid| bounds(&solid.quad, solid.quad.shadow_color.components()[3] > 0.0))
+            .chain(self.gradients.iter().map(|gradient| {
+                bounds(
+                    &gradient.quad,
+                    gradient.quad.shadow_color.components()[3] > 0.0,
+                )
+            }))
+            .chain(
+                self.panels
+                    .get()
+                    .into_iter()
+                    .flatten()
+                    .map(|panel| panel.bounds),
+            )
+            .reduce(|a, b| a.union(&b))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.solids.is_empty()
             && self.gradients.is_empty()

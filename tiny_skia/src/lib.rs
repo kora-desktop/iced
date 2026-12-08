@@ -371,6 +371,15 @@ impl Renderer {
                             scale_factor,
                         );
                     }
+                    let outline = group.region.picture().and_then(|_| {
+                        outline(
+                            layers,
+                            &walk,
+                            pictures,
+                            &group.region,
+                            &mut self.engine.text_cache(),
+                        )
+                    });
                     let (canvas, target) = canvases.pair(open.len());
                     let source = canvas.pixmap.as_ref();
                     let finish = |target: &mut tiny_skia::PixmapMut<'_>, mask: &mut _| match group
@@ -383,6 +392,7 @@ impl Renderer {
                             source,
                             group::physical_size(&pictures[picture], scale_factor, size),
                             &pictures[picture],
+                            outline,
                             scale_factor,
                             below,
                         ),
@@ -593,6 +603,55 @@ fn group_area(
     let right = (area.x + area.width).ceil();
     let bottom = (area.y + area.height).ceil();
     tiny_skia::Rect::from_ltrb(left, top, right, bottom)
+}
+
+/// Around what the layers of a group's picture draw, in its lengths, where a
+/// browser smooths a picture with perspective.
+#[cfg(feature = "css")]
+fn outline(
+    layers: &[Layer],
+    walk: &graphics::opacity::Walk,
+    pictures: &[graphics::group::Picture],
+    region: &graphics::opacity::Region,
+    cache: &mut graphics::text::Cache,
+) -> Option<Rectangle> {
+    let end = region.end.min(layers.len());
+    let mut outline: Option<Rectangle> = None;
+    let mut index = region.start;
+    while index < end {
+        // The layers of a picture inside draw where that picture lands. The
+        // groups opening with this one come outermost first.
+        let mut opening = walk.opening(index).peekable();
+        if index == region.start {
+            while opening
+                .next_if(|inner| inner.picture() != region.picture())
+                .is_some()
+            {}
+            let _ = opening.next();
+        }
+        let inner = opening.find_map(|inner| Some((inner.end, inner.picture()?)));
+        let (next, bounds) = match inner {
+            Some((end, picture)) => (end.max(index + 1), Some(pictures[picture].area())),
+            None => (index + 1, layers[index].outline(cache)),
+        };
+        outline = match (outline, bounds) {
+            (Some(a), Some(b)) => Some(a.union(&b)),
+            (a, b) => a.or(b),
+        };
+        index = next;
+    }
+    outline
+}
+
+#[cfg(not(feature = "css"))]
+fn outline(
+    _layers: &[Layer],
+    _walk: &graphics::opacity::Walk,
+    _pictures: &[graphics::group::Picture],
+    _region: &graphics::opacity::Region,
+    _cache: &mut graphics::text::Cache,
+) -> Option<Rectangle> {
+    None
 }
 
 /// Makes `area` of a group pixmap transparent before the group draws into it.
