@@ -4,7 +4,7 @@ use crate::core::css;
 use crate::core::gradient::{ColorStop, Conic, Gradient, Mix, Mode, Tile};
 use crate::core::{Color, Point, Rectangle, Size, Transformation, Vector};
 
-use std::f32::consts::TAU;
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 /// The colors of a gradient, and where they go.
 pub struct Sampled {
@@ -270,8 +270,8 @@ fn browser_atan2(y: f32, x: f32) -> f32 {
     let slope = ax.min(ay) / ax.max(ay);
     let s2 = slope * slope;
     let r = ((-0.046_496_475 * s2 + 0.159_314_22) * s2 - 0.327_622_76) * s2 * slope + slope;
-    let r = if ay > ax { 1.570_796_4 - r } else { r };
-    let r = if x < 0.0 { 3.141_592_7 - r } else { r };
+    let r = if ay > ax { FRAC_PI_2 - r } else { r };
+    let r = if x < 0.0 { PI - r } else { r };
     if y < 0.0 { -r } else { r }
 }
 
