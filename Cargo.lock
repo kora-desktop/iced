@@ -2757,6 +2757,7 @@ name = "iced_debug"
 version = "0.15.0-dev"
 dependencies = [
  "cargo-hot-protocol",
+ "cc",
  "iced_beacon",
  "iced_core",
  "iced_futures",
