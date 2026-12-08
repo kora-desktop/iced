@@ -36,3 +36,9 @@ jobs:
         cargo test -p iced_wgpu --lib
         --features geometry,image,svg,web-colors${{ matrix.css && ',css' || '' }}
         -- --include-ignored --test-threads=2
+    - name: Show how far each scene is from Firefox here
+      if: matrix.css && always()
+      run: |
+        for renderer in tiny-skia wgpu; do
+          diff -u renderer/tests/css/firefox/allowed-$renderer.txt target/tmp/firefox-$renderer.txt || true
+        done
