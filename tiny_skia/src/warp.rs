@@ -303,6 +303,11 @@ pub fn draw_layer(
             }
             None => {
                 let transformation = Transformation::scale(scale_factor) * layout;
+                // Under perspective a browser snaps nothing either.
+                let quad = &Quad {
+                    snap: false,
+                    ..*quad
+                };
                 if let Some((picture, x, y)) =
                     drawn_upright(engine, quad, background, transformation)
                 {
