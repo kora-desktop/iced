@@ -211,6 +211,23 @@ fn gradient_css(
     return mix(mix(a, b, part.x), mix(c, d, part.x), part.y);
 }
 
+// css:begin
+/// The arctangent Firefox turns its conic gradients with: a polynomial that is
+/// a little off, which decides the pixels right on a hard stop's ray.
+fn browser_atan2(y: f32, x: f32) -> f32 {
+    let a = abs(vec2<f32>(x, y));
+    if (max(a.x, a.y) == 0.0) {
+        return 0.0;
+    }
+    let slope = min(a.x, a.y) / max(a.x, a.y);
+    let s2 = slope * slope;
+    var r = ((-0.0464964749 * s2 + 0.15931422) * s2 - 0.327622764) * s2 * slope + slope;
+    r = select(r, 1.57079637 - r, a.y > a.x);
+    r = select(r, 3.14159274 - r, x < 0.0);
+    return select(r, -r, y < 0.0);
+}
+// css:end
+
 /// A gradient that repeats, mixes its colors in another space or turns
 /// clockwise.
 fn gradient_flagged(
@@ -238,7 +255,13 @@ fn gradient_flagged(
     var at: f32;
     if (kind == 2u) {
         let diff = raw_position - direction.xy;
-        let angle = atan2(select(-diff.y, diff.y, clockwise), diff.x);
+        // css:begin
+        var angle = atan2(select(-diff.y, diff.y, clockwise), diff.x);
+        if (((flagged_type >> 12u) & 1u) == 1u) {
+            angle = browser_atan2(select(-diff.y, diff.y, clockwise), diff.x);
+        }
+        // css:end
+        // css:off         let angle = atan2(select(-diff.y, diff.y, clockwise), diff.x);
         at = fract((angle - direction.z) / 6.283185307 + 2.0);
     } else if (kind == 1u) {
         at = length((raw_position - direction.xy) / direction.zw);
