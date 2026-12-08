@@ -12,5 +12,9 @@ impl Batch {
         true
     }
 
+    pub fn len(&self) -> usize {
+        0
+    }
+
     pub fn append(&mut self, _batch: &mut Self) {}
 }
