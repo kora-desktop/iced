@@ -2844,6 +2844,7 @@ dependencies = [
  "iced_wgpu",
  "image",
  "log",
+ "sha2",
  "thiserror 2.0.19",
 ]
 
