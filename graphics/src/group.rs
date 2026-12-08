@@ -737,6 +737,19 @@ pub fn laid(mut quad: Quad, layout: Transformation) -> Quad {
     quad
 }
 
+/// How far a flat matrix stretches each axis, as WebRender measures it to
+/// lay a border out: the length the first axis lands at, and the area it
+/// keeps over that. `x` and `y` are where the two axes land.
+pub fn axis_scales(x: [f32; 2], y: [f32; 2]) -> (f32, f32) {
+    let major = x[0].hypot(x[1]);
+    let area = (x[0] * y[1] - x[1] * y[0]).abs();
+    if major > 0.0 {
+        (major, area / major)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
 /// A corner's radius on one axis, as a browser draws a corner larger than
 /// the side it meets: on whole pixels, at `scale` pixels per length.
 pub fn whole_radius(radius: f32, width: f32, scale: f32) -> f32 {
@@ -869,6 +882,21 @@ mod tests {
         // A part starts on the pixel it starts in.
         let (lo, hi, _) = level_edges(15.8, 28.2, [0.0; 2], moved);
         assert_eq!((lo, hi), (15.0, 28.0));
+    }
+
+    #[test]
+    fn a_skew_stretches_its_second_axis_by_the_area_it_keeps() {
+        // skew(20deg, -10deg): x lands at (1, tan -10), y at (tan 20, 1).
+        let (tx, ty) = (20.0f32.to_radians().tan(), (-10.0f32).to_radians().tan());
+        let (across, down) = axis_scales([1.0, ty], [tx, 1.0]);
+        assert!((across - 1.0154).abs() < 1.0e-4, "{across}");
+        assert!((down - (1.0 - tx * ty) / across).abs() < 1.0e-6, "{down}");
+        // A 10 pixel corner at 2x: 21 whole pixels down by the column, 20 by the area.
+        assert_eq!((10.0 * 2.0 * down).floor(), 20.0);
+        // A turn stretches neither.
+        let (sin, cos) = 0.5f32.sin_cos();
+        let (across, down) = axis_scales([cos, sin], [-sin, cos]);
+        assert!((across - 1.0).abs() < 1.0e-6 && (down - 1.0).abs() < 1.0e-6);
     }
 
     #[test]
