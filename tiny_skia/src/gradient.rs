@@ -88,9 +88,10 @@ pub fn sample(
     let stops: Vec<ColorStop> = stops.iter().copied().flatten().collect();
     let scale = transformation.scale_factor();
     let copies = crate::graphics::gradient::copies(gradient, placed);
+    let size = tile.map(|tile| tile.bounds.size());
     let tile = tile.map(|tile| first_tile(tile, bounds, placed, snap, scale));
-    // A browser moves a CSS box's corner to whole pixels but lays its
-    // gradient out on the box's own size.
+    // A browser moves a CSS box's corner, and its tiles, to whole pixels but
+    // lays its gradient out on the box's, or the tile's, own size.
     let frame = if css {
         Rectangle::new(bounds.position(), placed.size())
     } else {
@@ -98,7 +99,13 @@ pub fn sample(
     };
     let place = along(
         gradient,
-        tile.map_or(frame, |tile| tile.bounds),
+        tile.zip(size).map_or(frame, |(tile, size)| {
+            if css {
+                Rectangle::new(tile.bounds.position(), size)
+            } else {
+                tile.bounds
+            }
+        }),
         stretch,
         css,
     );
