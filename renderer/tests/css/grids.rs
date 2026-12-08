@@ -674,6 +674,19 @@ pub fn scenes() -> Vec<Scene> {
         })
         .collect(),
     ));
+    all.push(html(
+        "clips",
+        every_clip()
+            .iter()
+            .enumerate()
+            .map(|(i, (css, _))| {
+                format!(
+                    "<div style='{}background:#3478f6;clip-path:{css}'></div>",
+                    place(cell(i))
+                )
+            })
+            .collect(),
+    ));
     let tiles: String = every_tile()
         .iter()
         .enumerate()
@@ -808,6 +821,7 @@ pub fn draw(name: &str, renderer: &mut impl Target) {
                 }
             }
             "masks-more" => masks(renderer),
+            "clips" => clips(renderer),
             "tiles-more" => {
                 for (i, tile) in every_tile().into_iter().enumerate() {
                     fill_tiled(renderer, tile, cell(i), tile_picture(i));
@@ -853,6 +867,97 @@ fn round(
     );
 }
 
+/// `clip-path` shapes at fractional places, and the panel each is in a cell.
+fn every_clip() -> Vec<(&'static str, Panel)> {
+    let circle = |[x, y]: [f32; 2], radius: f32| ([x, y], [radius; 2]);
+    let ellipse = |[x, y]: [f32; 2], radii: [f32; 2]| ([x, y], radii);
+    let oval = |([x, y], [rx, ry]): ([f32; 2], [f32; 2])| {
+        Panel {
+            bounds: rect(x - rx, y - ry, 2.0 * rx, 2.0 * ry),
+            ..Panel::default()
+        }
+        .rounded(Size::new(rx, ry))
+    };
+    let inset = |[top, right, bottom, left]: [f32; 4], radii: [[f32; 2]; 4]| Panel {
+        bounds: rect(left, top, 72.0 - left - right, 42.0 - top - bottom),
+        radii: radii.map(|[x, y]| Size::new(x, y)),
+        ..Panel::default()
+    };
+    // `circle(33%)` takes a share of the box's diagonal over the root of two.
+    let share = 0.33 * ((72.0f32 * 72.0 + 42.0 * 42.0) / 2.0).sqrt();
+    vec![
+        (
+            "circle(20.3px at 30.2px 21.7px)",
+            oval(circle([30.2, 21.7], 20.3)),
+        ),
+        (
+            "ellipse(30.4px 15.3px at 35.6px 20.9px)",
+            oval(ellipse([35.6, 20.9], [30.4, 15.3])),
+        ),
+        (
+            "inset(5.5px 10.3px 4.2px 7.7px round 8.4px)",
+            inset([5.5, 10.3, 4.2, 7.7], [[8.4; 2]; 4]),
+        ),
+        (
+            "inset(3.3px 6.6px 7.7px 2.2px)",
+            inset([3.3, 6.6, 7.7, 2.2], [[0.0; 2]; 4]),
+        ),
+        (
+            "inset(4.5px round 20px 6.5px 12.25px 3px / 10px 14px 6px 9.5px)",
+            inset(
+                [4.5; 4],
+                [[20.0, 10.0], [6.5, 14.0], [12.25, 6.0], [3.0, 9.5]],
+            ),
+        ),
+        ("circle(33%)", oval(circle([36.0, 21.0], share))),
+        (
+            "ellipse(40% 45% at 60% 40%)",
+            oval(ellipse([43.2, 16.8], [28.8, 18.9])),
+        ),
+        // Its radii take shares of the box, then shrink to fit the inset.
+        ("inset(1.3px round 50%)", inset([1.3; 4], [[36.0, 21.0]; 4])),
+        (
+            "circle(2.7px at 10.4px 9.6px)",
+            oval(circle([10.4, 9.6], 2.7)),
+        ),
+        (
+            "inset(10.25px 20.75px round 3.6px 0 7.2px 1px)",
+            inset(
+                [10.25, 20.75, 10.25, 20.75],
+                [[3.6; 2], [0.0; 2], [7.2; 2], [1.0; 2]],
+            ),
+        ),
+        (
+            "ellipse(closest-side farthest-side at 40.3% 61.7%)",
+            oval(ellipse([29.016, 25.914], [29.016, 25.914])),
+        ),
+        (
+            "inset(-2px 5px 0 -3px round 12px)",
+            inset([-2.0, 5.0, 0.0, -3.0], [[12.0; 2]; 4]),
+        ),
+    ]
+}
+
+fn clips(renderer: &mut impl Target) {
+    for (i, (_, panel)) in every_clip().into_iter().enumerate() {
+        let bounds = cell(i);
+        renderer.with_mask(
+            bounds,
+            |renderer| fill(renderer, bounds, hex(BLUE)),
+            |renderer| {
+                renderer.fill_panel(
+                    Panel {
+                        bounds: panel.bounds + Vector::new(bounds.x, bounds.y),
+                        color: Color::BLACK,
+                        ..panel
+                    }
+                    .exact(),
+                );
+            },
+        );
+    }
+}
+
 fn masks(renderer: &mut impl Target) {
     let radial = gradient::Radial::elliptical(Point::new(0.5, 0.5), 0.5, 0.5)
         .add_stop(0.6, Color::BLACK)
@@ -874,26 +979,25 @@ fn masks(renderer: &mut impl Target) {
             bounds,
             |renderer| fill(renderer, bounds, across(90.0, hex(BLUE), hex(0xaf52de))),
             |renderer| match i {
-                0 => round(
-                    renderer,
-                    rect(bounds.x + 30.2 - 20.3, bounds.y + 21.7 - 20.3, 40.6, 40.6),
-                    20.3,
-                    Color::BLACK,
-                ),
-                1 => renderer.fill_panel(
-                    Panel {
-                        bounds: rect(bounds.x + 6.0, bounds.y + 6.0, 60.0, 30.0),
-                        color: Color::BLACK,
-                        ..Panel::default()
-                    }
-                    .rounded(Size::new(30.0, 15.0)),
-                ),
-                2 => round(
-                    renderer,
-                    rect(bounds.x + 10.0, bounds.y + 5.5, 52.0, 31.0),
-                    8.0,
-                    Color::BLACK,
-                ),
+                0..=2 => {
+                    let (shape, radius) = [
+                        (
+                            rect(30.2 - 20.3, 21.7 - 20.3, 40.6, 40.6),
+                            Size::new(20.3, 20.3),
+                        ),
+                        (rect(6.0, 6.0, 60.0, 30.0), Size::new(30.0, 15.0)),
+                        (rect(10.0, 5.5, 52.0, 31.0), Size::new(8.0, 8.0)),
+                    ][i];
+                    renderer.fill_panel(
+                        Panel {
+                            bounds: shape + Vector::new(bounds.x, bounds.y),
+                            color: Color::BLACK,
+                            ..Panel::default()
+                        }
+                        .rounded(radius)
+                        .exact(),
+                    );
+                }
                 3 => fill(
                     renderer,
                     bounds,

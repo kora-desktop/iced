@@ -48,7 +48,7 @@ const MOST: usize = 256;
 impl Shape {
     /// Puts a [`Panel`] on the pixel grid, or nothing if it covers no pixel.
     pub fn new(panel: Panel, scale_factor: f32) -> Option<Self> {
-        let panel = panel.fitted() * Transformation::scale(scale_factor);
+        let mut panel = panel.fitted() * Transformation::scale(scale_factor);
         let bounds = panel.bounds;
         let snap = |value: f32| (value + 0.001).round_ties_even();
         let lo = [snap(bounds.x), snap(bounds.y)];
@@ -58,6 +58,16 @@ impl Shape {
         ];
         if !(lo[0] < hi[0] && lo[1] < hi[1]) {
             return None;
+        }
+        if panel.exact {
+            // The radii keep to the box on the pixel grid, as a browser clips.
+            panel.bounds = crate::core::Rectangle {
+                x: lo[0],
+                y: lo[1],
+                width: hi[0] - lo[0],
+                height: hi[1] - lo[1],
+            };
+            panel = panel.fitted();
         }
 
         let widths = panel.sides.map(|side| {
@@ -71,7 +81,7 @@ impl Shape {
         });
         // A corner as large as its curve is a whole number of pixels.
         let whole = |radius: f32, width: f32| {
-            if radius > width {
+            if radius > width && !panel.exact {
                 (radius + 1.0e-3).floor().max(width)
             } else {
                 radius
