@@ -105,21 +105,26 @@ fn corner_radii(radii: vec4<f32>, widths: vec4<f32>, color: vec4<f32>, dash: vec
 // sides of different widths is a quarter ellipse. Exact along the sides; at a
 // corner, a first-order estimate that is exact on the curve itself.
 fn padding_edge_distance(frag_pos: vec2<f32>, pos: vec2<f32>, size: vec2<f32>, radius: vec4<f32>, widths: vec4<f32>) -> f32 {
+    return elliptical_padding_distance(frag_pos, pos, size, radius, radius, widths);
+}
+
+// `padding_edge_distance` for corners `across` wide and `down` tall.
+fn elliptical_padding_distance(frag_pos: vec2<f32>, pos: vec2<f32>, size: vec2<f32>, across: vec4<f32>, down: vec4<f32>, widths: vec4<f32>) -> f32 {
     let half = max(size - vec2(widths.w + widths.y, widths.x + widths.z), vec2(0.0)) * 0.5;
     let p = frag_pos - pos - vec2(widths.w, widths.x) - half;
 
-    // The nearest corner's radius and the widths of the sides it joins.
-    var corner: f32;
+    // The nearest corner's radii and the widths of the sides it joins.
+    var corner: vec2<f32>;
     var sides: vec2<f32>;
     if p.x < 0.0 {
-        corner = select(radius.x, radius.w, p.y > 0.0);
+        corner = select(vec2(across.x, down.x), vec2(across.w, down.w), p.y > 0.0);
         sides = vec2(widths.w, select(widths.x, widths.z, p.y > 0.0));
     } else {
-        corner = select(radius.y, radius.z, p.y > 0.0);
+        corner = select(vec2(across.y, down.y), vec2(across.z, down.z), p.y > 0.0);
         sides = vec2(widths.y, select(widths.x, widths.z, p.y > 0.0));
     }
 
-    let r = max(vec2(corner) - sides, vec2(0.0));
+    let r = max(corner - sides, vec2(0.0));
     let q = abs(p) - half + r;
 
     if r.x > 0.0 && r.y > 0.0 && q.x > 0.0 && q.y > 0.0 {
@@ -131,6 +136,41 @@ fn padding_edge_distance(frag_pos: vec2<f32>, pos: vec2<f32>, size: vec2<f32>, r
     let d = abs(p) - half;
     return min(max(d.x, d.y), 0.0) + length(max(d, vec2(0.0)));
 }
+
+// css:begin
+// A corner's radius on one axis, as a browser draws a corner larger than the
+// side it meets: on whole pixels of the target, at `scale` of them per pixel.
+fn whole_radius(radius: vec4<f32>, widths: vec4<f32>, scale: f32) -> vec4<f32> {
+    let whole = max(floor(radius * scale + vec4(1.0e-4)), widths * scale) / scale;
+    return select(radius, whole, radius > widths & vec4(scale > 0.0));
+}
+
+// The distances to the outline and the padding edge of a box in a layer
+// drawn through a flat matrix, its corners between two drawn sides of a
+// solid border on whole pixels of the target on each axis, as a browser
+// draws them; a stretched or skewed box gets quarter ellipses that way.
+// `z` is zero when the layer takes another path.
+fn warped_distances(frag_pos: vec2<f32>, pos: vec2<f32>, size: vec2<f32>, radius: vec4<f32>, widths: vec4<f32>, color: vec4<f32>, dash: vec2<f32>) -> vec3<f32> {
+    let m = globals.forward;
+    if m[0].z != 0.0 || m[1].z != 0.0 || color.a <= 0.0 || dash.x > 0.0 {
+        return vec3(0.0);
+    }
+    let drawn = widths > vec4(0.0); // [top, right, bottom, left]
+    let between = vec4<bool>(
+        drawn.x && drawn.w,
+        drawn.x && drawn.y,
+        drawn.z && drawn.y,
+        drawn.z && drawn.w,
+    );
+    // Radii [top-left, top-right, bottom-right, bottom-left] against the
+    // sides each meets across and down.
+    let across = select(radius, whole_radius(radius, widths.wyyw, length(m[0].xy)), between);
+    let down = select(radius, whole_radius(radius, widths.xxzz, length(m[1].xy)), between);
+    let outline = elliptical_padding_distance(frag_pos, pos, size, across, down, vec4(0.0));
+    let padding = elliptical_padding_distance(frag_pos, pos, size, across, down, widths);
+    return vec3(outline, padding, 1.0);
+}
+// css:end
 
 fn border_fraction(outer_distance: f32, inner_distance: f32) -> f32 {
     return stroke_coverage(outer_distance, inner_distance) / max(edge_coverage(outer_distance), 0.001);
