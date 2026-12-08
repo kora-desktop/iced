@@ -238,7 +238,7 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
     } else {
         region(drawn, reach, matrix, at)
     };
-    let scale = raster_scale(matrix, region)
+    let scale = raster_scale(matrix, region, composited)
         .min(at.frame.width / region.width)
         .min(at.frame.height / region.height);
     // A browser draws a resampled picture in the box's own lengths, its
@@ -421,7 +421,19 @@ fn from_corner(region: Rectangle, corner: Point, pixels: f32) -> Rectangle {
 /// How far to enlarge the contents of a picture so that `matrix` does not
 /// stretch its pixels. It moves in steps, so that a group that grows slowly
 /// does not draw its text at a new size on every frame.
-fn raster_scale(matrix: Matrix, region: Rectangle) -> f32 {
+fn raster_scale(matrix: Matrix, region: Rectangle, composited: bool) -> f32 {
+    // A browser draws a composited picture at the larger of the stretches it
+    // measures, and at its own size under perspective.
+    if composited {
+        let scale = matrix
+            .scale_factors()
+            .map_or(1.0, |(major, minor)| major.max(minor));
+        return if scale.is_finite() {
+            scale.clamp(1.0 / 16.0, MAX_SCALE)
+        } else {
+            1.0
+        };
+    }
     let scale = matrix.scale_at(region.center());
     if !scale.is_finite() || (scale - 1.0).abs() < 1.0e-3 {
         return 1.0;
