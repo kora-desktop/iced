@@ -246,13 +246,14 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
     } else {
         region(drawn, reach, matrix, at)
     };
-    let scale = raster_scale(matrix, region, composited)
-        .min(at.frame.width / region.width)
-        .min(at.frame.height / region.height);
     // A browser draws a resampled picture in the box's own lengths, its
-    // corner on a whole pixel of the picture.
-    let region = if crate::core::css::ENABLED && matrix != Matrix::IDENTITY && group.tile.is_none()
-    {
+    // corner on a whole pixel of the picture, which can add a pixel each side.
+    let from_box = crate::core::css::ENABLED && matrix != Matrix::IDENTITY && group.tile.is_none();
+    let room = if from_box { 2.0 / at.scale_factor } else { 0.0 };
+    let scale = raster_scale(matrix, region, composited)
+        .min((at.frame.width - room) / region.width)
+        .min((at.frame.height - room) / region.height);
+    let region = if from_box {
         from_corner(region, drawn.position(), scale * at.scale_factor)
     } else {
         region
@@ -730,7 +731,11 @@ mod tests {
             else {
                 panic!("a picture");
             };
-            assert!(picture.size.width <= 400.0 && picture.size.height <= 300.0);
+            assert!(
+                picture.size.width <= 400.0 && picture.size.height <= 300.0,
+                "{:?}",
+                picture.size
+            );
         }
     }
 
