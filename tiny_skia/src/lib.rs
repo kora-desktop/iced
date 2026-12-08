@@ -9,6 +9,7 @@ mod filter;
 mod gradient;
 mod group;
 mod layer;
+mod panel;
 mod primitive;
 mod settings;
 mod shadow;
@@ -103,6 +104,12 @@ impl Renderer {
                     apply_opacity(scaled.opacity, *background, *quad);
                 *background = scaled_background;
                 *quad = scaled_quad;
+            }
+            for (_, panel) in layer.panels.get_mut().into_iter().flatten() {
+                panel.color.a *= scaled.opacity;
+                for side in &mut panel.sides {
+                    side.color.a *= scaled.opacity;
+                }
             }
             for item in &mut layer.text {
                 if let layer::Item::Live(text) = item {
@@ -342,9 +349,13 @@ fn draw_layer(
         );
     }
 
-    if !layer.quads.is_empty() {
+    if !layer.quads.is_empty() || !layer.panels().is_empty() {
         let render_span = debug::render(debug::Primitive::Quad);
-        for (quad, background) in &layer.quads {
+        let mut panels = layer.panels().iter().peekable();
+        for (index, (quad, background)) in layer.quads.iter().enumerate() {
+            while let Some((_, panel)) = panels.next_if(|(quads, _)| *quads <= index) {
+                panel::draw(*panel, scale_factor, pixels, clip_mask, layer_bounds);
+            }
             engine.draw_quad(
                 quad,
                 background,
@@ -354,6 +365,9 @@ fn draw_layer(
                 layer_bounds,
                 rounded_clip.is_some(),
             );
+        }
+        for (_, panel) in panels {
+            panel::draw(*panel, scale_factor, pixels, clip_mask, layer_bounds);
         }
         render_span.finish();
     }
@@ -846,6 +860,12 @@ impl core::Renderer for Renderer {
             quad
         };
         layer.draw_quad(quad, background.into(), transformation);
+    }
+
+    #[cfg(feature = "css")]
+    fn fill_panel(&mut self, panel: renderer::Panel) {
+        let (layer, transformation) = self.layers.current_mut();
+        layer.draw_panel(panel, transformation);
     }
 
     fn allocate_image(
