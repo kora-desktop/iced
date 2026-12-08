@@ -180,7 +180,11 @@ fn to_grid(bounds: Rectangle, at: &Place) -> Vector {
         let pixels = value * at.scale_factor;
         // A browser measures in sixtieths of a pixel, so a corner half a
         // pixel off rounds up even when floats land just below the half.
-        let half = if crate::core::css::ENABLED { 0.501 } else { 0.5 };
+        let half = if crate::core::css::ENABLED {
+            0.501
+        } else {
+            0.5
+        };
         ((pixels + half).floor() - pixels) / scale
     };
     Vector::new(snap(corner.x), snap(corner.y))
@@ -247,9 +251,7 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
         .min(at.frame.height / region.height);
     // A browser draws a resampled picture in the box's own lengths, its
     // corner on a whole pixel of the picture.
-    let region = if crate::core::css::ENABLED
-        && matrix != Matrix::IDENTITY
-        && group.tile.is_none()
+    let region = if crate::core::css::ENABLED && matrix != Matrix::IDENTITY && group.tile.is_none()
     {
         from_corner(region, drawn.position(), scale * at.scale_factor)
     } else {
