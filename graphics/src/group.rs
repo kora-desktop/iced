@@ -193,7 +193,11 @@ fn to_grid(bounds: Rectangle, at: &Place) -> Vector {
 /// Decides where the contents of a group are recorded.
 pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -> Placement {
     let opacity = group.opacity.clamp(0.0, 1.0);
-    let transform = on_whole_pixel(group.transform, bounds, &at);
+    let transform = if group.snap {
+        on_whole_pixel(group.transform, bounds, &at)
+    } else {
+        group.transform
+    };
     let moved = transform.as_transformation();
 
     if opacity >= 1.0
@@ -226,7 +230,7 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
             let matrix = transform.within(at.transformation);
             // A browser puts the box's corner on the pixel grid first, then
             // transforms it.
-            if crate::core::css::ENABLED {
+            if crate::core::css::ENABLED && group.snap {
                 let shift = to_grid(bounds, &at) * at.transformation;
                 (
                     at.transformation,
@@ -254,7 +258,12 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
         .min((at.frame.width - room) / region.width)
         .min((at.frame.height - room) / region.height);
     let region = if from_box {
-        from_corner(region, drawn.position(), scale * at.scale_factor)
+        let pixels = scale * at.scale_factor;
+        from_corner(
+            region,
+            on_device_grid(matrix, drawn.position(), pixels),
+            pixels,
+        )
     } else {
         region
     };
@@ -489,6 +498,28 @@ fn fit(region: Rectangle, visible: Rectangle, size: Size) -> Rectangle {
 }
 
 /// `region` grown to whole pixels counted from `corner`, `pixels` to a length.
+/// Where to start the pixels of a picture from `corner`, so that a quarter
+/// turn puts each of them on one pixel below, as a browser draws what is
+/// turned a quarter straight onto the screen. Other maps start at `corner`.
+fn on_device_grid(matrix: Matrix, corner: Point, pixels: f32) -> Point {
+    let m = matrix.to_columns();
+    let zero = |value: f32| value.abs() < 1.0e-5;
+    let one = |value: f32| (value.abs() - 1.0).abs() < 1.0e-5;
+    let quarter = (one(m[0]) && one(m[5]) && zero(m[1]) && zero(m[4]))
+        || (zero(m[0]) && zero(m[5]) && one(m[1]) && one(m[4]));
+    if !quarter || !zero(m[3]) || !zero(m[7]) || !one(m[15]) {
+        return corner;
+    }
+    let (Some(at), Some(back)) = (matrix.project(corner), matrix.inverse()) else {
+        return corner;
+    };
+    let whole = Point::new(
+        (at.x * pixels).round() / pixels,
+        (at.y * pixels).round() / pixels,
+    );
+    back.project(whole).unwrap_or(corner)
+}
+
 fn from_corner(region: Rectangle, corner: Point, pixels: f32) -> Rectangle {
     let left = ((region.x - corner.x) * pixels + 1.0e-3).floor();
     let top = ((region.y - corner.y) * pixels + 1.0e-3).floor();

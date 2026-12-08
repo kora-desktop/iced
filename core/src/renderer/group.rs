@@ -20,6 +20,11 @@ pub struct Group {
     pub isolated: bool,
     /// Where it is repeated, if it is.
     pub tile: Option<Tile>,
+    /// Whether the corner of its bounds goes on the pixel grid before its
+    /// transform, as a browser does for a transformed box. Text turned for
+    /// vertical writing is not a box: a browser places its glyphs where they
+    /// are.
+    pub snap: bool,
 }
 
 /// How a group is repeated, like a CSS background: the bounds of the group are
@@ -44,6 +49,7 @@ impl Default for Group {
             blend: Blend::Normal,
             isolated: false,
             tile: None,
+            snap: true,
         }
     }
 }
