@@ -3,6 +3,7 @@
 # library is named after the key of the source it was built from, so a changed shader, wgpu or
 # cryoglyph leaves the keys that the pipelines produce different from the committed names.
 # Needs macOS 26 (see src/metal.rs). Rebuilding takes a Mac with Xcode's Metal toolchain.
+# With ICED_METAL_SOURCES_OUT set, a failing check copies the sources there to compare.
 set -eu
 cd "$(dirname "$0")"
 work=$(mktemp -d)
@@ -18,6 +19,10 @@ if ! diff "$work/needed.txt" "$work/committed.txt" >"$work/diff.txt"; then
     echo "Needed (<) and committed (>) library keys differ:" >&2
     cat "$work/diff.txt" >&2
     echo "Stale: run wgpu/metal/generate.sh on a Mac" >&2
+    if [ -n "${ICED_METAL_SOURCES_OUT:-}" ]; then
+        mkdir -p "$ICED_METAL_SOURCES_OUT"
+        cp "$work"/* "$ICED_METAL_SOURCES_OUT"/
+    fi
     exit 1
 fi
 wc -l <"$work/needed.txt" | xargs printf '%s libraries are current\n'

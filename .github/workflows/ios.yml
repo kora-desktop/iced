@@ -61,4 +61,10 @@ jobs:
           rustup default 1.95.0
       - uses: Swatinem/rust-cache@v2
       - name: Compare the pipelines' sources with the libraries
-        run: wgpu/metal/check.sh
+        run: ICED_METAL_SOURCES_OUT="$RUNNER_TEMP/metal-sources" wgpu/metal/check.sh
+      - name: Upload the generated sources
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: metal-sources
+          path: ${{ runner.temp }}/metal-sources

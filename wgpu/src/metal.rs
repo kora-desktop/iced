@@ -49,6 +49,16 @@ mod tests {
             instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
         )
         .expect("a Metal adapter");
+        std::fs::write(
+            Path::new(&directory).join("adapter.txt"),
+            format!(
+                "{:#?}\n{:#?}\n{:#?}\n",
+                adapter.get_info(),
+                adapter.features(),
+                adapter.limits()
+            ),
+        )
+        .expect("write the adapter");
         let (device, queue) =
             futures::executor::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
                 .expect("a Metal device");
