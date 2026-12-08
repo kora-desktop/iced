@@ -95,25 +95,21 @@ impl Shape {
         self
     }
 
-    /// The shape with its edges along each axis `level` keeps level on whole
-    /// pixels of the target, as [`level_edges`](crate::group::level_edges)
-    /// puts them.
-    pub fn levelled(mut self, level: [Option<(f32, f32)>; 2]) -> Self {
-        for (axis, (level, sides)) in level.into_iter().zip([[3, 1], [0, 2]]).enumerate() {
-            let Some((scale, shift)) = level else {
-                continue;
-            };
-            let (lo, hi, widths) = crate::group::level_edges(
-                self.lo[axis],
-                self.hi[axis],
-                sides.map(|side| self.widths[side]),
-                scale,
-                shift,
+    /// The shape with its rows on whole pixels of the target where `rows`
+    /// keeps them level, as [`level_edges`](crate::group::level_edges) puts
+    /// them.
+    pub fn levelled(mut self, rows: Option<crate::group::Line>) -> Self {
+        if let Some(rows) = rows {
+            let (top, bottom, [above, below]) = crate::group::level_edges(
+                self.lo[1],
+                self.hi[1],
+                [self.widths[0], self.widths[2]],
+                rows,
             );
-            self.lo[axis] = lo;
-            self.hi[axis] = hi;
-            self.widths[sides[0]] = widths[0];
-            self.widths[sides[1]] = widths[1];
+            self.lo[1] = top;
+            self.hi[1] = bottom;
+            self.widths[0] = above;
+            self.widths[2] = below;
         }
         self
     }
