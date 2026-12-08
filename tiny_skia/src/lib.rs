@@ -66,6 +66,9 @@ pub struct Renderer {
     backdrop_layers: Vec<bool>,
     /// The scale factor last hinted, so text lays out for the pixels it lands on.
     scale_factor: Option<f32>,
+    /// How many CSS scopes the quads drawn now are in.
+    #[cfg(feature = "css")]
+    css: core::css::Only<usize>,
     /// Lays out only: images are not decoded to measure them.
     layout_only: bool,
 }
@@ -82,6 +85,8 @@ impl Renderer {
             pending_backdrop: false,
             backdrop_layers: Vec::new(),
             scale_factor: None,
+            #[cfg(feature = "css")]
+            css: core::css::Only::default(),
             layout_only: false,
         }
     }
@@ -457,6 +462,7 @@ fn draw_layer(
                 layer_bounds,
                 rounded_clip.is_some(),
                 None,
+                crate::core::css::Only::new(layer.is_css(index)),
             );
         }
         for (_, panel) in panels {
@@ -967,6 +973,24 @@ impl core::Renderer for Renderer {
             quad
         };
         layer.draw_quad(quad, background.into(), transformation);
+        #[cfg(feature = "css")]
+        if self.css.get().is_some_and(|depth| *depth > 0) {
+            layer.mark_css();
+        }
+    }
+
+    #[cfg(feature = "css")]
+    fn start_css(&mut self) {
+        if let Some(depth) = self.css.get_mut() {
+            *depth += 1;
+        }
+    }
+
+    #[cfg(feature = "css")]
+    fn end_css(&mut self) {
+        if let Some(depth) = self.css.get_mut() {
+            *depth = depth.saturating_sub(1);
+        }
     }
 
     #[cfg(feature = "css")]

@@ -28,6 +28,8 @@ pub struct Layer {
     pub quads: Vec<(Quad, Background)>,
     /// The panels, each with how many quads are drawn before it.
     pub panels: core::css::Only<Vec<(usize, Panel)>>,
+    /// Which quads are CSS boxes, in order.
+    pub css_quads: core::css::Only<Vec<usize>>,
     pub primitives: Vec<Item<Primitive>>,
     pub images: Vec<Image>,
     pub text: Vec<Item<Text>>,
@@ -73,6 +75,23 @@ impl Layer {
 
     pub fn panels(&self) -> &[(usize, Panel)] {
         self.panels.get().map_or(&[], Vec::as_slice)
+    }
+
+    /// Marks the last quad drawn as a CSS box.
+    #[cfg(feature = "css")]
+    pub fn mark_css(&mut self) {
+        if let (Some(marks), Some(last)) =
+            (self.css_quads.get_mut(), self.quads.len().checked_sub(1))
+        {
+            marks.push(last);
+        }
+    }
+
+    /// Whether the quad at `index` is drawn as a CSS box.
+    pub fn is_css(&self, index: usize) -> bool {
+        self.css_quads
+            .get()
+            .is_some_and(|marks| marks.binary_search(&index).is_ok())
     }
 
     pub fn draw_paragraph(
@@ -485,6 +504,7 @@ impl Default for Layer {
             pictures: core::css::Only::default(),
             quads: Vec::new(),
             panels: core::css::Only::default(),
+            css_quads: core::css::Only::default(),
             primitives: Vec::new(),
             text: Vec::new(),
             images: Vec::new(),
@@ -524,6 +544,9 @@ impl graphics::Layer for Layer {
         self.quads.clear();
         if let Some(panels) = self.panels.get_mut() {
             panels.clear();
+        }
+        if let Some(marks) = self.css_quads.get_mut() {
+            marks.clear();
         }
         self.primitives.clear();
         self.text.clear();
@@ -590,6 +613,12 @@ impl graphics::Layer for Layer {
         {
             let below = self.quads.len();
             panels.extend(added.drain(..).map(|(quads, panel)| (below + quads, panel)));
+        }
+        if let Some(marks) = self.css_quads.get_mut()
+            && let Some(added) = layer.css_quads.get_mut()
+        {
+            let below = self.quads.len();
+            marks.extend(added.drain(..).map(|index| below + index));
         }
         self.quads.append(&mut layer.quads);
         self.primitives.append(&mut layer.primitives);
