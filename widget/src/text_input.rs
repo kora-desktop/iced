@@ -128,6 +128,7 @@ where
     class: Theme::Class<'a>,
     last_status: Option<Status>,
     border_transition: Option<(Duration, Easing)>,
+    caret: Option<Color>,
 }
 
 /// The default [`Padding`] of a [`TextInput`].
@@ -166,6 +167,7 @@ where
             class: Theme::default(),
             last_status: None,
             border_transition: None,
+            caret: None,
         }
     }
 
@@ -334,6 +336,12 @@ where
     /// Sets the [`text::LineHeight`] of the [`TextInput`].
     pub fn line_height(mut self, line_height: impl Into<text::LineHeight>) -> Self {
         self.line_height = line_height.into();
+        self
+    }
+
+    /// Sets the [`Color`] of the caret, which is the value's colour unless set.
+    pub fn caret_color(mut self, color: impl Into<Color>) -> Self {
+        self.caret = Some(color.into());
         self
     }
 
@@ -634,7 +642,7 @@ where
                                 },
                                 ..renderer::Quad::default()
                             },
-                            style.value,
+                            self.caret.unwrap_or(style.value),
                         ))
                     } else {
                         None
