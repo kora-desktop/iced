@@ -106,7 +106,11 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         input.border_radius * 2.0,
     ) / 2.0;
 
-    let antialias: f32 = clamp(1.0 - d, 0.0, 1.0);
+    // css:begin
+    // Half covered on the edge itself, as a rounded quad is.
+    let antialias: f32 = clamp(0.5 - d, 0.0, 1.0);
+    // css:end
+    // css:off let antialias: f32 = clamp(1.0 - d, 0.0, 1.0);
     // A pixel centred on a tile's edge, where two fragments meet, reads its
     // tile's edge give or take rounding: allow a 256th of a pixel, finer than
     // a rasterizer places an edge.
