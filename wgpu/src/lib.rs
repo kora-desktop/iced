@@ -442,7 +442,8 @@ impl Renderer {
     ) -> Option<wgpu::SubmissionIndex> {
         let commands = self.encode(clear_color, frame, frame_texture, viewport);
 
-        let submission = self.engine.queue.submit([commands]);
+        let submission =
+            debug::trace::frame::with_section("submit", || self.engine.queue.submit([commands]));
         self.staging_belt.recall();
         self.recall_belt = false;
         submission

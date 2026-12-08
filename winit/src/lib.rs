@@ -1456,7 +1456,7 @@ async fn run_instance<P>(
                     if let Some(popup) = popup_manager.get(popup_id) {
                         let root_window = popup.root_window;
                         if let Some(root) = window_manager.get_mut(root_window) {
-                            root.request_frame();
+                            root.request_frame("popup");
                         }
                     }
                 }
@@ -1535,7 +1535,7 @@ async fn run_instance<P>(
                     if let Some((_id, window)) =
                         window_manager.iter_mut().find(|(id, _)| *id == root_window)
                     {
-                        window.request_frame();
+                        window.request_frame("popup");
                     }
                 }
             }
@@ -1566,7 +1566,7 @@ async fn run_instance<P>(
                     }
 
                     if let Some(root) = window_manager.get_mut(root_window) {
-                        root.request_frame();
+                        root.request_frame("popup");
                     }
                 }
             }
@@ -1574,7 +1574,7 @@ async fn run_instance<P>(
                 match event {
                     event::Event::NewEvents(event::StartCause::Init) => {
                         for (_id, window) in window_manager.iter_mut() {
-                            window.request_frame();
+                            window.request_frame("init");
                         }
                     }
                     // iOS keeps the layer across suspend and only forbids drawing in
@@ -1600,7 +1600,7 @@ async fn run_instance<P>(
                                     size.height,
                                 ));
                                 window.surface_version = window.state.surface_version();
-                                window.request_frame();
+                                window.request_frame("surface resize");
                             }
                         }
                     }
@@ -1611,7 +1611,7 @@ async fn run_instance<P>(
                             if let Some(redraw_at) = window.redraw_at
                                 && redraw_at <= now
                             {
-                                window.request_frame();
+                                window.request_frame("timer");
                                 window.redraw_at = None;
                             }
                         }
@@ -1666,6 +1666,7 @@ async fn run_instance<P>(
                         event: event::WindowEvent::RedrawRequested,
                         ..
                     } => {
+                        let _frame = debug::trace::frame::section("frame");
                         // Android does not start an app that exits again, so the app draws on
                         // with a new device. Elsewhere the device's loss exits for the session
                         // to restart the app.
@@ -1779,7 +1780,7 @@ async fn run_instance<P>(
                                 log::error!(
                                     "Surface configure failed during resize: {msg}. Will retry next frame."
                                 );
-                                window.request_frame();
+                                window.request_frame("surface retry");
                                 continue;
                             }
 
@@ -1946,7 +1947,7 @@ async fn run_instance<P>(
                                         continue;
                                     }
 
-                                    window.request_frame();
+                                    window.request_frame("other window");
                                 }
 
                                 let Some(next_compositor) = compositor.as_mut() else {
@@ -2055,7 +2056,7 @@ async fn run_instance<P>(
                                 );
                             }
 
-                            window.request_redraw(redraw_request);
+                            window.request_redraw(redraw_request, "draw");
                             window.request_input_method(input_method);
 
                             // Only update the parent window's cursor if no popup
@@ -2222,7 +2223,7 @@ async fn run_instance<P>(
                                             popup.refitted = true;
                                             let _ = ui_caches
                                                 .insert(popup.iced_id, popup_ui.into_cache());
-                                            window.request_frame();
+                                            window.request_frame("popup refit");
                                             continue;
                                         }
                                         popup.refitted = false;
@@ -2300,21 +2301,24 @@ async fn run_instance<P>(
                                 {
                                     present_span.finish();
 
-                                    window.request_frame();
+                                    window.request_frame("surface lost");
                                 }
                                 compositor::SurfaceError::OutOfMemory => {
                                     present_span.finish();
 
                                     // The renderer dropped the frame and freed what it
                                     // could. Try again shortly rather than every frame.
-                                    window.request_redraw(crate::core::window::RedrawRequest::At(
-                                        Instant::now() + Duration::from_millis(100),
-                                    ));
+                                    window.request_redraw(
+                                        crate::core::window::RedrawRequest::At(
+                                            Instant::now() + Duration::from_millis(100),
+                                        ),
+                                        "out of memory",
+                                    );
                                 }
                                 compositor::SurfaceError::Timeout => {
                                     present_span.finish();
 
-                                    window.request_frame();
+                                    window.request_frame("surface timeout");
                                 }
                                 compositor::SurfaceError::Lost
                                 | compositor::SurfaceError::Outdated
@@ -2371,12 +2375,13 @@ async fn run_instance<P>(
                                             );
                                         }
 
-                                        window.request_frame();
+                                        window.request_frame("surface recover");
                                     } else if error == compositor::SurfaceError::Outdated {
                                         window.request_redraw(
                                             crate::core::window::RedrawRequest::At(
                                                 now + Duration::from_secs(1),
                                             ),
+                                            "surface outdated",
                                         );
                                     }
                                 }
@@ -2402,6 +2407,8 @@ async fn run_instance<P>(
                         let Some((id, window)) = window_manager.get_mut_alias(window_id) else {
                             continue;
                         };
+
+                        debug::trace::frame::mark_with(|| input_name(&window_event));
 
                         #[cfg(feature = "a11y")]
                         match &window_event {
@@ -2432,7 +2439,7 @@ async fn run_instance<P>(
 
                         match window_event {
                             winit::event::WindowEvent::Resized(_) => {
-                                window.request_frame();
+                                window.request_frame("resized");
 
                                 #[cfg(feature = "a11y")]
                                 {
@@ -2443,7 +2450,7 @@ async fn run_instance<P>(
                                 window.occluded = occluded;
 
                                 if !occluded {
-                                    window.request_frame();
+                                    window.request_frame("visible");
                                 }
                             }
                             winit::event::WindowEvent::ThemeChanged(theme) => {
@@ -2506,7 +2513,7 @@ async fn run_instance<P>(
                             let modifiers = window.state.modifiers();
 
                             if window.state.update(&program, &window.raw, &window_event) {
-                                window.request_frame();
+                                window.request_frame("window event");
                             }
 
                             // winit tells every other platform's widgets itself.
@@ -2802,7 +2809,8 @@ async fn run_instance<P>(
                                 );
 
                             #[cfg(feature = "unconditional-rendering")]
-                            window.request_redraw(window::RedrawRequest::NextFrame);
+                            window
+                                .request_redraw(window::RedrawRequest::NextFrame, "unconditional");
 
                             if ui_state.is_auto_focus_pending() {
                                 auto_focus_requested = true;
@@ -2831,7 +2839,7 @@ async fn run_instance<P>(
                                     window.update_mouse(mouse_interaction);
 
                                     #[cfg(not(feature = "unconditional-rendering"))]
-                                    window.request_redraw(_redraw_request);
+                                    window.request_redraw(_redraw_request, "events");
 
                                     if let Some(ref mut comp) = compositor {
                                         resolve_dnd_icon_elements::<P, _>(
@@ -2976,7 +2984,7 @@ async fn run_instance<P>(
                                         .iter_mut()
                                         .find(|(wid, _)| *wid == popup.root_window)
                                     {
-                                        root.request_frame();
+                                        root.request_frame("popup");
                                     }
                                 }
                             }
@@ -3074,7 +3082,7 @@ async fn run_instance<P>(
                             }
 
                             for (_id, window) in window_manager.iter_mut() {
-                                window.request_frame();
+                                window.request_frame("messages");
                             }
                         }
 
@@ -3377,7 +3385,7 @@ where
         window.surface =
             Some(compositor.create_surface(window.raw.clone(), size.width, size.height));
         window.surface_version = window.state.surface_version();
-        window.request_frame();
+        window.request_frame("new surface");
     }
 
     Ok(compositor)
@@ -3978,7 +3986,7 @@ fn run_action<'a, P, C>(
             }
             window::Action::RedrawAll => {
                 for (_id, window) in window_manager.iter_mut() {
-                    window.request_frame();
+                    window.request_frame("redraw all");
                 }
             }
             window::Action::RelayoutAll => {
@@ -3990,7 +3998,7 @@ fn run_action<'a, P, C>(
                         );
                     }
 
-                    window.request_frame();
+                    window.request_frame("relayout");
                 }
             }
             window::Action::EmbedToplevelByPid(
@@ -4320,7 +4328,7 @@ fn run_action<'a, P, C>(
                         &window.raw,
                         &winit::event::WindowEvent::ThemeChanged(theme),
                     ) {
-                        window.request_frame();
+                        window.request_frame("theme");
                     }
                 }
             }
@@ -4357,7 +4365,7 @@ fn run_action<'a, P, C>(
 
             // Redraw all windows
             for (_, window) in window_manager.iter_mut() {
-                window.request_frame();
+                window.request_frame("theme");
             }
         }
         Action::Image(action) => match action {
@@ -4400,7 +4408,7 @@ fn run_action<'a, P, C>(
                     build_user_interface(program, cache, &mut window.renderer, size, id),
                 );
 
-                window.request_frame();
+                window.request_frame("rebuild");
             }
         }
         Action::Announce(text) => {
@@ -4617,7 +4625,7 @@ fn run_action<'a, P, C>(
                                     });
 
                                     if let Some(root) = window_manager.get_mut(root_window) {
-                                        root.request_frame();
+                                        root.request_frame("popup");
                                     }
                                 }
                             }
@@ -5216,5 +5224,19 @@ mod tests {
         assert_eq!(merge_control_flow(Wait, WaitUntil(t0), t0), WaitUntil(t0));
         assert_eq!(merge_control_flow(Wait, Poll, t0), Poll);
         assert_eq!(merge_control_flow(WaitUntil(t0 + s(4)), Poll, t0), Poll);
+    }
+}
+
+/// The system trace's name for a window event: its kind, and a touch's phase and finger.
+fn input_name(event: &winit::event::WindowEvent) -> String {
+    match event {
+        winit::event::WindowEvent::Touch(touch) => {
+            format!("input touch {:?} {}", touch.phase, touch.id)
+        }
+        _ => {
+            let text = debug::trace::frame::short(event);
+            let kind = text.split(['(', ' ', '{']).next().unwrap_or_default();
+            format!("input {kind}")
+        }
     }
 }
