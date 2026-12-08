@@ -38,6 +38,7 @@ use crate::core::{
 };
 
 use std::any::Any;
+use std::cell::Cell;
 
 /// Distance (in logical pixels) a finger may travel after pressing a button
 /// before the touch is treated as a scroll/drag rather than a tap. Kept in sync
@@ -238,7 +239,7 @@ where
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 struct State {
     is_pressed: bool,
     /// The finger that pressed the button, or `None` for the mouse. Only this
@@ -258,10 +259,59 @@ struct State {
     /// The status last seen by `update`, kept here rather than on the widget so
     /// it survives the tree rebuild that follows every message.
     last_status: Option<Status>,
-    /// The previous status before the last transition (for animation).
-    previous_status: Option<Status>,
-    /// When the last status transition started.
-    transition_start: Option<Instant>,
+    /// The last status transition, while [`Button::animate_background`] is on.
+    transition: Option<Transition>,
+    /// What the last draw painted, so a transition cut short goes on from there.
+    painted: Cell<Option<Style>>,
+}
+
+/// A change of status on its way from one look to the next.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Transition {
+    start: Instant,
+    /// The status it left.
+    from: Status,
+    /// What was painted when it left it, which is between two looks when it cut
+    /// another transition short.
+    painted: Option<Style>,
+    /// How much of the full duration it takes: less than 1 when it turns back.
+    share: f32,
+}
+
+impl Transition {
+    /// Leaves `from` for `to` while `running` may still be on its way. Turning back
+    /// takes only the time it took to get here, as a CSS transition does.
+    fn new(
+        running: Option<Self>,
+        from: Status,
+        to: Status,
+        painted: Option<Style>,
+        (duration, easing): (Duration, Easing),
+    ) -> Self {
+        let share = running
+            .filter(|running| running.from == to)
+            .and_then(|running| {
+                let eased = easing.value(running.progress(duration)?);
+
+                Some((eased * running.share + 1.0 - running.share).clamp(0.0, 1.0))
+            })
+            .unwrap_or(1.0);
+
+        Self {
+            start: Instant::now(),
+            from,
+            painted,
+            share,
+        }
+    }
+
+    /// How far through it is, from 0 to 1, or `None` once it is over.
+    fn progress(&self, duration: Duration) -> Option<f32> {
+        let duration = duration.mul_f32(self.share);
+        let elapsed = self.start.elapsed();
+
+        (elapsed < duration).then(|| elapsed.as_secs_f32() / duration.as_secs_f32())
+    }
 }
 
 impl operation::Focusable for State {
@@ -509,9 +559,16 @@ where
         // Recorded on any status change, redraws included: focus arrives through an
         // operation, so the first update to see it is usually the next redraw.
         if status_changed {
-            if self.animate_background.is_some() && state.last_status.is_some() {
-                state.previous_status = state.last_status;
-                state.transition_start = Some(Instant::now());
+            if let (Some(animation), Some(last_status)) =
+                (self.animate_background, state.last_status)
+            {
+                state.transition = Some(Transition::new(
+                    state.transition,
+                    last_status,
+                    current_status,
+                    state.painted.get(),
+                    animation,
+                ));
             }
 
             state.last_status = Some(current_status);
@@ -520,8 +577,8 @@ where
         if let Event::Window(window::Event::RedrawRequested(_now)) = event {
             // Keep the frames coming while a transition is in flight.
             if let Some((duration, _)) = self.animate_background
-                && let Some(start) = state.transition_start
-                && start.elapsed() < duration
+                && let Some(transition) = state.transition
+                && transition.progress(duration).is_some()
             {
                 shell.request_redraw();
             }
@@ -552,14 +609,14 @@ where
         if let Some((duration, easing)) = self.animate_background {
             let state = tree.state.downcast_ref::<State>();
 
-            if let (Some(start), Some(prev_status)) =
-                (state.transition_start, state.previous_status)
-                && start.elapsed() < duration
+            if let Some(transition) = state.transition
+                && let Some(progress) = transition.progress(duration)
             {
-                let progress = (start.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.0);
                 let eased = easing.value(progress);
 
-                let prev_style = theme.style(&self.class, prev_status);
+                let prev_style = transition
+                    .painted
+                    .unwrap_or_else(|| theme.style(&self.class, transition.from));
 
                 if !self.snap_fill {
                     style.background =
@@ -569,6 +626,8 @@ where
                 style.border = prev_style.border.lerp(style.border, eased);
                 style.shadow = prev_style.shadow.lerp(style.shadow, eased);
             }
+
+            state.painted.set(Some(style));
         }
 
         if style.background.is_some() || style.border.width > 0.0 || style.shadow.color.a > 0.0 {
@@ -1104,9 +1163,12 @@ mod tests {
     fn wind_back(tree: &mut Tree, elapsed: Duration) {
         let state = tree.state.downcast_mut::<State>();
 
-        state.transition_start = state
-            .transition_start
-            .and_then(|start| start.checked_sub(elapsed));
+        if let Some(transition) = &mut state.transition {
+            transition.start = transition
+                .start
+                .checked_sub(elapsed)
+                .expect("the clock goes back that far");
+        }
     }
 
     fn style_focus_button(button: &mut TestButton<'_>, tree: &mut Tree, node: &layout::Node) {
@@ -1249,14 +1311,16 @@ mod tests {
         let node = node(&mut button, &mut tree);
 
         redraw(&mut button, &mut tree, &node);
-        assert_eq!(tree.state.downcast_ref::<State>().previous_status, None);
+        assert_eq!(tree.state.downcast_ref::<State>().transition, None);
 
         style_focus_button(&mut button, &mut tree, &node);
         redraw(&mut button, &mut tree, &node);
 
         let state = tree.state.downcast_ref::<State>();
-        assert_eq!(state.previous_status, Some(Status::Active));
-        assert!(state.transition_start.is_some());
+        assert_eq!(
+            state.transition.map(|transition| transition.from),
+            Some(Status::Active)
+        );
     }
 
     #[test]
@@ -1297,6 +1361,87 @@ mod tests {
         assert!(fill.r > 0.0, "the black fill is on its way to white");
         assert!(fill.r < 1.0, "the fill did not step to its target");
         assert!(border.width > 0.0 && border.width < 4.0, "mid-tween");
+    }
+
+    fn style_focus_to(
+        button: &mut TestButton<'_>,
+        tree: &mut Tree,
+        node: &layout::Node,
+        focused: bool,
+    ) {
+        let mut operation = style_focus::<()>(focused);
+
+        button.operate(
+            tree,
+            Layout::new(node),
+            &Recorder::default(),
+            &mut operation as &mut dyn Operation,
+        );
+        redraw(button, tree, node);
+    }
+
+    fn red(button: &TestButton<'_>, tree: &Tree, node: &layout::Node) -> f32 {
+        match paint(button, tree, node).0 {
+            Background::Color(color) => color.r,
+            Background::Gradient(_) => panic!("the fill is a solid color"),
+        }
+    }
+
+    #[test]
+    fn a_transition_cut_short_turns_round_where_it_is() {
+        let mut button = button();
+        let mut tree = tree(&button);
+        let node = node(&mut button, &mut tree);
+
+        redraw(&mut button, &mut tree, &node);
+        let _ = paint(&button, &tree, &node);
+
+        // Black on its way to white, cut short early on.
+        style_focus_to(&mut button, &mut tree, &node, true);
+        wind_back(&mut tree, Duration::from_millis(20));
+        let reached = red(&button, &tree, &node);
+        assert!(reached > 0.1 && reached < 0.5, "mid-tween: {reached}");
+
+        style_focus_to(&mut button, &mut tree, &node, false);
+        let turned = red(&button, &tree, &node);
+        assert!(
+            turned <= reached && turned > reached - 0.1,
+            "it jumped from {reached} to {turned}"
+        );
+
+        // Back again before it gets to black.
+        wind_back(&mut tree, Duration::from_millis(10));
+        let fallen = red(&button, &tree, &node);
+        assert!(fallen > 0.0 && fallen < turned, "on its way back: {fallen}");
+
+        style_focus_to(&mut button, &mut tree, &node, true);
+        let again = red(&button, &tree, &node);
+        assert!(
+            again >= fallen && again < fallen + 0.1,
+            "it jumped from {fallen} to {again}"
+        );
+    }
+
+    #[test]
+    fn a_transition_turning_back_takes_as_long_as_it_had_run() {
+        let mut button =
+            button().animate_background_with_easing(Duration::from_secs(10), Easing::Linear);
+        let mut tree = tree(&button);
+        let node = node(&mut button, &mut tree);
+
+        redraw(&mut button, &mut tree, &node);
+        let _ = paint(&button, &tree, &node);
+
+        style_focus_to(&mut button, &mut tree, &node, true);
+        wind_back(&mut tree, Duration::from_secs(4));
+        let _ = paint(&button, &tree, &node);
+        style_focus_to(&mut button, &mut tree, &node, false);
+
+        wind_back(&mut tree, Duration::from_secs(3));
+        assert!(red(&button, &tree, &node) > 0.0, "still on its way back");
+
+        wind_back(&mut tree, Duration::from_millis(1500));
+        assert_eq!(red(&button, &tree, &node), 0.0, "back within 4 seconds");
     }
 
     #[test]

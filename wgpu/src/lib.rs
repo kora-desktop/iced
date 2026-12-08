@@ -37,6 +37,21 @@ pub mod geometry;
 
 mod buffer;
 mod color;
+#[cfg(feature = "css")]
+mod direct;
+#[cfg(not(feature = "css"))]
+mod direct {
+    //! Without `css` no group is drawn straight through its matrix.
+    impl crate::Renderer {
+        pub(crate) fn warps(
+            &mut self,
+            _tracks_layers: bool,
+            _viewport: &crate::graphics::Viewport,
+        ) -> Vec<Option<crate::quad::Warp>> {
+            Vec::new()
+        }
+    }
+}
 mod engine;
 mod filter;
 mod group;
@@ -60,6 +75,8 @@ mod image;
 mod blur_tests;
 #[cfg(test)]
 mod health_tests;
+#[cfg(all(test, feature = "image"))]
+mod image_edge_tests;
 #[cfg(all(test, feature = "image", feature = "svg"))]
 mod image_order_tests;
 #[cfg(all(test, feature = "image"))]
@@ -107,8 +124,13 @@ pub struct Renderer {
     default_text_size: Pixels,
     layers: layer::Stack,
     scale_factor: Option<f32>,
+    /// How many CSS scopes the quads drawn now are in.
+    css: core::css::Only<usize>,
     groups: graphics::opacity::Groups,
     group_pool: group::Pool,
+    /// For each picture drawn straight onto the target below, where it can
+    /// draw there.
+    direct: Vec<Option<Rectangle<u32>>>,
 
     quad: quad::State,
     /// Quads rendered after text (e.g. strikethrough), kept in a separate
@@ -151,6 +173,7 @@ pub struct Renderer {
 fn compositor<'a>(
     engine: &'a Engine,
     groups: &'a graphics::opacity::Groups,
+    direct: &'a [Option<Rectangle<u32>>],
     viewport: &'a Viewport,
 ) -> group::Compositor<'a> {
     group::Compositor {
@@ -158,6 +181,7 @@ fn compositor<'a>(
         format: engine.format,
         engine,
         pictures: groups.pictures(),
+        direct,
         viewport,
     }
 }
@@ -211,8 +235,10 @@ impl Renderer {
             default_text_size,
             layers: layer::Stack::new(),
             scale_factor: None,
+            css: core::css::Only::default(),
             groups: graphics::opacity::Groups::new(),
             group_pool: group::Pool::default(),
+            direct: Vec::new(),
 
             quad: quad::State::new(),
             overlay_quad: quad::State::new(),
@@ -384,7 +410,7 @@ impl Renderer {
         _format: wgpu::TextureFormat,
         frame: &wgpu::TextureView,
         viewport: &Viewport,
-    ) -> wgpu::SubmissionIndex {
+    ) -> Option<wgpu::SubmissionIndex> {
         let encoder = self.draw(clear_color, frame, None, viewport);
 
         self.staging_belt.finish();
@@ -403,7 +429,7 @@ impl Renderer {
         frame: &wgpu::TextureView,
         frame_texture: &wgpu::Texture,
         viewport: &Viewport,
-    ) -> wgpu::SubmissionIndex {
+    ) -> Option<wgpu::SubmissionIndex> {
         let commands = self.encode(clear_color, frame, frame_texture, viewport);
 
         let submission = self.engine.queue.submit([commands]);
@@ -502,6 +528,7 @@ impl Renderer {
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | frame_usage,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -522,6 +549,7 @@ impl Renderer {
                     | wgpu::TextureUsages::COPY_SRC
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             self.engine.blur_pipeline().blit_full(
                 &self.engine.device,
@@ -572,11 +600,13 @@ impl Renderer {
         slice.map_async(wgpu::MapMode::Read, |_| {});
 
         let _ = self.engine.device.poll(wgpu::PollType::Wait {
-            submission_index: Some(index),
+            submission_index: index,
             timeout: None,
         });
 
-        let mapped_buffer = slice.get_mapped_range();
+        let mapped_buffer = slice
+            .get_mapped_range()
+            .expect("the buffer is mapped for reading");
 
         mapped_buffer
             .chunks(dimensions.padded_bytes_per_row)
@@ -638,7 +668,9 @@ impl Renderer {
             self.layers.active_count()
         );
 
-        for layer in self.layers.iter() {
+        let warps = self.warps(tracks_layers, viewport);
+
+        for (index, layer) in self.layers.iter().enumerate() {
             let clip_bounds = layer.bounds * scale_factor;
 
             if physical_bounds
@@ -651,7 +683,10 @@ impl Renderer {
 
             // Rounded clip (physical px) for this layer's quads, or a no-op
             // sentinel for ordinary rectangular layers.
+            let warp = warps.get(index).and_then(Option::as_ref);
             let quad_clip = match layer.bounds_radius {
+                // A warp clips the layer in its own pixels.
+                _ if warp.is_some() => crate::quad::Clip::NONE,
                 Some(radius) => {
                     // Clamp each corner to half the smaller side so a small clip
                     // surface can't distort (mirrors the tiny_skia mask).
@@ -687,6 +722,7 @@ impl Renderer {
                     viewport.projection(),
                     scale_factor,
                     quad_clip,
+                    warp,
                 );
 
                 prepare_span.finish();
@@ -742,6 +778,7 @@ impl Renderer {
                     encoder,
                     &mut self.image_cache.borrow_mut(),
                     &layer.images,
+                    core::css::Only::new(layer.css_images.get().map_or(&[][..], Vec::as_slice)),
                     viewport.projection(),
                     scale_factor,
                 );
@@ -778,6 +815,7 @@ impl Renderer {
                     viewport.projection(),
                     scale_factor,
                     quad_clip,
+                    None,
                 );
 
                 prepare_span.finish();
@@ -941,7 +979,7 @@ impl Renderer {
                 groups.close(
                     layer_index,
                     &mut self.group_pool,
-                    compositor(&self.engine, &self.groups, viewport),
+                    compositor(&self.engine, &self.groups, &self.direct, viewport),
                     encoder,
                 );
                 current = groups.target().clone();
@@ -1033,7 +1071,7 @@ impl Renderer {
                 groups.open(
                     layer_index,
                     &mut self.group_pool,
-                    compositor(&self.engine, &self.groups, viewport),
+                    compositor(&self.engine, &self.groups, &self.direct, viewport),
                 );
                 current = groups.target().clone();
                 render_pass = ManuallyDrop::new(groups.begin(encoder));
@@ -1240,7 +1278,7 @@ impl Renderer {
 
         groups.finish(
             &mut self.group_pool,
-            compositor(&self.engine, &self.groups, viewport),
+            compositor(&self.engine, &self.groups, &self.direct, viewport),
             encoder,
         );
 
@@ -1767,7 +1805,7 @@ impl Renderer {
                 groups.step(
                     layer_index,
                     &mut self.group_pool,
-                    compositor(&self.engine, &self.groups, viewport),
+                    compositor(&self.engine, &self.groups, &self.direct, viewport),
                     encoder,
                 );
                 target = groups.target().clone();
@@ -1994,7 +2032,7 @@ impl Renderer {
 
         groups.finish(
             &mut self.group_pool,
-            compositor(&self.engine, &self.groups, viewport),
+            compositor(&self.engine, &self.groups, &self.direct, viewport),
             encoder,
         );
     }
@@ -2154,7 +2192,7 @@ impl Renderer {
                     groups.step(
                         layer_index,
                         &mut self.group_pool,
-                        compositor(&self.engine, &self.groups, viewport),
+                        compositor(&self.engine, &self.groups, &self.direct, viewport),
                         encoder,
                     );
                     render_pass = ManuallyDrop::new(groups.begin(encoder));
@@ -2359,7 +2397,7 @@ impl Renderer {
                     groups.step(
                         layer_index,
                         &mut self.group_pool,
-                        compositor(&self.engine, &self.groups, viewport),
+                        compositor(&self.engine, &self.groups, &self.direct, viewport),
                         encoder,
                     );
                     render_pass = ManuallyDrop::new(groups.begin(encoder));
@@ -2584,7 +2622,7 @@ impl Renderer {
                     groups.step(
                         layer_index,
                         &mut self.group_pool,
-                        compositor(&self.engine, &self.groups, viewport),
+                        compositor(&self.engine, &self.groups, &self.direct, viewport),
                         encoder,
                     );
                     render_pass = ManuallyDrop::new(groups.begin(encoder));
@@ -2661,9 +2699,58 @@ impl core::Renderer for Renderer {
         self.layers.pop_transformation();
     }
 
-    fn fill_quad(&mut self, quad: core::renderer::Quad, background: impl Into<Background>) {
+    fn fill_quad(&mut self, mut quad: core::renderer::Quad, background: impl Into<Background>) {
+        let in_picture = self.groups.in_composited_picture();
+        // A browser lines up nothing that lands turned.
+        quad.snap &= !self.groups.in_turned_picture();
+        let scale_factor = self.scale_factor.unwrap_or(1.0);
         let (layer, transformation) = self.layers.current_mut();
-        layer.draw_quad(quad, background.into(), transformation);
+        // A picture is drawn at the scale of its box, so its box lands alike.
+        let quad = if in_picture {
+            let border = crate::graphics::group::scaled_border(
+                quad.border,
+                transformation.scale_factor(),
+                scale_factor,
+            );
+            core::renderer::Quad { border, ..quad }
+        } else {
+            quad
+        };
+        let css = self.css.get().is_some_and(|depth| *depth > 0);
+        layer.draw_quad(
+            quad,
+            background.into(),
+            transformation,
+            core::css::Only::new(css),
+        );
+    }
+
+    #[cfg(feature = "css")]
+    fn start_css(&mut self) {
+        if let Some(depth) = self.css.get_mut() {
+            *depth += 1;
+        }
+    }
+
+    #[cfg(feature = "css")]
+    fn end_css(&mut self) {
+        if let Some(depth) = self.css.get_mut() {
+            *depth = depth.saturating_sub(1);
+        }
+    }
+
+    #[cfg(feature = "css")]
+    fn fill_panel(&mut self, panel: core::renderer::Panel) {
+        let scale_factor = self.scale_factor.unwrap_or(1.0);
+        // A picture that may be drawn through its matrix lands its boxes then.
+        let drawn_through = self.groups.in_picture() && !self.groups.in_composited_picture();
+        let (layer, transformation) = self.layers.current_mut();
+        let panel = if drawn_through {
+            panel
+        } else {
+            crate::graphics::panel::scaled(panel, transformation.scale_factor(), scale_factor)
+        };
+        layer.draw_panel(panel, transformation);
     }
 
     fn allocate_image(
@@ -3158,6 +3245,10 @@ impl core::image::Renderer for Renderer {
     fn draw_image(&mut self, image: core::Image, bounds: Rectangle, clip_bounds: Rectangle) {
         let (layer, transformation) = self.layers.current_mut();
         layer.draw_raster(image, bounds, clip_bounds, transformation);
+        #[cfg(feature = "css")]
+        if self.css.get().is_some_and(|depth| *depth > 0) {
+            layer.mark_css_image();
+        }
     }
 }
 
@@ -3170,6 +3261,10 @@ impl core::svg::Renderer for Renderer {
     fn draw_svg(&mut self, svg: core::Svg, bounds: Rectangle, clip_bounds: Rectangle) {
         let (layer, transformation) = self.layers.current_mut();
         layer.draw_svg(svg, bounds, clip_bounds, transformation);
+        #[cfg(feature = "css")]
+        if self.css.get().is_some_and(|depth| *depth > 0) {
+            layer.mark_css_image();
+        }
     }
 }
 
@@ -3265,10 +3360,10 @@ impl renderer::Headless for Renderer {
             return None;
         }
 
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY),
             flags: wgpu::InstanceFlags::empty(),
-            ..wgpu::InstanceDescriptor::default()
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
 
         let adapter = instance
@@ -3276,6 +3371,7 @@ impl renderer::Headless for Renderer {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 force_fallback_adapter: false,
                 compatible_surface: None,
+                apply_limit_buckets: false,
             })
             .await
             .ok()?;
@@ -3285,12 +3381,6 @@ impl renderer::Headless for Renderer {
                 label: Some("iced_wgpu [headless]"),
                 required_features: {
                     let mut features = wgpu::Features::empty();
-                    if adapter
-                        .features()
-                        .contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF)
-                    {
-                        features |= wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
-                    }
                     if adapter
                         .features()
                         .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
@@ -3306,6 +3396,7 @@ impl renderer::Headless for Renderer {
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
                 trace: wgpu::Trace::Off,
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                default_queue: wgpu::QueueDescriptor::default(),
             })
             .await
             .ok()?;

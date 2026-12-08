@@ -16,15 +16,16 @@ pub fn wgpu_benchmark(c: &mut Criterion) {
     use iced_futures::futures::executor;
     use iced_wgpu::wgpu;
 
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::all(),
-        ..Default::default()
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
 
     let adapter = executor::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         compatible_surface: None,
         force_fallback_adapter: false,
+        apply_limit_buckets: false,
     }))
     .expect("request adapter");
 
@@ -35,6 +36,7 @@ pub fn wgpu_benchmark(c: &mut Criterion) {
         memory_hints: wgpu::MemoryHints::MemoryUsage,
         trace: wgpu::Trace::Off,
         experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        default_queue: wgpu::QueueDescriptor::default(),
     }))
     .expect("request device");
 
@@ -110,6 +112,7 @@ fn benchmark<'a>(
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
 
     let texture_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -139,7 +142,7 @@ fn benchmark<'a>(
         let submission = renderer.present(Some(Color::BLACK), format, &texture_view, &viewport);
 
         let _ = device.poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
+            submission_index: submission,
             timeout: None,
         });
 

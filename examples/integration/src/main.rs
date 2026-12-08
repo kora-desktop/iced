@@ -68,9 +68,9 @@ pub fn main() -> Result<(), winit::error::EventLoopError> {
 
                 let backend = wgpu::Backends::from_env().unwrap_or_default();
 
-                let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
                     backends: backend,
-                    ..Default::default()
+                    ..wgpu::InstanceDescriptor::new_with_display_handle(Box::new(window.clone()))
                 });
                 let surface = instance
                     .create_surface(window.clone())
@@ -97,6 +97,7 @@ pub fn main() -> Result<(), winit::error::EventLoopError> {
                                 memory_hints: wgpu::MemoryHints::MemoryUsage,
                                 trace: wgpu::Trace::Off,
                                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                                default_queue: wgpu::QueueDescriptor::default(),
                             })
                             .await
                             .expect("Request device");
@@ -106,7 +107,7 @@ pub fn main() -> Result<(), winit::error::EventLoopError> {
                                 .formats
                                 .iter()
                                 .copied()
-                                .find(wgpu::TextureFormat::is_srgb)
+                                .find(wgpu::TextureFormat::has_srgb_suffix)
                                 .or_else(|| capabilities.formats.first().copied())
                                 .expect("Get preferred format"),
                             adapter,
@@ -126,6 +127,7 @@ pub fn main() -> Result<(), winit::error::EventLoopError> {
                         alpha_mode: wgpu::CompositeAlphaMode::Auto,
                         view_formats: vec![],
                         desired_maximum_frame_latency: 2,
+                        color_space: wgpu::SurfaceColorSpace::Auto,
                     },
                 );
 
@@ -217,6 +219,7 @@ pub fn main() -> Result<(), winit::error::EventLoopError> {
                                 alpha_mode: wgpu::CompositeAlphaMode::Auto,
                                 view_formats: vec![],
                                 desired_maximum_frame_latency: 2,
+                                color_space: wgpu::SurfaceColorSpace::Auto,
                             },
                         );
 
@@ -224,7 +227,8 @@ pub fn main() -> Result<(), winit::error::EventLoopError> {
                     }
 
                     match surface.get_current_texture() {
-                        Ok(frame) => {
+                        wgpu::CurrentSurfaceTexture::Success(frame)
+                        | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
                             let view = frame
                                 .texture
                                 .create_view(&wgpu::TextureViewDescriptor::default());
@@ -291,20 +295,12 @@ pub fn main() -> Result<(), winit::error::EventLoopError> {
                             renderer.present(None, frame.texture.format(), &view, viewport);
 
                             // Present the frame
-                            frame.present();
+                            queue.present(frame);
                         }
-                        Err(error) => match error {
-                            wgpu::SurfaceError::OutOfMemory => {
-                                panic!(
-                                    "Swapchain error: {error}. \
-                                        Rendering cannot continue."
-                                )
-                            }
-                            _ => {
-                                // Try rendering again next frame.
-                                window.request_redraw();
-                            }
-                        },
+                        _ => {
+                            // Try rendering again next frame.
+                            window.request_redraw();
+                        }
                     }
                 }
                 WindowEvent::CursorMoved { position, .. } => {

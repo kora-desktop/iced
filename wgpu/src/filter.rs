@@ -1,7 +1,7 @@
 //! The filters of a group (see [`crate::graphics::filter`]).
 use crate::core::Size;
-use crate::graphics::color;
 use crate::graphics::filter::Step;
+use crate::graphics::{self, color};
 use crate::group::{Compositor, Pool, Target};
 
 use wgpu::util::DeviceExt;
@@ -77,7 +77,7 @@ impl Pipeline {
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("iced_wgpu.filter.pipeline_layout"),
-            bind_group_layouts: &[&layout],
+            bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
 
@@ -137,7 +137,12 @@ impl Filters<'_, '_> {
                     let uniforms = Uniforms {
                         matrix: rows.map(|row| [row[0], row[1], row[2], row[3]]),
                         add: [rows[0][4], rows[1][4], rows[2][4], rows[3][4]],
-                        params: [COLOR, 1.0, 0.0, f32::from(self.compositor.format.is_srgb())],
+                        params: [
+                            COLOR,
+                            1.0,
+                            0.0,
+                            f32::from(self.compositor.format.has_srgb_suffix()),
+                        ],
                         ..Uniforms::default()
                     };
                     source = self.replace(source, size, size, uniforms);
@@ -151,7 +156,7 @@ impl Filters<'_, '_> {
                     let copy = self.pass(source.view(), source.view(), size, size, copy(1.0));
                     let cast = self.blur(copy, size, sigma * scale);
                     let [r, g, b, a] = color::pack(color).components();
-                    let offset = offset * scale;
+                    let offset = graphics::filter::shadow_offset(offset * scale, sigma);
                     let uniforms = Uniforms {
                         color: [r * a, g * a, b * a, a],
                         source: [0.0, 0.0, offset.x, offset.y],

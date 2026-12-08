@@ -71,7 +71,7 @@ impl Pipeline {
     ) -> Self {
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("iced_wgpu.quad.gradient.pipeline"),
-            bind_group_layouts: &[constants_layout],
+            bind_group_layouts: &[Some(constants_layout)],
             immediate_size: 0,
         });
 
@@ -84,7 +84,7 @@ impl Pipeline {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("gradient_vs_main"),
-                buffers: &[wgpu::VertexBufferLayout {
+                buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<Gradient>() as u64,
                     step_mode: wgpu::VertexStepMode::Instance,
                     // WebGL2 has stricter attribute limits, so we use a reduced layout
@@ -281,7 +281,7 @@ impl Pipeline {
                             shader_location: 15,
                         },
                     ],
-                }],
+                })],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {

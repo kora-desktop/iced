@@ -43,6 +43,11 @@ where
         delegate!(self, renderer, renderer.fill_quad(quad, background.into()));
     }
 
+    #[cfg(feature = "css")]
+    fn fill_panel(&mut self, panel: renderer::Panel) {
+        delegate!(self, renderer, renderer.fill_panel(panel));
+    }
+
     fn start_layer(&mut self, bounds: Rectangle) {
         delegate!(self, renderer, renderer.start_layer(bounds));
     }
@@ -83,6 +88,16 @@ where
     #[cfg(feature = "css")]
     fn end_group(&mut self) {
         delegate!(self, renderer, renderer.end_group());
+    }
+
+    #[cfg(feature = "css")]
+    fn start_css(&mut self) {
+        delegate!(self, renderer, renderer.start_css());
+    }
+
+    #[cfg(feature = "css")]
+    fn end_css(&mut self) {
+        delegate!(self, renderer, renderer.end_css());
     }
 
     fn start_stretch(&mut self, bounds: Rectangle, intensity: Vector) {

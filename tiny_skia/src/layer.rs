@@ -1,5 +1,5 @@
 use crate::Primitive;
-use crate::core::renderer::Quad;
+use crate::core::renderer::{Panel, Quad};
 use crate::core::{self, Background, Color, Point, Rectangle, Svg, Transformation};
 use crate::graphics::damage;
 use crate::graphics::layer;
@@ -26,6 +26,10 @@ pub struct Layer {
     /// kept so damage tracking sees a group change.
     pub pictures: core::css::Only<Vec<graphics::group::Picture>>,
     pub quads: Vec<(Quad, Background)>,
+    /// The panels, each with how many quads are drawn before it.
+    pub panels: core::css::Only<Vec<(usize, Panel)>>,
+    /// Which quads are CSS boxes, in order.
+    pub css_quads: core::css::Only<Vec<usize>>,
     pub primitives: Vec<Item<Primitive>>,
     pub images: Vec<Image>,
     pub text: Vec<Item<Text>>,
@@ -56,8 +60,38 @@ impl Layer {
         background: Background,
         transformation: Transformation,
     ) {
+        #[cfg(feature = "css")]
+        let background = background.moved(quad.bounds, transformation);
         quad.bounds = quad.bounds * transformation;
         self.quads.push((quad, background));
+    }
+
+    #[cfg(feature = "css")]
+    pub fn draw_panel(&mut self, panel: Panel, transformation: Transformation) {
+        if let Some(panels) = self.panels.get_mut() {
+            panels.push((self.quads.len(), panel * transformation));
+        }
+    }
+
+    pub fn panels(&self) -> &[(usize, Panel)] {
+        self.panels.get().map_or(&[], Vec::as_slice)
+    }
+
+    /// Marks the last quad drawn as a CSS box.
+    #[cfg(feature = "css")]
+    pub fn mark_css(&mut self) {
+        if let (Some(marks), Some(last)) =
+            (self.css_quads.get_mut(), self.quads.len().checked_sub(1))
+        {
+            marks.push(last);
+        }
+    }
+
+    /// Whether the quad at `index` is drawn as a CSS box.
+    pub fn is_css(&self, index: usize) -> bool {
+        self.css_quads
+            .get()
+            .is_some_and(|marks| marks.binary_search(&index).is_ok())
     }
 
     pub fn draw_paragraph(
@@ -251,6 +285,15 @@ impl Layer {
             }
         });
 
+        // Only `css` draws panels; without it the code goes.
+        #[cfg(feature = "css")]
+        let panels = self
+            .panels()
+            .iter()
+            .map(|(_, panel)| panel.bounds.expand(1.0));
+        #[cfg(not(feature = "css"))]
+        let panels = std::iter::empty();
+
         // Glyphs can overhang the laid out bounds by a little.
         let text = self.text.iter().flat_map(|item| {
             let transformation = item.transformation();
@@ -280,6 +323,7 @@ impl Layer {
             .map(|(filter, _)| filter.bounds.expand(1.0));
 
         quads
+            .chain(panels)
             .chain(text)
             .chain(primitives)
             .chain(images)
@@ -416,6 +460,20 @@ impl Layer {
             Image::eq,
         );
 
+        #[cfg(feature = "css")]
+        damage.extend(damage::list(
+            previous.panels(),
+            current.panels(),
+            |(_, panel)| {
+                panel
+                    .bounds
+                    .expand(1.0)
+                    .intersection(&layer_bounds)
+                    .into_iter()
+                    .collect()
+            },
+            |panel_a, panel_b| panel_a == panel_b,
+        ));
         damage.extend(text);
         damage.extend(primitives);
         damage.extend(images);
@@ -445,6 +503,8 @@ impl Default for Layer {
             group_stretch: None,
             pictures: core::css::Only::default(),
             quads: Vec::new(),
+            panels: core::css::Only::default(),
+            css_quads: core::css::Only::default(),
             primitives: Vec::new(),
             text: Vec::new(),
             images: Vec::new(),
@@ -482,6 +542,12 @@ impl graphics::Layer for Layer {
             pictures.clear();
         }
         self.quads.clear();
+        if let Some(panels) = self.panels.get_mut() {
+            panels.clear();
+        }
+        if let Some(marks) = self.css_quads.get_mut() {
+            marks.clear();
+        }
         self.primitives.clear();
         self.text.clear();
         self.images.clear();
@@ -499,7 +565,7 @@ impl graphics::Layer for Layer {
         if self.backdrop.is_some() {
             return 0;
         }
-        if !self.quads.is_empty() {
+        if !self.quads.is_empty() || !self.panels().is_empty() {
             return 1;
         }
 
@@ -534,7 +600,7 @@ impl graphics::Layer for Layer {
             return 2;
         }
 
-        if !self.quads.is_empty() {
+        if !self.quads.is_empty() || !self.panels().is_empty() {
             return 1;
         }
 
@@ -542,6 +608,18 @@ impl graphics::Layer for Layer {
     }
 
     fn merge(&mut self, layer: &mut Self) {
+        if let Some(panels) = self.panels.get_mut()
+            && let Some(added) = layer.panels.get_mut()
+        {
+            let below = self.quads.len();
+            panels.extend(added.drain(..).map(|(quads, panel)| (below + quads, panel)));
+        }
+        if let Some(marks) = self.css_quads.get_mut()
+            && let Some(added) = layer.css_quads.get_mut()
+        {
+            let below = self.quads.len();
+            marks.extend(added.drain(..).map(|index| below + index));
+        }
         self.quads.append(&mut layer.quads);
         self.primitives.append(&mut layer.primitives);
         self.text.append(&mut layer.text);
@@ -579,5 +657,32 @@ impl<T> Item<T> {
             Item::Group(group, _, _) => group.as_slice(),
             Item::Cached(cache, _, _) => cache,
         }
+    }
+}
+
+#[cfg(all(test, feature = "css"))]
+mod panel_tests {
+    use super::*;
+    use graphics::Layer as _;
+
+    #[test]
+    fn merging_layers_keeps_panels_between_their_quads() {
+        let mut below = Layer::default();
+        below.draw_quad(
+            Quad::default(),
+            Color::WHITE.into(),
+            Transformation::IDENTITY,
+        );
+        let mut above = Layer::default();
+        above.draw_panel(Panel::default(), Transformation::IDENTITY);
+        above.draw_quad(
+            Quad::default(),
+            Color::WHITE.into(),
+            Transformation::IDENTITY,
+        );
+
+        below.merge(&mut above);
+        assert_eq!(below.quads.len(), 2);
+        assert_eq!(below.panels()[0].0, 1);
     }
 }
