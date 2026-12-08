@@ -363,9 +363,13 @@ fn nested(renderer: &mut impl Target) {
         let turned = Matrix::rotate(Degrees(45.0)).around(bounds.center());
         renderer.with_group(bounds, &turned.into(), |renderer| {
             card(renderer, bounds, "");
-            let inside = rect(102.0, 82.0, 76.0, 56.0);
-            renderer.with_layer_rounded(inside, 8.0.into(), |renderer| {
-                let bounds = rect(130.0, 90.0, 60.0, 40.0);
+            // The card clips to its padding box, inside its whole-pixel border.
+            let at = inside(bounds);
+            let border = at.x - bounds.x;
+            let size = Size::new(bounds.width - 2.0 * border, bounds.height - 2.0 * border);
+            let padding = Rectangle::new(at, size);
+            renderer.with_layer_rounded(padding, (10.0 - border).into(), |renderer| {
+                let bounds = rect(at.x + 28.0, at.y + 8.0, 60.0, 40.0);
                 let back = Matrix::rotate(Degrees(-20.0)).around(bounds.center());
                 renderer.with_group(bounds, &back.into(), |renderer| {
                     fill(renderer, bounds, hex(0x34c759));
