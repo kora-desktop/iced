@@ -287,20 +287,28 @@ pub fn card(renderer: &mut impl Target, bounds: Rectangle, content: &str) {
                 .add_stop(1.0, purple),
         )),
     );
-    let at = bounds.position();
+    let at = inside(bounds);
     label(
         renderer,
         content,
-        Point::new(at.x + 12.0, at.y + 18.0),
+        Point::new(at.x + 10.0, at.y + 16.0),
         16.0,
         Color::WHITE,
     );
 }
 
+/// The corner of a card's padding box. A browser lays a border out as wide
+/// as it is drawn: whole device pixels, at least one.
+fn inside(card: Rectangle) -> Point {
+    let scale = SCALE.get();
+    let border = (2.0 * scale).floor().max(1.0) / scale;
+    Point::new(card.x + border, card.y + border)
+}
+
 pub fn dot(renderer: &mut impl Renderer, card: Rectangle) {
     renderer.fill_quad(
         Quad {
-            bounds: rect(card.x + 62.0, card.y + 42.0, 12.0, 12.0),
+            bounds: rect(inside(card).x + 60.0, inside(card).y + 40.0, 12.0, 12.0),
             border: border::rounded(6.0),
             snap: true,
             ..Quad::default()
