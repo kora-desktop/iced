@@ -151,7 +151,7 @@ impl Pipeline {
     ) -> Self {
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("iced_wgpu.quad.panel.pipeline"),
-            bind_group_layouts: &[constants_layout],
+            bind_group_layouts: &[Some(constants_layout)],
             immediate_size: 0,
         });
         let shader = crate::shader::QUAD_PANEL.create(device, "iced_wgpu.quad.panel.shader");
@@ -163,7 +163,7 @@ impl Pipeline {
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("panel_vs_main"),
-                    buffers: &[wgpu::VertexBufferLayout {
+                    buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<Instance>() as u64,
                         step_mode: wgpu::VertexStepMode::Instance,
                         attributes: &wgpu::vertex_attr_array![
@@ -179,7 +179,7 @@ impl Pipeline {
                             9 => Float32x4,
                             10 => Float32x4,
                         ],
-                    }],
+                    })],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
