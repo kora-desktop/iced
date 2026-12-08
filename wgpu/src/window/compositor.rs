@@ -603,10 +603,10 @@ fn known_bad_on_vulkan(vendor: u32, name: &str) -> bool {
 }
 
 /// The Vulkan adapter found known to fail, kept in the cache directory so later launches go
-/// straight to GL. Its vendor and name are checked against [`known_bad`] again on every read,
 /// straight to GL. Its vendor and name are checked against [`known_bad_on_vulkan`] again on every
 /// read, so a change to that list takes effect. Any rule beyond vendor and name (a driver version,
 /// say) must also be saved in the file, or the cache would skip it.
+#[cfg(any(test, target_os = "android"))]
 mod known_bad_vulkan {
     use std::path::{Path, PathBuf};
 
