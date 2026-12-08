@@ -1,7 +1,7 @@
 //! Colors that transition progressively.
 mod mode;
 
-pub use mode::{Mix, Mode};
+pub use mode::{Mix, Mode, Tile};
 
 use crate::css;
 use crate::{Color, Point, Radians};

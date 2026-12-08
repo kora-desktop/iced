@@ -83,8 +83,15 @@ fn panel_vs_main(input: PanelVertexInput) -> PanelVertexOutput {
         );
         hi = lo + to_ - from_;
     }
+    // css:begin
+    if (globals.clip_count > 0u && mark == 0u) {
+        // Off the pixel grid under a warp, its outer edge is smoothed.
+        lo -= vec2<f32>(1.0);
+        hi += vec2<f32>(1.0);
+    }
+    // css:end
     let at = mix(lo, hi, vertex_position(input.vertex_index));
-    out.position = globals.transform * vec4<f32>(at, 0.0, 1.0);
+    out.position = to_clip(vec4<f32>(at, 0.0, 1.0));
     return out;
 }
 
@@ -301,7 +308,8 @@ fn straight_side(side: i32, p: vec2<f32>, deep: f32, input: PanelVertexOutput) -
 
 @fragment
 fn panel_fs_main(input: PanelVertexOutput) -> @location(0) vec4<f32> {
-    let p = input.position.xy;
+    let local_pos = to_local(input.position.xy);
+    let p = local_pos;
 
     var corner = -1;
     var fill = 1.0;
@@ -325,6 +333,17 @@ fn panel_fs_main(input: PanelVertexOutput) -> @location(0) vec4<f32> {
             * layer_clip_alpha(p);
     }
 
+    // Under a warp its edges are off the pixel grid, so they are smoothed.
+    // css:begin
+    let warped = globals.clip_count > 0u;
+    // css:end
+    // css:off let warped = false;
+    let deep = vec4<f32>(
+        p.y - input.edges.y,
+        input.edges.z - p.x,
+        input.edges.w - p.y,
+        p.x - input.edges.x
+    );
     var line = vec4<f32>(0.0);
     if (corner >= 0) {
         if (((input.fill.z >> (16u + u32(corner))) & 1u) == 0u) {
@@ -334,20 +353,21 @@ fn panel_fs_main(input: PanelVertexOutput) -> @location(0) vec4<f32> {
         line = unpack_color(input.top.xy)
             * wave_coverage(p - input.edges.xy, input.edges.w - input.edges.y, input.widths.x);
     } else {
-        let deep = vec4<f32>(
-            p.y - input.edges.y,
-            input.edges.z - p.x,
-            input.edges.w - p.y,
-            p.x - input.edges.x
-        );
+        let soft = select(0.0, 0.5, warped);
         for (var i = 0; i < 4; i++) {
-            if (deep[i] < input.widths[i]) {
+            if (deep[i] < input.widths[i] + soft && (!warped || input.widths[i] > 0.0)) {
                 line = straight_side(i, p, deep[i], input);
+                if (warped) {
+                    line *= edge_coverage(deep[i] - input.widths[i]);
+                }
                 break;
             }
         }
     }
 
-    let color = line + unpack_color(input.fill.xy) * fill * (1.0 - line.a);
+    var color = line + unpack_color(input.fill.xy) * fill * (1.0 - line.a);
+    if (warped) {
+        color *= edge_coverage(-min(min(deep.x, deep.y), min(deep.z, deep.w)));
+    }
     return color * layer_clip_alpha(p);
 }

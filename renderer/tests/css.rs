@@ -10,7 +10,13 @@
 //!
 //! With `ICED_CSS_OUT` set to a directory, each scene is written there as it
 //! was drawn, next to the HTML that draws it in a browser.
+//!
+//! Each renderer is also held to what Firefox draws of the same pages, in
+//! shape and position (`css/firefox/capture.py` says how those pictures are
+//! made and refreshed; `css/firefox/pull.sh` fetches them).
 #![cfg(feature = "css")]
+#[path = "css/firefox.rs"]
+mod firefox;
 #[path = "css/grids.rs"]
 mod grids;
 #[path = "css/scenes.rs"]
@@ -66,7 +72,10 @@ fn paint<R: Target + Headless>(name: &str, scale: f32, scene: impl FnOnce(&mut R
 }
 
 fn draw<R: Target + Headless>(scene: &Scene, name: &str, scale: f32) -> Vec<u8> {
-    let pixels = paint::<R>(name, scale, |renderer| scenes::draw(scene.name, renderer));
+    let pixels = paint::<R>(name, scale, |renderer| {
+        // A scene is a page: its boxes are CSS boxes.
+        renderer.with_css(|renderer| scenes::draw(scene.name, renderer));
+    });
     let size = physical_size(scale);
 
     if let Some(out) = std::env::var_os("ICED_CSS_OUT") {
@@ -143,6 +152,78 @@ fn both_renderers_draw_the_same() {
     }
 
     assert!(failed.is_empty(), "differ: {failed:?}");
+}
+
+/// Draws every scene at every scale without letters and compares it with
+/// Firefox's picture. With `ICED_FIREFOX_ALLOW` set, records what it found as
+/// what each scene may still differ by instead.
+fn matches_firefox<R: Target + Headless>(renderer: &str) {
+    scenes::NO_TEXT.set(true);
+    let allowed = firefox::allowed(renderer);
+    let record = std::env::var_os("ICED_FIREFOX_ALLOW").is_some();
+    let (mut found, mut failed) = (Vec::new(), Vec::new());
+
+    for scene in &scenes::all() {
+        for scale in SCALES {
+            let capture = format!("{}@{scale}", scene.name);
+            let reference = match firefox::picture(scene.name, scale) {
+                Ok(reference) => reference,
+                Err(error) => {
+                    failed.push(error);
+                    continue;
+                }
+            };
+            let size = physical_size(scale);
+            let ours = draw::<R>(scene, renderer, scale);
+            let pixels =
+                firefox::shape(&ours, &reference, size.width as usize, size.height as usize);
+            let limit = allowed
+                .iter()
+                .find(|(name, _)| *name == capture)
+                .map(|(_, allowed)| *allowed);
+
+            match limit {
+                Some(limit) if pixels > limit + firefox::slack(limit) => failed.push(format!(
+                    "{capture}: {pixels} pixels off Firefox, {limit} allowed"
+                )),
+                Some(limit) if pixels + firefox::slack(limit) < limit => {
+                    println!("{capture}: {pixels} pixels off Firefox, {limit} allowed: lower it");
+                }
+                None if !record => failed.push(format!("{capture}: nothing allowed yet")),
+                _ => {}
+            }
+            found.push(format!("{capture} {pixels}"));
+        }
+    }
+
+    // What this machine found, for CI to show beside what is allowed.
+    std::fs::write(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("firefox-{renderer}.txt")),
+        found.join("\n") + "\n",
+    )
+    .expect("write what was found");
+
+    if record {
+        std::fs::write(firefox::allowed_path(renderer), found.join("\n") + "\n")
+            .expect("record what is allowed");
+        return;
+    }
+    assert!(
+        failed.is_empty(),
+        "{renderer} drifted from Firefox:\n{}",
+        failed.join("\n")
+    );
+}
+
+#[test]
+fn tiny_skia_matches_firefox() {
+    matches_firefox::<iced_tiny_skia::Renderer>("tiny-skia");
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn wgpu_matches_firefox() {
+    matches_firefox::<iced_wgpu::Renderer>("wgpu");
 }
 
 /// Far more groups than fit in memory, side by side and inside one another.

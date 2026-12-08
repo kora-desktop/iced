@@ -1621,7 +1621,7 @@ dependencies = [
 [[package]]
 name = "dpi"
 version = "0.1.1"
-source = "git+https://github.com/playtron-os/winit.git?rev=8ec593e67f634e44f8edce48443eeac04636c4e4#8ec593e67f634e44f8edce48443eeac04636c4e4"
+source = "git+https://github.com/playtron-os/winit.git?rev=a483954ba15f95235bd5a7417c7dc7aeda1da58f#a483954ba15f95235bd5a7417c7dc7aeda1da58f"
 
 [[package]]
 name = "dtor"
@@ -2844,6 +2844,7 @@ dependencies = [
  "iced_wgpu",
  "image",
  "log",
+ "sha2",
  "thiserror 2.0.19",
 ]
 
@@ -8336,8 +8337,8 @@ checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
 
 [[package]]
 name = "winit"
-version = "0.30.12"
-source = "git+https://github.com/playtron-os/winit.git?rev=8ec593e67f634e44f8edce48443eeac04636c4e4#8ec593e67f634e44f8edce48443eeac04636c4e4"
+version = "0.30.13"
+source = "git+https://github.com/playtron-os/winit.git?rev=a483954ba15f95235bd5a7417c7dc7aeda1da58f#a483954ba15f95235bd5a7417c7dc7aeda1da58f"
 dependencies = [
  "ahash",
  "android-activity",

@@ -6,9 +6,46 @@ struct Globals {
     // rectangle with zero radius, so `layer_clip_alpha` stays 1.0 everywhere.
     clip_bounds: vec4<f32>,
     clip_radius: vec4<f32>,
+    // css:begin
+    // A layer drawn straight through a transformed group's matrix: from its
+    // pixels to the target's, which may have perspective, and back. Identity
+    // otherwise.
+    forward: mat3x3<f32>,
+    back: mat3x3<f32>,
+    // How many of `clips` clip it, each in the pixels its map takes the
+    // target's to.
+    clip_count: u32,
+    clips: array<WarpClip, 4>,
+    // css:end
 }
 
+// css:begin
+struct WarpClip {
+    back: mat3x3<f32>,
+    bounds: vec4<f32>,
+    radius: vec4<f32>,
+}
+// css:end
+
 @group(0) @binding(0) var<uniform> globals: Globals;
+
+// Where a pixel of the target is in the layer's own pixels.
+fn to_local(frag_pos: vec2<f32>) -> vec2<f32> {
+    // css:begin
+    let at = globals.back * vec3<f32>(frag_pos, 1.0);
+    return at.xy / at.z;
+    // css:end
+    // css:off return frag_pos;
+}
+
+// Where a point in the layer's own pixels lands, in clip space.
+fn to_clip(at: vec4<f32>) -> vec4<f32> {
+    // css:begin
+    let landed = globals.forward * vec3<f32>(at.xy, 1.0);
+    return globals.transform * vec4<f32>(landed.xy, 0.0, landed.z);
+    // css:end
+    // css:off return globals.transform * at;
+}
 
 fn rounded_box_sdf(p: vec2<f32>, size: vec2<f32>, corners: vec4<f32>) -> f32 {
     var box_half = select(corners.yz, corners.xw, p.x > 0.0);
@@ -33,8 +70,33 @@ fn stroke_coverage(outer_distance: f32, inner_distance: f32) -> f32 {
 // device pixels: down to a whole pixel, but a border thinner than a pixel is
 // one pixel wide rather than a faint anti-aliased line.
 fn snap_border_widths(widths: vec4<f32>) -> vec4<f32> {
+    // css:begin
+    // A layer drawn through a matrix comes with its widths landed already.
+    if globals.clip_count > 0u {
+        return widths;
+    }
+    // css:end
     let hairline = widths > vec4(0.0) & widths < vec4(1.0);
     return select(floor(widths + vec4(1.0e-5)), vec4(1.0), hairline);
+}
+
+// The radii of a box's corners in pixels: a browser draws a corner between
+// two drawn sides of a solid border at a whole pixel of radius.
+fn corner_radii(radii: vec4<f32>, widths: vec4<f32>, color: vec4<f32>, dash: vec2<f32>) -> vec4<f32> {
+    var out = radii;
+    // css:begin
+    if globals.clip_count == 0u && color.a > 0.0 && dash.x <= 0.0 {
+        let drawn = widths > vec4(0.0); // [top, right, bottom, left]
+        let between = vec4<bool>(
+            drawn.x && drawn.w,
+            drawn.x && drawn.y,
+            drawn.z && drawn.y,
+            drawn.z && drawn.w,
+        );
+        out = select(radii, floor(radii + vec4(1.0e-4)), between);
+    }
+    // css:end
+    return out;
 }
 
 // Signed distance from `frag_pos` to the padding edge of the box at `pos` with
@@ -225,7 +287,7 @@ fn inset_shadow_band(p: vec2<f32>, outer_distance: f32, padding_distance: f32, l
 
 // Coverage (1 = keep, 0 = discard) of a fragment under the layer's rounded
 // clip, with the same AA convention as the quad fill so trimmed corners stay
-// smooth. `frag_pos` is the fragment's physical-pixel position.
+// smooth. `frag_pos` is the fragment's position in the layer's own pixels.
 fn layer_clip_alpha(frag_pos: vec2<f32>) -> f32 {
     let center = globals.clip_bounds.xy + globals.clip_bounds.zw * 0.5;
     let dist = rounded_box_sdf(
@@ -233,7 +295,22 @@ fn layer_clip_alpha(frag_pos: vec2<f32>) -> f32 {
         globals.clip_bounds.zw,
         globals.clip_radius * 2.0
     ) / 2.0;
-    return clamp(0.5 - dist, 0.0, 1.0);
+    var alpha = clamp(0.5 - dist, 0.0, 1.0);
+    // css:begin
+    if globals.clip_count > 0u {
+        let landed = globals.forward * vec3<f32>(frag_pos, 1.0);
+        let target_pos = landed.xy / landed.z;
+        for (var i = 0u; i < min(globals.clip_count, 4u); i++) {
+            let clip = globals.clips[i];
+            let mapped = clip.back * vec3<f32>(target_pos, 1.0);
+            let at = mapped.xy / mapped.z;
+            let middle = clip.bounds.xy + clip.bounds.zw * 0.5;
+            let away = rounded_box_sdf(-(at - middle) * 2.0, clip.bounds.zw, clip.radius * 2.0) / 2.0;
+            alpha *= clamp(0.5 - away, 0.0, 1.0);
+        }
+    }
+    // css:end
+    return alpha;
 }
 
 // How far along a rounded rectangle's outline a fragment sits, clockwise from

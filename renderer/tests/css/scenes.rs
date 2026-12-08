@@ -39,7 +39,7 @@ pub const HEAD: &str = "<!DOCTYPE html><meta charset=utf-8><style>
 body { background: white; width: 320px; height: 200px; position: relative; overflow: hidden }
 div { position: absolute }
 .card { width: 80px; height: 60px; border-radius: 10px;
-  background: linear-gradient(90deg, #3478f6, #af52de); border: 2px solid #1c1c1e }
+  background: linear-gradient(90deg, #3478f6, #af52de); background-origin: border-box; border: 2px solid #1c1c1e }
 .text { font: 16px/20px F; color: white; left: 10px; top: 16px }
 .dot { width: 12px; height: 12px; border-radius: 6px; background: #ffcc00; left: 60px; top: 40px }
 </style>";
@@ -206,6 +206,10 @@ pub fn rect(x: f32, y: f32, width: f32, height: f32) -> Rectangle {
 }
 
 pub fn fill(renderer: &mut impl Renderer, bounds: Rectangle, background: impl Into<Background>) {
+    let background = match background.into() {
+        Background::Gradient(gradient) => Background::Gradient(gradient.premultiplied().rounded()),
+        color @ Background::Color(_) => color,
+    };
     renderer.fill_quad(
         Quad {
             bounds,
@@ -283,20 +287,28 @@ pub fn card(renderer: &mut impl Target, bounds: Rectangle, content: &str) {
                 .add_stop(1.0, purple),
         )),
     );
-    let at = bounds.position();
+    let at = inside(bounds);
     label(
         renderer,
         content,
-        Point::new(at.x + 12.0, at.y + 18.0),
+        Point::new(at.x + 10.0, at.y + 16.0),
         16.0,
         Color::WHITE,
     );
 }
 
+/// The corner of a card's padding box. A browser lays a border out as wide
+/// as it is drawn: whole device pixels, at least one.
+fn inside(card: Rectangle) -> Point {
+    let scale = SCALE.get();
+    let border = (2.0 * scale).floor().max(1.0) / scale;
+    Point::new(card.x + border, card.y + border)
+}
+
 pub fn dot(renderer: &mut impl Renderer, card: Rectangle) {
     renderer.fill_quad(
         Quad {
-            bounds: rect(card.x + 62.0, card.y + 42.0, 12.0, 12.0),
+            bounds: rect(inside(card).x + 60.0, inside(card).y + 40.0, 12.0, 12.0),
             border: border::rounded(6.0),
             snap: true,
             ..Quad::default()
@@ -534,12 +546,15 @@ fn large_blur(renderer: &mut impl Target) {
     });
 }
 
+pub fn between(degrees: f32, from: Color, to: Color) -> Gradient {
+    gradient::Linear::new(Degrees(degrees))
+        .add_stop(0.0, from)
+        .add_stop(1.0, to)
+        .into()
+}
+
 pub fn across(degrees: f32, from: Color, to: Color) -> Background {
-    Background::Gradient(Gradient::Linear(
-        gradient::Linear::new(Radians::from(Degrees(degrees)))
-            .add_stop(0.0, from)
-            .add_stop(1.0, to),
-    ))
+    between(degrees, from, to).into()
 }
 
 fn blends(renderer: &mut impl Target) {
@@ -616,10 +631,18 @@ fn masks(renderer: &mut impl Target) {
         bounds,
         |renderer| card(renderer, bounds, "Fade out"),
         |renderer| {
-            fill(
-                renderer,
-                bounds,
-                across(90.0, Color::BLACK, Color::TRANSPARENT),
+            // A mask is painted like a background: inside the rounded border box.
+            let Background::Gradient(fade) = across(90.0, Color::BLACK, Color::TRANSPARENT) else {
+                unreachable!()
+            };
+            renderer.fill_quad(
+                Quad {
+                    bounds,
+                    border: border::rounded(10.0),
+                    snap: true,
+                    ..Quad::default()
+                },
+                Background::Gradient(fade.premultiplied().rounded()),
             );
         },
     );
@@ -671,26 +694,31 @@ fn tiled<R: Renderer>(
     renderer.with_group(tile, &group, draw);
 }
 
+/// Fills `area` with a gradient that repeats.
+pub fn fill_tiled(
+    renderer: &mut impl Renderer,
+    tile: Rectangle,
+    area: Rectangle,
+    picture: impl Into<Gradient>,
+) {
+    let tile = gradient::Tile {
+        bounds: tile,
+        step: tile.size(),
+    };
+    fill(renderer, area, picture.into().tiled(tile));
+}
+
 fn tiles(renderer: &mut impl Target) {
     let gray = hex(0x8e8e93);
     let tile = rect(10.0, 10.0, 10.0, 10.0);
-    tiled(
+    fill_tiled(
         renderer,
         tile,
         rect(10.0, 10.0, 90.0, 80.0),
-        tile.size(),
-        |renderer| {
-            fill(
-                renderer,
-                tile,
-                Background::Gradient(Gradient::Radial(
-                    gradient::Radial::new(Point::new(0.5, 0.5), 0.5)
-                        .add_stop(0.0, gray)
-                        .add_stop(0.4, gray)
-                        .add_stop(0.5, Color { a: 0.0, ..gray }),
-                )),
-            );
-        },
+        gradient::Radial::new(Point::new(0.5, 0.5), 0.5)
+            .add_stop(0.0, gray)
+            .add_stop(0.4, gray)
+            .add_stop(0.5, Color { a: 0.0, ..gray }),
     );
 
     let (pixels, width, height) = picture();
@@ -714,18 +742,16 @@ fn tiles(renderer: &mut impl Target) {
 
     let tile = rect(10.0, 110.0, 30.0, 20.0);
     let row = rect(10.0, 110.0, 90.0, 20.0);
-    tiled(renderer, tile, row, tile.size(), |renderer| {
-        fill(renderer, tile, across(90.0, hex(0x3478f6), hex(0xaf52de)));
-    });
+    let picture = between(90.0, hex(0x3478f6), hex(0xaf52de));
+    fill_tiled(renderer, tile, row, picture);
 
     let bounds = rect(125.0, 110.0, 80.0, 70.0);
     let turned = Matrix::rotate(Degrees(15.0)).around(bounds.center());
     renderer.with_group(bounds, &turned.into(), |renderer| {
         renderer.with_layer_rounded(bounds, 20.0.into(), |renderer| {
             let tile = rect(125.0, 110.0, 20.0, 14.0);
-            tiled(renderer, tile, bounds, tile.size(), |renderer| {
-                fill(renderer, tile, across(180.0, hex(0xffcc00), hex(0xff2d55)));
-            });
+            let picture = between(180.0, hex(0xffcc00), hex(0xff2d55));
+            fill_tiled(renderer, tile, bounds, picture);
         });
     });
 
@@ -934,7 +960,7 @@ fn backdrop(renderer: &mut impl Target) {
         fade_end: 1.0,
         saturation: 1.5,
         software: true,
-        snap: false,
+        snap: true,
     });
     renderer.with_post_blur_layer(bounds, |renderer| {
         renderer.fill_quad(

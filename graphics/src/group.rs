@@ -5,8 +5,8 @@
 //! picture of their own, no larger than the frame, that holds only what can
 //! show. Every renderer then draws them as it draws a frame, and composites
 //! the picture with [`Picture::matrix`].
-use crate::core::renderer::{Blend, Group, Tile};
-use crate::core::{Matrix, Point, Rectangle, Size, Transformation, border};
+use crate::core::renderer::{Blend, Group, Panel, Quad, Tile};
+use crate::core::{Matrix, Point, Rectangle, Size, Transformation, Vector, border};
 use crate::filter;
 
 /// How many groups one frame may composite.
@@ -43,6 +43,12 @@ pub struct Picture {
     /// Whether the picture must be as large as the frame, because something
     /// in it can only draw on a target of that size.
     pub full: bool,
+    /// Where each point of the picture is in the group's own lengths, before
+    /// its transform.
+    pub unscale: Transformation,
+    /// How far the box moves to put its corner on the pixel grid when it is
+    /// drawn straight through its matrix, as a browser places it.
+    pub to_grid: Vector,
 }
 
 impl Picture {
@@ -60,6 +66,17 @@ impl Picture {
             .bounds(drawn)
             .map_or(Some(self.clip), |bounds| bounds.intersection(&self.clip))
             .unwrap_or(Rectangle::new(self.clip.position(), Size::ZERO))
+    }
+
+    /// Whether the picture is put down as it is, so that its layers can be
+    /// drawn straight through its matrix instead: nothing fades, filters,
+    /// blends, masks or repeats it.
+    pub fn plain(&self) -> bool {
+        self.opacity >= 1.0
+            && self.filters.is_empty()
+            && self.blend == Blend::Normal
+            && self.tile.is_none()
+            && !self.full
     }
 
     /// Whether every pixel of the picture lands on one pixel below, at the
@@ -143,10 +160,41 @@ fn nowhere() -> Transformation {
     Transformation::translate(-1.0e6, -1.0e6)
 }
 
+/// A transform that starts from the corner of the group on the pixel grid, as
+/// a browser places a transformed box before transforming it.
+fn on_whole_pixel(transform: Matrix, bounds: Rectangle, at: &Place) -> Matrix {
+    // Only moving and scaling evenly keeps the box on the grid.
+    if transform == Matrix::IDENTITY || transform.as_transformation().is_none() {
+        return transform;
+    }
+    let shift = to_grid(bounds, at);
+    Matrix::translate(shift.x, shift.y) * transform
+}
+
+/// How far a browser moves a transformed box to put its corner on the pixel
+/// grid, in the lengths below it.
+fn to_grid(bounds: Rectangle, at: &Place) -> Vector {
+    let scale = at.transformation.scale_factor() * at.scale_factor;
+    let corner = bounds.position() * at.transformation;
+    let snap = |value: f32| {
+        let pixels = value * at.scale_factor;
+        // A browser measures in sixtieths of a pixel, so a corner half a
+        // pixel off rounds up even when floats land just below the half.
+        let half = if crate::core::css::ENABLED {
+            0.501
+        } else {
+            0.5
+        };
+        ((pixels + half).floor() - pixels) / scale
+    };
+    Vector::new(snap(corner.x), snap(corner.y))
+}
+
 /// Decides where the contents of a group are recorded.
 pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -> Placement {
     let opacity = group.opacity.clamp(0.0, 1.0);
-    let moved = group.transform.as_transformation();
+    let transform = on_whole_pixel(group.transform, bounds, &at);
+    let moved = transform.as_transformation();
 
     if opacity >= 1.0
         && group.filters.is_empty()
@@ -163,10 +211,31 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
         return Placement::Direct(nowhere());
     }
 
+    // A picture that fades, filters, blends or tiles is never drawn through
+    // its matrix, so it is drawn as a browser draws such a picture.
+    let composited = crate::core::css::ENABLED
+        && (opacity < 1.0
+            || !group.filters.is_empty()
+            || group.blend != Blend::Normal
+            || group.tile.is_some());
+
     // Moving and scaling evenly is drawn at full quality inside the picture.
     let (transformation, matrix) = match moved {
         Some(transformation) => (at.transformation * transformation, Matrix::IDENTITY),
-        None => (at.transformation, group.transform.within(at.transformation)),
+        None => {
+            let matrix = transform.within(at.transformation);
+            // A browser puts the box's corner on the pixel grid first, then
+            // transforms it.
+            if crate::core::css::ENABLED {
+                let shift = to_grid(bounds, &at) * at.transformation;
+                (
+                    at.transformation,
+                    Matrix::translate(shift.x, shift.y) * matrix,
+                )
+            } else {
+                (at.transformation, matrix)
+            }
+        }
     };
 
     let filters = filter::steps(&group.filters, transformation.scale_factor());
@@ -177,23 +246,47 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
     } else {
         region(drawn, reach, matrix, at)
     };
-    let scale = raster_scale(matrix, region)
-        .min(at.frame.width / region.width)
-        .min(at.frame.height / region.height);
+    // A browser draws a resampled picture in the box's own lengths, its
+    // corner on a whole pixel of the picture, which can add a pixel each side.
+    let from_box = crate::core::css::ENABLED && matrix != Matrix::IDENTITY && group.tile.is_none();
+    let room = if from_box { 2.0 / at.scale_factor } else { 0.0 };
+    let scale = raster_scale(matrix, region, composited)
+        .min((at.frame.width - room) / region.width)
+        .min((at.frame.height - room) / region.height);
+    let region = if from_box {
+        from_corner(region, drawn.position(), scale * at.scale_factor)
+    } else {
+        region
+    };
     let size = Size::new(region.width * scale, region.height * scale);
 
     let tile = group.tile.map(|tile| {
         let corner = Transformation::translate(-region.x, -region.y);
         let shrink = Transformation::scale(scale) * corner;
+        let pixel = 1.0 / at.scale_factor;
+        let whole = |value: f32| (value * at.scale_factor).round() * pixel;
         let apart = |step: f32, length: f32| (step * transformation.scale_factor()).max(length);
+        let mut area = tile.area * transformation;
+        if matrix == Matrix::IDENTITY {
+            let (right, bottom) = (whole(area.x + area.width), whole(area.y + area.height));
+            area.x = whole(area.x);
+            area.y = whole(area.y);
+            area.width = right - area.x;
+            area.height = bottom - area.y;
+        }
         Tile {
-            area: tile.area * transformation * shrink,
+            area: area * shrink,
             step: Size::new(
                 apart(tile.step.width, drawn.width) * scale,
                 apart(tile.step.height, drawn.height) * scale,
             ),
         }
     });
+
+    let stretched = group
+        .tile
+        .filter(|_| crate::core::css::ENABLED)
+        .map(|tile| stretch_tiles(tile, drawn, matrix, transformation, scale, &at));
 
     // Every filter draws the picture again.
     let area = size.width * size.height;
@@ -209,14 +302,22 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
         });
     }
 
-    let to_picture = Transformation::scale(scale) * Transformation::translate(-region.x, -region.y);
+    // A tile fills its picture from the corner, wherever the first one lands.
+    let corner = if tile.is_some() {
+        drawn.position()
+    } else {
+        region.position()
+    };
+    let to_picture = Transformation::scale(scale) * Transformation::translate(-corner.x, -corner.y);
     let from_picture =
         Matrix::translate(region.x, region.y) * Matrix::scale(1.0 / scale, 1.0 / scale);
 
     Placement::Picture(
         Picture {
-            size,
-            matrix: matrix * from_picture,
+            size: stretched.map_or(size, |(size, _, _)| size),
+            matrix: stretched.map_or(matrix * from_picture, |(_, from_picture, _)| {
+                matrix * from_picture
+            }),
             clip: at.clip,
             clip_radius: at.clip_radius,
             filters: filter::steps(&group.filters, transformation.scale_factor() * scale),
@@ -226,27 +327,103 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
             } else {
                 group.blend
             },
-            tile,
+            tile: stretched.map_or(tile, |(_, _, tile)| Some(tile)),
             full: false,
+            unscale: Transformation::translate(region.x, region.y)
+                * Transformation::scale(1.0 / scale),
+            // A resampled picture's matrix has it already.
+            to_grid: if group.transform == Matrix::IDENTITY
+                || (crate::core::css::ENABLED && moved.is_none())
+            {
+                Vector::ZERO
+            } else {
+                to_grid(bounds, &at) * transformation
+            },
         },
         to_picture * transformation,
     )
 }
 
-/// All of a tile, starting on a whole pixel if it can.
-fn whole(drawn: Rectangle, matrix: Matrix, at: Place) -> Rectangle {
-    let pixel = 1.0 / at.scale_factor;
-    let snap = |value: f32| {
-        if matrix == Matrix::IDENTITY {
-            (value * at.scale_factor).round() * pixel
+/// Repeats a tile as a browser repeats a background: it draws the tile once
+/// into whole pixels and stretches that over every copy, the first copy
+/// starting on a whole pixel and the last ending on the area's edge.
+///
+/// Returns the picture's size, the matrix from it to the group's lengths, and
+/// the tiles in the picture's lengths.
+fn stretch_tiles(
+    tile: Tile,
+    drawn: Rectangle,
+    matrix: Matrix,
+    transformation: Transformation,
+    scale: f32,
+    at: &Place,
+) -> (Size, Matrix, Tile) {
+    let pixels = at.scale_factor;
+    let snap = matrix == Matrix::IDENTITY;
+    let whole = |value: f32| {
+        if snap {
+            (value * pixels).round() / pixels
         } else {
             value
         }
     };
+    // Along one axis: where the first copy starts, how long each shows, how
+    // far apart they are, and where the copies show.
+    let along = |start: f32, length: f32, step: f32, from: f32, size: f32| {
+        let step = step.max(length);
+        let first = start + ((from - start) / step + 1.0e-4).floor() * step;
+        let (begin, end) = (whole(from), whole(from + size));
+        if !snap {
+            return (first, length, step, begin, end);
+        }
+        let snapped = (first * pixels + 0.501).floor() / pixels;
+        let grown = (end - snapped) / (from + size - first).max(1.0e-4);
+        (
+            snapped,
+            length * grown,
+            length * grown + step - length,
+            begin,
+            end,
+        )
+    };
+    let placed = tile.area * transformation;
+    let step = tile.step * transformation.scale_factor();
+    let (x, width, across, left, right) =
+        along(drawn.x, drawn.width, step.width, placed.x, placed.width);
+    let (y, height, down, top, bottom) =
+        along(drawn.y, drawn.height, step.height, placed.y, placed.height);
+
+    let texels = |length: f32| (length * scale * pixels).round().max(1.0) / pixels;
+    let size = Size::new(texels(drawn.width), texels(drawn.height));
+    let (stretch_x, stretch_y) = (width / size.width, height / size.height);
+
+    (
+        size,
+        Matrix::translate(x, y) * Matrix::scale(stretch_x, stretch_y),
+        Tile {
+            area: Rectangle::new(
+                Point::new((left - x) / stretch_x, (top - y) / stretch_y),
+                Size::new((right - left) / stretch_x, (bottom - top) / stretch_y),
+            ),
+            step: Size::new(across / stretch_x, down / stretch_y),
+        },
+    )
+}
+
+/// All of a tile, as whole pixels that start on one if they can.
+fn whole(drawn: Rectangle, matrix: Matrix, at: Place) -> Rectangle {
+    let pixel = 1.0 / at.scale_factor;
+    let round = |value: f32| (value * at.scale_factor).round() * pixel;
+    let up = |value: f32| (value * at.scale_factor - 0.01).ceil() * pixel;
+    let position = if matrix == Matrix::IDENTITY {
+        Point::new(round(drawn.x), round(drawn.y))
+    } else {
+        drawn.position()
+    };
 
     Rectangle::new(
-        Point::new(snap(drawn.x), snap(drawn.y)),
-        Size::new(drawn.width.max(pixel), drawn.height.max(pixel)),
+        position,
+        Size::new(up(drawn.width).max(pixel), up(drawn.height).max(pixel)),
     )
 }
 
@@ -311,13 +488,44 @@ fn fit(region: Rectangle, visible: Rectangle, size: Size) -> Rectangle {
     Rectangle::new(Point::new(x, y), Size::new(width, height))
 }
 
+/// `region` grown to whole pixels counted from `corner`, `pixels` to a length.
+fn from_corner(region: Rectangle, corner: Point, pixels: f32) -> Rectangle {
+    let left = ((region.x - corner.x) * pixels + 1.0e-3).floor();
+    let top = ((region.y - corner.y) * pixels + 1.0e-3).floor();
+    let right = ((region.x + region.width - corner.x) * pixels - 1.0e-3).ceil();
+    let bottom = ((region.y + region.height - corner.y) * pixels - 1.0e-3).ceil();
+    Rectangle::new(
+        Point::new(corner.x + left / pixels, corner.y + top / pixels),
+        Size::new(
+            (right - left).max(1.0) / pixels,
+            (bottom - top).max(1.0) / pixels,
+        ),
+    )
+}
+
 /// How far to enlarge the contents of a picture so that `matrix` does not
 /// stretch its pixels. It moves in steps, so that a group that grows slowly
 /// does not draw its text at a new size on every frame.
-fn raster_scale(matrix: Matrix, region: Rectangle) -> f32 {
+fn raster_scale(matrix: Matrix, region: Rectangle, composited: bool) -> f32 {
+    // A browser draws a composited picture at the larger of the stretches it
+    // measures, and at its own size under perspective.
+    if composited {
+        let scale = matrix
+            .scale_factors()
+            .map_or(1.0, |(major, minor)| major.max(minor));
+        return if scale.is_finite() {
+            scale.clamp(1.0 / 16.0, MAX_SCALE)
+        } else {
+            1.0
+        };
+    }
     let scale = matrix.scale_at(region.center());
     if !scale.is_finite() || (scale - 1.0).abs() < 1.0e-3 {
         return 1.0;
+    }
+    // A browser draws a still transform at its own scale.
+    if crate::core::css::ENABLED {
+        return scale.clamp(1.0 / 16.0, MAX_SCALE);
     }
 
     let steps = (scale.max(1.0e-3).log2() * 2.0 - 1.0e-3).ceil();
@@ -335,6 +543,200 @@ fn approximate(group: &Group, bounds: Rectangle) -> Transformation {
         .map_or(Transformation::IDENTITY, |to| {
             Transformation::translate(to.x - center.x, to.y - center.y)
         })
+}
+
+/// A flat map with perspective, from points on one canvas to another, in
+/// pixels: a point lands at the first two parts of `h * [x, y, 1]` divided by
+/// the third. Rows first.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Homography(pub [f32; 9]);
+
+impl Homography {
+    /// Where a [`Matrix`] in lengths takes the points of the plane it draws,
+    /// in pixels of the given scale factor.
+    pub fn new(matrix: Matrix, scale_factor: f32) -> Self {
+        let c = matrix.to_columns();
+        let (k, i) = (scale_factor, 1.0 / scale_factor);
+        Self([
+            c[0],
+            c[4],
+            c[12] * k,
+            c[1],
+            c[5],
+            c[13] * k,
+            c[3] * i,
+            c[7] * i,
+            c[15],
+        ])
+    }
+
+    /// The map back.
+    pub fn inverse(&self) -> Option<Self> {
+        let [a, b, c, d, e, f, g, h, i] = self.0;
+        let det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+        if det.abs() < 1.0e-12 || !det.is_finite() {
+            return None;
+        }
+        let inv = 1.0 / det;
+        Some(Self(
+            [
+                e * i - f * h,
+                c * h - b * i,
+                b * f - c * e,
+                f * g - d * i,
+                a * i - c * g,
+                c * d - a * f,
+                d * h - e * g,
+                b * g - a * h,
+                a * e - b * d,
+            ]
+            .map(|value| value * inv),
+        ))
+    }
+
+    /// The map that applies `first`, then this one.
+    pub fn after(&self, first: &Self) -> Self {
+        let (a, b) = (&self.0, &first.0);
+        Self(std::array::from_fn(|index| {
+            let (row, column) = (index / 3, index % 3);
+            (0..3).map(|k| a[row * 3 + k] * b[k * 3 + column]).sum()
+        }))
+    }
+
+    /// Where a point lands, unless it lands behind the eye.
+    pub fn map(&self, [x, y]: [f32; 2]) -> Option<[f32; 2]> {
+        let m = &self.0;
+        let w = m[6] * x + m[7] * y + m[8];
+        (w > 1.0e-4).then(|| {
+            [
+                (m[0] * x + m[1] * y + m[2]) / w,
+                (m[3] * x + m[4] * y + m[5]) / w,
+            ]
+        })
+    }
+
+    /// Whether lines that are apart stay parallel.
+    pub fn is_flat(&self) -> bool {
+        self.0[6].abs() < 1.0e-6 && self.0[7].abs() < 1.0e-6 && (self.0[8] - 1.0).abs() < 1.0e-6
+    }
+
+    /// The box around where a rectangle lands, unless part of it lands
+    /// behind the eye.
+    pub fn bounds(&self, rectangle: Rectangle) -> Option<Rectangle> {
+        let (x0, y0) = (rectangle.x, rectangle.y);
+        let (x1, y1) = (x0 + rectangle.width, y0 + rectangle.height);
+        let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+            .map(|corner| self.map(corner))
+            .into_iter()
+            .collect::<Option<Vec<_>>>()?;
+        let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+        for [x, y] in corners {
+            lo = [lo[0].min(x), lo[1].min(y)];
+            hi = [hi[0].max(x), hi[1].max(y)];
+        }
+        Some(Rectangle::new(
+            Point::new(lo[0], lo[1]),
+            Size::new(hi[0] - lo[0], hi[1] - lo[1]),
+        ))
+    }
+}
+
+/// A quad in the lengths `layout` takes it to.
+pub fn laid(mut quad: Quad, layout: Transformation) -> Quad {
+    let scale = layout.scale_factor();
+    quad.bounds = quad.bounds * layout;
+    quad.border.width *= scale;
+    quad.border.sides = quad
+        .border
+        .sides
+        .map(|sides| sides.map(|side| side * scale));
+    quad.border.radius = quad.border.radius * scale;
+    quad.shadow.offset *= scale;
+    quad.shadow.blur_radius *= scale;
+    quad
+}
+
+/// A border whose widths, laid out on whole pixels and then stretched by
+/// `sx` and `sy`, land on whole pixels again, in the quad's own lengths.
+pub fn landed_border(
+    mut border: border::Border,
+    layout: Transformation,
+    scale_factor: f32,
+    sx: f32,
+    sy: f32,
+) -> border::Border {
+    let k = scale_factor * layout.scale_factor();
+    let (sx, sy) = (sx.abs(), sy.abs());
+    let mut index = 0;
+    border.sides = Some(border.widths().map(|width| {
+        let stretch = if index % 2 == 0 { sy } else { sx };
+        index += 1;
+        if width <= 0.0 {
+            return 0.0;
+        }
+        let laid = (width * k + 1.0e-3).floor().max(1.0);
+        (laid * stretch).round().max(1.0) / stretch / k
+    }));
+    border
+}
+
+/// A quad's border scaled evenly by `scale` inside a group, its widths laid out
+/// on whole pixels and then landed on whole pixels again, as a browser draws
+/// a scaled box. It keeps one width for every side when it had one.
+pub fn scaled_border(border: border::Border, scale: f32, scale_factor: f32) -> border::Border {
+    if !crate::core::css::ENABLED || (scale - 1.0).abs() < 1.0e-6 || scale <= 0.0 {
+        return border;
+    }
+    let mut landed = landed_border(border, Transformation::IDENTITY, scale_factor, scale, scale);
+    if border.sides.is_none() {
+        landed.width = landed.widths()[0];
+        landed.sides = None;
+    }
+    landed
+}
+
+/// A panel moved and stretched by `[sx, sy, tx, ty]`, on whole pixels as a browser puts it.
+pub fn upright_panel(mut panel: Panel, [sx, sy, tx, ty]: [f32; 4], scale_factor: f32) -> Panel {
+    let k = scale_factor;
+    let b = panel.bounds;
+    let (x, y) = (b.x * k * sx + tx, b.y * k * sy + ty);
+    panel.bounds = Rectangle {
+        x: x / k,
+        y: y / k,
+        width: b.width * sx,
+        height: b.height * sy,
+    };
+    panel.radii = panel
+        .radii
+        .map(|radius| Size::new(radius.width * sx, radius.height * sy));
+    for (index, side) in panel.sides.iter_mut().enumerate() {
+        let stretch = if index % 2 == 0 { sy } else { sx };
+        if side.width > 0.0 {
+            // Laid out on whole pixels, then stretched onto whole pixels.
+            let laid = (side.width * k + 1.0e-3).floor().max(1.0);
+            side.width = ((laid * stretch).round().max(1.0) + 1.0e-3) / k;
+        }
+    }
+    panel
+}
+
+/// A quad moved and stretched by `[sx, sy, tx, ty]` onto whole pixels, back in its own
+/// lengths.
+pub fn upright_quad(mut quad: Quad, [sx, sy, tx, ty]: [f32; 4], scale_factor: f32) -> Quad {
+    let k = scale_factor;
+    let b = quad.bounds * k;
+    let land =
+        |value: f32, scale: f32, shift: f32| ((value * scale + shift).round() - shift) / scale / k;
+    let (x0, y0) = (land(b.x, sx, tx), land(b.y, sy, ty));
+    let (x1, y1) = (land(b.x + b.width, sx, tx), land(b.y + b.height, sy, ty));
+    quad.bounds = Rectangle {
+        x: x0,
+        y: y0,
+        width: x1 - x0,
+        height: y1 - y0,
+    };
+    quad.snap = false;
+    quad
 }
 
 #[cfg(test)]
@@ -402,7 +804,11 @@ mod tests {
             else {
                 panic!("a picture");
             };
-            assert!(picture.size.width <= 400.0 && picture.size.height <= 300.0);
+            assert!(
+                picture.size.width <= 400.0 && picture.size.height <= 300.0,
+                "{:?}",
+                picture.size
+            );
         }
     }
 
@@ -424,7 +830,10 @@ mod tests {
         assert_eq!(picture.size, Size::new(20.0, 20.0));
         let tile = picture.tile.expect("a tile");
         assert_eq!(tile.step, Size::new(20.0, 30.0));
-        assert_eq!(tile.area.x, -600.0);
+        assert_eq!(
+            picture.matrix.bounds(tile.area).map(|area| area.x),
+            Some(-1000.0)
+        );
         assert_eq!(
             picture.area(),
             Rectangle::new(Point::ORIGIN, Size::new(400.0, 100.0))
