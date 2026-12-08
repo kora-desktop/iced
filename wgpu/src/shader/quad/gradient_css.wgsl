@@ -212,7 +212,8 @@ fn gradient_css(
     }
     let corner = input.shadow_offset;
     let size = input.shadow_blur_spread_dash.xy;
-    let texels = max(round(size), vec2<f32>(1.0));
+    // A browser rounds half a texel up; `round` would take the even one.
+    let texels = max(floor(size + 0.5), vec2<f32>(1.0));
     let at = clamp((tile.xy - corner) / size * texels, vec2<f32>(0.5), texels - 0.5) - 0.5;
     let first = floor(at);
     let second = min(first + 1.0, texels - 1.0) + corner + 0.5;
