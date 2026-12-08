@@ -817,6 +817,9 @@ impl Uniforms {
         warp: Option<&Warp>,
     ) -> Uniforms {
         let forward = warp.map_or(IDENTITY, Warp::forward);
+        let back = warp.map_or(IDENTITY, |warp| {
+            warp.forward().inverse().unwrap_or(IDENTITY)
+        });
         let mut clips = [[0.0; 20]; WARP_CLIPS];
         let mut clip_count = 0;
         for (slot, clip) in clips
@@ -838,7 +841,7 @@ impl Uniforms {
             clip_bounds: clip.bounds,
             clip_radius: clip.radius,
             forward: columns(&forward),
-            back: columns(&forward.inverse().unwrap_or(IDENTITY)),
+            back: columns(&back),
             clip_count,
             _clip_padding: [0; 3],
             clips,
