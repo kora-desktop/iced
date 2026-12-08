@@ -193,6 +193,13 @@ fn matches_firefox<R: Target + Headless>(renderer: &str) {
         }
     }
 
+    // What this machine found, for CI to show beside what is allowed.
+    std::fs::write(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("firefox-{renderer}.txt")),
+        found.join("\n") + "\n",
+    )
+    .expect("write what was found");
+
     if record {
         std::fs::write(firefox::allowed_path(renderer), found.join("\n") + "\n")
             .expect("record what is allowed");
