@@ -155,12 +155,10 @@ pub fn drawable(layer: &Layer, flat: bool) -> bool {
                 .all(|(quad, background)| projectable(quad, background)))
 }
 
-/// Whether a quad can be drawn through a map with perspective: one color,
-/// no shadow, no dashes.
-pub fn projectable(quad: &Quad, background: &Background) -> bool {
-    matches!(background, Background::Color(_))
-        && quad.shadow.color.a <= 0.0
-        && quad.border.dash.is_none()
+/// Whether a quad can be drawn through a map with perspective: one without
+/// a shadow.
+pub fn projectable(quad: &Quad, _background: &Background) -> bool {
+    quad.shadow.color.a <= 0.0
 }
 
 /// Draws one layer of a picture straight onto `pixels` through `warp`.
@@ -274,14 +272,27 @@ pub fn draw_layer(
                     Some(flat),
                 );
             }
-            None => projected(
-                &laid(*quad, layout),
-                background,
-                scale_factor,
-                pixels,
-                &mask,
-                &warp.map,
-            ),
+            None if matches!(background, Background::Color(_))
+                && quad.border.dash.is_none()
+                && !upright_pieces(quad) =>
+            {
+                projected(
+                    &laid(*quad, layout),
+                    background,
+                    scale_factor,
+                    pixels,
+                    &mask,
+                    &warp.map,
+                );
+            }
+            None => {
+                let transformation = Transformation::scale(scale_factor) * layout;
+                if let Some((picture, x, y)) =
+                    drawn_upright(engine, quad, background, transformation)
+                {
+                    sample_through(&picture, x, y, pixels, &mask, bounds, warp);
+                }
+            }
         }
     }
     for (_, panel) in panels {
@@ -303,27 +314,51 @@ fn textured(
     pixels: &mut tiny_skia::PixmapMut<'_>,
     clip: &tiny_skia::Mask,
 ) -> bool {
+    if !upright_pieces(quad) {
+        return false;
+    }
+    if let Some((picture, x, y)) = drawn_upright(engine, quad, background, transformation) {
+        pixels.draw_pixmap(
+            0,
+            0,
+            picture.as_ref(),
+            &tiny_skia::PixmapPaint {
+                quality: tiny_skia::FilterQuality::Bilinear,
+                ..tiny_skia::PixmapPaint::default()
+            },
+            tiny_skia::Transform::from_translate(x, y).post_concat(flat),
+            Some(clip),
+        );
+    }
+    true
+}
+
+/// Whether a browser draws a quad under a rotation, skew or perspective from
+/// pieces it rendered upright: a rounded border without a shadow.
+fn upright_pieces(quad: &Quad) -> bool {
     let rounded = <[f32; 4]>::from(quad.border.radius)
         .iter()
         .any(|radius| *radius > 0.0);
     let bordered = quad.border.widths().iter().any(|width| *width > 0.0);
-    if !rounded || !bordered || quad.shadow.color.a > 0.0 {
-        return false;
-    }
+    rounded && bordered && quad.shadow.color.a <= 0.0
+}
+
+/// A quad drawn upright through `transformation` into a picture of its own,
+/// a pixel larger all round, with where the picture's corner is.
+fn drawn_upright(
+    engine: &mut Engine,
+    quad: &Quad,
+    background: &Background,
+    transformation: Transformation,
+) -> Option<(tiny_skia::Pixmap, f32, f32)> {
     let local = quad.bounds * transformation;
     let (x, y) = (local.x - 1.0, local.y - 1.0);
     let width = (local.width + 2.0).ceil();
     let height = (local.height + 2.0).ceil();
-    let Some(mut picture) = tiny_skia::Pixmap::new(width as u32, height as u32) else {
-        return true;
-    };
-    let Some(mut mask) = tiny_skia::Mask::new(width as u32, height as u32) else {
-        return true;
-    };
+    let mut picture = tiny_skia::Pixmap::new(width as u32, height as u32)?;
+    let mut mask = tiny_skia::Mask::new(width as u32, height as u32)?;
     mask.fill_path(
-        &tiny_skia::PathBuilder::from_rect(
-            tiny_skia::Rect::from_xywh(0.0, 0.0, width, height).expect("Picture rectangle"),
-        ),
+        &tiny_skia::PathBuilder::from_rect(tiny_skia::Rect::from_xywh(0.0, 0.0, width, height)?),
         tiny_skia::FillRule::Winding,
         false,
         identity(),
@@ -338,18 +373,90 @@ fn textured(
         false,
         None,
     );
-    pixels.draw_pixmap(
-        0,
-        0,
-        picture.as_ref(),
-        &tiny_skia::PixmapPaint {
-            quality: tiny_skia::FilterQuality::Bilinear,
-            ..tiny_skia::PixmapPaint::default()
-        },
-        tiny_skia::Transform::from_translate(x, y).post_concat(flat),
-        Some(clip),
+    Some((picture, x, y))
+}
+
+/// Puts down a picture whose corner is at `(x, y)` before `warp`, sampling
+/// it bilinearly at where each pixel's centre lands back.
+fn sample_through(
+    picture: &tiny_skia::Pixmap,
+    x: f32,
+    y: f32,
+    pixels: &mut tiny_skia::PixmapMut<'_>,
+    mask: &tiny_skia::Mask,
+    bounds: Rectangle,
+    warp: &Warp,
+) {
+    let local = Rectangle::new(
+        crate::core::Point::new(x, y),
+        Size::new(picture.width() as f32, picture.height() as f32),
     );
-    true
+    let Some(path) = through(&engine::rounded_rectangle(local, [0.0; 4]), &warp.map) else {
+        return;
+    };
+    let frame = Rectangle::with_size(Size::new(pixels.width() as f32, pixels.height() as f32));
+    let Some(shown) = rectangle(path.bounds())
+        .intersection(&bounds)
+        .and_then(|shown| shown.intersection(&frame))
+    else {
+        return;
+    };
+    let (w, h) = (picture.width() as i32, picture.height() as i32);
+    let texels = picture.pixels();
+    let texel = |i: i32, j: i32| -> [f32; 4] {
+        if i < 0 || j < 0 || i >= w || j >= h {
+            return [0.0; 4];
+        }
+        let c = texels[(j * w + i) as usize];
+        [c.red(), c.green(), c.blue(), c.alpha()].map(f32::from)
+    };
+    let width = pixels.width() as usize;
+    let coverage = mask.data();
+    let out = pixels.pixels_mut();
+    for py in shown.y.floor() as usize..(shown.y + shown.height).ceil() as usize {
+        for px in shown.x.floor() as usize..(shown.x + shown.width).ceil() as usize {
+            let index = py * width + px;
+            let cover = f32::from(coverage[index]) / 255.0;
+            if cover <= 0.0 {
+                continue;
+            }
+            let Some([u, v]) = warp.back.map([px as f32 + 0.5, py as f32 + 0.5]) else {
+                continue;
+            };
+            let (u, v) = (u - x - 0.5, v - y - 0.5);
+            let (i, j) = (u.floor(), v.floor());
+            let (fu, fv) = (u - i, v - j);
+            let (i, j) = (i as i32, j as i32);
+            let [a, b, c, d] = [
+                texel(i, j),
+                texel(i + 1, j),
+                texel(i, j + 1),
+                texel(i + 1, j + 1),
+            ];
+            let mut color = [0.0; 4];
+            for k in 0..4 {
+                color[k] = ((a[k] * (1.0 - fu) + b[k] * fu) * (1.0 - fv)
+                    + (c[k] * (1.0 - fu) + d[k] * fu) * fv)
+                    * cover;
+            }
+            if color[3] <= 0.0 {
+                continue;
+            }
+            let under = out[index];
+            let keep = 1.0 - color[3] / 255.0;
+            let blend =
+                |top: f32, below: u8| (top + f32::from(below) * keep).round().min(255.0) as u8;
+            let alpha = blend(color[3], under.alpha());
+            if let Some(pixel) = tiny_skia::PremultipliedColorU8::from_rgba(
+                blend(color[0], under.red()).min(alpha),
+                blend(color[1], under.green()).min(alpha),
+                blend(color[2], under.blue()).min(alpha),
+                alpha,
+            ) {
+                out[index] = pixel;
+            }
+        }
+    }
 }
 
 /// Draws a quad of one color through a map with perspective.
