@@ -203,7 +203,7 @@ pub(crate) fn present(frame: Frame) -> Option<Failure> {
             return Some(Failure::OutOfMemory);
         }
 
-        texture.present();
+        queue.present(texture);
         None
     }));
 

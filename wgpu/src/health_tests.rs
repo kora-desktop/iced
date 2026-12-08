@@ -10,13 +10,13 @@ use std::sync::Arc;
 const SIDE: u32 = 8;
 
 fn noop_engine() -> Engine {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::NOOP,
         backend_options: wgpu::BackendOptions {
-            noop: wgpu::NoopBackendOptions { enable: true },
+            noop: wgpu::NoopBackendOptions::enabled(),
             ..wgpu::BackendOptions::default()
         },
-        ..wgpu::InstanceDescriptor::default()
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
 
     let adapter = futures::executor::block_on(
