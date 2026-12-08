@@ -42,7 +42,11 @@ fn solid_vs_main(input: SolidVertexInput) -> SolidVertexOutput {
     var pos_snap = vec2<f32>(0.0, 0.0);
     var scale_snap = vec2<f32>(0.0, 0.0);
 
-    if bool(input.snap) {
+    // css:begin
+    // The second bit marks a CSS box.
+    if (input.snap & 1u) != 0u {
+    // css:end
+    // css:off     if bool(input.snap) {
         pos_snap = round(box_pos + vec2(0.001, 0.001)) - box_pos;
         scale_snap = round(box_pos + box_size + vec2(0.001, 0.001)) - box_pos - pos_snap - box_size;
     }
@@ -78,7 +82,11 @@ fn solid_vs_main(input: SolidVertexInput) -> SolidVertexOutput {
     out.border_radius = corner_radii(
         border_radius * globals.scale,
         out.border_widths,
-        input.border_color,
+        // css:begin
+        // Only a CSS box takes a browser's corners.
+        select(vec4(0.0), input.border_color, (input.snap & 2u) != 0u),
+        // css:end
+        // css:off         input.border_color,
         input.border_dash,
     );
     out.shadow_color = premultiply(input.shadow_color);
@@ -224,7 +232,11 @@ fn solid_vs_split(input: SolidVertexInput) -> SolidVertexOutput {
     var pos_snap = vec2<f32>(0.0, 0.0);
     var scale_snap = vec2<f32>(0.0, 0.0);
 
-    if bool(input.snap) {
+    // css:begin
+    // The second bit marks a CSS box.
+    if (input.snap & 1u) != 0u {
+    // css:end
+    // css:off     if bool(input.snap) {
         pos_snap = round(box_pos + vec2(0.001, 0.001)) - box_pos;
         scale_snap = round(box_pos + box_size + vec2(0.001, 0.001)) - box_pos - pos_snap - box_size;
     }

@@ -162,6 +162,29 @@ pub trait Renderer {
         self.end_group();
     }
 
+    /// Starts drawing quads as a browser draws a CSS box, until
+    /// [`end_css`](Self::end_css): a bordered corner at a whole pixel of
+    /// radius, and the background short of an opaque border's outer edge.
+    /// Every other quad is drawn as before.
+    ///
+    /// Needs the `css` feature.
+    #[cfg(feature = "css")]
+    fn start_css(&mut self) {}
+
+    /// Ends drawing quads as CSS boxes.
+    #[cfg(feature = "css")]
+    fn end_css(&mut self) {}
+
+    /// Draws the quads of the given closure as CSS boxes.
+    ///
+    /// See [`start_css`](Self::start_css).
+    #[cfg(feature = "css")]
+    fn with_css(&mut self, f: impl FnOnce(&mut Self)) {
+        self.start_css();
+        f(self);
+        self.end_css();
+    }
+
     /// Draws `content`, kept only as far as what `mask` draws is opaque: a CSS
     /// `mask` or `clip-path` of any shape.
     ///
