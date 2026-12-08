@@ -689,7 +689,8 @@ impl Pipeline {
         let frame = compositor.viewport.physical_size();
         let size = physical_size(picture, scale_factor);
 
-        let m = picture.matrix.to_columns();
+        let composited = picture.composited(scale_factor);
+        let m = composited.to_columns();
         let x = 2.0 * scale_factor / frame.width.max(1) as f32;
         let y = 2.0 * scale_factor / frame.height.max(1) as f32;
         let column = |i: usize, length: f32| {
@@ -716,7 +717,7 @@ impl Pipeline {
             area: Rectangle::with_size(picture.size),
             step: picture.size,
         });
-        let inverse = (picture.matrix.within(Transformation::scale(scale_factor))
+        let inverse = (composited.within(Transformation::scale(scale_factor))
             * Matrix::scale(across.width, across.height))
         .inverse()
         .unwrap_or(Matrix::translate(-1.0, -1.0) * Matrix::scale(0.0, 0.0));

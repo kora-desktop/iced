@@ -118,7 +118,7 @@ pub fn composite(
         Some((x, y)) => Sampler::Aligned(x, y),
         None => {
             let Some(inverse) = picture
-                .matrix
+                .composited(scale_factor)
                 .within(Transformation::scale(scale_factor))
                 .inverse()
             else {

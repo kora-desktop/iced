@@ -91,6 +91,34 @@ impl Picture {
 
         ((at.x - x).abs() < 1.0e-2 && (at.y - y).abs() < 1.0e-2).then_some((x as i32, y as i32))
     }
+
+    /// The matrix the picture is composited through, at the given scale
+    /// factor. A plain picture turned by quarter turns or mirrored lands with
+    /// its pixels on whole pixels, as a browser draws text in such a box on
+    /// the pixel grid rather than resampling it.
+    pub fn composited(&self, scale_factor: f32) -> Matrix {
+        if !crate::core::css::ENABLED || !self.plain() {
+            return self.matrix;
+        }
+        let m = self
+            .matrix
+            .within(Transformation::scale(scale_factor))
+            .to_columns();
+        let unit = |value: f32| value.abs() < 1.0e-4 || (value.abs() - 1.0).abs() < 1.0e-4;
+        let quarter = [m[0], m[1], m[4], m[5]].into_iter().all(unit)
+            && (m[0].abs() - m[5].abs()).abs() < 1.0e-4
+            && (m[1].abs() - m[4].abs()).abs() < 1.0e-4
+            && (m[0].abs() - m[1].abs()).abs() > 0.5
+            && (m[0] < 0.5 || m[5] < 0.5)
+            && m[3].abs() < 1.0e-6
+            && m[7].abs() < 1.0e-6
+            && (m[15] - 1.0).abs() < 1.0e-6;
+        if !quarter {
+            return self.matrix;
+        }
+        let shift = |value: f32| ((value + 1.0e-3).round() - value) / scale_factor;
+        Matrix::translate(shift(m[12]), shift(m[13])) * self.matrix
+    }
 }
 
 /// Where the contents of a group are recorded.
