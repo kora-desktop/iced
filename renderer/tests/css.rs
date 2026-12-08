@@ -284,7 +284,10 @@ fn text_keeps_the_outline<R: Target + Headless>(renderer: &str) {
         for x in 104..110 {
             let at = (y * width + x) * 4;
             for (a, b) in plain[at..at + 4].iter().zip(&text[at..at + 4]) {
-                assert!(a.abs_diff(*b) <= 8, "({x}, {y}): {a} without text, {b} with");
+                assert!(
+                    a.abs_diff(*b) <= 8,
+                    "({x}, {y}): {a} without text, {b} with"
+                );
             }
         }
     }
