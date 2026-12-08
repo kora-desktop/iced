@@ -33,6 +33,40 @@ pub struct Layer {
 }
 
 impl Layer {
+    /// Around what this layer draws, in its lengths: the rectangles a browser
+    /// joins into a picture's outline.
+    #[cfg(feature = "css")]
+    pub fn outline(&self, cache: &mut graphics::text::Cache) -> Option<Rectangle> {
+        let meshes = self.triangles.iter().flat_map(|item| match item {
+            triangle::Item::Group {
+                transformation,
+                meshes,
+            } => meshes
+                .iter()
+                .map(|mesh| mesh.clip_bounds() * *transformation)
+                .collect::<Vec<_>>(),
+            triangle::Item::Cached {
+                transformation,
+                cache,
+            } => cache
+                .batch()
+                .iter()
+                .map(|mesh| mesh.clip_bounds() * *transformation)
+                .collect(),
+        });
+
+        self.quads
+            .bounds()
+            .into_iter()
+            .chain(self.overlay_quads.bounds())
+            .chain(self.text.iter().filter_map(|item| item.bounds(cache)))
+            .chain(self.images.iter().map(Image::bounds))
+            .chain(self.primitives.iter().map(|primitive| primitive.bounds))
+            .chain(meshes)
+            .filter_map(|bounds| bounds.intersection(&self.bounds))
+            .reduce(|a, b| a.union(&b))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.quads.is_empty()
             && self.triangles.is_empty()

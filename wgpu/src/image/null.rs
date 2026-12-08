@@ -17,4 +17,8 @@ impl Batch {
     }
 
     pub fn append(&mut self, _batch: &mut Self) {}
+
+    pub fn iter(&self) -> std::iter::Empty<&Image> {
+        std::iter::empty()
+    }
 }
