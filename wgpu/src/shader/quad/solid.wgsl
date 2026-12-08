@@ -143,6 +143,7 @@ fn solid_fs_main(
             dist = warped.x;
             padding_dist = warped.y;
         }
+        padding_dist = padding_on_target(local_pos, input.pos, input.scale, input.border_radius, bw, padding_dist);
         // css:end
     }
 
@@ -240,6 +241,7 @@ fn solid_fs_plain(
             dist = warped.x;
             padding_dist = warped.y;
         }
+        padding_dist = padding_on_target(local_pos, input.pos, input.scale, input.border_radius, bw, padding_dist);
         // css:end
         mixed_color = border_over(input.color, input.border_color, border_fraction(dist, padding_dist) * 1.0);
     }

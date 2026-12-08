@@ -417,6 +417,7 @@ fn gradient_fs_main(input: GradientVertexOutput) -> @location(0) vec4<f32> {
             dist = warped.x;
             padding_dist = warped.y;
         }
+        padding_dist = padding_on_target(local_pos, pos, scale, input.border_radius, bw, padding_dist);
         // css:end
     }
 
