@@ -661,6 +661,35 @@ impl Homography {
         (m[3] == 0.0 && m[6] == 0.0 && a * d - b * c > 0.0).then_some(line)
     }
 
+    /// The four lines a rectangle lands between, each `[a, b, c]` with
+    /// `a x + b y + c` how far a point is outside it, unless part of it lands
+    /// behind the eye or on a line.
+    pub fn sides(&self, rectangle: Rectangle) -> Option<[[f32; 3]; 4]> {
+        let (x0, y0) = (rectangle.x, rectangle.y);
+        let (x1, y1) = (x0 + rectangle.width, y0 + rectangle.height);
+        let corners = [
+            self.map([x0, y0])?,
+            self.map([x1, y0])?,
+            self.map([x1, y1])?,
+            self.map([x0, y1])?,
+        ];
+        let turn: f32 = (0..4)
+            .map(|i| {
+                let ([px, py], [qx, qy]) = (corners[i], corners[(i + 1) % 4]);
+                px * qy - qx * py
+            })
+            .sum();
+        if turn.abs() < 1.0e-6 {
+            return None;
+        }
+        Some(std::array::from_fn(|i| {
+            let ([px, py], [qx, qy]) = (corners[i], corners[(i + 1) % 4]);
+            let length = (qx - px).hypot(qy - py).max(1.0e-6) * turn.signum();
+            let (a, b) = ((qy - py) / length, (px - qx) / length);
+            [a, b, -(a * px + b * py)]
+        }))
+    }
+
     /// The box around where a rectangle lands, unless part of it lands
     /// behind the eye.
     pub fn bounds(&self, rectangle: Rectangle) -> Option<Rectangle> {
@@ -680,6 +709,16 @@ impl Homography {
             Size::new(hi[0] - lo[0], hi[1] - lo[1]),
         ))
     }
+}
+
+/// `at` kept between the centres of the first and last pixels of a picture
+/// whose pixels start at `origin` that a span from `start` of `length` fully
+/// covers, so that its colour never takes in the span's smoothed edge.
+pub fn inside(at: f32, start: f32, length: f32, origin: f32) -> f32 {
+    const TIE: f32 = 1.0e-3;
+    let first = origin + (start - origin - TIE).ceil() + 0.5;
+    let last = origin + (start + length - origin + TIE).floor() - 0.5;
+    at.min(last).max(first)
 }
 
 /// How positions on one axis land on the target's pixels:

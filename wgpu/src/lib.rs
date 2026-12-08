@@ -131,6 +131,11 @@ pub struct Renderer {
     /// For each picture drawn straight onto the target below, where it can
     /// draw there.
     direct: Vec<Option<Rectangle<u32>>>,
+    /// For each picture, around what its layers draw, in its lengths.
+    outlines: Vec<Option<Rectangle>>,
+    /// The layouts of cached text the outlines measure.
+    #[cfg(feature = "css")]
+    outline_text: graphics::text::Cache,
 
     quad: quad::State,
     /// Quads rendered after text (e.g. strikethrough), kept in a separate
@@ -174,6 +179,7 @@ fn compositor<'a>(
     engine: &'a Engine,
     groups: &'a graphics::opacity::Groups,
     direct: &'a [Option<Rectangle<u32>>],
+    outlines: &'a [Option<Rectangle>],
     viewport: &'a Viewport,
 ) -> group::Compositor<'a> {
     group::Compositor {
@@ -182,6 +188,7 @@ fn compositor<'a>(
         engine,
         pictures: groups.pictures(),
         direct,
+        outlines,
         viewport,
     }
 }
@@ -239,6 +246,9 @@ impl Renderer {
             groups: graphics::opacity::Groups::new(),
             group_pool: group::Pool::default(),
             direct: Vec::new(),
+            outlines: Vec::new(),
+            #[cfg(feature = "css")]
+            outline_text: graphics::text::Cache::new(),
 
             quad: quad::State::new(),
             overlay_quad: quad::State::new(),
@@ -978,7 +988,13 @@ impl Renderer {
                 groups.close(
                     layer_index,
                     &mut self.group_pool,
-                    compositor(&self.engine, &self.groups, &self.direct, viewport),
+                    compositor(
+                        &self.engine,
+                        &self.groups,
+                        &self.direct,
+                        &self.outlines,
+                        viewport,
+                    ),
                     encoder,
                 );
                 current = groups.target().clone();
@@ -1070,7 +1086,13 @@ impl Renderer {
                 groups.open(
                     layer_index,
                     &mut self.group_pool,
-                    compositor(&self.engine, &self.groups, &self.direct, viewport),
+                    compositor(
+                        &self.engine,
+                        &self.groups,
+                        &self.direct,
+                        &self.outlines,
+                        viewport,
+                    ),
                 );
                 current = groups.target().clone();
                 render_pass = ManuallyDrop::new(groups.begin(encoder));
@@ -1277,7 +1299,13 @@ impl Renderer {
 
         groups.finish(
             &mut self.group_pool,
-            compositor(&self.engine, &self.groups, &self.direct, viewport),
+            compositor(
+                &self.engine,
+                &self.groups,
+                &self.direct,
+                &self.outlines,
+                viewport,
+            ),
             encoder,
         );
 
@@ -1804,7 +1832,13 @@ impl Renderer {
                 groups.step(
                     layer_index,
                     &mut self.group_pool,
-                    compositor(&self.engine, &self.groups, &self.direct, viewport),
+                    compositor(
+                        &self.engine,
+                        &self.groups,
+                        &self.direct,
+                        &self.outlines,
+                        viewport,
+                    ),
                     encoder,
                 );
                 target = groups.target().clone();
@@ -2031,7 +2065,13 @@ impl Renderer {
 
         groups.finish(
             &mut self.group_pool,
-            compositor(&self.engine, &self.groups, &self.direct, viewport),
+            compositor(
+                &self.engine,
+                &self.groups,
+                &self.direct,
+                &self.outlines,
+                viewport,
+            ),
             encoder,
         );
     }
@@ -2191,7 +2231,13 @@ impl Renderer {
                     groups.step(
                         layer_index,
                         &mut self.group_pool,
-                        compositor(&self.engine, &self.groups, &self.direct, viewport),
+                        compositor(
+                            &self.engine,
+                            &self.groups,
+                            &self.direct,
+                            &self.outlines,
+                            viewport,
+                        ),
                         encoder,
                     );
                     render_pass = ManuallyDrop::new(groups.begin(encoder));
@@ -2396,7 +2442,13 @@ impl Renderer {
                     groups.step(
                         layer_index,
                         &mut self.group_pool,
-                        compositor(&self.engine, &self.groups, &self.direct, viewport),
+                        compositor(
+                            &self.engine,
+                            &self.groups,
+                            &self.direct,
+                            &self.outlines,
+                            viewport,
+                        ),
                         encoder,
                     );
                     render_pass = ManuallyDrop::new(groups.begin(encoder));
@@ -2621,7 +2673,13 @@ impl Renderer {
                     groups.step(
                         layer_index,
                         &mut self.group_pool,
-                        compositor(&self.engine, &self.groups, &self.direct, viewport),
+                        compositor(
+                            &self.engine,
+                            &self.groups,
+                            &self.direct,
+                            &self.outlines,
+                            viewport,
+                        ),
                         encoder,
                     );
                     render_pass = ManuallyDrop::new(groups.begin(encoder));

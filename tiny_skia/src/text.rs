@@ -18,6 +18,11 @@ pub struct Pipeline {
 }
 
 impl Pipeline {
+    /// The layouts of cached text, kept between frames.
+    pub fn cache(&self) -> std::cell::RefMut<'_, Cache> {
+        self.cache.borrow_mut()
+    }
+
     pub fn new() -> Self {
         Pipeline {
             glyph_cache: GlyphCache::new(),

@@ -119,6 +119,57 @@ impl Text {
             Text::Raw { raw, .. } => Some(raw.clip_bounds),
         }
     }
+
+    /// Where the [`Text`] lays out its glyphs, clipped. A cached text is laid
+    /// out with `cache` to find out, as drawing it does.
+    pub fn laid_out(&self, cache: &mut Cache) -> Option<Rectangle> {
+        let Text::Cached {
+            content,
+            bounds,
+            size,
+            line_height,
+            font,
+            align_x,
+            align_y,
+            shaping,
+            wrapping,
+            ellipsis,
+            letter_spacing,
+            clip_bounds,
+            ..
+        } = self
+        else {
+            return self.visible_bounds();
+        };
+        let mut font_system = font_system().write().expect("Write font system");
+        let (_, entry) = cache.allocate(
+            font_system.raw(),
+            cache::Key {
+                content,
+                size: f32::from(*size),
+                line_height: f32::from(*line_height),
+                font: *font,
+                bounds: bounds.size(),
+                shaping: *shaping,
+                align_x: *align_x,
+                wrapping: *wrapping,
+                ellipsis: *ellipsis,
+                letter_spacing: *letter_spacing,
+            },
+        );
+        let Size { width, height } = entry.min_bounds;
+        let x = match align_x {
+            Alignment::Default | Alignment::Left | Alignment::Justified => bounds.x,
+            Alignment::Center => bounds.x - width / 2.0,
+            Alignment::Right => bounds.x - width,
+        };
+        let y = match align_y {
+            alignment::Vertical::Top => bounds.y,
+            alignment::Vertical::Center => bounds.y - height / 2.0,
+            alignment::Vertical::Bottom => bounds.y - height,
+        };
+        Rectangle::new(Point::new(x, y), entry.min_bounds).intersection(clip_bounds)
+    }
 }
 
 /// The regular variant of the [Fira Sans] font.

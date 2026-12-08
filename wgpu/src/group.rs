@@ -171,6 +171,10 @@ pub struct Compositor<'a> {
     /// For each picture drawn straight onto the target below instead, where
     /// it can draw there.
     pub direct: &'a [Option<Rectangle<u32>>],
+    /// For each picture, around what its layers draw, in its lengths: under
+    /// perspective, a browser smooths only that outline, on the target's
+    /// pixels.
+    pub outlines: &'a [Option<Rectangle>],
     pub viewport: &'a Viewport,
 }
 
@@ -335,8 +339,8 @@ impl Pass {
             }
 
             let mut target = target;
-            if let Some(picture) = region.picture() {
-                let picture = &compositor.pictures[picture];
+            if let Some(index) = region.picture() {
+                let picture = &compositor.pictures[index];
                 if fresh {
                     drop(begin_pass(
                         encoder,
@@ -353,7 +357,8 @@ impl Pass {
                     }
                     .run(target, size, &picture.filters);
                 }
-                self.composite(picture, &target, pool, compositor, encoder);
+                let outline = compositor.outlines.get(index).copied().flatten();
+                self.composite(picture, outline, &target, pool, compositor, encoder);
             } else {
                 if self
                     .open
@@ -383,6 +388,7 @@ impl Pass {
     fn composite(
         &mut self,
         picture: &Picture,
+        outline: Option<Rectangle>,
         source: &Target,
         pool: &mut Pool,
         compositor: Compositor<'_>,
@@ -415,7 +421,7 @@ impl Pass {
         });
 
         let pipeline = compositor.engine.group_pipeline();
-        let bindings = pipeline.bind(compositor, picture, source, below.as_ref());
+        let bindings = pipeline.bind(compositor, picture, outline, source, below.as_ref());
         let mut pass = self.begin(encoder);
 
         pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
@@ -549,6 +555,14 @@ struct Uniforms {
     area: [f32; 4],
     /// xy: how far a tile is from the next, in tiles. zw: half a pixel.
     step: [f32; 4],
+    /// The lines the outline lands between on the target, in pixels: `a x +
+    /// b y + c` is how far outside each one a point is.
+    sides: [[f32; 4]; 4],
+    /// Where the texture is sampled within the outline: left, top, right and
+    /// bottom.
+    inside: [f32; 4],
+    /// x: 1 when the outline is smoothed.
+    outlined: [f32; 4],
 }
 
 /// The pipeline that composites a picture.
@@ -683,6 +697,7 @@ impl Pipeline {
         &self,
         compositor: Compositor<'_>,
         picture: &Picture,
+        outline: Option<Rectangle>,
         source: &Target,
         below: Option<&Target>,
     ) -> wgpu::BindGroup {
@@ -728,6 +743,33 @@ impl Pipeline {
             <[f32; 4]>::from(radius * scale_factor).map(|radius| radius.min(most))
         });
 
+        // Under perspective, a browser smooths only the outline of what the
+        // picture holds, on the target's pixels, and takes the colour of a
+        // pixel it only partly covers from just inside it.
+        let map = group::Homography::new(picture.matrix, scale_factor);
+        let outline = outline
+            .filter(|_| picture.tile.is_none() && picture.blend != Blend::Mask && !map.is_flat())
+            .map(|outline| outline * scale_factor)
+            .and_then(|outline| Some((outline, map.sides(outline)?)));
+        let (sides, inside, smooth) = match outline {
+            Some((outline, sides)) => {
+                let (width, height) = (source.size.width as f32, source.size.height as f32);
+                let first = |start: f32| group::inside(f32::MIN, start, 0.0, 0.0);
+                let last = |start: f32, length: f32| group::inside(f32::MAX, start, length, 0.0);
+                (
+                    sides.map(|[a, b, c]| [a, b, c, 0.0]),
+                    [
+                        first(outline.x) / width,
+                        first(outline.y) / height,
+                        last(outline.x, outline.width).max(first(outline.x)) / width,
+                        last(outline.y, outline.height).max(first(outline.y)) / height,
+                    ],
+                    1.0,
+                )
+            }
+            None => ([[0.0; 4]; 4], [0.0; 4], 0.0),
+        };
+
         let uniforms = compositor
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -755,6 +797,9 @@ impl Pipeline {
                         0.5 / across.width,
                         0.5 / across.height,
                     ],
+                    sides,
+                    inside,
+                    outlined: [smooth, 0.0, 0.0, 0.0],
                 }),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
