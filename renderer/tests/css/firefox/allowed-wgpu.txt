@@ -51,7 +51,7 @@ lines@1.25 0
 lines@1.5 0
 lines@2 0
 backdrop@1 0
-backdrop@1.25 51
+backdrop@1.25 0
 backdrop@1.5 0
 backdrop@2 0
 widths-solid@1 0
@@ -132,7 +132,7 @@ gradients-more@1.5 18
 gradients-more@2 72
 filters-more@1 0
 filters-more@1.25 0
-filters-more@1.5 72
+filters-more@1.5 13
 filters-more@2 0
 moves@1 0
 moves@1.25 0
