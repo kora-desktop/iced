@@ -761,17 +761,19 @@ fn tiles(renderer: &mut impl Target) {
 
     let area = rect(220.0, 110.0, 90.0, 80.0);
     let tile = rect(220.0, 110.0, 16.0, 16.0);
-    for (half, color) in [
-        (rect(220.0, 110.0, 16.0, 8.0), hex(0x3478f6)),
-        (rect(220.0, 110.0, 8.0, 16.0), hex(0x34c759)),
-    ] {
+    for (degrees, color) in [(180.0, hex(0x3478f6)), (90.0, hex(0x34c759))] {
         let color = Color {
             a: f32::from(0x80_u8) / 255.0,
             ..color
         };
-        tiled(renderer, tile, area, tile.size(), |renderer| {
-            fill(renderer, half, color);
-        });
+        let mut linear = gradient::Linear::new(Degrees(degrees));
+        linear.stops = stops([
+            (0.0, color),
+            (0.5, color),
+            (0.5, Color::TRANSPARENT),
+            (1.0, Color::TRANSPARENT),
+        ]);
+        fill_tiled(renderer, tile, area, linear);
     }
 }
 
