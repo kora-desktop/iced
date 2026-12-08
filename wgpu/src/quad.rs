@@ -8,8 +8,11 @@ use solid::Solid;
 
 use crate::core::css;
 use crate::core::renderer;
-use crate::core::{Background, Rectangle, Transformation};
+use crate::core::{Background, Color, Rectangle, Transformation};
 use crate::graphics;
+#[cfg(feature = "css")]
+use crate::graphics::group;
+use crate::graphics::group::Homography;
 use crate::graphics::{Shell, color};
 
 use bytemuck::{Pod, Zeroable};
@@ -30,6 +33,146 @@ pub struct Clip {
     pub bounds: [f32; 4],
     /// Per-corner radii `[top_left, top_right, bottom_right, bottom_left]`.
     pub radius: [f32; 4],
+}
+
+/// A layer drawn straight through a transformed group's matrix onto the
+/// target below, as a browser draws a transformed box, instead of into the
+/// group's picture.
+#[cfg(feature = "css")]
+#[derive(Debug, Clone)]
+pub struct Warp {
+    /// From the pixels of the lengths the boxes were laid out in to the
+    /// target's, which may have perspective.
+    pub map: Homography,
+    /// What clips it, the layer's own bounds first.
+    pub clips: Vec<WarpClip>,
+    /// From the layer's lengths to the lengths its boxes were laid out in.
+    pub layout: Transformation,
+    /// The scale factor.
+    pub scale_factor: f32,
+}
+
+/// A rounded rectangle clipping a [`Warp`], in the pixels `back` takes the
+/// target's to.
+#[derive(Debug, Clone, Copy)]
+pub struct WarpClip {
+    pub back: Homography,
+    pub bounds: [f32; 4],
+    pub radius: [f32; 4],
+}
+
+/// How many clips the shaders keep for a [`Warp`].
+pub const WARP_CLIPS: usize = 4;
+
+/// A layer drawn straight through a matrix, which needs `css`: without it
+/// none can exist.
+#[cfg(not(feature = "css"))]
+#[derive(Debug, Clone)]
+pub enum Warp {}
+
+#[cfg(not(feature = "css"))]
+impl Warp {
+    pub fn forward(&self) -> Homography {
+        match *self {}
+    }
+
+    pub fn clips(&self) -> &[WarpClip] {
+        match *self {}
+    }
+
+    fn quad(&self, _quad: Quad) -> Quad {
+        match *self {}
+    }
+
+    fn panel(&self, _panel: Panel) -> Option<graphics::panel::Shape> {
+        match *self {}
+    }
+}
+
+#[cfg(feature = "css")]
+impl Warp {
+    /// What clips it, the layer's own bounds first.
+    pub fn clips(&self) -> &[WarpClip] {
+        &self.clips
+    }
+
+    /// How the layer's boxes are moved and stretched, in pixels, when that
+    /// is all: `[sx, sy, tx, ty]` from the lengths they were laid out in.
+    fn upright(&self) -> Option<[f32; 4]> {
+        let m = &self.map.0;
+        (self.map.is_flat() && m[1] == 0.0 && m[3] == 0.0 && m[0] != 0.0 && m[4] != 0.0)
+            .then(|| [m[0], m[4], m[2], m[5]])
+    }
+
+    /// From the layer's pixels to the target's.
+    pub fn forward(&self) -> Homography {
+        let (k, t) = (self.layout.scale_factor(), self.layout.translation());
+        let s = self.scale_factor;
+        self.map.after(&Homography([
+            k,
+            0.0,
+            t.x * s,
+            0.0,
+            k,
+            t.y * s,
+            0.0,
+            0.0,
+            1.0,
+        ]))
+    }
+
+    /// A quad as a browser lays it out under the warp: off the pixel grid,
+    /// its border widths on whole pixels, and its edges on whole pixels too
+    /// when it is only moved and stretched.
+    fn quad(&self, mut quad: Quad) -> Quad {
+        let (layout, scale_factor) = (self.layout, self.scale_factor);
+        let core = renderer::Quad {
+            bounds: Rectangle::new(quad.position.into(), quad.size.into()),
+            border: crate::core::Border {
+                sides: Some(quad.border_widths),
+                ..crate::core::Border::default()
+            },
+            ..renderer::Quad::default()
+        };
+        let upright = self.upright();
+        let (sx, sy) = upright.map_or((1.0, 1.0), |t| (t[0], t[1]));
+        quad.border_widths =
+            group::landed_border(core.border, layout, scale_factor, sx, sy).widths();
+        if let Some(t) = upright {
+            let bounds = group::upright_quad(group::laid(core, layout), t, scale_factor).bounds
+                * layout.inverse();
+            quad.position = [bounds.x, bounds.y];
+            quad.size = [bounds.width, bounds.height];
+        }
+        quad.snap = 0;
+        quad
+    }
+
+    /// A panel in the layer's pixels, as a browser lays it out under the
+    /// warp.
+    fn panel(&self, panel: Panel) -> Option<graphics::panel::Shape> {
+        let s = self.scale_factor;
+        match self.upright().filter(|t| t[0] > 0.0 && t[1] > 0.0) {
+            Some(t) => {
+                // On whole pixels of the target, then back in the layer's.
+                let shape = graphics::panel::Shape::new(
+                    group::upright_panel(panel * self.layout, t, s),
+                    s,
+                )?;
+                let (k, at) = (self.layout.scale_factor(), self.layout.translation());
+                let (sx, sy) = (t[0] * k, t[1] * k);
+                let (tx, ty) = (t[0] * at.x * s + t[2], t[1] * at.y * s + t[3]);
+                Some(shape.map([1.0 / sx, 1.0 / sy], [-tx / sx, -ty / sy]))
+            }
+            // Laid out in the pixels of its own lengths, then back in the
+            // layer's.
+            None => {
+                let (k, at) = (self.layout.scale_factor(), self.layout.translation());
+                let shape = graphics::panel::Shape::unsnapped(panel * self.layout, s)?;
+                Some(shape.map([1.0 / k, 1.0 / k], [-at.x * s / k, -at.y * s / k]))
+            }
+        }
+    }
 }
 
 impl Clip {
@@ -120,6 +263,7 @@ impl State {
         transformation: Transformation,
         scale: f32,
         clip: Clip,
+        warp: Option<&Warp>,
     ) {
         if self.layers.len() <= self.prepare_layer {
             self.layers
@@ -145,7 +289,16 @@ impl State {
         }
 
         let layer = &mut self.layers[self.prepare_layer];
-        layer.prepare(device, encoder, belt, quads, transformation, scale, clip);
+        layer.prepare(
+            device,
+            encoder,
+            belt,
+            quads,
+            transformation,
+            scale,
+            clip,
+            warp,
+        );
 
         self.prepare_layer += 1;
     }
@@ -384,16 +537,44 @@ impl Layer {
         transformation: Transformation,
         scale: f32,
         clip: Clip,
+        warp: Option<&Warp>,
     ) {
-        self.update(encoder, belt, transformation, scale, clip);
+        self.update(encoder, belt, transformation, scale, clip, warp);
 
         if !quads.solids.is_empty() {
-            self.solid.prepare(device, encoder, belt, &quads.solids);
+            match warp {
+                Some(warp) => {
+                    let solids: Vec<Solid> = quads
+                        .solids
+                        .iter()
+                        .map(|solid| Solid {
+                            quad: warp.quad(solid.quad),
+                            ..*solid
+                        })
+                        .collect();
+                    self.solid.prepare(device, encoder, belt, &solids);
+                }
+                None => self.solid.prepare(device, encoder, belt, &quads.solids),
+            }
         }
 
         if !quads.gradients.is_empty() {
-            self.gradient
-                .prepare(device, encoder, belt, &quads.gradients);
+            match warp {
+                Some(warp) => {
+                    let gradients: Vec<Gradient> = quads
+                        .gradients
+                        .iter()
+                        .map(|gradient| Gradient {
+                            quad: warp.quad(gradient.quad),
+                            ..*gradient
+                        })
+                        .collect();
+                    self.gradient.prepare(device, encoder, belt, &gradients);
+                }
+                None => self
+                    .gradient
+                    .prepare(device, encoder, belt, &quads.gradients),
+            }
         }
 
         if let Some(panels) = quads.panels.get()
@@ -402,7 +583,7 @@ impl Layer {
         {
             layer
                 .get_or_insert_with(|| panel::Layer::new(device))
-                .prepare(device, encoder, belt, panels, scale);
+                .prepare(device, encoder, belt, panels, scale, warp);
         }
     }
 
@@ -413,11 +594,13 @@ impl Layer {
         transformation: Transformation,
         scale: f32,
         clip: Clip,
+        warp: Option<&Warp>,
     ) {
         self.scale = scale;
-        self.unclipped = clip.bounds == Clip::NONE.bounds && clip.radius == Clip::NONE.radius;
+        self.unclipped =
+            warp.is_none() && clip.bounds == Clip::NONE.bounds && clip.radius == Clip::NONE.radius;
 
-        let uniforms = Uniforms::new(transformation, scale, clip);
+        let uniforms = Uniforms::new(transformation, scale, clip, warp);
         let bytes = bytemuck::bytes_of(&uniforms);
 
         belt.write_buffer(
@@ -473,6 +656,17 @@ impl Batch {
         }
     }
 
+    /// Whether every quad can be drawn through a map with perspective: none
+    /// has a shadow, which reaches past it.
+    pub fn projectable(&self) -> bool {
+        let shadowless = |quad: &Quad| quad.shadow_color.components()[3] <= 0.0;
+        self.solids.iter().all(|solid| shadowless(&solid.quad))
+            && self
+                .gradients
+                .iter()
+                .all(|gradient| shadowless(&gradient.quad))
+    }
+
     /// Returns true if there are no quads of any type in [`Quads`].
     pub fn is_empty(&self) -> bool {
         self.solids.is_empty()
@@ -481,7 +675,7 @@ impl Batch {
     }
 
     /// Adds a [`Quad`] with the provided `Background` type to the quad [`Layer`].
-    pub fn add(&mut self, quad: Quad, background: &Background) {
+    pub fn add(&mut self, mut quad: Quad, background: &Background) {
         let kind = match background {
             Background::Color(color) => {
                 self.effects |=
@@ -494,10 +688,23 @@ impl Batch {
                 Kind::Solid
             }
             Background::Gradient(gradient) => {
-                let gradient = graphics::gradient::pack(
-                    gradient,
-                    Rectangle::new(quad.position.into(), quad.size.into()),
-                );
+                let mut bounds = Rectangle::new(quad.position.into(), quad.size.into());
+                if css::ENABLED
+                    && let Some(tile) = gradient.mode().tile
+                {
+                    // It has no shadow, so the tile goes where one would.
+                    bounds = tile.bounds;
+                    quad.shadow_color = color::pack(Color::TRANSPARENT);
+                    quad.shadow_inset = 1;
+                    quad.shadow_offset = bounds.position().into();
+                    quad.shadow_blur_radius = bounds.width;
+                    quad.shadow_spread_radius = bounds.height;
+                    quad.border_dash = tile.step.into();
+                }
+                let area = Rectangle::new(quad.position.into(), quad.size.into());
+                let copies = graphics::gradient::copies(gradient, area);
+                let mut gradient = graphics::gradient::pack(gradient, bounds);
+                gradient.repeats(copies);
                 let is_css = gradient.is_css();
                 self.gradients.push(Gradient { gradient, quad });
 
@@ -586,16 +793,58 @@ struct Uniforms {
     // Rounded clip region (physical px): `[x, y, w, h]` and per-corner radii.
     clip_bounds: [f32; 4],
     clip_radius: [f32; 4],
+    // A `Warp`'s maps, as the columns of a `mat3x3`, and its clips.
+    forward: [[f32; 4]; 3],
+    back: [[f32; 4]; 3],
+    clip_count: u32,
+    _clip_padding: [u32; 3],
+    clips: [[f32; 20]; WARP_CLIPS],
 }
 
+/// A map as the columns of a `mat3x3`.
+fn columns(map: &Homography) -> [[f32; 4]; 3] {
+    let m = &map.0;
+    std::array::from_fn(|column| [m[column], m[3 + column], m[6 + column], 0.0])
+}
+
+const IDENTITY: Homography = Homography([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+
 impl Uniforms {
-    fn new(transformation: Transformation, scale: f32, clip: Clip) -> Uniforms {
+    fn new(
+        transformation: Transformation,
+        scale: f32,
+        clip: Clip,
+        warp: Option<&Warp>,
+    ) -> Uniforms {
+        let forward = warp.map_or(IDENTITY, Warp::forward);
+        let back = warp.map_or(IDENTITY, |warp| {
+            warp.forward().inverse().unwrap_or(IDENTITY)
+        });
+        let mut clips = [[0.0; 20]; WARP_CLIPS];
+        let mut clip_count = 0;
+        for (slot, clip) in clips
+            .iter_mut()
+            .zip(warp.iter().flat_map(|warp| warp.clips()))
+        {
+            let [a, b, c] = columns(&clip.back);
+            slot[..4].copy_from_slice(&a);
+            slot[4..8].copy_from_slice(&b);
+            slot[8..12].copy_from_slice(&c);
+            slot[12..16].copy_from_slice(&clip.bounds);
+            slot[16..].copy_from_slice(&clip.radius);
+            clip_count += 1;
+        }
         Self {
             transform: *transformation.as_ref(),
             scale,
             _padding: [0.0; 3],
             clip_bounds: clip.bounds,
             clip_radius: clip.radius,
+            forward: columns(&forward),
+            back: columns(&back),
+            clip_count,
+            _clip_padding: [0; 3],
+            clips,
         }
     }
 }
@@ -608,6 +857,11 @@ impl Default for Uniforms {
             _padding: [0.0; 3],
             clip_bounds: Clip::NONE.bounds,
             clip_radius: Clip::NONE.radius,
+            forward: columns(&IDENTITY),
+            back: columns(&IDENTITY),
+            clip_count: 0,
+            _clip_padding: [0; 3],
+            clips: [[0.0; 20]; WARP_CLIPS],
         }
     }
 }

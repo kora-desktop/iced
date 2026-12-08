@@ -106,14 +106,24 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         input.border_radius * 2.0,
     ) / 2.0;
 
-    let antialias: f32 = clamp(1.0 - d, 0.0, 1.0);
+    // css:begin
+    // An image in a CSS box is half covered on the edge itself, as a rounded
+    // quad is; any other image keeps its edge.
+    let css = (input.layer & 0x40000000) != 0;
+    let layer = input.layer & 0x3fffffff;
+    let antialias: f32 = clamp(select(1.0, 0.5, css) - d, 0.0, 1.0);
+    // css:end
+    // css:off let antialias: f32 = clamp(1.0 - d, 0.0, 1.0);
     // A pixel centred on a tile's edge, where two fragments meet, reads its
     // tile's edge give or take rounding: allow a 256th of a pixel, finer than
     // a rasterizer places an edge.
     let slack = fwidth(input.uv) / 256.0;
     let inside = all(input.uv >= input.atlas.xy - slack) && all(input.uv <= input.atlas.zw + slack);
 
-    let sample = textureSample(u_texture, u_sampler, input.uv, input.layer) * vec4<f32>(1.0, 1.0, 1.0, antialias * input.opacity * f32(inside));
+    // css:begin
+    let sample = textureSample(u_texture, u_sampler, input.uv, layer) * vec4<f32>(1.0, 1.0, 1.0, antialias * input.opacity * f32(inside));
+    // css:end
+    // css:off let sample = textureSample(u_texture, u_sampler, input.uv, input.layer) * vec4<f32>(1.0, 1.0, 1.0, antialias * input.opacity * f32(inside));
     return premultiply(sample);
 }
 

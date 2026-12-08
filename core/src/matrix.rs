@@ -162,6 +162,18 @@ impl Matrix {
         ))
     }
 
+    /// How far the x axis is stretched, and the area's stretch over that, as
+    /// a browser measures a flat transform; `None` with perspective.
+    pub fn scale_factors(&self) -> Option<(f32, f32)> {
+        let plane = self.plane();
+        if plane.x_axis.z != 0.0 || plane.y_axis.z != 0.0 || plane.z_axis.z != 1.0 {
+            return None;
+        }
+        let major = plane.x_axis.x.hypot(plane.x_axis.y);
+        let area = (plane.x_axis.x * plane.y_axis.y - plane.x_axis.y * plane.y_axis.x).abs();
+        Some((major, if major > 0.0 { area / major } else { 0.0 }))
+    }
+
     /// The most the neighbourhood of `point` is enlarged in any direction.
     pub fn scale_at(&self, point: Point) -> f32 {
         let plane = self.plane();

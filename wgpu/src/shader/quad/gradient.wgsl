@@ -48,7 +48,11 @@ fn gradient_vs_main(input: GradientVertexInput) -> GradientVertexOutput {
     // Unpack flags: x = shadow_inset, y = shadow_spread_radius (bitcast), z = snap, w = border_only
     let shadow_inset = bool(input.flags.x);
     let shadow_spread_radius = bitcast<f32>(input.flags.y);
-    let snap = bool(input.flags.z);
+    // css:begin
+    // The second bit marks a CSS box.
+    let snap = (input.flags.z & 1u) != 0u;
+    // css:end
+    // css:off     let snap = bool(input.flags.z);
 
     let box_pos = input.position_and_scale.xy * globals.scale;
     let box_size = input.position_and_scale.zw * globals.scale;
@@ -89,7 +93,7 @@ fn gradient_vs_main(input: GradientVertexInput) -> GradientVertexOutput {
         vec4<f32>(pos - vec2<f32>(0.5, 0.5), 0.0, 1.0)
     );
 
-    out.position = globals.transform * transform * vec4<f32>(vertex_position(input.vertex_index), 0.0, 1.0);
+    out.position = to_clip(transform * vec4<f32>(vertex_position(input.vertex_index), 0.0, 1.0));
     out.colors_1 = input.colors_1;
     out.colors_2 = input.colors_2;
     out.colors_3 = input.colors_3;
@@ -106,8 +110,17 @@ fn gradient_vs_main(input: GradientVertexInput) -> GradientVertexOutput {
     // Store original position/scale (without shadow expansion) for proper gradient sampling
     out.position_and_scale = vec4<f32>(input.position_and_scale.xy * globals.scale + pos_snap, input.position_and_scale.zw * globals.scale + scale_snap);
     out.border_color = premultiply(input.border_color);
-    out.border_radius = border_radius * globals.scale;
     out.border_widths = snap_border_widths(input.border_widths * globals.scale);
+    out.border_radius = corner_radii(
+        border_radius * globals.scale,
+        out.border_widths,
+        // css:begin
+        // Only a CSS box takes a browser's corners.
+        select(vec4(0.0), input.border_color, (input.flags.z & 2u) != 0u),
+        // css:end
+        // css:off         input.border_color,
+        input.border_dash,
+    );
     out.shadow_color = premultiply(input.shadow_color);
     out.shadow_offset = input.shadow.xy * globals.scale;
     out.shadow_blur_spread_dash = vec4<f32>(
@@ -294,6 +307,7 @@ fn gradient_conic(
 
 @fragment
 fn gradient_fs_main(input: GradientVertexOutput) -> @location(0) vec4<f32> {
+    let local_pos = to_local(input.position.xy);
     let colors = array<vec4<f32>, 8>(
         unpack_color(input.colors_1.xy),
         unpack_color(input.colors_1.zw),
@@ -333,28 +347,28 @@ fn gradient_fs_main(input: GradientVertexOutput) -> @location(0) vec4<f32> {
     // Check gradient type: 0 = linear, 1 = radial, 2 = conic
     // direction contains: Linear: start.xy/end.zw, Radial: center.xy/radius.zw, Conic: center.xy/angle.z
     if (input.gradient_type == 2u) {
-        mixed_color = gradient_conic(input.position.xy, input.direction.xy, input.direction.z, colors, offsets, last_index);
+        mixed_color = gradient_conic(local_pos, input.direction.xy, input.direction.z, colors, offsets, last_index);
     } else if (input.gradient_type == 1u) {
-        mixed_color = gradient_radial(input.position.xy, input.direction.xy, input.direction.zw, colors, offsets, last_index);
+        mixed_color = gradient_radial(local_pos, input.direction.xy, input.direction.zw, colors, offsets, last_index);
     } else {
-        mixed_color = gradient_linear(input.position.xy, input.direction, colors, offsets, last_index);
+        mixed_color = gradient_linear(local_pos, input.direction, colors, offsets, last_index);
     }
 
     let pos = input.position_and_scale.xy;
     let scale = input.position_and_scale.zw;
 
     var dist: f32 = rounded_box_sdf(
-        -(input.position.xy - pos - scale / 2.0) * 2.0,
+        -(local_pos - pos - scale / 2.0) * 2.0,
         scale,
         input.border_radius * 2.0
     ) / 2.0;
 
     // Trim every output path to the layer's rounded clip.
-    let clip_a = layer_clip_alpha(input.position.xy);
+    let clip_a = layer_clip_alpha(local_pos);
 
     // A dashed border shows the fill (or nothing, in border-only mode) in its gaps.
     let max_border_width = max(max(input.border_widths.x, input.border_widths.y), max(input.border_widths.z, input.border_widths.w));
-    let dash = dash_coverage(input.position.xy, pos, scale, input.border_radius, input.shadow_blur_spread_dash.zw, max_border_width / 2.0);
+    let dash = dash_coverage(local_pos, pos, scale, input.border_radius, input.shadow_blur_spread_dash.zw, max_border_width / 2.0);
 
     // Handle border_only mode: gradient fills only the border region
     if (bool(input.border_only) && max_border_width > 0.0) {
@@ -374,7 +388,7 @@ fn gradient_fs_main(input: GradientVertexOutput) -> @location(0) vec4<f32> {
         } else {
             // The border region is between the outline and the padding edge.
             padding_dist = padding_edge_distance(
-                input.position.xy,
+                local_pos,
                 pos,
                 scale,
                 input.border_radius,
@@ -389,7 +403,7 @@ fn gradient_fs_main(input: GradientVertexOutput) -> @location(0) vec4<f32> {
     // An inset shadow goes over the background and under the border.
     if input.shadow_color.a > 0.0 && bool(input.shadow_inset) {
         let band = inset_shadow_band(
-            input.position.xy,
+            local_pos,
             dist,
             padding_dist,
             pos + vec2(bw.w, bw.x),
@@ -415,7 +429,7 @@ fn gradient_fs_main(input: GradientVertexOutput) -> @location(0) vec4<f32> {
     // An outset shadow is only painted outside the box.
     if input.shadow_color.a > 0.0 && !bool(input.shadow_inset) && quad_alpha < 1.0 {
         let shadow_alpha = outset_shadow_alpha(
-            input.position.xy,
+            local_pos,
             pos,
             scale,
             input.border_radius,

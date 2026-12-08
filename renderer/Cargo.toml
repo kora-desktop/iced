@@ -45,6 +45,7 @@ iced_tiny_skia = { workspace = true, features = ["geometry", "image", "svg", "x1
 iced_wgpu = { workspace = true, features = ["geometry", "image", "svg", "default", "web-colors"] }
 
 futures = { workspace = true, features = ["executor"] }
+sha2.workspace = true
 
 image.workspace = true
 image.features = ["png"]

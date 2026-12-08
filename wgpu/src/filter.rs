@@ -1,7 +1,7 @@
 //! The filters of a group (see [`crate::graphics::filter`]).
 use crate::core::Size;
-use crate::graphics::color;
 use crate::graphics::filter::Step;
+use crate::graphics::{self, color};
 use crate::group::{Compositor, Pool, Target};
 
 use wgpu::util::DeviceExt;
@@ -156,7 +156,7 @@ impl Filters<'_, '_> {
                     let copy = self.pass(source.view(), source.view(), size, size, copy(1.0));
                     let cast = self.blur(copy, size, sigma * scale);
                     let [r, g, b, a] = color::pack(color).components();
-                    let offset = offset * scale;
+                    let offset = graphics::filter::shadow_offset(offset * scale, sigma);
                     let uniforms = Uniforms {
                         color: [r * a, g * a, b * a, a],
                         source: [0.0, 0.0, offset.x, offset.y],

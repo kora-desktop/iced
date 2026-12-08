@@ -42,7 +42,11 @@ fn solid_vs_main(input: SolidVertexInput) -> SolidVertexOutput {
     var pos_snap = vec2<f32>(0.0, 0.0);
     var scale_snap = vec2<f32>(0.0, 0.0);
 
-    if bool(input.snap) {
+    // css:begin
+    // The second bit marks a CSS box.
+    if (input.snap & 1u) != 0u {
+    // css:end
+    // css:off     if bool(input.snap) {
         pos_snap = round(box_pos + vec2(0.001, 0.001)) - box_pos;
         scale_snap = round(box_pos + box_size + vec2(0.001, 0.001)) - box_pos - pos_snap - box_size;
     }
@@ -69,13 +73,22 @@ fn solid_vs_main(input: SolidVertexInput) -> SolidVertexOutput {
         vec4<f32>(pos - vec2<f32>(0.5, 0.5), 0.0, 1.0)
     );
 
-    out.position = globals.transform * transform * vec4<f32>(vertex_position(input.vertex_index), 0.0, 1.0);
+    out.position = to_clip(transform * vec4<f32>(vertex_position(input.vertex_index), 0.0, 1.0));
     out.color = premultiply(input.color);
     out.border_color = premultiply(input.border_color);
     out.pos = input.pos * globals.scale + pos_snap;
     out.scale = input.scale * globals.scale + scale_snap;
-    out.border_radius = border_radius * globals.scale;
     out.border_widths = snap_border_widths(input.border_widths * globals.scale);
+    out.border_radius = corner_radii(
+        border_radius * globals.scale,
+        out.border_widths,
+        // css:begin
+        // Only a CSS box takes a browser's corners.
+        select(vec4(0.0), input.border_color, (input.snap & 2u) != 0u),
+        // css:end
+        // css:off         input.border_color,
+        input.border_dash,
+    );
     out.shadow_color = premultiply(input.shadow_color);
     out.shadow_offset = input.shadow_offset * globals.scale;
     out.shadow_blur_radius = input.shadow_blur_radius * globals.scale;
@@ -90,8 +103,9 @@ fn solid_vs_main(input: SolidVertexInput) -> SolidVertexOutput {
 fn solid_fs_main(
     input: SolidVertexOutput
 ) -> @location(0) vec4<f32> {
+    let local_pos = to_local(input.position.xy);
     var dist = rounded_box_sdf(
-        -(input.position.xy - input.pos - input.scale * 0.5) * 2.0,
+        -(local_pos - input.pos - input.scale * 0.5) * 2.0,
         input.scale,
         input.border_radius * 2.0
     ) / 2.0;
@@ -109,7 +123,7 @@ fn solid_fs_main(
         } else {
             // The border region is between the outline and the padding edge.
             padding_dist = padding_edge_distance(
-                input.position.xy,
+                local_pos,
                 input.pos,
                 input.scale,
                 input.border_radius,
@@ -122,7 +136,7 @@ fn solid_fs_main(
     var fill = input.color;
     if input.shadow_color.a > 0.0 && bool(input.shadow_inset) {
         let band = inset_shadow_band(
-            input.position.xy,
+            local_pos,
             dist,
             padding_dist,
             input.pos + vec2(bw.w, bw.x),
@@ -139,7 +153,7 @@ fn solid_fs_main(
     var mixed_color = fill;
     if max_border_width > 0.0 {
         // A dashed border shows the fill in its gaps.
-        let dash = dash_coverage(input.position.xy, input.pos, input.scale, input.border_radius, input.border_dash, max_border_width / 2.0);
+        let dash = dash_coverage(local_pos, input.pos, input.scale, input.border_radius, input.border_dash, max_border_width / 2.0);
 
         // Where inner and outer edges coincide (0-width sides), both coverages
         // cancel out, producing no border artifact.
@@ -150,12 +164,12 @@ fn solid_fs_main(
     let quad_color = mixed_color * quad_alpha;
 
     // Trim the fragment (fill + shadow) to the layer's rounded clip.
-    let clip_a = layer_clip_alpha(input.position.xy);
+    let clip_a = layer_clip_alpha(local_pos);
 
     // An outset shadow is only painted outside the box.
     if input.shadow_color.a > 0.0 && !bool(input.shadow_inset) && quad_alpha < 1.0 {
         let shadow_alpha = outset_shadow_alpha(
-            input.position.xy,
+            local_pos,
             input.pos,
             input.scale,
             input.border_radius,
@@ -176,8 +190,9 @@ fn solid_fs_main(
 fn solid_fs_plain(
     input: SolidVertexOutput
 ) -> @location(0) vec4<f32> {
+    let local_pos = to_local(input.position.xy);
     var dist = rounded_box_sdf(
-        -(input.position.xy - input.pos - input.scale * 0.5) * 2.0,
+        -(local_pos - input.pos - input.scale * 0.5) * 2.0,
         input.scale,
         input.border_radius * 2.0
     ) / 2.0;
@@ -191,7 +206,7 @@ fn solid_fs_plain(
         var padding_dist = dist + bw.x;
         if !all_equal {
             padding_dist = padding_edge_distance(
-                input.position.xy,
+                local_pos,
                 input.pos,
                 input.scale,
                 input.border_radius,
@@ -201,7 +216,7 @@ fn solid_fs_plain(
         mixed_color = border_over(input.color, input.border_color, border_fraction(dist, padding_dist) * 1.0);
     }
 
-    return mixed_color * edge_coverage(dist) * layer_clip_alpha(input.position.xy);
+    return mixed_color * edge_coverage(dist) * layer_clip_alpha(local_pos);
 }
 
 // Quads with no shadow or dash, unclipped, as nine cells: the middle one, whose pixels are all
@@ -217,7 +232,11 @@ fn solid_vs_split(input: SolidVertexInput) -> SolidVertexOutput {
     var pos_snap = vec2<f32>(0.0, 0.0);
     var scale_snap = vec2<f32>(0.0, 0.0);
 
-    if bool(input.snap) {
+    // css:begin
+    // The second bit marks a CSS box.
+    if (input.snap & 1u) != 0u {
+    // css:end
+    // css:off     if bool(input.snap) {
         pos_snap = round(box_pos + vec2(0.001, 0.001)) - box_pos;
         scale_snap = round(box_pos + box_size + vec2(0.001, 0.001)) - box_pos - pos_snap - box_size;
     }
@@ -247,7 +266,7 @@ fn solid_vs_split(input: SolidVertexInput) -> SolidVertexOutput {
     let end = select(select(outer_end, inner_end, grid == vec2(1u)), inner_start, grid == vec2(0u));
     let vertex = mix(start, end, vertex_position(input.vertex_index % 6u));
 
-    out.position = globals.transform * vec4<f32>(vertex, 0.0, 1.0);
+    out.position = to_clip(vec4<f32>(vertex, 0.0, 1.0));
     out.color = premultiply(input.color);
     out.border_color = premultiply(input.border_color);
     out.pos = pos;

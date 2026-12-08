@@ -55,11 +55,8 @@ impl Instance {
     }
 
     /// Adds what draws a panel.
-    fn add(panel: renderer::Panel, scale: f32, to: &mut Vec<Self>) {
-        let Some(shape) = Shape::new(panel, scale) else {
-            return;
-        };
-        let mut panel = Self::new(&shape);
+    fn add(shape: &Shape, to: &mut Vec<Self>) {
+        let mut panel = Self::new(shape);
         let first = to.len();
         to.push(panel);
         for corner in 0..4 {
@@ -127,12 +124,19 @@ impl Layer {
         belt: &mut wgpu::util::StagingBelt,
         panels: &[renderer::Panel],
         scale: f32,
+        warp: Option<&super::Warp>,
     ) {
         self.instances.clear();
         self.starts.clear();
         self.starts.push(0);
         for panel in panels {
-            Instance::add(*panel, scale, &mut self.instances);
+            let shape = match warp {
+                Some(warp) => warp.panel(*panel),
+                None => Shape::new(*panel, scale),
+            };
+            if let Some(shape) = shape {
+                Instance::add(&shape, &mut self.instances);
+            }
             self.starts.push(self.instances.len() as u32);
         }
         let _ = self.buffer.resize(device, self.instances.len());
@@ -151,7 +155,7 @@ impl Pipeline {
     ) -> Self {
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("iced_wgpu.quad.panel.pipeline"),
-            bind_group_layouts: &[constants_layout],
+            bind_group_layouts: &[Some(constants_layout)],
             immediate_size: 0,
         });
         let shader = crate::shader::QUAD_PANEL.create(device, "iced_wgpu.quad.panel.shader");
@@ -163,7 +167,7 @@ impl Pipeline {
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("panel_vs_main"),
-                    buffers: &[wgpu::VertexBufferLayout {
+                    buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<Instance>() as u64,
                         step_mode: wgpu::VertexStepMode::Instance,
                         attributes: &wgpu::vertex_attr_array![
@@ -179,7 +183,7 @@ impl Pipeline {
                             9 => Float32x4,
                             10 => Float32x4,
                         ],
-                    }],
+                    })],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
