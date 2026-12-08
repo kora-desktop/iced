@@ -49,11 +49,16 @@ impl Layer {
         quad: renderer::Quad,
         background: Background,
         transformation: Transformation,
+        css: core::css::Only<bool>,
     ) {
         #[cfg(feature = "css")]
         let background = background.moved(quad.bounds, transformation);
-        self.quads
-            .add(to_gpu_quad(quad, transformation), &background);
+        let mut quad = to_gpu_quad(quad, transformation);
+        // The shaders read the second bit as a CSS box.
+        if css.get().is_some_and(|css| *css) {
+            quad.snap |= 2;
+        }
+        self.quads.add(quad, &background);
     }
 
     #[cfg(feature = "css")]

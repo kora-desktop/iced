@@ -72,7 +72,10 @@ fn paint<R: Target + Headless>(name: &str, scale: f32, scene: impl FnOnce(&mut R
 }
 
 fn draw<R: Target + Headless>(scene: &Scene, name: &str, scale: f32) -> Vec<u8> {
-    let pixels = paint::<R>(name, scale, |renderer| scenes::draw(scene.name, renderer));
+    let pixels = paint::<R>(name, scale, |renderer| {
+        // A scene is a page: its boxes are CSS boxes.
+        renderer.with_css(|renderer| scenes::draw(scene.name, renderer));
+    });
     let size = physical_size(scale);
 
     if let Some(out) = std::env::var_os("ICED_CSS_OUT") {

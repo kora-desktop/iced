@@ -99,7 +99,11 @@ fn first_tile(input: GradientVertexInput) -> FirstTile {
 
     var snapped = first;
     var grown = vec2<f32>(1.0);
-    if (bool(input.flags.z)) {
+    // css:begin
+    // The second bit marks a CSS box.
+    if ((input.flags.z & 1u) != 0u) {
+    // css:end
+    // css:off     if (bool(input.flags.z)) {
         snapped = floor(first + 0.501);
         grown = (floor(end + 0.501) - snapped) / max(end - first, vec2<f32>(0.0001));
     }
