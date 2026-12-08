@@ -699,7 +699,7 @@ mod solid {
 
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("iced_wgpu.triangle.solid.pipeline_layout"),
-                bind_group_layouts: &[&constants_layout],
+                bind_group_layouts: &[Some(&constants_layout)],
                 immediate_size: 0,
             });
 
@@ -712,7 +712,7 @@ mod solid {
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("solid_vs_main"),
-                    buffers: &[wgpu::VertexBufferLayout {
+                    buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<mesh::SolidVertex2D>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &wgpu::vertex_attr_array!(
@@ -721,7 +721,7 @@ mod solid {
                             // Color
                             1 => Float32x4,
                         ),
-                    }],
+                    })],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
@@ -830,7 +830,7 @@ mod gradient {
 
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("iced_wgpu.triangle.gradient.pipeline_layout"),
-                bind_group_layouts: &[&constants_layout],
+                bind_group_layouts: &[Some(&constants_layout)],
                 immediate_size: 0,
             });
 
@@ -866,7 +866,7 @@ mod gradient {
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("gradient_vs_main"),
-                    buffers: &[wgpu::VertexBufferLayout {
+                    buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<mesh::GradientVertex2D>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &wgpu::vertex_attr_array!(
@@ -885,7 +885,7 @@ mod gradient {
                             // Direction
                             6 => Float32x4
                         ),
-                    }],
+                    })],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
