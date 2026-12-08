@@ -960,7 +960,7 @@ fn backdrop(renderer: &mut impl Target) {
         fade_end: 1.0,
         saturation: 1.5,
         software: true,
-        snap: false,
+        snap: true,
     });
     renderer.with_post_blur_layer(bounds, |renderer| {
         renderer.fill_quad(
