@@ -42,6 +42,31 @@ pub enum Mark {
     },
 }
 
+/// Puts the widths of the border of a [`Panel`] drawn scaled by `scale` on
+/// whole pixels, as a browser lays the box out on the pixel grid before it
+/// scales it and draws its edges on the grid again.
+pub fn scaled(mut panel: Panel, scale: f32, scale_factor: f32) -> Panel {
+    if (scale - 1.0).abs() < 1.0e-6 || scale <= 0.0 {
+        return panel;
+    }
+    for side in &mut panel.sides {
+        let laid = whole(side.width * scale_factor);
+        if laid > 0.0 {
+            side.width = (laid * scale).round().max(1.0) / (scale * scale_factor);
+        }
+    }
+    panel
+}
+
+/// A width on whole pixels, as a browser lays a border out.
+fn whole(width: f32) -> f32 {
+    if width > 0.0 && width < 1.0 {
+        1.0
+    } else {
+        (width + 1.0e-3).floor().max(0.0)
+    }
+}
+
 /// The most dots or dashes in a corner.
 const MOST: usize = 256;
 
@@ -73,10 +98,8 @@ impl Shape {
         let widths = panel.sides.map(|side| {
             if side.style == Style::None {
                 0.0
-            } else if side.width > 0.0 && side.width < 1.0 {
-                1.0
             } else {
-                (side.width + 1.0e-3).floor().max(0.0)
+                whole(side.width)
             }
         });
         // A corner as large as its curve is a whole number of pixels.
