@@ -222,7 +222,8 @@ where
         Runtime::new(executor, proxy.clone())
     };
 
-    let (program, task) = runtime.enter(|| program::Instance::new(program));
+    let (program, task) =
+        runtime.enter(|| debug::trace::with("boot", || program::Instance::new(program)));
     let mut first_window = None;
 
     let task = if let Some(window_settings) = window_settings {
@@ -672,11 +673,13 @@ where
                                 #[cfg(target_os = "macos")]
                                 let position = window_attributes.position.take();
 
-                                let window = event_loop
-                                    .create_window(window_attributes)
-                                    .expect("Create window");
+                                let window = debug::trace::with("create window", || {
+                                    event_loop
+                                        .create_window(window_attributes)
+                                        .expect("Create window")
+                                });
 
-                                launch::cover(&window);
+                                debug::trace::with("launch cover", || launch::cover(&window));
 
                                 #[cfg(target_os = "macos")]
                                 if let Some(position) = position {
@@ -1247,13 +1250,17 @@ async fn run_instance<P>(
                         async move {
                             let shell = Shell::new(proxy.clone());
 
-                            let compositor = <P::Renderer as compositor::Default>::Compositor::new(
-                                graphics_settings,
-                                display_handle,
-                                window,
-                                shell,
-                            )
-                            .await;
+                            let compositor = {
+                                let _section = debug::trace::section("create compositor");
+
+                                <P::Renderer as compositor::Default>::Compositor::new(
+                                    graphics_settings,
+                                    display_handle,
+                                    window,
+                                    shell,
+                                )
+                                .await
+                            };
 
                             compositor_sender
                                 .send(compositor)
@@ -2153,6 +2160,7 @@ async fn run_instance<P>(
                                 present_span.finish();
                                 window.surface_errors.reset_outdated();
                                 launch::presented(&window.raw);
+                                first_present();
                                 frame_log::frame(
                                     frame_start,
                                     frame_events,
@@ -5203,4 +5211,10 @@ mod tests {
         assert_eq!(merge_control_flow(Wait, Poll, t0), Poll);
         assert_eq!(merge_control_flow(WaitUntil(t0 + s(4)), Poll, t0), Poll);
     }
+}
+
+/// Marks the first frame any window presents in the system trace.
+fn first_present() {
+    static MARKED: std::sync::Once = std::sync::Once::new();
+    MARKED.call_once(|| debug::trace::mark("first present"));
 }
