@@ -14,6 +14,9 @@ keywords.workspace = true
 enable = ["dep:iced_beacon"]
 hot = ["enable", "dep:cargo-hot"]
 
+[build-dependencies]
+cc = "1"
+
 [dependencies]
 iced_core.workspace = true
 iced_futures.workspace = true
