@@ -138,6 +138,25 @@ impl Warp {
         let (sx, sy) = upright.map_or((1.0, 1.0), |t| (t[0], t[1]));
         quad.border_widths =
             group::landed_border(core.border, layout, scale_factor, sx, sy).widths();
+        // A browser draws a corner between two drawn sides of a solid border,
+        // larger than they are wide, at a whole pixel of radius on each axis
+        // of the page; one radius stands for both where they scale alike.
+        let m = &self.map.0;
+        let k = scale_factor * layout.scale_factor();
+        let (across, down) = (m[0].hypot(m[3]) * k, m[1].hypot(m[4]) * k);
+        if self.map.is_flat()
+            && (across - down).abs() <= 1.0e-4 * across
+            && quad.border_color.components()[3] > 0.0
+            && quad.border_dash[0] <= 0.0
+        {
+            let [top, right, bottom, left] = quad.border_widths;
+            let sides = [(top, left), (top, right), (bottom, right), (bottom, left)];
+            for (radius, (v, h)) in quad.border_radius.iter_mut().zip(sides) {
+                if v > 0.0 && h > 0.0 {
+                    *radius = group::whole_radius(*radius, h.max(v), across);
+                }
+            }
+        }
         if let Some(t) = upright {
             let bounds = group::upright_quad(group::laid(core, layout), t, scale_factor).bounds
                 * layout.inverse();

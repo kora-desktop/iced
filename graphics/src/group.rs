@@ -656,6 +656,16 @@ pub fn laid(mut quad: Quad, layout: Transformation) -> Quad {
     quad
 }
 
+/// A corner's radius on one axis, as a browser draws a corner larger than
+/// the side it meets: on whole pixels, at `scale` pixels per length.
+pub fn whole_radius(radius: f32, width: f32, scale: f32) -> f32 {
+    if radius > width && scale > 0.0 {
+        (radius * scale + 1.0e-4).floor().max(width * scale) / scale
+    } else {
+        radius
+    }
+}
+
 /// A border whose widths, laid out on whole pixels and then stretched by
 /// `sx` and `sy`, land on whole pixels again, in the quad's own lengths.
 pub fn landed_border(
