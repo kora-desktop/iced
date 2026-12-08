@@ -633,6 +633,30 @@ pub fn scenes() -> Vec<Scene> {
             .collect(),
     ));
     all.push(html(
+        "moves",
+        MOVES
+            .iter()
+            .enumerate()
+            .map(|(i, [x, y])| {
+                format!(
+                    "<div style='{}background:#e5e5ea;{}transform:translate({x}px,{y}px)'>{}</div>",
+                    place(cell(i)),
+                    if i >= 6 {
+                        "border:3px solid #3478f6;border-radius:8px;box-sizing:border-box;"
+                    } else {
+                        ""
+                    },
+                    MOVED
+                        .iter()
+                        .map(|[x, y, w, h]| format!(
+                            "<div style='left:{x}px;top:{y}px;width:{w}px;height:{h}px;background:#1c1c1e'></div>"
+                        ))
+                        .collect::<String>()
+                )
+            })
+            .collect(),
+    ));
+    all.push(html(
         "transforms-more",
         every_transform()
             .iter()
@@ -716,6 +740,35 @@ pub fn scenes() -> Vec<Scene> {
 
 const RADII_WIDTHS: [f32; 4] = [1.0, 3.0, 6.0, 10.0];
 
+/// A border's width as a browser lays the box out: whole device pixels.
+fn snapped_border(width: f32) -> f32 {
+    let scale = SCALE.get();
+    (width * scale + 1.0e-3).floor() / scale
+}
+
+/// Translations of the cells of `moves`.
+const MOVES: [[f32; 2]; 12] = [
+    [1.0, 0.0],
+    [2.3, -1.7],
+    [0.5, 0.5],
+    [-0.4, 0.4],
+    [0.2, 0.6],
+    [1.25, -0.75],
+    [0.1, 0.1],
+    [-0.3, -0.3],
+    [0.45, 0.55],
+    [3.7, 2.2],
+    [-1.5, 1.5],
+    [0.8, 0.9],
+];
+
+/// What is inside each cell of `moves`, from its corner.
+const MOVED: [[f32; 4]; 3] = [
+    [20.0, 10.0, 30.0, 10.0],
+    [40.4, 25.7, 20.3, 7.6],
+    [3.3, 30.1, 9.9, 9.9],
+];
+
 fn transform_cell(index: usize) -> Rectangle {
     rect(
         15.0 + (index % 3) as f32 * 105.0,
@@ -767,6 +820,32 @@ pub fn draw(name: &str, renderer: &mut impl Target) {
                     });
                 }
             }
+            "moves" => {
+                for (i, [x, y]) in MOVES.into_iter().enumerate() {
+                    let bounds = cell(i);
+                    renderer.with_group(bounds, &Matrix::translate(x, y).into(), |renderer| {
+                        // The second half has a border, which the rest is inside of.
+                        let border = if i >= 6 { 3.0 } else { 0.0 };
+                        renderer.fill_panel(
+                            Panel {
+                                bounds,
+                                color: hex(0xe5e5ea),
+                                ..Panel::default()
+                            }
+                            .rounded(Size::new(border * 8.0 / 3.0, border * 8.0 / 3.0))
+                            .border((border, Style::Solid, hex(BLUE))),
+                        );
+                        let inside = snapped_border(border);
+                        for [x, y, w, h] in MOVED {
+                            fill(
+                                renderer,
+                                rect(bounds.x + inside + x, bounds.y + inside + y, w, h),
+                                hex(0x1c1c1e),
+                            );
+                        }
+                    });
+                }
+            }
             "transforms-more" => {
                 for (i, (matrix, _)) in every_transform().into_iter().enumerate() {
                     let bounds = transform_cell(i);
@@ -789,7 +868,12 @@ pub fn draw(name: &str, renderer: &mut impl Target) {
                             );
                             fill(
                                 renderer,
-                                rect(bounds.x + 23.0, bounds.y + 13.0, 30.0, 10.0),
+                                rect(
+                                    bounds.x + 20.0 + snapped_border(3.0),
+                                    bounds.y + 10.0 + snapped_border(3.0),
+                                    30.0,
+                                    10.0,
+                                ),
                                 hex(BLACK),
                             );
                         },

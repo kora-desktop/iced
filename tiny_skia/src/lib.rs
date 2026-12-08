@@ -864,7 +864,15 @@ impl core::Renderer for Renderer {
 
     #[cfg(feature = "css")]
     fn fill_panel(&mut self, panel: renderer::Panel) {
+        let scale_factor = self.scale_factor.unwrap_or(1.0);
+        let in_picture = self.groups.in_picture();
         let (layer, transformation) = self.layers.current_mut();
+        // A picture's own scale is not the box's.
+        let panel = if in_picture {
+            panel
+        } else {
+            crate::graphics::panel::scaled(panel, transformation.scale_factor(), scale_factor)
+        };
         layer.draw_panel(panel, transformation);
     }
 

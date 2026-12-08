@@ -143,10 +143,27 @@ fn nowhere() -> Transformation {
     Transformation::translate(-1.0e6, -1.0e6)
 }
 
+/// A transform that starts from the corner of the group on the pixel grid, as
+/// a browser places a transformed box before transforming it.
+fn on_whole_pixel(transform: Matrix, bounds: Rectangle, at: &Place) -> Matrix {
+    // Only moving and scaling evenly keeps the box on the grid.
+    if transform == Matrix::IDENTITY || transform.as_transformation().is_none() {
+        return transform;
+    }
+    let scale = at.transformation.scale_factor() * at.scale_factor;
+    let corner = bounds.position() * at.transformation;
+    let snap = |value: f32| {
+        let pixels = value * at.scale_factor;
+        ((pixels + 0.5).floor() - pixels) / scale
+    };
+    Matrix::translate(snap(corner.x), snap(corner.y)) * transform
+}
+
 /// Decides where the contents of a group are recorded.
 pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -> Placement {
     let opacity = group.opacity.clamp(0.0, 1.0);
-    let moved = group.transform.as_transformation();
+    let transform = on_whole_pixel(group.transform, bounds, &at);
+    let moved = transform.as_transformation();
 
     if opacity >= 1.0
         && group.filters.is_empty()
@@ -166,7 +183,7 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
     // Moving and scaling evenly is drawn at full quality inside the picture.
     let (transformation, matrix) = match moved {
         Some(transformation) => (at.transformation * transformation, Matrix::IDENTITY),
-        None => (at.transformation, group.transform.within(at.transformation)),
+        None => (at.transformation, transform.within(at.transformation)),
     };
 
     let filters = filter::steps(&group.filters, transformation.scale_factor());
