@@ -37,6 +37,7 @@ pub mod geometry;
 
 mod buffer;
 mod color;
+mod direct;
 mod engine;
 mod filter;
 mod group;
@@ -109,6 +110,9 @@ pub struct Renderer {
     scale_factor: Option<f32>,
     groups: graphics::opacity::Groups,
     group_pool: group::Pool,
+    /// For each picture drawn straight onto the target below, where it can
+    /// draw there.
+    direct: Vec<Option<Rectangle<u32>>>,
 
     quad: quad::State,
     /// Quads rendered after text (e.g. strikethrough), kept in a separate
@@ -151,6 +155,7 @@ pub struct Renderer {
 fn compositor<'a>(
     engine: &'a Engine,
     groups: &'a graphics::opacity::Groups,
+    direct: &'a [Option<Rectangle<u32>>],
     viewport: &'a Viewport,
 ) -> group::Compositor<'a> {
     group::Compositor {
@@ -158,6 +163,7 @@ fn compositor<'a>(
         format: engine.format,
         engine,
         pictures: groups.pictures(),
+        direct,
         viewport,
     }
 }
@@ -213,6 +219,7 @@ impl Renderer {
             scale_factor: None,
             groups: graphics::opacity::Groups::new(),
             group_pool: group::Pool::default(),
+            direct: Vec::new(),
 
             quad: quad::State::new(),
             overlay_quad: quad::State::new(),
@@ -638,7 +645,9 @@ impl Renderer {
             self.layers.active_count()
         );
 
-        for layer in self.layers.iter() {
+        let warps = self.warps(tracks_layers, viewport);
+
+        for (index, layer) in self.layers.iter().enumerate() {
             let clip_bounds = layer.bounds * scale_factor;
 
             if physical_bounds
@@ -651,7 +660,10 @@ impl Renderer {
 
             // Rounded clip (physical px) for this layer's quads, or a no-op
             // sentinel for ordinary rectangular layers.
+            let warp = warps.get(index).and_then(Option::as_ref);
             let quad_clip = match layer.bounds_radius {
+                // A warp clips the layer in its own pixels.
+                _ if warp.is_some() => crate::quad::Clip::NONE,
                 Some(radius) => {
                     // Clamp each corner to half the smaller side so a small clip
                     // surface can't distort (mirrors the tiny_skia mask).
@@ -687,6 +699,7 @@ impl Renderer {
                     viewport.projection(),
                     scale_factor,
                     quad_clip,
+                    warp,
                 );
 
                 prepare_span.finish();
@@ -778,6 +791,7 @@ impl Renderer {
                     viewport.projection(),
                     scale_factor,
                     quad_clip,
+                    None,
                 );
 
                 prepare_span.finish();
@@ -941,7 +955,7 @@ impl Renderer {
                 groups.close(
                     layer_index,
                     &mut self.group_pool,
-                    compositor(&self.engine, &self.groups, viewport),
+                    compositor(&self.engine, &self.groups, &self.direct, viewport),
                     encoder,
                 );
                 current = groups.target().clone();
@@ -1033,7 +1047,7 @@ impl Renderer {
                 groups.open(
                     layer_index,
                     &mut self.group_pool,
-                    compositor(&self.engine, &self.groups, viewport),
+                    compositor(&self.engine, &self.groups, &self.direct, viewport),
                 );
                 current = groups.target().clone();
                 render_pass = ManuallyDrop::new(groups.begin(encoder));
@@ -1240,7 +1254,7 @@ impl Renderer {
 
         groups.finish(
             &mut self.group_pool,
-            compositor(&self.engine, &self.groups, viewport),
+            compositor(&self.engine, &self.groups, &self.direct, viewport),
             encoder,
         );
 
@@ -1767,7 +1781,7 @@ impl Renderer {
                 groups.step(
                     layer_index,
                     &mut self.group_pool,
-                    compositor(&self.engine, &self.groups, viewport),
+                    compositor(&self.engine, &self.groups, &self.direct, viewport),
                     encoder,
                 );
                 target = groups.target().clone();
@@ -1994,7 +2008,7 @@ impl Renderer {
 
         groups.finish(
             &mut self.group_pool,
-            compositor(&self.engine, &self.groups, viewport),
+            compositor(&self.engine, &self.groups, &self.direct, viewport),
             encoder,
         );
     }
@@ -2154,7 +2168,7 @@ impl Renderer {
                     groups.step(
                         layer_index,
                         &mut self.group_pool,
-                        compositor(&self.engine, &self.groups, viewport),
+                        compositor(&self.engine, &self.groups, &self.direct, viewport),
                         encoder,
                     );
                     render_pass = ManuallyDrop::new(groups.begin(encoder));
@@ -2359,7 +2373,7 @@ impl Renderer {
                     groups.step(
                         layer_index,
                         &mut self.group_pool,
-                        compositor(&self.engine, &self.groups, viewport),
+                        compositor(&self.engine, &self.groups, &self.direct, viewport),
                         encoder,
                     );
                     render_pass = ManuallyDrop::new(groups.begin(encoder));
@@ -2584,7 +2598,7 @@ impl Renderer {
                     groups.step(
                         layer_index,
                         &mut self.group_pool,
-                        compositor(&self.engine, &self.groups, viewport),
+                        compositor(&self.engine, &self.groups, &self.direct, viewport),
                         encoder,
                     );
                     render_pass = ManuallyDrop::new(groups.begin(encoder));

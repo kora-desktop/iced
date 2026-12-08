@@ -1,9 +1,9 @@
 //! Layers drawn straight through a group's matrix, as a browser draws a
 //! transformed box, instead of into a picture that is then resampled.
-use crate::core::renderer::{Panel, Quad};
+use crate::core::renderer::Quad;
 use crate::core::{Background, Rectangle, Size, Transformation};
 use crate::engine::{self, Engine};
-use crate::graphics::group::Homography;
+use crate::graphics::group::{self as direct, Homography};
 use crate::layer::Layer;
 use crate::panel;
 
@@ -208,7 +208,7 @@ pub fn draw_layer(
         .filter(|t| t.sx > 0.0 && t.sy > 0.0)
     {
         Some(t) => panel::draw(
-            upright_panel(panel * layout, t, scale_factor),
+            direct::upright_panel(panel * layout, [t.sx, t.sy, t.tx, t.ty], scale_factor),
             scale_factor,
             pixels,
             &mask,
@@ -235,16 +235,27 @@ pub fn draw_layer(
                 // keeps to them, but placed in the lengths it was laid out in.
                 let quad = &match upright {
                     Some(t) => Quad {
-                        bounds: upright_quad(laid(*quad, layout), t, scale_factor).bounds
+                        bounds: direct::upright_quad(
+                            direct::laid(*quad, layout),
+                            [t.sx, t.sy, t.tx, t.ty],
+                            scale_factor,
+                        )
+                        .bounds
                             * layout.inverse(),
                         snap: false,
-                        border: landed_border(quad.border, layout, scale_factor, t.sx, t.sy),
+                        border: direct::landed_border(
+                            quad.border,
+                            layout,
+                            scale_factor,
+                            t.sx,
+                            t.sy,
+                        ),
                         ..*quad
                     },
                     // Under a rotation or skew a browser snaps nothing.
                     None => Quad {
                         snap: false,
-                        border: landed_border(quad.border, layout, scale_factor, 1.0, 1.0),
+                        border: direct::landed_border(quad.border, layout, scale_factor, 1.0, 1.0),
                         ..*quad
                     },
                 };
@@ -277,7 +288,7 @@ pub fn draw_layer(
                 && !upright_pieces(quad) =>
             {
                 projected(
-                    &laid(*quad, layout),
+                    &direct::laid(*quad, layout),
                     background,
                     scale_factor,
                     pixels,
@@ -502,90 +513,4 @@ fn projected(
             pixels,
         );
     }
-}
-
-/// A quad in the lengths `layout` takes it to.
-fn laid(mut quad: Quad, layout: Transformation) -> Quad {
-    let scale = layout.scale_factor();
-    quad.bounds = quad.bounds * layout;
-    quad.border.width *= scale;
-    quad.border.sides = quad
-        .border
-        .sides
-        .map(|sides| sides.map(|side| side * scale));
-    quad.border.radius = quad.border.radius * scale;
-    quad.shadow.offset *= scale;
-    quad.shadow.blur_radius *= scale;
-    quad
-}
-
-/// A border whose widths, laid out on whole pixels and then stretched by
-/// `sx` and `sy`, land on whole pixels again, in the quad's own lengths.
-fn landed_border(
-    mut border: crate::core::Border,
-    layout: Transformation,
-    scale_factor: f32,
-    sx: f32,
-    sy: f32,
-) -> crate::core::Border {
-    let k = scale_factor * layout.scale_factor();
-    let (sx, sy) = (sx.abs(), sy.abs());
-    let mut index = 0;
-    border.sides = Some(border.widths().map(|width| {
-        let stretch = if index % 2 == 0 { sy } else { sx };
-        index += 1;
-        if width <= 0.0 {
-            return 0.0;
-        }
-        let laid = (width * k + 1.0e-3).floor().max(1.0);
-        (laid * stretch).round().max(1.0) / stretch / k
-    }));
-    border
-}
-
-/// A panel moved and stretched by `t`, on whole pixels as a browser puts it.
-fn upright_panel(mut panel: Panel, t: tiny_skia::Transform, scale_factor: f32) -> Panel {
-    let k = scale_factor;
-    let b = panel.bounds;
-    let (x, y) = (b.x * k * t.sx + t.tx, b.y * k * t.sy + t.ty);
-    panel.bounds = Rectangle {
-        x: x / k,
-        y: y / k,
-        width: b.width * t.sx,
-        height: b.height * t.sy,
-    };
-    panel.radii = panel
-        .radii
-        .map(|radius| Size::new(radius.width * t.sx, radius.height * t.sy));
-    for (index, side) in panel.sides.iter_mut().enumerate() {
-        let stretch = if index % 2 == 0 { t.sy } else { t.sx };
-        if side.width > 0.0 {
-            // Laid out on whole pixels, then stretched onto whole pixels.
-            let laid = (side.width * k + 1.0e-3).floor().max(1.0);
-            side.width = ((laid * stretch).round().max(1.0) + 1.0e-3) / k;
-        }
-    }
-    panel
-}
-
-/// A quad moved and stretched by `t` onto whole pixels, back in its own
-/// lengths.
-fn upright_quad(mut quad: Quad, t: tiny_skia::Transform, scale_factor: f32) -> Quad {
-    let k = scale_factor;
-    let b = quad.bounds * k;
-    let land =
-        |value: f32, scale: f32, shift: f32| ((value * scale + shift).round() - shift) / scale / k;
-    let (x0, y0) = (land(b.x, t.sx, t.tx), land(b.y, t.sy, t.ty));
-    let (x1, y1) = (
-        land(b.x + b.width, t.sx, t.tx),
-        land(b.y + b.height, t.sy, t.ty),
-    );
-    quad.bounds = Rectangle {
-        x: x0,
-        y: y0,
-        width: x1 - x0,
-        height: y1 - y0,
-    };
-    quad.snap = false;
-    quad
 }

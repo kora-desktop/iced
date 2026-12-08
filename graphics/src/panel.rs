@@ -82,6 +82,19 @@ impl Shape {
         Self::placed(panel, scale_factor, false)
     }
 
+    /// The shape moved and stretched by a positive `scale`, then moved by
+    /// `shift`, in pixels.
+    pub fn map(mut self, scale: [f32; 2], shift: [f32; 2]) -> Self {
+        let [sx, sy] = scale;
+        self.lo = [self.lo[0] * sx + shift[0], self.lo[1] * sy + shift[1]];
+        self.hi = [self.hi[0] * sx + shift[0], self.hi[1] * sy + shift[1]];
+        self.radii = self.radii.map(|radius| [radius[0] * sx, radius[1] * sy]);
+        for (index, width) in self.widths.iter_mut().enumerate() {
+            *width *= if index % 2 == 0 { sy } else { sx };
+        }
+        self
+    }
+
     fn placed(panel: Panel, scale_factor: f32, grid: bool) -> Option<Self> {
         let mut panel = panel.fitted() * Transformation::scale(scale_factor);
         let bounds = panel.bounds;
