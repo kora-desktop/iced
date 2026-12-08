@@ -144,10 +144,17 @@ impl Renderer {
                     layout: found.layout,
                     scale_factor,
                 };
-                // The layer's own bounds first, in its pixels.
+                // The layer's own bounds first, in its pixels, or under
+                // perspective the outline of what it draws.
                 let back = warp_.forward().inverse().unwrap_or(IDENTITY);
+                let outline = layer
+                    .bounds_radius
+                    .is_none()
+                    .then(|| warp_.outline(&layer.quads))
+                    .flatten()
+                    .and_then(|outline| outline.intersection(&layer.bounds));
                 warp_.clips.push(rounded(
-                    layer.bounds * scale_factor,
+                    outline.unwrap_or(layer.bounds) * scale_factor,
                     layer
                         .bounds_radius
                         .map(|radius| <[f32; 4]>::from(radius * scale_factor)),
