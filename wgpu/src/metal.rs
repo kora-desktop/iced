@@ -73,7 +73,10 @@ mod tests {
         let natives: Vec<_> = std::fs::read_dir(directory)
             .expect("the sources")
             .map(|entry| entry.expect("an entry").path())
-            .filter(|path| path.extension().is_some_and(|extension| extension == "metal"))
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "metal")
+            })
             .collect();
         assert!(!natives.is_empty(), "no pipeline wrote its source");
 
