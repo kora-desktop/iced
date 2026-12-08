@@ -5107,6 +5107,12 @@ fn merge_control_flow(
     }
 }
 
+/// Marks the first frame any window presents in the system trace.
+fn first_present() {
+    static MARKED: std::sync::Once = std::sync::Once::new();
+    MARKED.call_once(|| debug::trace::mark("first present"));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5211,10 +5217,4 @@ mod tests {
         assert_eq!(merge_control_flow(Wait, Poll, t0), Poll);
         assert_eq!(merge_control_flow(WaitUntil(t0 + s(4)), Poll, t0), Poll);
     }
-}
-
-/// Marks the first frame any window presents in the system trace.
-fn first_present() {
-    static MARKED: std::sync::Once = std::sync::Once::new();
-    MARKED.call_once(|| debug::trace::mark("first present"));
 }
