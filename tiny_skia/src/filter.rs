@@ -1,6 +1,6 @@
 //! The filters of a group (see [`crate::graphics::filter`]).
 use crate::core::{Color, Size, Vector};
-use crate::graphics::filter::{ColorMatrix, Step};
+use crate::graphics::filter::{self, ColorMatrix, Step};
 
 /// Runs `steps` on the top left corner of a pixmap.
 pub fn apply(pixmap: &mut tiny_skia::Pixmap, size: Size<u32>, steps: &[Step], scale_factor: f32) {
@@ -31,7 +31,7 @@ pub fn apply(pixmap: &mut tiny_skia::Pixmap, size: Size<u32>, steps: &[Step], sc
                 &mut pixels,
                 width,
                 color,
-                offset * scale_factor,
+                filter::shadow_offset(offset * scale_factor, sigma),
                 sigma * scale_factor,
             ),
         }
