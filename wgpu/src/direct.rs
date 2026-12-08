@@ -1,0 +1,182 @@
+//! Groups drawn straight through their matrix onto the target below, as a
+//! browser draws a transformed box, instead of into a picture that is then
+//! resampled. [`Groups::direct`](graphics::opacity::Groups::direct) decides
+//! which, for both renderers.
+use crate::Renderer;
+use crate::core::{Point, Rectangle, Size, Transformation, css};
+use crate::graphics::Viewport;
+use crate::graphics::group::Homography;
+use crate::layer::Layer;
+use crate::quad::{Warp, WarpClip};
+
+/// Whether a layer holds only what can be drawn through a map, `flat` or
+/// with perspective: quads and panels, and under perspective no shadow.
+fn drawable(layer: &Layer, flat: bool) -> bool {
+    layer.triangles.is_empty()
+        && layer.primitives.is_empty()
+        && layer.images.is_empty()
+        && layer.text.is_empty()
+        && layer.overlay_quads.is_empty()
+        && (flat || layer.quads.projectable())
+}
+
+const IDENTITY: Homography = Homography([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+
+/// A region drawn directly, for the regions inside it.
+#[derive(Debug, Clone)]
+struct Placed {
+    /// From the pixels of the lengths it was laid out in to the target's.
+    map: Homography,
+    /// From its lengths to the lengths it was laid out in.
+    layout: Transformation,
+    /// What clips it, each in its own pixels.
+    clips: Vec<WarpClip>,
+    /// Where it can draw on the target.
+    scissor: Rectangle,
+}
+
+/// A rounded rectangle in pixels.
+fn rounded(bounds: Rectangle, radius: Option<[f32; 4]>, back: Homography) -> WarpClip {
+    let most = (bounds.width.min(bounds.height) / 2.0).max(0.0);
+    WarpClip {
+        back,
+        bounds: [bounds.x, bounds.y, bounds.width, bounds.height],
+        radius: radius.unwrap_or_default().map(|radius| radius.min(most)),
+    }
+}
+
+impl Renderer {
+    /// Decides which pictures are drawn directly, keeping where each can draw
+    /// for the group passes, and returns the warp of every layer in them.
+    pub(crate) fn warps(&mut self, tracks_layers: bool, viewport: &Viewport) -> Vec<Option<Warp>> {
+        let scale_factor = viewport.scale_factor();
+        let layers = self.layers.as_slice();
+        let pictures = self.groups.pictures();
+        let regions = self.groups.regions();
+        let mut warps = vec![None; layers.len()];
+        self.direct.clear();
+        self.direct.resize(pictures.len(), None);
+
+        // Effects that walk layers by index draw in passes of their own.
+        let other_effects = self.blur_state.has_post_blur_content()
+            || self.blur_state.has_regions()
+            || self.cached_scale_state.tracks_layers()
+            || self.cached_draw_state.tracks_layers()
+            || self.gradient_fade.tracks_layers();
+        if !css::ENABLED || !tracks_layers || other_effects {
+            return warps;
+        }
+
+        let found = self.groups.direct(|range, flat| {
+            layers
+                .get(range)
+                .is_some_and(|layers| layers.iter().all(|layer| drawable(layer, flat)))
+        });
+
+        let mut order: Vec<usize> = (0..regions.len())
+            .filter(|index| found[*index].is_some())
+            .collect();
+        order.sort_by(|a, b| {
+            let (a, b) = (&regions[*a], &regions[*b]);
+            a.start.cmp(&b.start).then(b.end.cmp(&a.end))
+        });
+
+        let frame = viewport.physical_size();
+        let whole = Rectangle::new(
+            Point::ORIGIN,
+            Size::new(frame.width as f32, frame.height as f32),
+        );
+        let mut placed: Vec<Option<Placed>> = vec![None; regions.len()];
+
+        for &index in &order {
+            let (Some(found), Some(picture)) = (found[index], regions[index].picture()) else {
+                continue;
+            };
+            let region = regions[index];
+            let picture = &pictures[picture];
+            // The innermost region around it, if that is drawn directly too.
+            let parent = (0..regions.len())
+                .filter(|outer| {
+                    *outer != index
+                        && regions[*outer].start <= region.start
+                        && regions[*outer].end >= region.end
+                })
+                .min_by_key(|outer| regions[*outer].end - regions[*outer].start)
+                .and_then(|outer| placed[outer].clone());
+
+            // Its clip is in the pixels of the lengths the group around it was
+            // laid out in, or in the target's.
+            let (laid, back, mut clips, below) = match parent {
+                Some(parent) => (
+                    parent.layout,
+                    parent.map.inverse().unwrap_or(IDENTITY),
+                    parent.clips,
+                    parent.scissor,
+                ),
+                None => (Transformation::IDENTITY, IDENTITY, Vec::new(), whole),
+            };
+            let clip = picture.clip * laid * scale_factor;
+            let radius = picture
+                .clip_radius
+                .map(|radius| <[f32; 4]>::from(radius * laid.scale_factor() * scale_factor));
+            clips.push(rounded(clip, radius, back));
+            let landed = back
+                .inverse()
+                .and_then(|forward| forward.bounds(clip))
+                .unwrap_or(whole);
+            let Some(scissor) = landed.intersection(&below) else {
+                // Nothing of it shows; draw it nowhere.
+                self.direct[regions[index].picture().unwrap_or_default()] =
+                    Some(Rectangle::default());
+                continue;
+            };
+
+            let map = Homography::new(found.matrix, scale_factor);
+            for (layer, warp) in layers
+                .iter()
+                .zip(warps.iter_mut())
+                .take(region.end)
+                .skip(region.start)
+            {
+                let mut warp_ = Warp {
+                    map,
+                    clips: Vec::new(),
+                    layout: found.layout,
+                    scale_factor,
+                };
+                // The layer's own bounds first, in its pixels.
+                let back = warp_.forward().inverse().unwrap_or(IDENTITY);
+                warp_.clips.push(rounded(
+                    layer.bounds * scale_factor,
+                    layer
+                        .bounds_radius
+                        .map(|radius| <[f32; 4]>::from(radius * scale_factor)),
+                    back,
+                ));
+                warp_.clips.extend(clips.iter().copied());
+                *warp = Some(warp_);
+            }
+
+            let pixels = Rectangle::new(
+                Point::new(scissor.x.floor().max(0.0), scissor.y.floor().max(0.0)),
+                Size::ZERO,
+            );
+            let right = (scissor.x + scissor.width).ceil().min(whole.width);
+            let bottom = (scissor.y + scissor.height).ceil().min(whole.height);
+            self.direct[regions[index].picture().unwrap_or_default()] = Some(Rectangle {
+                x: pixels.x as u32,
+                y: pixels.y as u32,
+                width: (right - pixels.x).max(0.0) as u32,
+                height: (bottom - pixels.y).max(0.0) as u32,
+            });
+            placed[index] = Some(Placed {
+                map,
+                layout: found.layout,
+                clips,
+                scissor,
+            });
+        }
+
+        warps
+    }
+}

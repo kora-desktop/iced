@@ -16,6 +16,12 @@ pub struct Panel {
     pub sides: [Side; 4],
     /// The color under the border and inside of it.
     pub color: Color,
+    /// Whether the radii stay as they are, fitted to the bounds on whole
+    /// pixels, as a browser clips to a `clip-path` shape.
+    ///
+    /// Otherwise they are floored to whole pixels, as a browser draws a
+    /// border.
+    pub exact: bool,
 }
 
 /// One side of the border of a [`Panel`].
@@ -70,6 +76,13 @@ impl Panel {
     /// Sets the same radius on every corner.
     pub fn rounded(mut self, radius: impl Into<Size>) -> Self {
         self.radii = [radius.into(); 4];
+        self
+    }
+
+    /// Keeps the radii as they are, as a browser clips to a `clip-path`
+    /// shape.
+    pub fn exact(mut self) -> Self {
+        self.exact = true;
         self
     }
 

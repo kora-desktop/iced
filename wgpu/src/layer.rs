@@ -50,6 +50,8 @@ impl Layer {
         background: Background,
         transformation: Transformation,
     ) {
+        #[cfg(feature = "css")]
+        let background = background.moved(quad.bounds, transformation);
         self.quads
             .add(to_gpu_quad(quad, transformation), &background);
     }
