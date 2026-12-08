@@ -124,7 +124,7 @@ impl Cache {
                 };
 
                 let _ = device.poll(wgpu::PollType::Wait {
-                    submission_index: Some(submission),
+                    submission_index: submission,
                     timeout: None,
                 });
 
@@ -793,7 +793,7 @@ mod worker {
             });
 
             let _ = self.device.poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
+                submission_index: submission,
                 timeout: None,
             });
         }

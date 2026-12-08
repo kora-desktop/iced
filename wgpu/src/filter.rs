@@ -77,7 +77,7 @@ impl Pipeline {
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("iced_wgpu.filter.pipeline_layout"),
-            bind_group_layouts: &[&layout],
+            bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
 
@@ -137,7 +137,12 @@ impl Filters<'_, '_> {
                     let uniforms = Uniforms {
                         matrix: rows.map(|row| [row[0], row[1], row[2], row[3]]),
                         add: [rows[0][4], rows[1][4], rows[2][4], rows[3][4]],
-                        params: [COLOR, 1.0, 0.0, f32::from(self.compositor.format.is_srgb())],
+                        params: [
+                            COLOR,
+                            1.0,
+                            0.0,
+                            f32::from(self.compositor.format.has_srgb_suffix()),
+                        ],
                         ..Uniforms::default()
                     };
                     source = self.replace(source, size, size, uniforms);

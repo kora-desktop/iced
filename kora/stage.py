@@ -27,22 +27,33 @@ SUFFIX = "-kora"
 # Fork -> (version to publish, crates it publishes), in publishing order.
 # Bump a fork's version to publish its pinned commit again.
 FORKS = {
+    "accesskit": ("0.25.2", [
+        "accesskit", "accesskit_consumer", "accesskit_atspi_common",
+        "accesskit_unix", "accesskit_android", "accesskit_ios",
+    ]),
     "cosmic-text": ("0.18.1", ["cosmic-text"]),
-    "wgpu": ("28.0.1", [
-        "wgpu", "wgpu-core", "wgpu-hal", "wgpu-types",
+    "wgpu": ("31.0.1", [
+        "wgpu", "wgpu-core", "wgpu-hal", "wgpu-types", "wgpu-naga-bridge",
         "wgpu-core-deps-apple", "wgpu-core-deps-emscripten",
-        "wgpu-core-deps-wasm", "wgpu-core-deps-windows-linux-android",
+        "wgpu-core-deps-linux-android-bsd", "wgpu-core-deps-wasm",
+        "wgpu-core-deps-windows",
     ]),
     "winit": ("0.30.14", ["winit"]),
-    "cryoglyph": ("0.1.1", ["cryoglyph"]),
+    "cryoglyph": ("0.2.0", ["cryoglyph"]),
     "softbuffer": ("0.4.8", ["softbuffer"]),
-    "iced": ("0.15.1", [
-        "iced", "iced_automation", "iced_beacon", "iced_core", "iced_debug",
+    "iced": ("0.16.0", [
+        "iced", "iced_accessibility", "iced_automation", "iced_beacon", "iced_core", "iced_debug",
         "iced_devtools", "iced_futures", "iced_graphics", "iced_highlighter",
-        "iced_program", "iced_renderer", "iced_runtime", "iced_selector",
+        "iced_mobile", "iced_program", "iced_renderer", "iced_runtime", "iced_selector",
         "iced_test", "iced_tester", "iced_tiny_skia", "iced_wgpu",
         "iced_widget", "iced_winit",
     ]),
+}
+
+# Crates iced takes from a fork's git that the fork leaves as upstream released
+# them: crate -> (fork, crates.io version).
+UPSTREAM = {
+    "naga": ("wgpu", "31.0.1"),
 }
 
 DEP_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
@@ -62,14 +73,15 @@ RENAMED = {
 
 def git_url_fork(url):
     for fork in FORKS:
-        if url.rstrip("/").removesuffix(".git").endswith(f"playtron-os/{fork}"):
+        repo = url.rstrip("/").removesuffix(".git")
+        if repo.endswith((f"playtron-os/{fork}", f"kora-desktop/{fork}")):
             return fork
     return None
 
 
 def resolve(fork, ref):
     """Full commit hash of a branch, tag or (short) hash in a fork, from the GitHub API."""
-    request = urllib.request.Request(f"https://api.github.com/repos/playtron-os/{fork}/commits/{ref}")
+    request = urllib.request.Request(f"https://api.github.com/repos/kora-desktop/{fork}/commits/{ref}")
     if os.environ.get("GITHUB_TOKEN"):
         request.add_header("Authorization", f"Bearer {os.environ['GITHUB_TOKEN']}")
     with urllib.request.urlopen(request) as response:
@@ -92,7 +104,7 @@ def fetch_pinned(iced, src):
         shutil.rmtree(dest, ignore_errors=True)
         subprocess.run(["git", "init", "-q", str(dest)], check=True)
         subprocess.run(["git", "-C", str(dest), "fetch", "-q", "--depth", "1",
-                        f"https://github.com/playtron-os/{fork}.git", commit], check=True)
+                        f"https://github.com/kora-desktop/{fork}.git", commit], check=True)
         subprocess.run(["git", "-C", str(dest), "checkout", "-q", "FETCH_HEAD"], check=True)
         print(f"{fork} {commit}", flush=True)
     return pins
@@ -105,6 +117,13 @@ def rewrite_dep(table, key, fork, pins):
     if not hasattr(dep, "get") or dep.get("workspace") is True:
         return
     name = dep.get("package", key)
+    if name in UPSTREAM and git_url_fork(dep.get("git", "")) == UPSTREAM[name][0]:
+        entry = {k: v.unwrap() if hasattr(v, "unwrap") else v for k, v in dep.items()}
+        for k in ("git", "rev", "branch", "tag"):
+            entry.pop(k, None)
+        entry["version"] = UPSTREAM[name][1]
+        replace_dep(table, key, entry)
+        return
     if name not in RENAMED:
         return
     dep_fork, new_name, version = RENAMED[name]
@@ -123,7 +142,11 @@ def rewrite_dep(table, key, fork, pins):
     else:
         return
     entry["package"] = new_name
+    replace_dep(table, key, entry)
 
+
+def replace_dep(table, key, entry):
+    dep = table[key]
     # tomlkit drops a comma when it adds a key to a multi-line inline table,
     # so build a fresh one. A [dependencies.<name>] table edits cleanly.
     if isinstance(dep, tomlkit.items.Table):
@@ -169,7 +192,7 @@ def rewrite_manifest(path, fork, pins):
         package["name"] = kora_name(name)
         if not hasattr(package.get("version"), "get"):
             package["version"] = version
-        package["repository"] = f"https://github.com/playtron-os/{fork}"
+        package["repository"] = f"https://github.com/kora-desktop/{fork}"
         package.pop("documentation", None)
         package.pop("homepage", None)
         if "description" in package:
@@ -191,6 +214,10 @@ def add_local_patches(out, fork):
     for dep_fork in earlier:
         for crate in FORKS[dep_fork][1]:
             patch[kora_name(crate)] = {"path": str(find_manifest(out / dep_fork, kora_name(crate)).parent)}
+    # The staged forks use their own copies of these, so crates.io's must give way too.
+    for crate, (dep_fork, _) in UPSTREAM.items():
+        if dep_fork in earlier:
+            patch[crate] = {"path": str(find_manifest(out / dep_fork, crate).parent)}
     root.write_text(tomlkit.dumps(doc))
 
 

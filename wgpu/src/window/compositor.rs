@@ -166,7 +166,15 @@ impl Compositor {
 
         let (instance, early_adapter, mut ready) = match early {
             Some((instance, adapter, ready)) => (instance, Some(adapter), ready),
-            None => (instance_for(settings.backends).await, None, None),
+            None => (
+                instance_for(
+                    settings.backends,
+                    compatible_window.as_ref().and_then(Display::of),
+                )
+                .await,
+                None,
+                None,
+            ),
         };
 
         // The surface belongs to the early instance and to the engine's device, and to the
@@ -218,6 +226,7 @@ impl Compositor {
             power_preference: power_preference(),
             compatible_surface: compatible_surface.as_ref(),
             force_fallback_adapter: false,
+            apply_limit_buckets: false,
         };
 
         // Prefer the gpu the compositor scans out from: wgpu ranks the discrete one
@@ -414,14 +423,6 @@ async fn open(
         wgpu::Features::empty()
     };
 
-    // Enable DMA-BUF import for zero-copy video rendering when available
-    if adapter
-        .features()
-        .contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF)
-    {
-        required_features |= wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
-    }
-
     // Enable 16-bit normalized texture formats for 10-bit HDR video (P010)
     if adapter
         .features()
@@ -443,6 +444,7 @@ async fn open(
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
                 trace: wgpu::Trace::Off,
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                default_queue: wgpu::QueueDescriptor::default(),
             })
             .await;
 
@@ -499,17 +501,18 @@ async fn open(
 ///
 /// On Android, a Vulkan surface on a window keeps GL from drawing to it, so an instance with
 /// both cannot move from a Vulkan driver known to fail to GL. Vulkan is tried on its own first.
-async fn instance_for(backends: wgpu::Backends) -> wgpu::Instance {
+async fn instance_for(backends: wgpu::Backends, display: Option<Display>) -> wgpu::Instance {
     #[cfg(target_os = "android")]
     if backends.contains(wgpu::Backends::VULKAN)
         && backends != wgpu::Backends::VULKAN
         && std::env::var_os("WGPU_BACKEND").is_none()
     {
-        let vulkan = new_instance(wgpu::Backends::VULKAN).await;
+        let vulkan = new_instance(wgpu::Backends::VULKAN, display).await;
         let options = wgpu::RequestAdapterOptions {
             power_preference: power_preference(),
             compatible_surface: None,
             force_fallback_adapter: false,
+            apply_limit_buckets: false,
         };
 
         if let Ok(adapter) = vulkan.request_adapter(&options).await {
@@ -521,24 +524,57 @@ async fn instance_for(backends: wgpu::Backends) -> wgpu::Instance {
 
             log::warn!("{} on Vulkan is known to fail; drawing with GL", info.name);
 
-            return new_instance(backends.difference(wgpu::Backends::VULKAN)).await;
+            return new_instance(backends.difference(wgpu::Backends::VULKAN), display).await;
         }
     }
 
-    new_instance(backends).await
+    new_instance(backends, display).await
 }
 
-async fn new_instance(backends: wgpu::Backends) -> wgpu::Instance {
-    wgpu::util::new_instance_with_webgpu_detection(&wgpu::InstanceDescriptor {
+async fn new_instance(backends: wgpu::Backends, display: Option<Display>) -> wgpu::Instance {
+    let descriptor = match display {
+        Some(display) => wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display)),
+        None => wgpu::InstanceDescriptor::new_without_display_handle(),
+    };
+
+    wgpu::util::new_instance_with_webgpu_detection(wgpu::InstanceDescriptor {
         backends,
         flags: if cfg!(feature = "strict-assertions") {
             wgpu::InstanceFlags::debugging()
         } else {
             wgpu::InstanceFlags::empty()
         },
-        ..Default::default()
+        ..descriptor
     })
     .await
+}
+
+/// The display of the window the compositor starts with. EGL needs it to start on Wayland.
+#[derive(Debug, Clone, Copy)]
+struct Display(wgpu::rwh::RawDisplayHandle);
+
+impl Display {
+    fn of(window: &impl compositor::Window) -> Option<Self> {
+        window
+            .display_handle()
+            .ok()
+            .map(|handle| Self(handle.as_raw()))
+    }
+}
+
+// SAFETY: the handle is only read, and the display it names outlives the event loop's windows
+// and every compositor made for them.
+#[allow(unsafe_code)]
+unsafe impl Send for Display {}
+#[allow(unsafe_code)]
+unsafe impl Sync for Display {}
+
+impl wgpu::rwh::HasDisplayHandle for Display {
+    fn display_handle(&self) -> Result<wgpu::rwh::DisplayHandle<'_>, wgpu::rwh::HandleError> {
+        // SAFETY: see above.
+        #[allow(unsafe_code)]
+        Ok(unsafe { wgpu::rwh::DisplayHandle::borrow_raw(self.0) })
+    }
 }
 
 /// Whether `info` names a driver known to fail with iced's pipelines.
@@ -682,12 +718,13 @@ mod early {
     fn make(settings: Settings) -> Option<Gpu> {
         let _thread = crate::debug::trace::section("iced_wgpu early");
         let instance = crate::debug::trace::with("wgpu instance", || {
-            ready(super::instance_for(settings.backends))
+            ready(super::instance_for(settings.backends, None))
         })?;
         let options = wgpu::RequestAdapterOptions {
             power_preference: super::power_preference(),
             compatible_surface: None,
             force_fallback_adapter: false,
+            apply_limit_buckets: false,
         };
         let adapter = crate::debug::trace::with("wgpu adapter", || {
             ready(instance.request_adapter(&options))
@@ -882,7 +919,8 @@ pub fn present(
         let acquired = surface.get_current_texture();
         crate::graphics::frame_stats::set(0, waited + acquire_start.elapsed());
         match acquired {
-            Ok(frame) => {
+            wgpu::CurrentSurfaceTexture::Success(frame)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
                 let view = &frame
                     .texture
                     .create_view(&wgpu::TextureViewDescriptor::default());
@@ -941,7 +979,7 @@ pub fn present(
                 // Present the frame
                 on_pre_present();
                 let swap_start = std::time::Instant::now();
-                frame.present();
+                renderer.engine.queue.present(frame);
                 crate::graphics::frame_stats::set(2, swap_start.elapsed());
                 renderer.open_image_uploads();
                 renderer.engine.presented();
@@ -953,13 +991,12 @@ pub fn present(
 
                 Ok(())
             }
-            Err(error) => match error {
-                wgpu::SurfaceError::Timeout => Err(compositor::SurfaceError::Timeout),
-                wgpu::SurfaceError::Outdated => Err(compositor::SurfaceError::Outdated),
-                wgpu::SurfaceError::Lost => Err(compositor::SurfaceError::Lost),
-                wgpu::SurfaceError::OutOfMemory => Err(compositor::SurfaceError::OutOfMemory),
-                wgpu::SurfaceError::Other => Err(compositor::SurfaceError::Other),
-            },
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                Err(compositor::SurfaceError::Timeout)
+            }
+            wgpu::CurrentSurfaceTexture::Outdated => Err(compositor::SurfaceError::Outdated),
+            wgpu::CurrentSurfaceTexture::Lost => Err(compositor::SurfaceError::Lost),
+            wgpu::CurrentSurfaceTexture::Validation => Err(compositor::SurfaceError::Other),
         }
     }));
 
@@ -1228,6 +1265,7 @@ fn surface_configuration(
         alpha_mode,
         view_formats: vec![],
         desired_maximum_frame_latency: MAX_FRAME_LATENCY,
+        color_space: wgpu::SurfaceColorSpace::Auto,
     }
 }
 
@@ -1274,7 +1312,7 @@ fn pick_format(
                 formats_vec
                     .iter()
                     .copied()
-                    .find(wgpu::TextureFormat::is_srgb)
+                    .find(wgpu::TextureFormat::has_srgb_suffix)
             })
     } else {
         // For non-gamma-corrected, prefer 8-bit over 10-bit
@@ -1291,7 +1329,7 @@ fn pick_format(
                 formats_vec
                     .iter()
                     .copied()
-                    .find(wgpu::TextureFormat::is_srgb)
+                    .find(wgpu::TextureFormat::has_srgb_suffix)
             })
     };
 
@@ -1367,7 +1405,8 @@ mod driver_tests {
             backend,
             subgroup_min_size: 0,
             subgroup_max_size: 0,
-            transient_saves_memory: false,
+            transient_saves_memory: Some(false),
+            limit_bucket: None,
         }
     }
 
