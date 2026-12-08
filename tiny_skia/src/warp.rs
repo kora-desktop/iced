@@ -60,6 +60,11 @@ impl Warp {
         })
     }
 
+    /// From the picture's pixels to the lengths its boxes were laid out in.
+    pub fn layout(&self) -> Transformation {
+        self.layout
+    }
+
     /// The flat part of the map, if it has no perspective.
     pub fn flat(&self) -> Option<tiny_skia::Transform> {
         let m = &self.map.0;

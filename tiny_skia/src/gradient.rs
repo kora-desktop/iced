@@ -68,7 +68,7 @@ pub fn sample(
     };
     if !special
         && !matches!(gradient, Gradient::Conic(_))
-        && !(premultiplied && fades())
+        && (!premultiplied || !fades())
         && tile.is_none()
         && stretch == Vector::new(1.0, 1.0)
     {

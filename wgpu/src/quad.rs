@@ -10,7 +10,9 @@ use crate::core::css;
 use crate::core::renderer;
 use crate::core::{Background, Color, Rectangle, Transformation};
 use crate::graphics;
-use crate::graphics::group::{self, Homography};
+#[cfg(feature = "css")]
+use crate::graphics::group;
+use crate::graphics::group::Homography;
 use crate::graphics::{Shell, color};
 
 use bytemuck::{Pod, Zeroable};
@@ -36,6 +38,7 @@ pub struct Clip {
 /// A layer drawn straight through a transformed group's matrix onto the
 /// target below, as a browser draws a transformed box, instead of into the
 /// group's picture.
+#[cfg(feature = "css")]
 #[derive(Debug, Clone)]
 pub struct Warp {
     /// From the pixels of the lengths the boxes were laid out in to the
@@ -61,7 +64,38 @@ pub struct WarpClip {
 /// How many clips the shaders keep for a [`Warp`].
 pub const WARP_CLIPS: usize = 4;
 
+/// A layer drawn straight through a matrix, which needs `css`: without it
+/// none can exist.
+#[cfg(not(feature = "css"))]
+#[derive(Debug, Clone)]
+pub enum Warp {}
+
+#[cfg(not(feature = "css"))]
 impl Warp {
+    pub fn forward(&self) -> Homography {
+        match *self {}
+    }
+
+    pub fn clips(&self) -> &[WarpClip] {
+        match *self {}
+    }
+
+    fn quad(&self, _quad: Quad) -> Quad {
+        match *self {}
+    }
+
+    fn panel(&self, _panel: Panel) -> Option<graphics::panel::Shape> {
+        match *self {}
+    }
+}
+
+#[cfg(feature = "css")]
+impl Warp {
+    /// What clips it, the layer's own bounds first.
+    pub fn clips(&self) -> &[WarpClip] {
+        &self.clips
+    }
+
     /// How the layer's boxes are moved and stretched, in pixels, when that
     /// is all: `[sx, sy, tx, ty]` from the lengths they were laid out in.
     fn upright(&self) -> Option<[f32; 4]> {
@@ -787,7 +821,7 @@ impl Uniforms {
         let mut clip_count = 0;
         for (slot, clip) in clips
             .iter_mut()
-            .zip(warp.iter().flat_map(|warp| &warp.clips))
+            .zip(warp.iter().flat_map(|warp| warp.clips()))
         {
             let [a, b, c] = columns(&clip.back);
             slot[..4].copy_from_slice(&a);

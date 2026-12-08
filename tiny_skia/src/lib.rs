@@ -14,6 +14,10 @@ mod primitive;
 mod settings;
 mod shadow;
 mod text;
+#[cfg(feature = "css")]
+mod warp;
+#[cfg(not(feature = "css"))]
+#[path = "warp_off.rs"]
 mod warp;
 
 #[cfg(feature = "image")]
@@ -224,7 +228,7 @@ impl Renderer {
                         };
                         // Inside another direct picture, the clip is in that
                         // picture's pixels, which its warp starts from laid out.
-                        let laid = outer.map_or(Transformation::IDENTITY, |outer| outer.layout);
+                        let laid = outer.map_or(Transformation::IDENTITY, warp::Warp::layout);
                         let warp = warp::Warp::new(
                             graphics::group::Homography::new(found.matrix, scale_factor),
                             found.layout,
