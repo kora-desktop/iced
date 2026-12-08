@@ -196,6 +196,7 @@ impl Engine {
                 } else {
                     clip_bounds
                 },
+                css,
             ),
             Background::Color(_) => None,
         };
