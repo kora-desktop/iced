@@ -258,6 +258,11 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
     } else {
         region
     };
+    let region = if from_box && !composited {
+        on_device_pixels(region, matrix, scale, at.scale_factor)
+    } else {
+        region
+    };
     let size = Size::new(region.width * scale, region.height * scale);
 
     let tile = group.tile.map(|tile| {
@@ -500,6 +505,39 @@ fn from_corner(region: Rectangle, corner: Point, pixels: f32) -> Rectangle {
             (right - left).max(1.0) / pixels,
             (bottom - top).max(1.0) / pixels,
         ),
+    )
+}
+
+/// The region of a picture turned by quarter turns or mirrored, moved so its
+/// pixels land on whole pixels below. Its contents keep their place, so a
+/// browser's text in such a box, which is drawn straight onto the pixel grid
+/// glyph by glyph, lands where it would.
+fn on_device_pixels(region: Rectangle, matrix: Matrix, scale: f32, scale_factor: f32) -> Rectangle {
+    // Pixels of the picture per length below.
+    let pixels = scale * scale_factor;
+    let picture = Matrix::scale(scale_factor, scale_factor)
+        * matrix
+        * Matrix::translate(region.x, region.y)
+        * Matrix::scale(1.0 / pixels, 1.0 / pixels);
+    let m = picture.to_columns();
+    let unit = |value: f32| value.abs() < 1.0e-4 || (value.abs() - 1.0).abs() < 1.0e-4;
+    let quarter = [m[0], m[1], m[4], m[5]].into_iter().all(unit)
+        && (m[0].abs() + m[1].abs() - 1.0).abs() < 1.0e-4
+        && (m[4].abs() + m[5].abs() - 1.0).abs() < 1.0e-4
+        && (m[0] * m[4] + m[1] * m[5]).abs() < 1.0e-4
+        && m[3].abs() < 1.0e-6
+        && m[7].abs() < 1.0e-6
+        && (m[15] - 1.0).abs() < 1.0e-6;
+    if !quarter {
+        return region;
+    }
+    // Where the picture's corner lands, read in the picture's own pixels.
+    let (x, y) = (m[12], m[13]);
+    let u = Vector::new(m[0].round() * x + m[1].round() * y, m[4].round() * x + m[5].round() * y);
+    let q = Vector::new(u.x - (u.x + 1.0e-3).floor(), u.y - (u.y + 1.0e-3).floor());
+    Rectangle::new(
+        Point::new(region.x - q.x / pixels, region.y - q.y / pixels),
+        Size::new(region.width + 1.0 / pixels, region.height + 1.0 / pixels),
     )
 }
 
