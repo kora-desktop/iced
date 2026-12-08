@@ -107,6 +107,12 @@ fn gradient_vs_main(input: GradientVertexInput) -> GradientVertexOutput {
         out.direction = input.direction * globals.scale;
     }
     out.gradient_type = input.gradient_type;
+    // css:begin
+    // A CSS box turns its conic gradients as Firefox does.
+    if ((input.flags.z & 2u) != 0u) {
+        out.gradient_type |= 1u << 12u;
+    }
+    // css:end
     // Store original position/scale (without shadow expansion) for proper gradient sampling
     out.position_and_scale = vec4<f32>(input.position_and_scale.xy * globals.scale + pos_snap, input.position_and_scale.zw * globals.scale + scale_snap);
     out.border_color = premultiply(input.border_color);

@@ -40,6 +40,7 @@ pub fn sample(
     snap: bool,
     transformation: Transformation,
     clip: Rectangle,
+    css: bool,
 ) -> Option<Sampled> {
     if !css::ENABLED {
         return None;
@@ -88,7 +89,12 @@ pub fn sample(
     let scale = transformation.scale_factor();
     let copies = crate::graphics::gradient::copies(gradient, placed);
     let tile = tile.map(|tile| first_tile(tile, bounds, placed, snap, scale));
-    let place = along(gradient, tile.map_or(bounds, |tile| tile.bounds), stretch);
+    let place = along(
+        gradient,
+        tile.map_or(bounds, |tile| tile.bounds),
+        stretch,
+        css,
+    );
     let in_tile = |point: Point| {
         let Some(tile) = tile else {
             return Some(point);
@@ -201,7 +207,12 @@ fn first_tile(tile: Tile, bounds: Rectangle, placed: Rectangle, snap: bool, scal
 }
 
 /// How far along a gradient each point is.
-fn along(gradient: &Gradient, bounds: Rectangle, stretch: Vector) -> Box<dyn Fn(Point) -> f32> {
+fn along(
+    gradient: &Gradient,
+    bounds: Rectangle,
+    stretch: Vector,
+    css: bool,
+) -> Box<dyn Fn(Point) -> f32> {
     let stretched = move |point: Point| {
         Point::new(
             bounds.x + (point.x - bounds.x) * stretch.x,
@@ -238,10 +249,26 @@ fn along(gradient: &Gradient, bounds: Rectangle, stretch: Vector) -> Box<dyn Fn(
             Box::new(move |point| {
                 let from = point - center;
                 let y = if clockwise { from.y } else { -from.y };
-                ((y.atan2(from.x) - angle.0) / TAU).rem_euclid(1.0)
+                let turn = if css { browser_atan2(y, from.x) } else { y.atan2(from.x) };
+                ((turn - angle.0) / TAU).rem_euclid(1.0)
             })
         }
     }
+}
+
+/// The arctangent Firefox turns its conic gradients with: a polynomial that is
+/// a little off, which decides the pixels right on a hard stop's ray.
+fn browser_atan2(y: f32, x: f32) -> f32 {
+    let (ax, ay) = (x.abs(), y.abs());
+    if ax.max(ay) == 0.0 {
+        return 0.0;
+    }
+    let slope = ax.min(ay) / ax.max(ay);
+    let s2 = slope * slope;
+    let r = ((-0.046_496_475 * s2 + 0.159_314_22) * s2 - 0.327_622_76) * s2 * slope + slope;
+    let r = if ay > ax { 1.570_796_4 - r } else { r };
+    let r = if x < 0.0 { 3.141_592_7 - r } else { r };
+    if y < 0.0 { -r } else { r }
 }
 
 /// The premultiplied color of a gradient.
