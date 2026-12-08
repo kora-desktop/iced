@@ -20,6 +20,12 @@ use crate::stretch::Stretch;
 /// what it holds in its own lengths, and a renderer keeps only so many clips.
 pub const MAX_DIRECT_DEPTH: usize = 3;
 
+/// Whether a matrix turns, slants or tilts what it draws.
+fn turned(matrix: Matrix) -> bool {
+    let m = matrix.to_columns();
+    [m[1], m[3], m[4], m[7]].iter().any(|v| v.abs() > 1.0e-6)
+}
+
 /// A picture drawn straight onto what is below it, found by
 /// [`Groups::direct`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -332,6 +338,19 @@ impl Groups {
                 .open
                 .iter()
                 .any(|open| matches!(open, Open::Picture { .. }))
+    }
+
+    /// Whether what is drawn now lands turned or slanted, so that a browser
+    /// puts none of it on the pixel grid.
+    pub fn in_turned_picture(&self) -> bool {
+        let pictures = self.pictures();
+        css::ENABLED
+            && self.open.iter().any(|open| match open {
+                Open::Picture { picture, .. } => pictures
+                    .get(*picture)
+                    .is_some_and(|picture| turned(picture.matrix)),
+                _ => false,
+            })
     }
 
     /// Whether what is drawn now goes into a picture that is composited, as
