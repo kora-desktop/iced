@@ -266,10 +266,14 @@ impl Layer {
             }
         });
 
+        // Only `css` draws panels; without it the code goes.
+        #[cfg(feature = "css")]
         let panels = self
             .panels()
             .iter()
             .map(|(_, panel)| panel.bounds.expand(1.0));
+        #[cfg(not(feature = "css"))]
+        let panels = std::iter::empty();
 
         // Glyphs can overhang the laid out bounds by a little.
         let text = self.text.iter().flat_map(|item| {
@@ -437,6 +441,7 @@ impl Layer {
             Image::eq,
         );
 
+        #[cfg(feature = "css")]
         damage.extend(damage::list(
             previous.panels(),
             current.panels(),
