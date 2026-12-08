@@ -6,6 +6,7 @@ struct Globals {
     // rectangle with zero radius, so `layer_clip_alpha` stays 1.0 everywhere.
     clip_bounds: vec4<f32>,
     clip_radius: vec4<f32>,
+    // css:begin
     // A layer drawn straight through a transformed group's matrix: from its
     // pixels to the target's, which may have perspective, and back. Identity
     // otherwise.
@@ -15,26 +16,35 @@ struct Globals {
     // target's to.
     clip_count: u32,
     clips: array<WarpClip, 4>,
+    // css:end
 }
 
+// css:begin
 struct WarpClip {
     back: mat3x3<f32>,
     bounds: vec4<f32>,
     radius: vec4<f32>,
 }
+// css:end
 
 @group(0) @binding(0) var<uniform> globals: Globals;
 
 // Where a pixel of the target is in the layer's own pixels.
 fn to_local(frag_pos: vec2<f32>) -> vec2<f32> {
+    // css:begin
     let at = globals.back * vec3<f32>(frag_pos, 1.0);
     return at.xy / at.z;
+    // css:end
+    // css:off return frag_pos;
 }
 
 // Where a point in the layer's own pixels lands, in clip space.
 fn to_clip(at: vec4<f32>) -> vec4<f32> {
+    // css:begin
     let landed = globals.forward * vec3<f32>(at.xy, 1.0);
     return globals.transform * vec4<f32>(landed.xy, 0.0, landed.z);
+    // css:end
+    // css:off return globals.transform * at;
 }
 
 fn rounded_box_sdf(p: vec2<f32>, size: vec2<f32>, corners: vec4<f32>) -> f32 {
@@ -60,10 +70,12 @@ fn stroke_coverage(outer_distance: f32, inner_distance: f32) -> f32 {
 // device pixels: down to a whole pixel, but a border thinner than a pixel is
 // one pixel wide rather than a faint anti-aliased line.
 fn snap_border_widths(widths: vec4<f32>) -> vec4<f32> {
+    // css:begin
     // A layer drawn through a matrix comes with its widths landed already.
     if globals.clip_count > 0u {
         return widths;
     }
+    // css:end
     let hairline = widths > vec4(0.0) & widths < vec4(1.0);
     return select(floor(widths + vec4(1.0e-5)), vec4(1.0), hairline);
 }
@@ -265,6 +277,7 @@ fn layer_clip_alpha(frag_pos: vec2<f32>) -> f32 {
         globals.clip_radius * 2.0
     ) / 2.0;
     var alpha = clamp(0.5 - dist, 0.0, 1.0);
+    // css:begin
     if globals.clip_count > 0u {
         let landed = globals.forward * vec3<f32>(frag_pos, 1.0);
         let target_pos = landed.xy / landed.z;
@@ -277,6 +290,7 @@ fn layer_clip_alpha(frag_pos: vec2<f32>) -> f32 {
             alpha *= clamp(0.5 - away, 0.0, 1.0);
         }
     }
+    // css:end
     return alpha;
 }
 
