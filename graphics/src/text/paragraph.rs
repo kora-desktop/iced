@@ -98,34 +98,24 @@ impl Paragraph {
             _ => (false, 1.0),
         };
 
-        let mut buffer = cosmic_text::Buffer::new(
-            font_system.raw(),
-            cosmic_text::Metrics::new(
-                f32::from(text.size) * hint_factor,
-                f32::from(text.line_height.to_absolute(text.size)) * hint_factor,
-            ),
-        );
+        let mut buffer = cosmic_text::Buffer::new_empty(cosmic_text::Metrics::new(
+            f32::from(text.size) * hint_factor,
+            f32::from(text.line_height.to_absolute(text.size)) * hint_factor,
+        ));
 
         if hint {
             buffer.set_hinting(font_system.raw(), cosmic_text::Hinting::Enabled);
         }
 
-        buffer.set_size(
-            font_system.raw(),
-            Some(text.bounds.width * hint_factor),
-            Some(text.bounds.height * hint_factor),
-        );
-
         buffer.set_wrap(font_system.raw(), text::to_wrap(text.wrapping));
 
-        // First measure WITHOUT ellipsis and WITHOUT height limit to get natural bounds
-        // (for truncation detection). The height must be unconstrained so we can detect
-        // when text would need more vertical space than the bounds allow.
-        buffer.set_ellipsize(font_system.raw(), cosmic_text::Ellipsize::None);
+        // Lay out WITHOUT ellipsis and WITHOUT height limit first when the natural bounds
+        // are needed (for truncation detection): the height must be unconstrained so we
+        // can detect when text would need more vertical space than the bounds allow.
         buffer.set_size(
             font_system.raw(),
             Some(text.bounds.width * hint_factor),
-            None,
+            first_height(&text, hint_factor),
         );
 
         buffer.set_text(
@@ -143,8 +133,7 @@ impl Paragraph {
             text.bounds.width * hint_factor,
         );
 
-        let (natural_min_bounds, _) = text::measure(&buffer);
-        let natural_min_bounds = natural_min_bounds / hint_factor;
+        let natural_min_bounds = natural_bounds(&buffer, text.ellipsis, hint_factor);
 
         // Now restore height limit and set actual ellipsis, then re-measure
         buffer.set_size(
@@ -159,10 +148,7 @@ impl Paragraph {
 
         let min_bounds = text::align(&mut buffer, font_system.raw(), text.align_x) / hint_factor;
 
-        let truncated = text.ellipsis != Ellipsis::None
-            && (natural_min_bounds.width > text.bounds.width
-                || natural_min_bounds.height >= text.bounds.height
-                || natural_min_bounds != min_bounds);
+        let truncated = is_truncated(natural_min_bounds, min_bounds, text.bounds);
 
         let line_starts = plain_line_starts(&buffer);
 
@@ -218,25 +204,22 @@ impl core::text::Paragraph for Paragraph {
             _ => (false, 1.0),
         };
 
-        let mut buffer = cosmic_text::Buffer::new(
-            font_system.raw(),
-            cosmic_text::Metrics::new(
-                f32::from(text.size) * hint_factor,
-                f32::from(text.line_height.to_absolute(text.size)) * hint_factor,
-            ),
-        );
+        let mut buffer = cosmic_text::Buffer::new_empty(cosmic_text::Metrics::new(
+            f32::from(text.size) * hint_factor,
+            f32::from(text.line_height.to_absolute(text.size)) * hint_factor,
+        ));
 
         if hint {
             buffer.set_hinting(font_system.raw(), cosmic_text::Hinting::Enabled);
         }
 
+        buffer.set_wrap(font_system.raw(), text::to_wrap(text.wrapping));
+
         buffer.set_size(
             font_system.raw(),
             Some(text.bounds.width * hint_factor),
-            None,
+            first_height(&text, hint_factor),
         );
-
-        buffer.set_wrap(font_system.raw(), text::to_wrap(text.wrapping));
 
         buffer.set_rich_text(
             font_system.raw(),
@@ -286,9 +269,7 @@ impl core::text::Paragraph for Paragraph {
             text.bounds.width * hint_factor,
         );
 
-        // Measure without ellipsis to get natural bounds (for truncation detection)
-        let (natural_min_bounds, _) = text::measure(&buffer);
-        let natural_min_bounds = natural_min_bounds / hint_factor;
+        let natural_min_bounds = natural_bounds(&buffer, text.ellipsis, hint_factor);
 
         // Restore height limit and apply ellipsis truncation
         buffer.set_size(
@@ -303,10 +284,7 @@ impl core::text::Paragraph for Paragraph {
 
         let min_bounds = text::align(&mut buffer, font_system.raw(), text.align_x) / hint_factor;
 
-        let truncated = text.ellipsis != Ellipsis::None
-            && (natural_min_bounds.width > text.bounds.width
-                || natural_min_bounds.height >= text.bounds.height
-                || natural_min_bounds != min_bounds);
+        let truncated = is_truncated(natural_min_bounds, min_bounds, text.bounds);
 
         Self(Arc::new(Internal {
             buffer,
@@ -335,36 +313,40 @@ impl core::text::Paragraph for Paragraph {
 
         let mut font_system = text::font_system().write().expect("Write font system");
 
-        // Measure without ellipsis and without height limit for truncation detection
-        paragraph
-            .buffer
-            .set_ellipsize(font_system.raw(), cosmic_text::Ellipsize::None);
-        paragraph.buffer.set_size(
-            font_system.raw(),
-            Some(new_bounds.width * paragraph.hint_factor),
-            None,
-        );
+        let width = new_bounds.width * paragraph.hint_factor;
+        let height = new_bounds.height * paragraph.hint_factor;
+
+        // Lines lay out the same at any height, so only the natural bounds (for
+        // truncation detection) and balanced lines need a first pass without one.
+        if unbounded_first(paragraph.ellipsis, paragraph.wrapping) {
+            paragraph
+                .buffer
+                .set_ellipsize(font_system.raw(), cosmic_text::Ellipsize::None);
+            paragraph
+                .buffer
+                .set_size(font_system.raw(), Some(width), None);
+        } else {
+            paragraph
+                .buffer
+                .set_size(font_system.raw(), Some(width), Some(height));
+        }
+
         let width = text::fit_width(
             &mut paragraph.buffer,
             font_system.raw(),
             paragraph.wrapping,
-            new_bounds.width * paragraph.hint_factor,
+            width,
         );
-        let (natural_min_bounds, _) = text::measure(&paragraph.buffer);
-        let natural_min_bounds = natural_min_bounds / paragraph.hint_factor;
+        let natural_min_bounds =
+            natural_bounds(&paragraph.buffer, paragraph.ellipsis, paragraph.hint_factor);
 
         // Restore height limit and re-apply ellipsis
-        paragraph.buffer.set_size(
-            font_system.raw(),
-            Some(width),
-            Some(new_bounds.height * paragraph.hint_factor),
-        );
+        paragraph
+            .buffer
+            .set_size(font_system.raw(), Some(width), Some(height));
         paragraph.buffer.set_ellipsize(
             font_system.raw(),
-            text::to_ellipsize(
-                paragraph.ellipsis,
-                new_bounds.height * paragraph.hint_factor,
-            ),
+            text::to_ellipsize(paragraph.ellipsis, height),
         );
 
         let min_bounds = text::align(&mut paragraph.buffer, font_system.raw(), paragraph.align_x)
@@ -372,10 +354,7 @@ impl core::text::Paragraph for Paragraph {
 
         paragraph.bounds = new_bounds;
         paragraph.min_bounds = min_bounds;
-        paragraph.truncated = paragraph.ellipsis != Ellipsis::None
-            && (natural_min_bounds.width > new_bounds.width
-                || natural_min_bounds.height >= new_bounds.height
-                || natural_min_bounds != min_bounds);
+        paragraph.truncated = is_truncated(natural_min_bounds, min_bounds, new_bounds);
 
         // The cursors survive a re-wrap; where their lines fall does not.
         if let Some(selection) = paragraph.selection.as_mut() {
@@ -808,6 +787,37 @@ impl Internal {
     fn line_start(&self, line: usize) -> usize {
         self.line_starts.get(line).copied().unwrap_or_default()
     }
+}
+
+/// Whether a paragraph first lays out without a height limit: to measure the
+/// natural bounds an ellipsis cuts from, or to balance its lines.
+fn unbounded_first(ellipsis: Ellipsis, wrapping: Wrapping) -> bool {
+    ellipsis != Ellipsis::None || matches!(wrapping, Wrapping::Balanced | Wrapping::Pretty)
+}
+
+/// The height a new paragraph shapes its text at before taking its bounds.
+///
+/// Its text must be shaped to the end. A line lays out the same at any height,
+/// so an unbounded paragraph that needs no first pass takes its height at once.
+fn first_height<T>(text: &Text<T>, hint_factor: f32) -> Option<f32> {
+    let height = text.bounds.height * hint_factor;
+
+    (height.is_infinite() && !unbounded_first(text.ellipsis, text.wrapping)).then_some(height)
+}
+
+/// The bounds of the text before any ellipsis, when it has one.
+fn natural_bounds(
+    buffer: &cosmic_text::Buffer,
+    ellipsis: Ellipsis,
+    hint_factor: f32,
+) -> Option<Size> {
+    (ellipsis != Ellipsis::None).then(|| text::measure(buffer).0 / hint_factor)
+}
+
+fn is_truncated(natural: Option<Size>, min_bounds: Size, bounds: Size) -> bool {
+    natural.is_some_and(|natural| {
+        natural.width > bounds.width || natural.height >= bounds.height || natural != min_bounds
+    })
 }
 
 /// Where each line of a buffer set from plain text starts: `set_text` keeps
@@ -1421,6 +1431,157 @@ mod tests {
                 transformation: Transformation::IDENTITY,
             })
             .collect()
+    }
+
+    /// Every run's text, place and glyphs, to compare two layouts exactly.
+    fn layout(buffer: &cosmic_text::Buffer) -> Vec<String> {
+        buffer
+            .layout_runs()
+            .map(|run| {
+                format!(
+                    "{} {:?} {} {} {} {} {:?}",
+                    run.line_i,
+                    run.text,
+                    run.line_y,
+                    run.line_top,
+                    run.line_height,
+                    run.line_w,
+                    run.glyphs
+                )
+            })
+            .collect()
+    }
+
+    /// How `Paragraph::shape` laid text out when it always measured without a height first.
+    fn shaped_in_two_passes(text: Text<&str>) -> (Vec<String>, Size, bool) {
+        let mut font_system = text::font_system().write().expect("Write font system");
+        let font_system = font_system.raw();
+        let mut buffer = cosmic_text::Buffer::new(
+            font_system,
+            cosmic_text::Metrics::new(
+                f32::from(text.size),
+                f32::from(text.line_height.to_absolute(text.size)),
+            ),
+        );
+        buffer.set_size(
+            font_system,
+            Some(text.bounds.width),
+            Some(text.bounds.height),
+        );
+        buffer.set_wrap(font_system, text::to_wrap(text.wrapping));
+        buffer.set_ellipsize(font_system, cosmic_text::Ellipsize::None);
+        buffer.set_size(font_system, Some(text.bounds.width), None);
+        buffer.set_text(
+            font_system,
+            text.content,
+            &text::to_attributes_with_spacing(text.font, text.letter_spacing, f32::from(text.size)),
+            text::to_shaping(text.shaping, text.content),
+            None,
+        );
+        let width = text::fit_width(&mut buffer, font_system, text.wrapping, text.bounds.width);
+        let (natural, _) = text::measure(&buffer);
+        buffer.set_size(font_system, Some(width), Some(text.bounds.height));
+        buffer.set_ellipsize(
+            font_system,
+            text::to_ellipsize(text.ellipsis, text.bounds.height),
+        );
+        let min_bounds = text::align(&mut buffer, font_system, text.align_x);
+        let truncated = text.ellipsis != Ellipsis::None
+            && (natural.width > text.bounds.width
+                || natural.height >= text.bounds.height
+                || natural != min_bounds);
+
+        (layout(&buffer), min_bounds, truncated)
+    }
+
+    /// How `Paragraph::resize` laid text out when it always measured without a height first.
+    fn resized_in_two_passes(paragraph: &mut Paragraph, bounds: Size) -> (Vec<String>, Size, bool) {
+        let internal = Arc::make_mut(&mut paragraph.0);
+        let mut font_system = text::font_system().write().expect("Write font system");
+        let font_system = font_system.raw();
+        let buffer = &mut internal.buffer;
+        buffer.set_ellipsize(font_system, cosmic_text::Ellipsize::None);
+        buffer.set_size(font_system, Some(bounds.width), None);
+        let width = text::fit_width(buffer, font_system, internal.wrapping, bounds.width);
+        let (natural, _) = text::measure(buffer);
+        buffer.set_size(font_system, Some(width), Some(bounds.height));
+        buffer.set_ellipsize(
+            font_system,
+            text::to_ellipsize(internal.ellipsis, bounds.height),
+        );
+        let min_bounds = text::align(buffer, font_system, internal.align_x);
+        let truncated = internal.ellipsis != Ellipsis::None
+            && (natural.width > bounds.width
+                || natural.height >= bounds.height
+                || natural != min_bounds);
+
+        (layout(buffer), min_bounds, truncated)
+    }
+
+    #[test]
+    fn one_pass_lays_out_as_two_did() {
+        use crate::core::text::Paragraph as _;
+
+        let contents = [
+            "Hello",
+            "The quick brown fox jumps over the lazy dog, then runs far away",
+            "First line\nsecond line that is long enough to wrap\n\nlast",
+            "שלום עולם and some English after it",
+        ];
+        let heights = [f32::INFINITY, 1000.0, 40.0, 20.0, 0.0];
+        let widths = [400.0, 150.0, 90.0, 30.0];
+
+        for content in contents {
+            for ellipsis in [Ellipsis::None, Ellipsis::End] {
+                for align_x in [Alignment::Default, Alignment::Center, Alignment::Right] {
+                    for wrapping in [Wrapping::Word, Wrapping::None, Wrapping::Balanced] {
+                        for height in heights {
+                            let text = Text {
+                                bounds: Size::new(widths[1], height),
+                                ellipsis,
+                                align_x,
+                                wrapping,
+                                ..text(content)
+                            };
+                            let case = format!(
+                                "{content:?} {ellipsis:?} {align_x:?} {wrapping:?} {height}"
+                            );
+
+                            let made = Paragraph::shape(text);
+                            assert_eq!(
+                                (
+                                    layout(made.buffer()),
+                                    made.min_bounds(),
+                                    made.is_truncated()
+                                ),
+                                shaped_in_two_passes(text),
+                                "shape: {case}"
+                            );
+
+                            for width in widths {
+                                for height in heights {
+                                    let bounds = Size::new(width, height);
+                                    let mut before = made.clone();
+                                    let expected = resized_in_two_passes(&mut before, bounds);
+                                    let mut after = made.clone();
+                                    after.resize(bounds);
+
+                                    assert_eq!(
+                                        (
+                                            layout(after.buffer()),
+                                            after.min_bounds(),
+                                            after.is_truncated()
+                                        ),
+                                        expected,
+                                        "resize to {bounds:?}: {case}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
