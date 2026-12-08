@@ -24,6 +24,8 @@ pub struct Layer {
     pub triangles: triangle::Batch,
     pub primitives: primitive::Batch,
     pub images: image::Batch,
+    /// Which images are drawn in CSS boxes, in order.
+    pub css_images: core::css::Only<Vec<usize>>,
     pub text: text::Batch,
     /// Quads drawn *after* the text of this layer (e.g. strikethrough), so they
     /// overlay the glyphs instead of being occluded by them.
@@ -313,6 +315,16 @@ impl Layer {
         self.images.push(svg);
     }
 
+    /// Marks the image drawn last as drawn in a CSS box.
+    #[cfg(feature = "css")]
+    pub fn mark_css_image(&mut self) {
+        if let (Some(last), Some(marks)) =
+            (self.images.len().checked_sub(1), self.css_images.get_mut())
+        {
+            marks.push(last);
+        }
+    }
+
     pub fn draw_mesh(&mut self, mut mesh: Mesh, transformation: Transformation) {
         match &mut mesh {
             Mesh::Solid {
@@ -428,6 +440,9 @@ impl graphics::Layer for Layer {
         self.primitives.clear();
         self.text.clear();
         self.images.clear();
+        if let Some(marks) = self.css_images.get_mut() {
+            marks.clear();
+        }
         self.overlay_quads.clear();
         self.pending_meshes.clear();
         self.pending_text.clear();
@@ -503,6 +518,11 @@ impl graphics::Layer for Layer {
         self.quads.append(&mut layer.quads);
         self.triangles.append(&mut layer.triangles);
         self.primitives.append(&mut layer.primitives);
+        if let (Some(marks), Some(theirs)) = (self.css_images.get_mut(), layer.css_images.get_mut())
+        {
+            let below = self.images.len();
+            marks.extend(theirs.drain(..).map(|index| index + below));
+        }
         self.images.append(&mut layer.images);
         self.text.append(&mut layer.text);
         self.overlay_quads.append(&mut layer.overlay_quads);
@@ -520,6 +540,7 @@ impl Default for Layer {
             primitives: primitive::Batch::default(),
             text: text::Batch::default(),
             images: image::Batch::default(),
+            css_images: core::css::Only::default(),
             overlay_quads: quad::Batch::default(),
             pending_meshes: Vec::new(),
             pending_text: Vec::new(),
