@@ -2670,6 +2670,12 @@ impl core::Renderer for Renderer {
         layer.draw_quad(quad, background.into(), transformation);
     }
 
+    #[cfg(feature = "css")]
+    fn fill_panel(&mut self, panel: core::renderer::Panel) {
+        let (layer, transformation) = self.layers.current_mut();
+        layer.draw_panel(panel, transformation);
+    }
+
     fn allocate_image(
         &mut self,
         _handle: &core::image::Handle,

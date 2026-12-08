@@ -43,6 +43,11 @@ where
         delegate!(self, renderer, renderer.fill_quad(quad, background.into()));
     }
 
+    #[cfg(feature = "css")]
+    fn fill_panel(&mut self, panel: renderer::Panel) {
+        delegate!(self, renderer, renderer.fill_panel(panel));
+    }
+
     fn start_layer(&mut self, bounds: Rectangle) {
         delegate!(self, renderer, renderer.start_layer(bounds));
     }

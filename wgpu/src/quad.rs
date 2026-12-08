@@ -1,10 +1,13 @@
 mod gradient;
+mod panel;
 mod solid;
 
 use gradient::Gradient;
+use renderer::Panel;
 use solid::Solid;
 
 use crate::core::css;
+use crate::core::renderer;
 use crate::core::{Background, Rectangle, Transformation};
 use crate::graphics;
 use crate::graphics::{Shell, color};
@@ -90,6 +93,7 @@ pub struct Pipeline {
     /// first frames have none.
     gradient: Arc<OnceLock<gradient::Pipeline>>,
     css_gradient: css::Only<Arc<OnceLock<gradient::Pipeline>>>,
+    panel: css::Only<Arc<OnceLock<panel::Pipeline>>>,
     constant_layout: wgpu::BindGroupLayout,
     device: wgpu::Device,
     format: wgpu::TextureFormat,
@@ -130,6 +134,9 @@ impl State {
                 Kind::CssGradient => {
                     let _ = pipeline.css_gradient();
                 }
+                Kind::Panel => {
+                    let _ = pipeline.panel();
+                }
                 Kind::Solid => {}
             }
         }
@@ -156,6 +163,7 @@ impl State {
 
             let mut solid_offset = 0;
             let mut gradient_offset = 0;
+            let mut panel_offset = 0;
 
             for (kind, count) in &quads.order {
                 match kind {
@@ -221,6 +229,19 @@ impl State {
                         }
                         gradient_offset += count;
                     }
+                    Kind::Panel => {
+                        if let Some(pipeline) = pipeline.panel()
+                            && let Some(Some(panels)) = layer.panel.get()
+                        {
+                            pipeline.render(
+                                render_pass,
+                                &layer.constants,
+                                panels,
+                                panel_offset..(panel_offset + count),
+                            );
+                        }
+                        panel_offset += count;
+                    }
                 }
             }
         }
@@ -254,6 +275,7 @@ impl Pipeline {
             solid: solid::Pipeline::new(device, format, &constant_layout, shell),
             gradient: Arc::default(),
             css_gradient: css::Only::default(),
+            panel: css::Only::default(),
             constant_layout,
             device: device.clone(),
             format,
@@ -293,6 +315,14 @@ impl Pipeline {
         }))
     }
 
+    fn panel(&self) -> Option<&panel::Pipeline> {
+        Some(
+            self.panel.get()?.get_or_init(|| {
+                panel::Pipeline::new(&self.device, self.format, &self.constant_layout)
+            }),
+        )
+    }
+
     #[cfg(any(
         target_os = "android",
         target_os = "ios",
@@ -313,6 +343,7 @@ pub struct Layer {
     constants_buffer: wgpu::Buffer,
     solid: solid::Layer,
     gradient: gradient::Layer,
+    panel: css::Only<Option<panel::Layer>>,
 }
 
 impl Layer {
@@ -340,6 +371,7 @@ impl Layer {
             constants_buffer,
             solid: solid::Layer::new(device),
             gradient: gradient::Layer::new(device),
+            panel: css::Only::default(),
         }
     }
 
@@ -362,6 +394,15 @@ impl Layer {
         if !quads.gradients.is_empty() {
             self.gradient
                 .prepare(device, encoder, belt, &quads.gradients);
+        }
+
+        if let Some(panels) = quads.panels.get()
+            && !panels.is_empty()
+            && let Some(layer) = self.panel.get_mut()
+        {
+            layer
+                .get_or_insert_with(|| panel::Layer::new(device))
+                .prepare(device, encoder, belt, panels, scale);
         }
     }
 
@@ -398,6 +439,9 @@ pub struct Batch {
     /// The gradient quads of the [`Layer`].
     gradients: Vec<Gradient>,
 
+    /// The panels of the [`Layer`].
+    panels: css::Only<Vec<Panel>>,
+
     /// The quad order of the [`Layer`].
     order: Order,
 
@@ -421,11 +465,19 @@ impl Batch {
             gradient.gradient.scale_alpha(opacity);
             gradient.quad.border_color = gradient.quad.border_color.scale_alpha(opacity);
         }
+        for panel in self.panels.get_mut().into_iter().flatten() {
+            panel.color.a *= opacity;
+            for side in &mut panel.sides {
+                side.color.a *= opacity;
+            }
+        }
     }
 
     /// Returns true if there are no quads of any type in [`Quads`].
     pub fn is_empty(&self) -> bool {
-        self.solids.is_empty() && self.gradients.is_empty()
+        self.solids.is_empty()
+            && self.gradients.is_empty()
+            && self.panels.get().is_none_or(Vec::is_empty)
     }
 
     /// Adds a [`Quad`] with the provided `Background` type to the quad [`Layer`].
@@ -457,6 +509,18 @@ impl Batch {
             }
         };
 
+        self.push(kind);
+    }
+
+    /// Adds a [`renderer::Panel`] to the quad [`Layer`].
+    pub fn add_panel(&mut self, panel: renderer::Panel) {
+        if let Some(panels) = self.panels.get_mut() {
+            panels.push(panel);
+            self.push(Kind::Panel);
+        }
+    }
+
+    fn push(&mut self, kind: Kind) {
         match self.order.last_mut() {
             Some((last_kind, count)) if kind == *last_kind => {
                 *count += 1;
@@ -470,6 +534,9 @@ impl Batch {
     pub fn clear(&mut self) {
         self.solids.clear();
         self.gradients.clear();
+        if let Some(panels) = self.panels.get_mut() {
+            panels.clear();
+        }
         self.order.clear();
         self.effects = false;
     }
@@ -477,6 +544,11 @@ impl Batch {
     pub fn append(&mut self, batch: &mut Batch) {
         self.solids.append(&mut batch.solids);
         self.gradients.append(&mut batch.gradients);
+        if let Some(panels) = self.panels.get_mut()
+            && let Some(added) = batch.panels.get_mut()
+        {
+            panels.append(added);
+        }
         self.order.append(&mut batch.order);
         self.effects |= batch.effects;
     }
@@ -489,6 +561,8 @@ enum Kind {
     Solid,
     /// A gradient quad
     Gradient,
+    /// A panel
+    Panel,
     /// A gradient quad only the `css` feature draws
     CssGradient,
 }
