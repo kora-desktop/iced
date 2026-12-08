@@ -265,6 +265,42 @@ fn too_many_groups_still_draw_on_a_gpu() {
     assert_eq!(pixels[..4], [0, 0, 255, 255]);
 }
 
+/// Text turns a box with perspective into a picture; its far edge stays as
+/// smooth as the box's without text, which a browser draws the same way.
+fn text_keeps_the_outline<R: Target + Headless>(renderer: &str) {
+    let scenes = scenes::all();
+    let scene = scenes
+        .iter()
+        .find(|scene| scene.name == "perspective")
+        .expect("the perspective scene");
+    let [plain, text] = [false, true].map(|text| {
+        scenes::NO_TEXT.set(!text);
+        draw::<R>(scene, renderer, 1.0)
+    });
+    scenes::NO_TEXT.set(false);
+    let width = physical_size(1.0).width as usize;
+    // What is past the door's far border, away from its corners.
+    for y in 75..120 {
+        for x in 104..110 {
+            let at = (y * width + x) * 4;
+            for (a, b) in plain[at..at + 4].iter().zip(&text[at..at + 4]) {
+                assert!(a.abs_diff(*b) <= 8, "({x}, {y}): {a} without text, {b} with");
+            }
+        }
+    }
+}
+
+#[test]
+fn text_keeps_a_perspective_box_outline() {
+    text_keeps_the_outline::<iced_tiny_skia::Renderer>("tiny-skia");
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn text_keeps_a_perspective_box_outline_on_a_gpu() {
+    text_keeps_the_outline::<iced_wgpu::Renderer>("wgpu");
+}
+
 /// Writes what both renderers draw of every scene at every scale.
 #[test]
 #[ignore = "needs a GPU adapter"]
