@@ -1,6 +1,7 @@
 //! Draws a [`Panel`] pixel by pixel, as `quad/panel.wgsl` of `iced_wgpu` does.
 use crate::core::renderer::{Panel, SideStyle as Style};
 use crate::core::{Color, Rectangle};
+#[cfg(feature = "css")]
 use crate::graphics::group::Homography;
 use crate::graphics::panel::{FAR, Mark, Shape};
 
@@ -67,6 +68,7 @@ pub fn draw(
 }
 
 /// How many samples a side each pixel takes through a warp.
+#[cfg(feature = "css")]
 const SAMPLES: usize = 4;
 
 thread_local! {
@@ -75,6 +77,7 @@ thread_local! {
     static SHARPNESS: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
 }
 
+#[cfg(feature = "css")]
 /// Draws a panel through a map from its pixels to those of `pixels`, as a
 /// browser draws a transformed box: every pixel averages the colors at
 /// [`SAMPLES`] by [`SAMPLES`] points, found through `back`.

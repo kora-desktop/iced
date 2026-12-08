@@ -37,7 +37,21 @@ pub mod geometry;
 
 mod buffer;
 mod color;
+#[cfg(feature = "css")]
 mod direct;
+#[cfg(not(feature = "css"))]
+mod direct {
+    //! Without `css` no group is drawn straight through its matrix.
+    impl crate::Renderer {
+        pub(crate) fn warps(
+            &mut self,
+            _tracks_layers: bool,
+            _viewport: &crate::graphics::Viewport,
+        ) -> Vec<Option<crate::quad::Warp>> {
+            Vec::new()
+        }
+    }
+}
 mod engine;
 mod filter;
 mod group;
