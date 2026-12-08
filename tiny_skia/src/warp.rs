@@ -271,12 +271,27 @@ pub fn draw_layer(
                         ),
                         ..*quad
                     },
-                    // Under a rotation or skew a browser snaps nothing else.
-                    None => levelled(Quad {
-                        snap: false,
-                        border: direct::landed_border(quad.border, layout, scale_factor, 1.0, 1.0),
-                        ..*quad
-                    }),
+                    // Under a rotation or skew a browser snaps nothing else,
+                    // and lands a CSS box's widths on the pixels each axis
+                    // stretches to.
+                    None => {
+                        let (sx, sy) = if css.get().copied().unwrap_or(false) {
+                            direct::axis_scales([flat.sx, flat.ky], [flat.kx, flat.sy])
+                        } else {
+                            (1.0, 1.0)
+                        };
+                        levelled(Quad {
+                            snap: false,
+                            border: direct::landed_border(
+                                quad.border,
+                                layout,
+                                scale_factor,
+                                sx,
+                                sy,
+                            ),
+                            ..*quad
+                        })
+                    }
                 };
                 let transformation = Transformation::scale(scale_factor) * layout;
                 // A browser draws the corners of a stretched box's rounded
@@ -424,10 +439,11 @@ fn textured(
     // Its corners round to the page's pixels on each axis, wherever the
     // picture lands.
     let scale = transformation.scale_factor();
-    engine.css_axes = Some((
-        flat.sx.hypot(flat.ky) * scale,
-        flat.kx.hypot(flat.sy) * scale,
-    ));
+    let (across, down) = direct::axis_scales([flat.sx, flat.ky], [flat.kx, flat.sy]);
+    engine.css_axes = Some((across * scale, down * scale));
+    // Its widths were landed on the pixels they reach already.
+    let exact = engine.css_exact_widths;
+    engine.css_exact_widths = exact || css.get().copied().unwrap_or(false);
     let drawn = textured_pieces(
         engine,
         quad,
@@ -440,6 +456,7 @@ fn textured(
         clip,
     );
     engine.css_axes = None;
+    engine.css_exact_widths = exact;
     drawn
 }
 
@@ -455,25 +472,48 @@ fn textured_pieces(
     pixels: &mut tiny_skia::PixmapMut<'_>,
     clip: &tiny_skia::Mask,
 ) -> bool {
-    let detail = if css.get().copied().unwrap_or(false) {
-        border_detail(flat, scale_factor, (quad.bounds * transformation).size())
+    let size = (quad.bounds * transformation).size();
+    let (detail, corners) = if css.get().copied().unwrap_or(false) {
+        (
+            border_detail(flat, scale_factor, size),
+            cached_corners(
+                engine,
+                quad,
+                background,
+                css,
+                transformation,
+                border_detail(flat, 1.0, size),
+            ),
+        )
     } else {
-        1.0
+        (1.0, Vec::new())
     };
     if detail <= 1.0 {
-        if let Some((picture, x, y)) = drawn_upright(engine, quad, background, css, transformation)
+        let Some((picture, x, y)) = drawn_upright(engine, quad, background, css, transformation)
+        else {
+            return true;
+        };
+        let place = tiny_skia::Transform::from_translate(x, y).post_concat(flat);
+        let mut rest = clip.clone();
+        if let Some(back) = flat.invert() {
+            leave_corners(&mut rest, &corners, back, flat);
+        }
+        pixels.draw_pixmap(
+            0,
+            0,
+            picture.as_ref(),
+            &tiny_skia::PixmapPaint {
+                quality: tiny_skia::FilterQuality::Bilinear,
+                ..tiny_skia::PixmapPaint::default()
+            },
+            place,
+            Some(&rest),
+        );
+        if !corners.is_empty()
+            && let Some(back) = flat.invert()
         {
-            pixels.draw_pixmap(
-                0,
-                0,
-                picture.as_ref(),
-                &tiny_skia::PixmapPaint {
-                    quality: tiny_skia::FilterQuality::Bilinear,
-                    ..tiny_skia::PixmapPaint::default()
-                },
-                tiny_skia::Transform::from_translate(x, y).post_concat(flat),
-                Some(clip),
-            );
+            let local = quad.bounds * transformation;
+            sample_smoothed(None, &corners, 1.0, local, back, flat, pixels, clip);
         }
         return true;
     }
@@ -494,9 +534,176 @@ fn textured_pieces(
     );
     let place = tiny_skia::Transform::from_scale(1.0 / detail, 1.0 / detail).post_concat(flat);
     if let Some(back) = place.invert() {
-        sample_smoothed(&picture, x, y, local, back, place, pixels, clip);
+        sample_smoothed(
+            Some((&picture, x, y)),
+            &corners,
+            detail,
+            local,
+            back,
+            place,
+            pixels,
+            clip,
+        );
     }
     true
+}
+
+/// Clears from `mask` the pixels whose centre lands in one of `corners`,
+/// which `back` takes the canvas's pixels to and `place` from.
+fn leave_corners(
+    mask: &mut tiny_skia::Mask,
+    corners: &[Corner],
+    back: tiny_skia::Transform,
+    place: tiny_skia::Transform,
+) {
+    let width = mask.width() as usize;
+    let height = mask.height() as usize;
+    let data = mask.data_mut();
+    for corner in corners {
+        let over = corner.reach;
+        let Some(rect) = tiny_skia::Rect::from_xywh(over.x, over.y, over.width, over.height) else {
+            continue;
+        };
+        let Some(path) = tiny_skia::PathBuilder::from_rect(rect).transform(place) else {
+            continue;
+        };
+        let bounds = path.bounds();
+        let (x0, y0) = (
+            bounds.left().floor().max(0.0),
+            bounds.top().floor().max(0.0),
+        );
+        let x1 = (bounds.right().ceil() as usize).min(width);
+        let y1 = (bounds.bottom().ceil() as usize).min(height);
+        for py in y0 as usize..y1 {
+            for px in x0 as usize..x1 {
+                if corner.holds(back, px, py) {
+                    data[py * width + px] = 0;
+                }
+            }
+        }
+    }
+}
+
+/// A corner of a border cached in a picture of its own: the picture and the
+/// box it is stretched over, in the lengths the quad was drawn at.
+struct Corner {
+    picture: tiny_skia::Pixmap,
+    over: Rectangle,
+    /// The box with the smoothed edge past its outer sides.
+    reach: Rectangle,
+}
+
+impl Corner {
+    /// Whether the centre of the canvas's pixel at `(x, y)`, taken back to
+    /// the quad's lengths by `back`, falls in the corner.
+    fn holds(&self, back: tiny_skia::Transform, x: usize, y: usize) -> bool {
+        let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
+        let u = back.sx * cx + back.kx * cy + back.tx;
+        let v = back.ky * cx + back.sy * cy + back.ty;
+        self.contains(u, v)
+    }
+
+    fn contains(&self, u: f32, v: f32) -> bool {
+        let over = self.reach;
+        u >= over.x && u < over.x + over.width && v >= over.y && v < over.y + over.height
+    }
+}
+
+/// The rounded corners of a quad drawn through `transformation`, each as
+/// WebRender caches it: drawn at the same scale into a picture a whole
+/// number of pixels across, which is then stretched over the corner's box,
+/// as large as its radius or the side it meets.
+fn cached_corners(
+    engine: &mut Engine,
+    quad: &Quad,
+    background: &Background,
+    css: crate::core::css::Only<bool>,
+    transformation: Transformation,
+    fine: f32,
+) -> Vec<Corner> {
+    let Some((across, down)) = engine.css_axes else {
+        return Vec::new();
+    };
+    if fine <= 1.0 || quad.border.color.a <= 0.0 || quad.border.dash.is_some() {
+        return Vec::new();
+    }
+    let transformation = Transformation::scale(fine) * transformation;
+    let local = quad.bounds * transformation;
+    let scale = transformation.scale_factor();
+    let [top, right, bottom, left] = quad.border.widths();
+    let most = quad.bounds.width.min(quad.bounds.height) / 2.0;
+    let radii = <[f32; 4]>::from(quad.border.radius).map(|radius| radius.min(most));
+    let sides = [(left, top), (right, top), (right, bottom), (left, bottom)];
+    let mut corners = Vec::new();
+    for (index, (radius, (h, v))) in radii.into_iter().zip(sides).enumerate() {
+        if radius <= 0.0 || h <= 0.0 || v <= 0.0 {
+            continue;
+        }
+        let width = direct::whole_radius(radius, h, across).max(h) * scale;
+        let height = direct::whole_radius(radius, v, down).max(v) * scale;
+        let (columns, rows) = (width.round().max(1.0), height.round().max(1.0));
+        let (right_side, bottom_side) = (index == 1 || index == 2, index >= 2);
+        let over = Rectangle::new(
+            crate::core::Point::new(
+                if right_side {
+                    local.x + local.width - width
+                } else {
+                    local.x
+                },
+                if bottom_side {
+                    local.y + local.height - height
+                } else {
+                    local.y
+                },
+            ),
+            Size::new(width, height),
+        ) * Transformation::scale(1.0 / fine);
+        // Its outer corner on the picture's corner, at the scale of the rest.
+        let (x, y) = (
+            if right_side {
+                local.x + local.width - columns
+            } else {
+                local.x
+            },
+            if bottom_side {
+                local.y + local.height - rows
+            } else {
+                local.y
+            },
+        );
+        let Some(mut picture) = tiny_skia::Pixmap::new(columns as u32, rows as u32) else {
+            continue;
+        };
+        let Some(mut mask) = tiny_skia::Mask::new(columns as u32, rows as u32) else {
+            continue;
+        };
+        mask.invert();
+        engine.draw_quad(
+            quad,
+            background,
+            Transformation::translate(-x, -y) * transformation,
+            &mut picture.as_mut(),
+            &mut mask,
+            Rectangle::with_size(Size::new(columns, rows)),
+            false,
+            None,
+            css,
+        );
+        // Past its outer sides, as far as any smoothing reaches.
+        let past = 4.0 / fine;
+        let reach = Rectangle {
+            x: over.x - if right_side { 0.0 } else { past },
+            y: over.y - if bottom_side { 0.0 } else { past },
+            width: over.width + past,
+            height: over.height + past,
+        };
+        corners.push(Corner {
+            picture,
+            over,
+            reach,
+        });
+    }
+    corners
 }
 
 /// Puts down a picture whose corner is at `(x, y)` before `place`, sampling
@@ -504,9 +711,9 @@ fn textured_pieces(
 /// lands, as WebRender smooths the edge of a transformed piece.
 #[allow(clippy::too_many_arguments)]
 fn sample_smoothed(
-    picture: &tiny_skia::Pixmap,
-    x: f32,
-    y: f32,
+    picture: Option<(&tiny_skia::Pixmap, f32, f32)>,
+    corners: &[Corner],
+    detail: f32,
     local: Rectangle,
     back: tiny_skia::Transform,
     place: tiny_skia::Transform,
@@ -526,10 +733,9 @@ fn sample_smoothed(
     // How far one pixel reaches in the picture, as a shader's fwidth.
     let reach = (back.sx.abs() + back.kx.abs()).hypot(back.ky.abs() + back.sy.abs());
     let range = 0.35355 * reach;
-    let (w, h) = (picture.width() as i32, picture.height() as i32);
-    let texels = picture.pixels();
-    let texel = |i: i32, j: i32| -> [f32; 4] {
-        let c = texels[(j.clamp(0, h - 1) * w + i.clamp(0, w - 1)) as usize];
+    let texel = |picture: &tiny_skia::Pixmap, i: i32, j: i32| -> [f32; 4] {
+        let (w, h) = (picture.width() as i32, picture.height() as i32);
+        let c = picture.pixels()[(j.clamp(0, h - 1) * w + i.clamp(0, w - 1)) as usize];
         [c.red(), c.green(), c.blue(), c.alpha()].map(f32::from)
     };
     let width = pixels.width() as usize;
@@ -560,15 +766,30 @@ fn sample_smoothed(
             } else {
                 0.5 + along * (0.843_102_7 * along * along - 1.144_536)
             };
-            let (u, v) = (u - x - 0.5, v - y - 0.5);
+            // A pixel whose centre falls in a cached corner takes it from
+            // that corner's own picture, its texels stretched over the box.
+            let (bu, bv) = (u / detail, v / detail);
+            let (source, u, v) = match (
+                corners.iter().find(|corner| corner.contains(bu, bv)),
+                picture,
+            ) {
+                (Some(corner), _) => (
+                    &corner.picture,
+                    (bu - corner.over.x) * corner.picture.width() as f32 / corner.over.width - 0.5,
+                    (bv - corner.over.y) * corner.picture.height() as f32 / corner.over.height
+                        - 0.5,
+                ),
+                (None, Some((picture, x, y))) => (picture, u - x - 0.5, v - y - 0.5),
+                (None, None) => continue,
+            };
             let (i, j) = (u.floor(), v.floor());
             let (fu, fv) = (u - i, v - j);
             let (i, j) = (i as i32, j as i32);
             let [a, b, c, d] = [
-                texel(i, j),
-                texel(i + 1, j),
-                texel(i, j + 1),
-                texel(i + 1, j + 1),
+                texel(source, i, j),
+                texel(source, i + 1, j),
+                texel(source, i, j + 1),
+                texel(source, i + 1, j + 1),
             ];
             let mut color = [0.0; 4];
             for k in 0..4 {

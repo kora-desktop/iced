@@ -135,7 +135,16 @@ impl Warp {
             ..renderer::Quad::default()
         };
         let upright = self.upright();
-        let (sx, sy) = upright.map_or((1.0, 1.0), |t| (t[0], t[1]));
+        let (sx, sy) = match upright {
+            Some(t) => (t[0], t[1]),
+            // A browser lands a CSS box's widths on the pixels each axis
+            // stretches to, under a skew too.
+            None if quad.snap & 2 != 0 && self.map.is_flat() => {
+                let m = &self.map.0;
+                group::axis_scales([m[0], m[3]], [m[1], m[4]])
+            }
+            None => (1.0, 1.0),
+        };
         quad.border_widths =
             group::landed_border(core.border, layout, scale_factor, sx, sy).widths();
         // Its corners land on whole pixels of the target in the shaders.
