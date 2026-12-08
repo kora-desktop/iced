@@ -67,6 +67,7 @@ pub struct Renderer {
     /// The scale factor last hinted, so text lays out for the pixels it lands on.
     scale_factor: Option<f32>,
     /// How many CSS scopes the quads drawn now are in.
+    #[cfg(feature = "css")]
     css: core::css::Only<usize>,
     /// Lays out only: images are not decoded to measure them.
     layout_only: bool,
@@ -84,6 +85,7 @@ impl Renderer {
             pending_backdrop: false,
             backdrop_layers: Vec::new(),
             scale_factor: None,
+            #[cfg(feature = "css")]
             css: core::css::Only::default(),
             layout_only: false,
         }
