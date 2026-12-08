@@ -87,7 +87,7 @@ pub fn draw_through(
     map: &Homography,
     back: &Homography,
 ) {
-    let Some(shape) = Shape::new(panel, scale_factor) else {
+    let Some(shape) = Shape::unsnapped(panel, scale_factor) else {
         return;
     };
     let frame = Rectangle::with_size(crate::core::Size::new(

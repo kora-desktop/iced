@@ -73,9 +73,25 @@ const MOST: usize = 256;
 impl Shape {
     /// Puts a [`Panel`] on the pixel grid, or nothing if it covers no pixel.
     pub fn new(panel: Panel, scale_factor: f32) -> Option<Self> {
+        Self::placed(panel, scale_factor, true)
+    }
+
+    /// Lays a [`Panel`] out where it is, off the pixel grid, as a browser
+    /// does under a rotation, skew or perspective.
+    pub fn unsnapped(panel: Panel, scale_factor: f32) -> Option<Self> {
+        Self::placed(panel, scale_factor, false)
+    }
+
+    fn placed(panel: Panel, scale_factor: f32, grid: bool) -> Option<Self> {
         let mut panel = panel.fitted() * Transformation::scale(scale_factor);
         let bounds = panel.bounds;
-        let snap = |value: f32| (value + 0.001).round_ties_even();
+        let snap = |value: f32| {
+            if grid {
+                (value + 0.001).round_ties_even()
+            } else {
+                value
+            }
+        };
         let lo = [snap(bounds.x), snap(bounds.y)];
         let hi = [
             snap(bounds.x + bounds.width),

@@ -43,6 +43,9 @@ pub struct Picture {
     /// Whether the picture must be as large as the frame, because something
     /// in it can only draw on a target of that size.
     pub full: bool,
+    /// Where each point of the picture is in the group's own lengths, before
+    /// its transform.
+    pub unscale: Transformation,
 }
 
 impl Picture {
@@ -157,8 +160,8 @@ fn nowhere() -> Transformation {
 /// A transform that starts from the corner of the group on the pixel grid, as
 /// a browser places a transformed box before transforming it.
 fn on_whole_pixel(transform: Matrix, bounds: Rectangle, at: &Place) -> Matrix {
-    // Only moving and scaling evenly keeps the box on the grid.
-    if transform == Matrix::IDENTITY || transform.as_transformation().is_none() {
+    // A browser puts the corner of every transformed box on the pixel grid.
+    if transform == Matrix::IDENTITY {
         return transform;
     }
     let scale = at.transformation.scale_factor() * at.scale_factor;
@@ -272,6 +275,8 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
             },
             tile,
             full: false,
+            unscale: Transformation::translate(region.x, region.y)
+                * Transformation::scale(1.0 / scale),
         },
         to_picture * transformation,
     )

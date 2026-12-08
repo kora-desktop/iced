@@ -11,7 +11,7 @@
 //! decide this here, so they draw the same picture.
 use crate::core::css;
 use crate::core::renderer::Group;
-use crate::core::{Matrix, Rectangle};
+use crate::core::{Matrix, Rectangle, Transformation};
 use crate::group::{self, Picture, Place, Placement};
 use crate::layer;
 use crate::stretch::Stretch;
@@ -27,6 +27,9 @@ pub struct Direct {
     /// Where each point of the picture lands on the canvas it is drawn on,
     /// through every picture around it that is drawn directly too.
     pub matrix: Matrix,
+    /// Where each point of the picture is in the lengths its group was laid
+    /// out in, so that it is drawn on the grid a browser lays boxes out on.
+    pub layout: Transformation,
     /// How many pictures drawn directly hold it, itself included.
     pub depth: usize,
 }
@@ -407,10 +410,17 @@ impl Groups {
                     .rev()
                     .filter(|outer| inside(**outer, index))
                     .find_map(|outer| direct[*outer]);
-                let (matrix, depth) = match parent {
-                    Some(parent) => (parent.matrix * picture.matrix, parent.depth + 1),
-                    None => (picture.matrix, 1),
+                // Drawn in the lengths it was laid out in rather than in the
+                // pixels of its picture.
+                let (outer, layout, depth) = match parent {
+                    Some(parent) => (
+                        parent.matrix * Matrix::from(parent.layout) * picture.matrix,
+                        parent.layout * picture.unscale,
+                        parent.depth + 1,
+                    ),
+                    None => (picture.matrix, picture.unscale, 1),
                 };
+                let matrix = outer * Matrix::from(layout.inverse());
                 let region = &regions[index];
                 if depth > MAX_DIRECT_DEPTH || !drawable(region.start..region.end, is_flat(matrix))
                 {
@@ -418,7 +428,11 @@ impl Groups {
                     changed = true;
                     continue;
                 }
-                direct[index] = Some(Direct { matrix, depth });
+                direct[index] = Some(Direct {
+                    matrix,
+                    layout,
+                    depth,
+                });
             }
 
             if !changed {
