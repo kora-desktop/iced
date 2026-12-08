@@ -9,12 +9,33 @@
 //! drawn offscreen, because the blur reads the finished frame. Its contents
 //! are scaled one by one instead, and a stretch is dropped. Both renderers
 //! decide this here, so they draw the same picture.
-use crate::core::Rectangle;
 use crate::core::css;
 use crate::core::renderer::Group;
+use crate::core::{Matrix, Rectangle};
 use crate::group::{self, Picture, Place, Placement};
 use crate::layer;
 use crate::stretch::Stretch;
+/// its stretch.
+/// How many pictures drawn directly may hold one another. Each one clips
+/// what it holds in its own lengths, and a renderer keeps only so many clips.
+pub const MAX_DIRECT_DEPTH: usize = 3;
+
+/// A picture drawn straight onto what is below it, found by
+/// [`Groups::direct`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Direct {
+    /// Where each point of the picture lands on the canvas it is drawn on,
+    /// through every picture around it that is drawn directly too.
+    pub matrix: Matrix,
+    /// How many pictures drawn directly hold it, itself included.
+    pub depth: usize,
+}
+
+/// Whether a matrix keeps lines that are apart parallel: no perspective.
+pub fn is_flat(matrix: Matrix) -> bool {
+    let columns = matrix.to_columns();
+    columns[3].abs() < 1.0e-6 && columns[7].abs() < 1.0e-6
+}
 
 /// A group composited offscreen: its layers, end exclusive, its opacity and
 /// its stretch.
@@ -329,6 +350,81 @@ impl Groups {
     /// each nest.
     pub fn regions(&self) -> &[Region] {
         &self.regions
+    }
+
+    /// Which regions are pictures drawn straight onto what is below them
+    /// through their matrix, as a browser draws a transformed box, instead of
+    /// composited. `drawable` says whether a renderer can draw the layers in a
+    /// range through a matrix, flat or with perspective.
+    ///
+    /// Only a picture that composites plainly qualifies (no opacity, filter,
+    /// blend, mask or tile), and only with every group inside it drawn
+    /// directly too.
+    pub fn direct(
+        &self,
+        drawable: impl Fn(std::ops::Range<usize>, bool) -> bool,
+    ) -> Vec<Option<Direct>> {
+        let pictures = self.pictures();
+        let regions = &self.regions;
+        let inside = |outer: usize, inner: usize| {
+            let (o, i) = (&regions[outer], &regions[inner]);
+            outer != inner && i.start >= o.start && i.end <= o.end
+        };
+        let plain = |region: &Region| {
+            region
+                .picture()
+                .is_some_and(|picture| pictures[picture].plain())
+        };
+        let mut banned = vec![false; regions.len()];
+
+        loop {
+            // A region qualifies only with everything inside it qualifying.
+            let candidate: Vec<bool> = (0..regions.len())
+                .map(|index| {
+                    !banned[index]
+                        && plain(&regions[index])
+                        && (0..regions.len())
+                            .filter(|inner| inside(index, *inner))
+                            .all(|inner| !banned[inner] && plain(&regions[inner]))
+                })
+                .collect();
+
+            let mut order: Vec<usize> = (0..regions.len()).collect();
+            order.sort_by(|a, b| {
+                let (a, b) = (&regions[*a], &regions[*b]);
+                a.start.cmp(&b.start).then(b.end.cmp(&a.end))
+            });
+
+            let mut direct: Vec<Option<Direct>> = vec![None; regions.len()];
+            let mut changed = false;
+            for &index in &order {
+                if !candidate[index] {
+                    continue;
+                }
+                let picture = &pictures[regions[index].picture().unwrap_or_default()];
+                let parent = order
+                    .iter()
+                    .rev()
+                    .filter(|outer| inside(**outer, index))
+                    .find_map(|outer| direct[*outer]);
+                let (matrix, depth) = match parent {
+                    Some(parent) => (parent.matrix * picture.matrix, parent.depth + 1),
+                    None => (picture.matrix, 1),
+                };
+                let region = &regions[index];
+                if depth > MAX_DIRECT_DEPTH || !drawable(region.start..region.end, is_flat(matrix))
+                {
+                    banned[index] = true;
+                    changed = true;
+                    continue;
+                }
+                direct[index] = Some(Direct { matrix, depth });
+            }
+
+            if !changed {
+                return direct;
+            }
+        }
     }
 
     /// Whether any composited group is stretched.

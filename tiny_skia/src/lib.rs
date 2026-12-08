@@ -14,6 +14,7 @@ mod primitive;
 mod settings;
 mod shadow;
 mod text;
+mod warp;
 
 #[cfg(feature = "image")]
 mod raster;
@@ -157,6 +158,21 @@ impl Renderer {
         };
         let walk = graphics::opacity::Walk::new(self.groups.regions());
         let pictures = self.groups.pictures();
+        let direct = {
+            let layers = self.layers.as_slice();
+            let found = self.groups.direct(|range, flat| {
+                layers[range]
+                    .iter()
+                    .all(|layer| warp::drawable(layer, flat))
+            });
+            let mut direct = vec![None; pictures.len()];
+            for (region, found) in self.groups.regions().iter().zip(found) {
+                if let Some(picture) = region.picture() {
+                    direct[picture] = found;
+                }
+            }
+            direct
+        };
         let mut canvases = std::mem::take(&mut self.canvases);
         let size = Size::new(pixels.width(), pixels.height());
 
@@ -195,6 +211,38 @@ impl Renderer {
                     let below = open.last().map_or(damage_bounds, |group| group.damage);
                     let shown = open.iter().all(|group| group.area.is_some());
 
+                    if let Some(found) = region.picture().and_then(|picture| direct[picture]) {
+                        let picture = &pictures[region.picture().unwrap_or_default()];
+                        let outer = open.last().and_then(|group| group.warp.as_ref());
+                        let target = open.iter().rposition(|group| group.warp.is_none());
+                        let size = match target {
+                            Some(target) => {
+                                let pixmap = &canvases.get_mut(target).pixmap;
+                                (pixmap.width(), pixmap.height())
+                            }
+                            None => (pixels.width(), pixels.height()),
+                        };
+                        let warp = warp::Warp::new(
+                            graphics::group::Homography::new(found.matrix, scale_factor),
+                            picture.clip * scale_factor,
+                            picture
+                                .clip_radius
+                                .map(|radius| <[f32; 4]>::from(radius * scale_factor)),
+                            outer,
+                            size,
+                        );
+                        open.push(OpenGroup {
+                            region: *region,
+                            area: warp
+                                .is_some()
+                                .then(|| tiny_skia::Rect::from_xywh(0.0, 0.0, 1.0, 1.0))
+                                .flatten(),
+                            damage: below,
+                            warp,
+                        });
+                        continue;
+                    }
+
                     let (area, damage) = if let Some(picture) = region.picture() {
                         let picture = &pictures[picture];
                         let size = group::physical_size(picture, scale_factor, size);
@@ -227,6 +275,7 @@ impl Renderer {
                         region: *region,
                         area,
                         damage,
+                        warp: None,
                     });
                 }
 
@@ -239,6 +288,30 @@ impl Renderer {
                         damage_bounds,
                         scale_factor,
                     ),
+                    Some(group) if group.warp.is_some() => {
+                        if open.iter().all(|group| group.area.is_some())
+                            && let Some(warp) = &group.warp
+                        {
+                            match open.iter().rposition(|group| group.warp.is_none()) {
+                                Some(target) => warp::draw_layer(
+                                    &mut self.engine,
+                                    layer,
+                                    &mut canvases.get_mut(target).pixmap.as_mut(),
+                                    warp,
+                                    group.damage,
+                                    scale_factor,
+                                ),
+                                None => warp::draw_layer(
+                                    &mut self.engine,
+                                    layer,
+                                    pixels,
+                                    warp,
+                                    group.damage,
+                                    scale_factor,
+                                ),
+                            }
+                        }
+                    }
                     Some(group) => {
                         if open.iter().all(|group| group.area.is_some()) {
                             let canvas = canvases.get_mut(open.len() - 1);
@@ -264,6 +337,10 @@ impl Renderer {
                     let Some(area) = group.area else {
                         continue;
                     };
+                    // Its layers are on the canvas below already.
+                    if group.warp.is_some() {
+                        continue;
+                    }
                     let below = open.last().map_or(damage_bounds, |group| group.damage);
                     if let Some(picture) = group.region.picture() {
                         let picture = &pictures[picture];
@@ -364,6 +441,7 @@ fn draw_layer(
                 clip_mask,
                 layer_bounds,
                 rounded_clip.is_some(),
+                None,
             );
         }
         for (_, panel) in panels {
@@ -442,6 +520,9 @@ struct OpenGroup {
     area: Option<tiny_skia::Rect>,
     /// The physical area its layers draw in.
     damage: Rectangle,
+    /// How its layers land on the canvas below, when they are drawn
+    /// directly onto it.
+    warp: Option<warp::Warp>,
 }
 
 /// The whole physical pixels a composited opacity group draws on within the damaged

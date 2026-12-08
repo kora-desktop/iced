@@ -62,6 +62,17 @@ impl Picture {
             .unwrap_or(Rectangle::new(self.clip.position(), Size::ZERO))
     }
 
+    /// Whether the picture is put down as it is, so that its layers can be
+    /// drawn straight through its matrix instead: nothing fades, filters,
+    /// blends, masks or repeats it.
+    pub fn plain(&self) -> bool {
+        self.opacity >= 1.0
+            && self.filters.is_empty()
+            && self.blend == Blend::Normal
+            && self.tile.is_none()
+            && !self.full
+    }
+
     /// Whether every pixel of the picture lands on one pixel below, at the
     /// given scale factor. Returns where its corner lands.
     pub fn aligned(&self, scale_factor: f32) -> Option<(i32, i32)> {
@@ -368,6 +379,93 @@ fn approximate(group: &Group, bounds: Rectangle) -> Transformation {
         .map_or(Transformation::IDENTITY, |to| {
             Transformation::translate(to.x - center.x, to.y - center.y)
         })
+}
+
+/// A flat map with perspective, from points on one canvas to another, in
+/// pixels: a point lands at the first two parts of `h * [x, y, 1]` divided by
+/// the third. Rows first.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Homography(pub [f32; 9]);
+
+impl Homography {
+    /// Where a [`Matrix`] in lengths takes the points of the plane it draws,
+    /// in pixels of the given scale factor.
+    pub fn new(matrix: Matrix, scale_factor: f32) -> Self {
+        let c = matrix.to_columns();
+        let (k, i) = (scale_factor, 1.0 / scale_factor);
+        Self([
+            c[0],
+            c[4],
+            c[12] * k,
+            c[1],
+            c[5],
+            c[13] * k,
+            c[3] * i,
+            c[7] * i,
+            c[15],
+        ])
+    }
+
+    /// The map back.
+    pub fn inverse(&self) -> Option<Self> {
+        let [a, b, c, d, e, f, g, h, i] = self.0;
+        let det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+        if det.abs() < 1.0e-12 || !det.is_finite() {
+            return None;
+        }
+        let inv = 1.0 / det;
+        Some(Self(
+            [
+                e * i - f * h,
+                c * h - b * i,
+                b * f - c * e,
+                f * g - d * i,
+                a * i - c * g,
+                c * d - a * f,
+                d * h - e * g,
+                b * g - a * h,
+                a * e - b * d,
+            ]
+            .map(|value| value * inv),
+        ))
+    }
+
+    /// Where a point lands, unless it lands behind the eye.
+    pub fn map(&self, [x, y]: [f32; 2]) -> Option<[f32; 2]> {
+        let m = &self.0;
+        let w = m[6] * x + m[7] * y + m[8];
+        (w > 1.0e-4).then(|| {
+            [
+                (m[0] * x + m[1] * y + m[2]) / w,
+                (m[3] * x + m[4] * y + m[5]) / w,
+            ]
+        })
+    }
+
+    /// Whether lines that are apart stay parallel.
+    pub fn is_flat(&self) -> bool {
+        self.0[6].abs() < 1.0e-6 && self.0[7].abs() < 1.0e-6 && (self.0[8] - 1.0).abs() < 1.0e-6
+    }
+
+    /// The box around where a rectangle lands, unless part of it lands
+    /// behind the eye.
+    pub fn bounds(&self, rectangle: Rectangle) -> Option<Rectangle> {
+        let (x0, y0) = (rectangle.x, rectangle.y);
+        let (x1, y1) = (x0 + rectangle.width, y0 + rectangle.height);
+        let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+            .map(|corner| self.map(corner))
+            .into_iter()
+            .collect::<Option<Vec<_>>>()?;
+        let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+        for [x, y] in corners {
+            lo = [lo[0].min(x), lo[1].min(y)];
+            hi = [hi[0].max(x), hi[1].max(y)];
+        }
+        Some(Rectangle::new(
+            Point::new(lo[0], lo[1]),
+            Size::new(hi[0] - lo[0], hi[1] - lo[1]),
+        ))
+    }
 }
 
 #[cfg(test)]

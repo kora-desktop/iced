@@ -1,6 +1,7 @@
 //! Draws a [`Panel`] pixel by pixel, as `quad/panel.wgsl` of `iced_wgpu` does.
 use crate::core::renderer::{Panel, SideStyle as Style};
 use crate::core::{Color, Rectangle};
+use crate::graphics::group::Homography;
 use crate::graphics::panel::{FAR, Mark, Shape};
 
 use std::f32::consts::FRAC_1_SQRT_2;
@@ -54,6 +55,106 @@ pub fn draw(
             *pixel = color;
         }
     }
+
+    pixels.draw_pixmap(
+        left as i32,
+        top as i32,
+        picture.as_ref(),
+        &tiny_skia::PixmapPaint::default(),
+        tiny_skia::Transform::identity(),
+        Some(clip_mask),
+    );
+}
+
+/// How many samples a side each pixel takes through a warp.
+const SAMPLES: usize = 4;
+
+thread_local! {
+    /// How sharply a curved edge is cut, in its own pixels: through a warp,
+    /// each pixel is sampled instead, so an edge is cut as finely as that.
+    static SHARPNESS: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+}
+
+/// Draws a panel through a map from its pixels to those of `pixels`, as a
+/// browser draws a transformed box: every pixel averages the colors at
+/// [`SAMPLES`] by [`SAMPLES`] points, found through `back`.
+pub fn draw_through(
+    panel: Panel,
+    scale_factor: f32,
+    pixels: &mut tiny_skia::PixmapMut<'_>,
+    clip_mask: &tiny_skia::Mask,
+    clip_bounds: Rectangle,
+    map: &Homography,
+    back: &Homography,
+) {
+    let Some(shape) = Shape::new(panel, scale_factor) else {
+        return;
+    };
+    let frame = Rectangle::with_size(crate::core::Size::new(
+        pixels.width() as f32,
+        pixels.height() as f32,
+    ));
+    let [left, top] = shape.lo;
+    let local = Rectangle {
+        x: left,
+        y: top,
+        width: shape.hi[0] - left,
+        height: shape.hi[1] - top,
+    };
+    let Some(shown) = map
+        .bounds(local.expand(1.0))
+        .and_then(|landed| landed.intersection(&clip_bounds))
+        .and_then(|shown| shown.intersection(&frame))
+    else {
+        return;
+    };
+
+    let (left, top) = (shown.x.floor(), shown.y.floor());
+    let width = ((shown.x + shown.width).ceil() - left) as u32;
+    let height = ((shown.y + shown.height).ceil() - top) as u32;
+    let Some(mut picture) = tiny_skia::Pixmap::new(width, height) else {
+        return;
+    };
+
+    let painter = Painter::new(shape);
+    let step = 1.0 / SAMPLES as f32;
+    let share = 1.0 / (SAMPLES * SAMPLES) as f32;
+    SHARPNESS.with(|sharpness| sharpness.set(SAMPLES as f32));
+    for (index, pixel) in picture.pixels_mut().iter_mut().enumerate() {
+        let x = left + (index as u32 % width) as f32;
+        let y = top + (index as u32 / width) as f32;
+        let mut sum = [0.0; 4];
+        for i in 0..SAMPLES * SAMPLES {
+            let at = [
+                x + ((i % SAMPLES) as f32 + 0.5) * step,
+                y + ((i / SAMPLES) as f32 + 0.5) * step,
+            ];
+            let Some(p) = back.map(at) else {
+                continue;
+            };
+            // Nothing of the panel is outside its box.
+            if p[0] < local.x
+                || p[1] < local.y
+                || p[0] >= local.x + local.width
+                || p[1] >= local.y + local.height
+            {
+                continue;
+            }
+            let color = painter.color_at(p);
+            for (sum, value) in sum.iter_mut().zip(color) {
+                *sum += value * share;
+            }
+        }
+        let [r, g, b, a] = sum.map(byte);
+
+        // The pixels have blue first.
+        if let Some(color) =
+            tiny_skia::PremultipliedColorU8::from_rgba(b.min(a), g.min(a), r.min(a), a)
+        {
+            *pixel = color;
+        }
+    }
+    SHARPNESS.with(|sharpness| sharpness.set(1.0));
 
     pixels.draw_pixmap(
         left as i32,
@@ -320,7 +421,7 @@ fn snap(value: f32) -> f32 {
 }
 
 fn edge(distance: f32) -> f32 {
-    (0.5 - distance).clamp(0.0, 1.0)
+    (0.5 - distance * SHARPNESS.with(std::cell::Cell::get)).clamp(0.0, 1.0)
 }
 
 fn mix(a: Vec4, b: Vec4, factor: f32) -> Vec4 {
