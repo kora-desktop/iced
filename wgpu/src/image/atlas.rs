@@ -77,6 +77,7 @@ impl Atlas {
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2Array),
         });
 
         let texture_view = texture.create_view(&wgpu::TextureViewDescriptor {
@@ -334,7 +335,9 @@ impl Atlas {
 
         const PIXEL: usize = 4;
 
-        let mut fragment = buffer_slice.get_mapped_range_mut();
+        let mut fragment = buffer_slice
+            .get_mapped_range_mut()
+            .expect("a staging belt slice is mapped for writing");
         let w = width as usize;
         let h = height as usize;
         let pad_w = padding.width as usize;
@@ -346,16 +349,20 @@ impl Atlas {
             let src = offset + row * PIXEL * image_width as usize;
             let dst = (row + pad_h) * bytes_per_row;
 
-            fragment[dst + PIXEL * pad_w..dst + PIXEL * pad_w + stride]
+            fragment
+                .slice(dst + PIXEL * pad_w..dst + PIXEL * pad_w + stride)
                 .copy_from_slice(&pixels[src..src + stride]);
 
             // Add padding to the sides, if needed
             for i in 0..pad_w {
-                fragment[dst + PIXEL * i..dst + PIXEL * (i + 1)]
+                fragment
+                    .slice(dst + PIXEL * i..dst + PIXEL * (i + 1))
                     .copy_from_slice(&pixels[src..src + PIXEL]);
 
                 fragment
-                    [dst + stride + PIXEL * (pad_w + i)..dst + stride + PIXEL * (pad_w + i + 1)]
+                    .slice(
+                        dst + stride + PIXEL * (pad_w + i)..dst + stride + PIXEL * (pad_w + i + 1),
+                    )
                     .copy_from_slice(&pixels[src + stride - PIXEL..src + stride]);
             }
         }
@@ -368,30 +375,38 @@ impl Atlas {
             let src_bottom = offset + (h - 1) * PIXEL * image_width as usize;
 
             // Top
-            fragment[dst_top + PIXEL * pad_w..dst_top + PIXEL * (pad_w + w)]
+            fragment
+                .slice(dst_top + PIXEL * pad_w..dst_top + PIXEL * (pad_w + w))
                 .copy_from_slice(&pixels[src_top..src_top + PIXEL * w]);
 
             // Bottom
-            fragment[dst_bottom + PIXEL * pad_w..dst_bottom + PIXEL * (pad_w + w)]
+            fragment
+                .slice(dst_bottom + PIXEL * pad_w..dst_bottom + PIXEL * (pad_w + w))
                 .copy_from_slice(&pixels[src_bottom..src_bottom + PIXEL * w]);
 
             // Corners
             for i in 0..pad_w {
                 // Top left
-                fragment[dst_top + PIXEL * i..dst_top + PIXEL * (i + 1)]
+                fragment
+                    .slice(dst_top + PIXEL * i..dst_top + PIXEL * (i + 1))
                     .copy_from_slice(&pixels[offset..offset + PIXEL]);
 
                 // Top right
-                fragment[dst_top + PIXEL * (w + pad_w + i)..dst_top + PIXEL * (w + pad_w + i + 1)]
+                fragment
+                    .slice(dst_top + PIXEL * (w + pad_w + i)..dst_top + PIXEL * (w + pad_w + i + 1))
                     .copy_from_slice(&pixels[offset + PIXEL * (w - 1)..offset + PIXEL * w]);
 
                 // Bottom left
-                fragment[dst_bottom + PIXEL * i..dst_bottom + PIXEL * (i + 1)]
+                fragment
+                    .slice(dst_bottom + PIXEL * i..dst_bottom + PIXEL * (i + 1))
                     .copy_from_slice(&pixels[src_bottom..src_bottom + PIXEL]);
 
                 // Bottom right
-                fragment[dst_bottom + PIXEL * (w + pad_w + i)
-                    ..dst_bottom + PIXEL * (w + pad_w + i + 1)]
+                fragment
+                    .slice(
+                        dst_bottom + PIXEL * (w + pad_w + i)
+                            ..dst_bottom + PIXEL * (w + pad_w + i + 1),
+                    )
                     .copy_from_slice(&pixels[src_bottom + PIXEL * (w - 1)..src_bottom + PIXEL * w]);
             }
         }
@@ -467,6 +482,7 @@ impl Atlas {
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2Array),
         });
 
         let amount_to_copy = self.layers.len() - amount;

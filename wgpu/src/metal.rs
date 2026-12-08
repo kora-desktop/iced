@@ -31,9 +31,9 @@ mod tests {
         let directory = std::env::var_os("ICED_METAL_SOURCES").expect("ICED_METAL_SOURCES");
         wgpu::hal::metal::precompiled::dump_sources_to(Some(directory.into()));
 
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::METAL,
-            ..wgpu::InstanceDescriptor::default()
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         let adapter = futures::executor::block_on(
             instance.request_adapter(&wgpu::RequestAdapterOptions::default()),

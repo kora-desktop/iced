@@ -384,7 +384,7 @@ impl Renderer {
         _format: wgpu::TextureFormat,
         frame: &wgpu::TextureView,
         viewport: &Viewport,
-    ) -> wgpu::SubmissionIndex {
+    ) -> Option<wgpu::SubmissionIndex> {
         let encoder = self.draw(clear_color, frame, None, viewport);
 
         self.staging_belt.finish();
@@ -403,7 +403,7 @@ impl Renderer {
         frame: &wgpu::TextureView,
         frame_texture: &wgpu::Texture,
         viewport: &Viewport,
-    ) -> wgpu::SubmissionIndex {
+    ) -> Option<wgpu::SubmissionIndex> {
         let commands = self.encode(clear_color, frame, frame_texture, viewport);
 
         let submission = self.engine.queue.submit([commands]);
@@ -502,6 +502,7 @@ impl Renderer {
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | frame_usage,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -522,6 +523,7 @@ impl Renderer {
                     | wgpu::TextureUsages::COPY_SRC
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             self.engine.blur_pipeline().blit_full(
                 &self.engine.device,
@@ -572,11 +574,13 @@ impl Renderer {
         slice.map_async(wgpu::MapMode::Read, |_| {});
 
         let _ = self.engine.device.poll(wgpu::PollType::Wait {
-            submission_index: Some(index),
+            submission_index: index,
             timeout: None,
         });
 
-        let mapped_buffer = slice.get_mapped_range();
+        let mapped_buffer = slice
+            .get_mapped_range()
+            .expect("the buffer is mapped for reading");
 
         mapped_buffer
             .chunks(dimensions.padded_bytes_per_row)
@@ -3265,10 +3269,10 @@ impl renderer::Headless for Renderer {
             return None;
         }
 
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY),
             flags: wgpu::InstanceFlags::empty(),
-            ..wgpu::InstanceDescriptor::default()
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
 
         let adapter = instance
@@ -3276,6 +3280,7 @@ impl renderer::Headless for Renderer {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 force_fallback_adapter: false,
                 compatible_surface: None,
+                apply_limit_buckets: false,
             })
             .await
             .ok()?;
@@ -3285,12 +3290,6 @@ impl renderer::Headless for Renderer {
                 label: Some("iced_wgpu [headless]"),
                 required_features: {
                     let mut features = wgpu::Features::empty();
-                    if adapter
-                        .features()
-                        .contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF)
-                    {
-                        features |= wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
-                    }
                     if adapter
                         .features()
                         .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
@@ -3306,6 +3305,7 @@ impl renderer::Headless for Renderer {
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
                 trace: wgpu::Trace::Off,
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                default_queue: wgpu::QueueDescriptor::default(),
             })
             .await
             .ok()?;
