@@ -283,6 +283,11 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
         }
     });
 
+    let stretched = group
+        .tile
+        .filter(|_| crate::core::css::ENABLED)
+        .map(|tile| stretch_tiles(tile, drawn, matrix, transformation, scale, &at));
+
     // Every filter draws the picture again.
     let area = size.width * size.height;
     if !budget.take(
@@ -309,8 +314,10 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
 
     Placement::Picture(
         Picture {
-            size,
-            matrix: matrix * from_picture,
+            size: stretched.map_or(size, |(size, _, _)| size),
+            matrix: stretched.map_or(matrix * from_picture, |(_, from_picture, _)| {
+                matrix * from_picture
+            }),
             clip: at.clip,
             clip_radius: at.clip_radius,
             filters: filter::steps(&group.filters, transformation.scale_factor() * scale),
@@ -320,7 +327,7 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
             } else {
                 group.blend
             },
-            tile,
+            tile: stretched.map_or(tile, |(_, _, tile)| Some(tile)),
             full: false,
             unscale: Transformation::translate(region.x, region.y)
                 * Transformation::scale(1.0 / scale),
@@ -334,6 +341,72 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
             },
         },
         to_picture * transformation,
+    )
+}
+
+/// Repeats a tile as a browser repeats a background: it draws the tile once
+/// into whole pixels and stretches that over every copy, the first copy
+/// starting on a whole pixel and the last ending on the area's edge.
+///
+/// Returns the picture's size, the matrix from it to the group's lengths, and
+/// the tiles in the picture's lengths.
+fn stretch_tiles(
+    tile: Tile,
+    drawn: Rectangle,
+    matrix: Matrix,
+    transformation: Transformation,
+    scale: f32,
+    at: &Place,
+) -> (Size, Matrix, Tile) {
+    let pixels = at.scale_factor;
+    let snap = matrix == Matrix::IDENTITY;
+    let whole = |value: f32| {
+        if snap {
+            (value * pixels).round() / pixels
+        } else {
+            value
+        }
+    };
+    // Along one axis: where the first copy starts, how long each shows, how
+    // far apart they are, and where the copies show.
+    let along = |start: f32, length: f32, step: f32, from: f32, size: f32| {
+        let step = step.max(length);
+        let first = start + ((from - start) / step + 1.0e-4).floor() * step;
+        let (begin, end) = (whole(from), whole(from + size));
+        if !snap {
+            return (first, length, step, begin, end);
+        }
+        let snapped = (first * pixels + 0.501).floor() / pixels;
+        let grown = (end - snapped) / (from + size - first).max(1.0e-4);
+        (
+            snapped,
+            length * grown,
+            length * grown + step - length,
+            begin,
+            end,
+        )
+    };
+    let placed = tile.area * transformation;
+    let step = tile.step * transformation.scale_factor();
+    let (x, width, across, left, right) =
+        along(drawn.x, drawn.width, step.width, placed.x, placed.width);
+    let (y, height, down, top, bottom) =
+        along(drawn.y, drawn.height, step.height, placed.y, placed.height);
+
+    let texels = |length: f32| (length * scale * pixels).round().max(1.0) / pixels;
+    let size = Size::new(texels(drawn.width), texels(drawn.height));
+    let (stretch_x, stretch_y) = (width / size.width, height / size.height);
+
+    (
+        size,
+        Matrix::translate(x, y) * Matrix::scale(stretch_x, stretch_y),
+        Tile {
+            area: Rectangle::new(
+                Point::new((left - x) / stretch_x, (top - y) / stretch_y),
+                Size::new((right - left) / stretch_x, (bottom - top) / stretch_y),
+            ),
+            step: Size::new(across / stretch_x, down / stretch_y),
+        },
     )
 }
 
@@ -757,7 +830,10 @@ mod tests {
         assert_eq!(picture.size, Size::new(20.0, 20.0));
         let tile = picture.tile.expect("a tile");
         assert_eq!(tile.step, Size::new(20.0, 30.0));
-        assert_eq!(tile.area.x, -600.0);
+        assert_eq!(
+            picture.matrix.bounds(tile.area).map(|area| area.x),
+            Some(-1000.0)
+        );
         assert_eq!(
             picture.area(),
             Rectangle::new(Point::ORIGIN, Size::new(400.0, 100.0))
