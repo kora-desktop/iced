@@ -18,7 +18,8 @@ ls ./*.metallib | xargs -n1 basename | sed 's/\.metallib$//' | sort >"$work/comm
 if ! diff "$work/needed.txt" "$work/committed.txt" >"$work/diff.txt"; then
     echo "Needed (<) and committed (>) library keys differ:" >&2
     cat "$work/diff.txt" >&2
-    echo "Stale: run wgpu/metal/generate.sh on a Mac" >&2
+    echo "Stale: run wgpu/metal/generate.sh on a Mac. A pull request is checked merged into" >&2
+    echo "its base, so merge the base first when it changed a shader." >&2
     if [ -n "${ICED_METAL_SOURCES_OUT:-}" ]; then
         mkdir -p "$ICED_METAL_SOURCES_OUT"
         cp "$work"/* "$ICED_METAL_SOURCES_OUT"/
