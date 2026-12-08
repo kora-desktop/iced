@@ -70,6 +70,15 @@ impl Font {
         Self { style, ..self }
     }
 
+    /// Returns this [`Font`] kerning every pair of letters, even across the
+    /// places a line may break between words, as a browser does.
+    pub const fn kerning(self) -> Self {
+        Font {
+            features: self.features.union(Features::KERNING),
+            ..self
+        }
+    }
+
     /// Returns this [`Font`] with every figure the same width, so numbers
     /// that change in place keep their columns (CSS `tabular-nums`).
     pub const fn tabular_figures(self) -> Self {
@@ -102,6 +111,10 @@ impl Features {
 
     /// Tabular figures (`tnum`): every digit takes the same advance.
     pub const TABULAR_FIGURES: Self = Self(1);
+
+    /// Kerning (`kern`) asked for outright, which then also reaches across
+    /// the places a line may break between words, as in a browser.
+    pub const KERNING: Self = Self(2);
 
     /// Returns the features in either set.
     pub const fn union(self, other: Self) -> Self {
