@@ -74,10 +74,14 @@ impl Engine {
         let force_clip = force_clip || warp.is_some();
 
         // Resolve per-side border widths
-        let border_widths = quad
-            .border
-            .widths()
-            .map(|width| snap_border_width(width, transformation.scale_factor()));
+        // Through a warp, the widths were already put on the pixels they land on.
+        let border_widths = if warp.is_some() {
+            quad.border.widths()
+        } else {
+            quad.border
+                .widths()
+                .map(|width| snap_border_width(width, transformation.scale_factor()))
+        };
         let max_border_width = border_widths[0]
             .max(border_widths[1])
             .max(border_widths[2])

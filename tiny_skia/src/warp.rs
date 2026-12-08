@@ -204,9 +204,11 @@ pub fn draw_layer(
 
     let flat = warp.flat();
     // A browser puts a box that is only moved and stretched on whole pixels.
-    let upright = flat.filter(|t| t.kx == 0.0 && t.ky == 0.0 && t.sx > 0.0 && t.sy > 0.0);
+    let upright = flat.filter(|t| t.kx == 0.0 && t.ky == 0.0 && t.sx != 0.0 && t.sy != 0.0);
     let mut panels = layer.panels().iter().peekable();
-    let draw_panel = |panel, pixels: &mut tiny_skia::PixmapMut<'_>| match upright {
+    let draw_panel = |panel, pixels: &mut tiny_skia::PixmapMut<'_>| match upright
+        .filter(|t| t.sx > 0.0 && t.sy > 0.0)
+    {
         Some(t) => panel::draw(
             upright_panel(panel * layout, t, scale_factor),
             scale_factor,
@@ -238,14 +240,29 @@ pub fn draw_layer(
                         bounds: upright_quad(laid(*quad, layout), t, scale_factor).bounds
                             * layout.inverse(),
                         snap: false,
+                        border: landed_border(quad.border, layout, scale_factor, t.sx, t.sy),
                         ..*quad
                     },
                     // Under a rotation or skew a browser snaps nothing.
                     None => Quad {
                         snap: false,
+                        border: landed_border(quad.border, layout, scale_factor, 1.0, 1.0),
                         ..*quad
                     },
                 };
+                if upright.is_none()
+                    && textured(
+                        engine,
+                        quad,
+                        background,
+                        Transformation::scale(scale_factor) * layout,
+                        flat,
+                        pixels,
+                        &clip,
+                    )
+                {
+                    continue;
+                }
                 engine.draw_quad(
                     quad,
                     background,
@@ -270,6 +287,69 @@ pub fn draw_layer(
     for (_, panel) in panels {
         draw_panel(*panel, pixels);
     }
+}
+
+/// Draws a quad with a rounded border upright, in its own lengths, into a
+/// picture whose corner is the quad's, then puts that down through `flat`
+/// with bilinear sampling, as a browser draws the rounded border of a rotated
+/// or skewed box from pieces it rendered upright. Returns `false`, drawing
+/// nothing, for any other quad, or one with a shadow, which reaches past it.
+fn textured(
+    engine: &mut Engine,
+    quad: &Quad,
+    background: &Background,
+    transformation: Transformation,
+    flat: tiny_skia::Transform,
+    pixels: &mut tiny_skia::PixmapMut<'_>,
+    clip: &tiny_skia::Mask,
+) -> bool {
+    let rounded = <[f32; 4]>::from(quad.border.radius)
+        .iter()
+        .any(|radius| *radius > 0.0);
+    let bordered = quad.border.widths().iter().any(|width| *width > 0.0);
+    if !rounded || !bordered || quad.shadow.color.a > 0.0 {
+        return false;
+    }
+    let local = quad.bounds * transformation;
+    let (x, y) = (local.x - 1.0, local.y - 1.0);
+    let width = (local.width + 2.0).ceil();
+    let height = (local.height + 2.0).ceil();
+    let Some(mut picture) = tiny_skia::Pixmap::new(width as u32, height as u32) else {
+        return true;
+    };
+    let Some(mut mask) = tiny_skia::Mask::new(width as u32, height as u32) else {
+        return true;
+    };
+    mask.fill_path(
+        &tiny_skia::PathBuilder::from_rect(
+            tiny_skia::Rect::from_xywh(0.0, 0.0, width, height).expect("Picture rectangle"),
+        ),
+        tiny_skia::FillRule::Winding,
+        false,
+        identity(),
+    );
+    engine.draw_quad(
+        quad,
+        background,
+        Transformation::translate(-x, -y) * transformation,
+        &mut picture.as_mut(),
+        &mut mask,
+        Rectangle::new(crate::core::Point::ORIGIN, Size::new(width, height)),
+        false,
+        None,
+    );
+    pixels.draw_pixmap(
+        0,
+        0,
+        picture.as_ref(),
+        &tiny_skia::PixmapPaint {
+            quality: tiny_skia::FilterQuality::Bilinear,
+            ..tiny_skia::PixmapPaint::default()
+        },
+        tiny_skia::Transform::from_translate(x, y).post_concat(flat),
+        Some(clip),
+    );
+    true
 }
 
 /// Draws a quad of one color through a map with perspective.
@@ -327,9 +407,33 @@ fn laid(mut quad: Quad, layout: Transformation) -> Quad {
         .sides
         .map(|sides| sides.map(|side| side * scale));
     quad.border.radius = quad.border.radius * scale;
-    quad.shadow.offset = quad.shadow.offset * scale;
+    quad.shadow.offset *= scale;
     quad.shadow.blur_radius *= scale;
     quad
+}
+
+/// A border whose widths, laid out on whole pixels and then stretched by
+/// `sx` and `sy`, land on whole pixels again, in the quad's own lengths.
+fn landed_border(
+    mut border: crate::core::Border,
+    layout: Transformation,
+    scale_factor: f32,
+    sx: f32,
+    sy: f32,
+) -> crate::core::Border {
+    let k = scale_factor * layout.scale_factor();
+    let (sx, sy) = (sx.abs(), sy.abs());
+    let mut index = 0;
+    border.sides = Some(border.widths().map(|width| {
+        let stretch = if index % 2 == 0 { sy } else { sx };
+        index += 1;
+        if width <= 0.0 {
+            return 0.0;
+        }
+        let laid = (width * k + 1.0e-3).floor().max(1.0);
+        (laid * stretch).round().max(1.0) / stretch / k
+    }));
+    border
 }
 
 /// A panel moved and stretched by `t`, on whole pixels as a browser puts it.
