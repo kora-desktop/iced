@@ -3,6 +3,7 @@
 // literal names and formats, so they live in C.
 #include <os/signpost.h>
 #include <pthread.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 static os_log_t iced_log;
@@ -15,6 +16,11 @@ static void iced_log_create(void) {
 static os_log_t iced_signpost_log(void) {
     pthread_once(&iced_once, iced_log_create);
     return iced_log;
+}
+
+// Lets the caller skip building a name while no trace records the app.
+bool iced_signpost_enabled(void) {
+    return os_signpost_enabled(iced_signpost_log());
 }
 
 uint64_t iced_signpost_begin(const char *name) {

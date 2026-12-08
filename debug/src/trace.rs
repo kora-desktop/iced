@@ -97,9 +97,15 @@ mod ios {
     use std::ffi::{CString, c_char};
 
     unsafe extern "C" {
+        fn iced_signpost_enabled() -> bool;
         fn iced_signpost_begin(name: *const c_char) -> u64;
         fn iced_signpost_end(id: u64);
         fn iced_signpost_event(name: *const c_char);
+    }
+
+    fn enabled() -> bool {
+        // SAFETY: a plain os_signpost check with no arguments.
+        unsafe { iced_signpost_enabled() }
     }
 
     fn c_name(name: &str) -> CString {
@@ -108,6 +114,9 @@ mod ios {
 
     /// The interval's id, or 0 while no trace records the app.
     pub(super) fn begin(name: &str) -> u64 {
+        if !enabled() {
+            return 0;
+        }
         let name = c_name(name);
         // SAFETY: the name is a NUL-terminated copy that outlives the call.
         unsafe { iced_signpost_begin(name.as_ptr()) }
@@ -119,6 +128,9 @@ mod ios {
     }
 
     pub(super) fn event(name: &str) {
+        if !enabled() {
+            return;
+        }
         let name = c_name(name);
         // SAFETY: as in `begin`.
         unsafe { iced_signpost_event(name.as_ptr()) }
