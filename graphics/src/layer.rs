@@ -122,6 +122,25 @@ impl<T: Layer> Stack<T> {
         self.layers[self.current].set_clip_radius(radius * scale);
     }
 
+    /// The bounds with each edge moved to the nearest whole pixel at the given
+    /// scale factor, as a browser clips a box that is not turned.
+    pub fn on_whole_pixels(&self, bounds: Rectangle, scale_factor: f32) -> Rectangle {
+        let transformation = self.transformation();
+        let scale = transformation.scale_factor() * scale_factor;
+        if scale <= 0.0 {
+            return bounds;
+        }
+        let shift = transformation.translation() * scale_factor;
+        let land = |value: f32, shift: f32| ((value * scale + shift).round() - shift) / scale;
+        let (x, y) = (land(bounds.x, shift.x), land(bounds.y, shift.y));
+        Rectangle {
+            x,
+            y,
+            width: land(bounds.x + bounds.width, shift.x) - x,
+            height: land(bounds.y + bounds.height, shift.y) - y,
+        }
+    }
+
     /// Pops the current clipping region from the [`Stack`] and restores the previous one.
     ///
     /// The current layer will be recorded for drawing.
