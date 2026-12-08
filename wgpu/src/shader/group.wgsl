@@ -127,7 +127,8 @@ fn fs_mask(input: VertexOutput) -> @location(0) vec4<f32> {
 fn fs_tiles(input: VertexOutput) -> @location(0) vec4<f32> {
     let at = u.inverse * vec4<f32>(input.position.xy, 0.0, 1.0);
     let uv = at.xy / at.w;
-    let tile = uv - u.step.xy * floor(uv / u.step.xy);
+    // A pixel centred on a seam belongs to the next tile, whatever floats do.
+    let tile = uv - u.step.xy * floor(uv / u.step.xy + 1.0e-4);
     let shows = at.w > 0.0
         && all(uv >= u.area.xy)
         && all(uv < u.area.zw)
