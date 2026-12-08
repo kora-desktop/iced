@@ -138,6 +138,13 @@ fn snapped_direction(
     var from_corner = box_pos;
     var corner = box_pos + pos_snap;
     var grown = (box_size + scale_snap) / max(box_size, vec2<f32>(0.0001));
+    // css:begin
+    // A browser moves a CSS box's corner to whole pixels but lays its
+    // gradient out on the box's own size.
+    if ((input.flags.z & 2u) != 0u) {
+        grown = vec2<f32>(1.0);
+    }
+    // css:end
     if (is_tiled(input.gradient_type)) {
         let tile = first_tile(input);
         from_corner = tile.from_corner;

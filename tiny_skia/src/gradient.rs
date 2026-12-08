@@ -89,9 +89,16 @@ pub fn sample(
     let scale = transformation.scale_factor();
     let copies = crate::graphics::gradient::copies(gradient, placed);
     let tile = tile.map(|tile| first_tile(tile, bounds, placed, snap, scale));
+    // A browser moves a CSS box's corner to whole pixels but lays its
+    // gradient out on the box's own size.
+    let frame = if css {
+        Rectangle::new(bounds.position(), placed.size())
+    } else {
+        bounds
+    };
     let place = along(
         gradient,
-        tile.map_or(bounds, |tile| tile.bounds),
+        tile.map_or(frame, |tile| tile.bounds),
         stretch,
         css,
     );
