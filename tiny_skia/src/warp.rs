@@ -231,18 +231,25 @@ pub fn draw_layer(
         match flat {
             Some(flat) => {
                 let mut clip = mask.clone();
+                // Drawn in the picture's own pixels, so that its background
+                // keeps to them, but placed in the lengths it was laid out in.
                 let quad = &match upright {
-                    Some(t) => upright_quad(laid(*quad, layout), t, scale_factor),
+                    Some(t) => Quad {
+                        bounds: upright_quad(laid(*quad, layout), t, scale_factor).bounds
+                            * layout.inverse(),
+                        snap: false,
+                        ..*quad
+                    },
                     // Under a rotation or skew a browser snaps nothing.
                     None => Quad {
                         snap: false,
-                        ..laid(*quad, layout)
+                        ..*quad
                     },
                 };
                 engine.draw_quad(
                     quad,
                     background,
-                    crate::core::Transformation::scale(scale_factor),
+                    Transformation::scale(scale_factor) * layout,
                     pixels,
                     &mut clip,
                     bounds,

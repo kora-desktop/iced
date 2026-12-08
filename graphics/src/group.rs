@@ -6,7 +6,7 @@
 //! show. Every renderer then draws them as it draws a frame, and composites
 //! the picture with [`Picture::matrix`].
 use crate::core::renderer::{Blend, Group, Tile};
-use crate::core::{Matrix, Point, Rectangle, Size, Transformation, border};
+use crate::core::{Matrix, Point, Rectangle, Size, Transformation, Vector, border};
 use crate::filter;
 
 /// How many groups one frame may composite.
@@ -46,6 +46,9 @@ pub struct Picture {
     /// Where each point of the picture is in the group's own lengths, before
     /// its transform.
     pub unscale: Transformation,
+    /// How far the box moves to put its corner on the pixel grid when it is
+    /// drawn straight through its matrix, as a browser places it.
+    pub to_grid: Vector,
 }
 
 impl Picture {
@@ -160,17 +163,24 @@ fn nowhere() -> Transformation {
 /// A transform that starts from the corner of the group on the pixel grid, as
 /// a browser places a transformed box before transforming it.
 fn on_whole_pixel(transform: Matrix, bounds: Rectangle, at: &Place) -> Matrix {
-    // A browser puts the corner of every transformed box on the pixel grid.
-    if transform == Matrix::IDENTITY {
+    // Only moving and scaling evenly keeps the box on the grid.
+    if transform == Matrix::IDENTITY || transform.as_transformation().is_none() {
         return transform;
     }
+    let shift = to_grid(bounds, at);
+    Matrix::translate(shift.x, shift.y) * transform
+}
+
+/// How far a browser moves a transformed box to put its corner on the pixel
+/// grid, in the lengths below it.
+fn to_grid(bounds: Rectangle, at: &Place) -> Vector {
     let scale = at.transformation.scale_factor() * at.scale_factor;
     let corner = bounds.position() * at.transformation;
     let snap = |value: f32| {
         let pixels = value * at.scale_factor;
         ((pixels + 0.5).floor() - pixels) / scale
     };
-    Matrix::translate(snap(corner.x), snap(corner.y)) * transform
+    Vector::new(snap(corner.x), snap(corner.y))
 }
 
 /// Decides where the contents of a group are recorded.
@@ -277,6 +287,11 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
             full: false,
             unscale: Transformation::translate(region.x, region.y)
                 * Transformation::scale(1.0 / scale),
+            to_grid: if group.transform == Matrix::IDENTITY {
+                Vector::ZERO
+            } else {
+                to_grid(bounds, &at) * transformation
+            },
         },
         to_picture * transformation,
     )
