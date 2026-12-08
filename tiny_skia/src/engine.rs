@@ -127,10 +127,11 @@ impl Engine {
         {
             let scale = transformation.scale_factor();
             let (across, down) = match warp {
-                Some(warp) => (
-                    warp.sx.hypot(warp.ky) * scale,
-                    warp.kx.hypot(warp.sy) * scale,
-                ),
+                Some(warp) => {
+                    let (x, y) =
+                        crate::graphics::group::axis_scales([warp.sx, warp.ky], [warp.kx, warp.sy]);
+                    (x * scale, y * scale)
+                }
                 None => self.css_axes.unwrap_or((scale, scale)),
             };
             let [top, right, bottom, left] = border_widths;

@@ -164,8 +164,12 @@ fn warped_distances(frag_pos: vec2<f32>, pos: vec2<f32>, size: vec2<f32>, radius
     );
     // Radii [top-left, top-right, bottom-right, bottom-left] against the
     // sides each meets across and down.
-    let across = select(radius, whole_radius(radius, widths.wyyw, length(m[0].xy)), between);
-    let down = select(radius, whole_radius(radius, widths.xxzz, length(m[1].xy)), between);
+    // How far each axis stretches, as WebRender measures it: the length the
+    // first lands at, and the area kept over that.
+    let major = length(m[0].xy);
+    let minor = select(0.0, abs(m[0].x * m[1].y - m[0].y * m[1].x) / major, major > 0.0);
+    let across = select(radius, whole_radius(radius, widths.wyyw, major), between);
+    let down = select(radius, whole_radius(radius, widths.xxzz, minor), between);
     let outline = elliptical_padding_distance(frag_pos, pos, size, across, down, vec4(0.0));
     let padding = elliptical_padding_distance(frag_pos, pos, size, across, down, widths);
     return vec3(outline, padding, 1.0);
