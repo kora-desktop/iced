@@ -2689,8 +2689,10 @@ impl core::Renderer for Renderer {
         self.layers.pop_transformation();
     }
 
-    fn fill_quad(&mut self, quad: core::renderer::Quad, background: impl Into<Background>) {
+    fn fill_quad(&mut self, mut quad: core::renderer::Quad, background: impl Into<Background>) {
         let in_picture = self.groups.in_composited_picture();
+        // A browser lines up nothing that lands turned.
+        quad.snap &= !self.groups.in_turned_picture();
         let scale_factor = self.scale_factor.unwrap_or(1.0);
         let (layer, transformation) = self.layers.current_mut();
         // A picture is drawn at the scale of its box, so its box lands alike.
