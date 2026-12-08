@@ -604,3 +604,41 @@ fn pack_f16s(f: [f16; 2]) -> u32 {
 
     one | two
 }
+
+#[cfg(all(test, feature = "css"))]
+mod tests {
+    use super::period;
+    use crate::core::gradient::Radial;
+    use crate::core::{Color, Gradient, Point};
+
+    #[test]
+    fn repeating_gradient_repeats_every_whole_unit() {
+        let rings: Gradient = Radial::new(Point::new(0.5, 0.5), 0.5)
+            .add_stop(0.1, Color::BLACK)
+            .add_stop(0.3, Color::WHITE)
+            .repeating()
+            .into();
+        let Gradient::Radial(radial) = &rings else {
+            unreachable!()
+        };
+        let (period, shift) = period(&rings, &radial.stops);
+
+        assert!((period - 0.2).abs() < 1.0e-6);
+        // The stops land on -0.5 and 0.5, which half floats hold exactly.
+        assert!((0.1 / period - shift + 0.5).abs() < 1.0e-5);
+        assert!((0.3 / period - shift - 0.5).abs() < 1.0e-5);
+    }
+
+    #[test]
+    fn other_gradients_keep_their_stops() {
+        let plain: Gradient = Radial::new(Point::new(0.5, 0.5), 0.5)
+            .add_stop(0.1, Color::BLACK)
+            .add_stop(0.3, Color::WHITE)
+            .into();
+        let Gradient::Radial(radial) = &plain else {
+            unreachable!()
+        };
+
+        assert_eq!(period(&plain, &radial.stops), (1.0, 0.0));
+    }
+}
