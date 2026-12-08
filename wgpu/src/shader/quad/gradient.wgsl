@@ -401,6 +401,13 @@ fn gradient_fs_main(input: GradientVertexOutput) -> @location(0) vec4<f32> {
                 bw
             );
         }
+        // css:begin
+        let warped = warped_distances(local_pos, pos, scale, input.border_radius, bw, input.border_color, input.shadow_blur_spread_dash.zw);
+        if globals.clip_count > 0u && warped.z > 0.0 {
+            dist = warped.x;
+            padding_dist = warped.y;
+        }
+        // css:end
     }
 
     let blur = input.shadow_blur_spread_dash.x;
