@@ -423,6 +423,7 @@ pub fn pack(gradient: &core::Gradient, bounds: Rectangle) -> Packed {
 
     match gradient {
         core::Gradient::Linear(linear) => {
+            let (period, shift) = period(gradient, &linear.stops);
             let mut colors = [[0u32; 2]; 8];
             let mut offsets = [f16::from(0u8); 8];
 
@@ -435,7 +436,9 @@ pub fn pack(gradient: &core::Gradient, bounds: Rectangle) -> Packed {
                     pack_f16s([f16::from_f32(b), f16::from_f32(a)]),
                 ];
 
-                offsets[index] = stop.map_or(f16::from_f32(2.0), |s| f16::from_f32(s.offset));
+                offsets[index] = stop.map_or(f16::from_f32(2.0), |s| {
+                    f16::from_f32(s.offset / period - shift)
+                });
             }
 
             let offsets = [
@@ -447,6 +450,11 @@ pub fn pack(gradient: &core::Gradient, bounds: Rectangle) -> Packed {
 
             let (start, end) = linear.angle.to_distance(&bounds);
             let (start, end) = (stretched(start), stretched(end));
+            let end = if period == 1.0 {
+                end
+            } else {
+                start + (end - start) * period
+            };
 
             let direction = [start.x, start.y, end.x, end.y];
 
@@ -459,6 +467,7 @@ pub fn pack(gradient: &core::Gradient, bounds: Rectangle) -> Packed {
             }
         }
         core::Gradient::Radial(radial) => {
+            let (period, shift) = period(gradient, &radial.stops);
             let mut colors = [[0u32; 2]; 8];
             let mut offsets = [f16::from(0u8); 8];
 
@@ -471,7 +480,9 @@ pub fn pack(gradient: &core::Gradient, bounds: Rectangle) -> Packed {
                     pack_f16s([f16::from_f32(b), f16::from_f32(a)]),
                 ];
 
-                offsets[index] = stop.map_or(f16::from_f32(2.0), |s| f16::from_f32(s.offset));
+                offsets[index] = stop.map_or(f16::from_f32(2.0), |s| {
+                    f16::from_f32(s.offset / period - shift)
+                });
             }
 
             let offsets = [
@@ -487,8 +498,8 @@ pub fn pack(gradient: &core::Gradient, bounds: Rectangle) -> Packed {
                 bounds.y + radial.center.y * bounds.height,
             ));
             let (center_x, center_y) = (center.x, center.y);
-            let radius_x = radial.radius_x * bounds.width * stretch.x;
-            let radius_y = radial.radius_y * bounds.height * stretch.y;
+            let radius_x = radial.radius_x * bounds.width * stretch.x * period;
+            let radius_y = radial.radius_y * bounds.height * stretch.y * period;
 
             Packed {
                 colors,
@@ -538,6 +549,23 @@ pub fn pack(gradient: &core::Gradient, bounds: Rectangle) -> Packed {
                 _padding: [0; 3],
             }
         }
+    }
+}
+
+/// How far a repeating gradient goes before it repeats, and by how many of
+/// those its stops move, so that it repeats every whole unit and its last stop
+/// is at most 1: half floats cannot hold a period like 0.2 exactly, and the
+/// error would add up over every copy.
+fn period(gradient: &core::Gradient, stops: &[Option<ColorStop>]) -> (f32, f32) {
+    let mut offsets = stops.iter().flatten().map(|stop| stop.offset);
+    let first = offsets.next();
+    let last = offsets.next_back().or(first);
+    match (first, last) {
+        (Some(first), Some(last)) if gradient.mode().repeat && last > first => {
+            let period = last - first;
+            (period, (last / period).ceil() - 1.0)
+        }
+        _ => (1.0, 0.0),
     }
 }
 
