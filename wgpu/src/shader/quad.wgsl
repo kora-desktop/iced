@@ -85,6 +85,23 @@ fn inside_layer(at: vec2<f32>) -> vec2<f32> {
     return clamp(at, lo, max(lo, bounds.xy + bounds.zw - 0.5));
 }
 
+// The distance `inner` from `at` to the padding edge of a box at `pos` of
+// `size`, measured so that under perspective the edge is smoothed over at
+// least a pixel of the target where the box shrinks, as a browser smooths
+// the picture it draws of the box.
+fn padding_on_target(at: vec2<f32>, pos: vec2<f32>, size: vec2<f32>, radius: vec4<f32>, widths: vec4<f32>, inner: f32) -> f32 {
+    if !projective() {
+        return inner;
+    }
+    let x = vec2(0.25, 0.0);
+    let y = vec2(0.0, 0.25);
+    let device = on_target(at, inner, vec2(
+        padding_edge_distance(at + x, pos, size, radius, widths) - padding_edge_distance(at - x, pos, size, radius, widths),
+        padding_edge_distance(at + y, pos, size, radius, widths) - padding_edge_distance(at - y, pos, size, radius, widths),
+    ) * 2.0);
+    return sign(inner) * min(abs(inner), abs(device));
+}
+
 // A corner of a box at `pos` of `size`, grown outwards so that its pixels
 // reach every pixel of the target it touches.
 fn grown_corner(pos: vec2<f32>, size: vec2<f32>, corner: vec2<f32>) -> vec2<f32> {
