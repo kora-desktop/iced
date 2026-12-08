@@ -174,6 +174,26 @@ impl Warp {
         quad
     }
 
+    /// Around everything the quads of a layer draw, in its lengths, when the
+    /// warp has perspective: a browser draws such a box as a picture of what
+    /// it holds and smooths only that picture's outline, on the target's
+    /// pixels. `None` with panels.
+    pub fn outline(&self, quads: &Batch) -> Option<Rectangle> {
+        if self.map.is_flat() || quads.panels.get().is_some_and(|panels| !panels.is_empty()) {
+            return None;
+        }
+        let bounds = |quad: Quad| {
+            let quad = self.quad(quad);
+            Rectangle::new(quad.position.into(), quad.size.into())
+        };
+        quads
+            .solids
+            .iter()
+            .map(|solid| bounds(solid.quad))
+            .chain(quads.gradients.iter().map(|gradient| bounds(gradient.quad)))
+            .reduce(|a, b| a.union(&b))
+    }
+
     /// A panel in the layer's pixels, as a browser lays it out under the
     /// warp.
     fn panel(&self, panel: Panel) -> Option<graphics::panel::Shape> {
