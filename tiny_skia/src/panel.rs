@@ -94,7 +94,7 @@ pub fn draw_through(
         return;
     };
     // A browser keeps the level edges of a skewed box on whole pixels.
-    let shape = shape.levelled(map.level());
+    let shape = shape.levelled(map.rows());
     let frame = Rectangle::with_size(crate::core::Size::new(
         pixels.width() as f32,
         pixels.height() as f32,
