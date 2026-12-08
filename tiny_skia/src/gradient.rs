@@ -14,11 +14,16 @@ pub struct Sampled {
 }
 
 impl Sampled {
-    pub fn shader(&self) -> tiny_skia::Shader<'_> {
+    /// Its pixels as a shader, `smooth` when they do not land on whole pixels.
+    pub fn shader(&self, smooth: bool) -> tiny_skia::Shader<'_> {
         tiny_skia::Pattern::new(
             self.pixmap.as_ref(),
             tiny_skia::SpreadMode::Pad,
-            tiny_skia::FilterQuality::Nearest,
+            if smooth {
+                tiny_skia::FilterQuality::Bilinear
+            } else {
+                tiny_skia::FilterQuality::Nearest
+            },
             1.0,
             self.transform,
         )

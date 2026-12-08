@@ -1,0 +1,339 @@
+//! Layers drawn straight through a group's matrix, as a browser draws a
+//! transformed box, instead of into a picture that is then resampled.
+use crate::core::renderer::{Panel, Quad};
+use crate::core::{Background, Rectangle, Size};
+use crate::engine::{self, Engine};
+use crate::graphics::group::Homography;
+use crate::layer::Layer;
+use crate::panel;
+
+/// Where the layers of a picture drawn directly land, and what clips them.
+pub struct Warp {
+    /// From the picture's pixels to the canvas below.
+    pub map: Homography,
+    /// From the canvas below back to the picture's pixels.
+    pub back: Homography,
+    /// What clips the picture on the canvas below.
+    pub mask: tiny_skia::Mask,
+    /// The box around what the mask keeps.
+    pub bounds: Rectangle,
+}
+
+impl Warp {
+    /// A picture drawn through `map`, clipped below to `clip` and its rounded
+    /// corners, in the pixels of the canvas below or of `outer` if it is
+    /// drawn directly too.
+    pub fn new(
+        map: Homography,
+        clip: Rectangle,
+        radius: Option<[f32; 4]>,
+        outer: Option<&Warp>,
+        size: (u32, u32),
+    ) -> Option<Self> {
+        let back = map.inverse()?;
+        let path = engine::rounded_rectangle(clip, radius.unwrap_or_default());
+        let (mask, bounds) = match outer {
+            Some(outer) => {
+                let mut mask = outer.mask.clone();
+                let path = through(&path, &outer.map)?;
+                let bounds = rectangle(path.bounds()).intersection(&outer.bounds)?;
+                mask.intersect_path(&path, tiny_skia::FillRule::Winding, true, identity());
+                (mask, bounds)
+            }
+            None => {
+                let mut mask = tiny_skia::Mask::new(size.0, size.1)?;
+                mask.fill_path(&path, tiny_skia::FillRule::Winding, true, identity());
+                (mask, clip)
+            }
+        };
+
+        Some(Self {
+            map,
+            back,
+            mask,
+            bounds,
+        })
+    }
+
+    /// The flat part of the map, if it has no perspective.
+    pub fn flat(&self) -> Option<tiny_skia::Transform> {
+        let m = &self.map.0;
+        self.map
+            .is_flat()
+            .then(|| tiny_skia::Transform::from_row(m[0], m[3], m[1], m[4], m[2], m[5]))
+    }
+}
+
+fn identity() -> tiny_skia::Transform {
+    tiny_skia::Transform::identity()
+}
+
+fn rectangle(rect: tiny_skia::Rect) -> Rectangle {
+    Rectangle {
+        x: rect.x(),
+        y: rect.y(),
+        width: rect.width(),
+        height: rect.height(),
+    }
+}
+
+/// A path moved through a map; curves are cut into lines first when the map
+/// has perspective. `None` if part of it lands behind the eye.
+pub fn through(path: &tiny_skia::Path, map: &Homography) -> Option<tiny_skia::Path> {
+    if map.is_flat() {
+        let m = &map.0;
+        return path.clone().transform(tiny_skia::Transform::from_row(
+            m[0], m[3], m[1], m[4], m[2], m[5],
+        ));
+    }
+
+    const STEPS: usize = 16;
+    let point = |p: tiny_skia::Point| map.map([p.x, p.y]);
+    let mut builder = tiny_skia::PathBuilder::new();
+    let mut last = tiny_skia::Point::zero();
+    for segment in path.segments() {
+        match segment {
+            tiny_skia::PathSegment::MoveTo(p) => {
+                let [x, y] = point(p)?;
+                builder.move_to(x, y);
+                last = p;
+            }
+            tiny_skia::PathSegment::LineTo(p) => {
+                let [x, y] = point(p)?;
+                builder.line_to(x, y);
+                last = p;
+            }
+            tiny_skia::PathSegment::QuadTo(c, p) => {
+                for step in 1..=STEPS {
+                    let t = step as f32 / STEPS as f32;
+                    let u = 1.0 - t;
+                    let at = tiny_skia::Point::from_xy(
+                        u * u * last.x + 2.0 * u * t * c.x + t * t * p.x,
+                        u * u * last.y + 2.0 * u * t * c.y + t * t * p.y,
+                    );
+                    let [x, y] = point(at)?;
+                    builder.line_to(x, y);
+                }
+                last = p;
+            }
+            tiny_skia::PathSegment::CubicTo(c1, c2, p) => {
+                for step in 1..=STEPS {
+                    let t = step as f32 / STEPS as f32;
+                    let u = 1.0 - t;
+                    let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+                    let at = tiny_skia::Point::from_xy(
+                        a * last.x + b * c1.x + c * c2.x + d * p.x,
+                        a * last.y + b * c1.y + c * c2.y + d * p.y,
+                    );
+                    let [x, y] = point(at)?;
+                    builder.line_to(x, y);
+                }
+                last = p;
+            }
+            tiny_skia::PathSegment::Close => builder.close(),
+        }
+    }
+    builder.finish()
+}
+
+/// Whether a layer holds only what can be drawn through a map, `flat` or
+/// with perspective.
+pub fn drawable(layer: &Layer, flat: bool) -> bool {
+    layer.backdrop.is_none()
+        && layer.primitives.is_empty()
+        && layer.images.is_empty()
+        && layer.text.is_empty()
+        && (flat
+            || layer
+                .quads
+                .iter()
+                .all(|(quad, background)| projectable(quad, background)))
+}
+
+/// Whether a quad can be drawn through a map with perspective: one color,
+/// no shadow, no dashes.
+pub fn projectable(quad: &Quad, background: &Background) -> bool {
+    matches!(background, Background::Color(_))
+        && quad.shadow.color.a <= 0.0
+        && quad.border.dash.is_none()
+}
+
+/// Draws one layer of a picture straight onto `pixels` through `warp`.
+pub fn draw_layer(
+    engine: &mut Engine,
+    layer: &Layer,
+    pixels: &mut tiny_skia::PixmapMut<'_>,
+    warp: &Warp,
+    damage: Rectangle,
+    scale_factor: f32,
+) {
+    let local = layer.bounds * scale_factor;
+    let radius = layer
+        .bounds_radius
+        .map(|radius| <[f32; 4]>::from(radius * scale_factor));
+    let Some(path) = through(
+        &engine::rounded_rectangle(local, radius.unwrap_or_default()),
+        &warp.map,
+    ) else {
+        return;
+    };
+    let Some(bounds) = rectangle(path.bounds())
+        .intersection(&warp.bounds)
+        .and_then(|bounds| bounds.intersection(&damage))
+    else {
+        return;
+    };
+    let mut mask = warp.mask.clone();
+    mask.intersect_path(&path, tiny_skia::FillRule::Winding, true, identity());
+    if let Some(damage) =
+        tiny_skia::Rect::from_xywh(damage.x, damage.y, damage.width, damage.height)
+    {
+        mask.intersect_path(
+            &tiny_skia::PathBuilder::from_rect(damage),
+            tiny_skia::FillRule::Winding,
+            false,
+            identity(),
+        );
+    }
+
+    let flat = warp.flat();
+    // A browser puts a box that is only moved and stretched on whole pixels.
+    let upright = flat.filter(|t| t.kx == 0.0 && t.ky == 0.0 && t.sx > 0.0 && t.sy > 0.0);
+    let mut panels = layer.panels().iter().peekable();
+    let draw_panel = |panel, pixels: &mut tiny_skia::PixmapMut<'_>| match upright {
+        Some(t) => panel::draw(
+            upright_panel(panel, t, scale_factor),
+            scale_factor,
+            pixels,
+            &mask,
+            bounds,
+        ),
+        None => panel::draw_through(
+            panel,
+            scale_factor,
+            pixels,
+            &mask,
+            bounds,
+            &warp.map,
+            &warp.back,
+        ),
+    };
+    for (index, (quad, background)) in layer.quads.iter().enumerate() {
+        while let Some((_, panel)) = panels.next_if(|(quads, _)| *quads <= index) {
+            draw_panel(*panel, pixels);
+        }
+        match flat {
+            Some(flat) => {
+                let mut clip = mask.clone();
+                let quad = &match upright {
+                    Some(t) => upright_quad(*quad, t, scale_factor),
+                    None => *quad,
+                };
+                engine.draw_quad(
+                    quad,
+                    background,
+                    crate::core::Transformation::scale(scale_factor),
+                    pixels,
+                    &mut clip,
+                    bounds,
+                    true,
+                    Some(flat),
+                );
+            }
+            None => projected(quad, background, scale_factor, pixels, &mask, &warp.map),
+        }
+    }
+    for (_, panel) in panels {
+        draw_panel(*panel, pixels);
+    }
+}
+
+/// Draws a quad of one color through a map with perspective.
+fn projected(
+    quad: &Quad,
+    background: &Background,
+    scale_factor: f32,
+    pixels: &mut tiny_skia::PixmapMut<'_>,
+    mask: &tiny_skia::Mask,
+    map: &Homography,
+) {
+    let bounds = quad.bounds * scale_factor;
+    let half = bounds.width.min(bounds.height) / 2.0;
+    let radii = <[f32; 4]>::from(quad.border.radius * scale_factor).map(|r| r.min(half));
+    let fill = |path: tiny_skia::Path, color, pixels: &mut tiny_skia::PixmapMut<'_>| {
+        if let Some(path) = through(&path, map) {
+            pixels.fill_path(
+                &path,
+                &tiny_skia::Paint {
+                    shader: tiny_skia::Shader::SolidColor(engine::into_color(color)),
+                    anti_alias: true,
+                    ..tiny_skia::Paint::default()
+                },
+                tiny_skia::FillRule::EvenOdd,
+                identity(),
+                Some(mask),
+            );
+        }
+    };
+    if let Background::Color(color) = background
+        && color.a > 0.0
+    {
+        fill(engine::rounded_rectangle(bounds, radii), *color, pixels);
+    }
+    let widths = quad
+        .border
+        .widths()
+        .map(|width| engine::snap_border_width(width, scale_factor) * scale_factor);
+    if widths.iter().any(|width| *width > 0.0) && quad.border.color.a > 0.0 {
+        fill(
+            engine::border_ring(bounds, radii, widths),
+            quad.border.color,
+            pixels,
+        );
+    }
+}
+
+/// A panel moved and stretched by `t`, on whole pixels as a browser puts it.
+fn upright_panel(mut panel: Panel, t: tiny_skia::Transform, scale_factor: f32) -> Panel {
+    let k = scale_factor;
+    let b = panel.bounds;
+    let (x, y) = (b.x * k * t.sx + t.tx, b.y * k * t.sy + t.ty);
+    panel.bounds = Rectangle {
+        x: x / k,
+        y: y / k,
+        width: b.width * t.sx,
+        height: b.height * t.sy,
+    };
+    panel.radii = panel
+        .radii
+        .map(|radius| Size::new(radius.width * t.sx, radius.height * t.sy));
+    for (index, side) in panel.sides.iter_mut().enumerate() {
+        let stretch = if index % 2 == 0 { t.sy } else { t.sx };
+        if side.width > 0.0 {
+            side.width = ((side.width * stretch * k).round().max(1.0) + 1.0e-3) / k;
+        }
+    }
+    panel
+}
+
+/// A quad moved and stretched by `t` onto whole pixels, back in its own
+/// lengths.
+fn upright_quad(mut quad: Quad, t: tiny_skia::Transform, scale_factor: f32) -> Quad {
+    let k = scale_factor;
+    let b = quad.bounds * k;
+    let land =
+        |value: f32, scale: f32, shift: f32| ((value * scale + shift).round() - shift) / scale / k;
+    let (x0, y0) = (land(b.x, t.sx, t.tx), land(b.y, t.sy, t.ty));
+    let (x1, y1) = (
+        land(b.x + b.width, t.sx, t.tx),
+        land(b.y + b.height, t.sy, t.ty),
+    );
+    quad.bounds = Rectangle {
+        x: x0,
+        y: y0,
+        width: x1 - x0,
+        height: y1 - y0,
+    };
+    quad.snap = false;
+    quad
+}
