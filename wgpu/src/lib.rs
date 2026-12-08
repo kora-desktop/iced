@@ -75,6 +75,8 @@ mod image;
 mod blur_tests;
 #[cfg(test)]
 mod health_tests;
+#[cfg(all(test, feature = "image"))]
+mod image_edge_tests;
 #[cfg(all(test, feature = "image", feature = "svg"))]
 mod image_order_tests;
 #[cfg(all(test, feature = "image"))]
@@ -776,6 +778,7 @@ impl Renderer {
                     encoder,
                     &mut self.image_cache.borrow_mut(),
                     &layer.images,
+                    core::css::Only::new(layer.css_images.get().map_or(&[][..], Vec::as_slice)),
                     viewport.projection(),
                     scale_factor,
                 );
@@ -3242,6 +3245,10 @@ impl core::image::Renderer for Renderer {
     fn draw_image(&mut self, image: core::Image, bounds: Rectangle, clip_bounds: Rectangle) {
         let (layer, transformation) = self.layers.current_mut();
         layer.draw_raster(image, bounds, clip_bounds, transformation);
+        #[cfg(feature = "css")]
+        if self.css.get().is_some_and(|depth| *depth > 0) {
+            layer.mark_css_image();
+        }
     }
 }
 
@@ -3254,6 +3261,10 @@ impl core::svg::Renderer for Renderer {
     fn draw_svg(&mut self, svg: core::Svg, bounds: Rectangle, clip_bounds: Rectangle) {
         let (layer, transformation) = self.layers.current_mut();
         layer.draw_svg(svg, bounds, clip_bounds, transformation);
+        #[cfg(feature = "css")]
+        if self.css.get().is_some_and(|depth| *depth > 0) {
+            layer.mark_css_image();
+        }
     }
 }
 

@@ -199,6 +199,7 @@ impl State {
         encoder: &mut wgpu::CommandEncoder,
         cache: &mut Cache,
         images: &Batch,
+        css: crate::core::css::Only<&[usize]>,
         transformation: Transformation,
         scale: f32,
     ) {
@@ -215,7 +216,9 @@ impl State {
 
         let mut batch: Option<(Arc<wgpu::BindGroup>, FilterMethod)> = None;
 
-        for image in images {
+        for (index, image) in images.iter().enumerate() {
+            let first = self.instances.len();
+
             match &image {
                 #[cfg(feature = "image")]
                 Image::Raster {
@@ -314,6 +317,15 @@ impl State {
                 }
                 #[cfg(not(feature = "svg"))]
                 Image::Vector { .. } => continue,
+            }
+
+            if css
+                .get()
+                .is_some_and(|marks| marks.binary_search(&index).is_ok())
+            {
+                for instance in &mut self.instances[first..] {
+                    instance._layer |= CSS_IMAGE;
+                }
             }
         }
 
@@ -535,6 +547,9 @@ impl Layer {
         self.total = 0;
     }
 }
+
+/// The atlas layer's bit that marks an image drawn in a CSS box.
+const CSS_IMAGE: u32 = 1 << 30;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Zeroable, Pod)]
