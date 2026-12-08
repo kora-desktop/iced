@@ -547,6 +547,9 @@ pub fn to_attributes(font: Font) -> cosmic_text::Attrs<'static> {
     if font.features.contains(font::Features::TABULAR_FIGURES) {
         let _ = features.enable(cosmic_text::FeatureTag::new(b"tnum"));
     }
+    if font.features.contains(font::Features::KERNING) {
+        let _ = features.enable(cosmic_text::FeatureTag::KERNING);
+    }
 
     attributes.font_features(features)
 }
