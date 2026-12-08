@@ -162,13 +162,11 @@ impl Engine {
         } else {
             rounded_rectangle(quad.bounds, fill_border_radius)
         };
-        let under_border = crate::core::css::ENABLED
-            && css
-            && max_border_width > 0.0
-            && quad.border.color.a >= 1.0
-            && quad.border.dash.is_none();
-        // Under an opaque border, a browser clips the background to a pixel
-        // short of the padding edge, so the outline's soft edge is border only.
+        let under_border =
+            max_border_width > 0.0 && quad.border.color.a >= 1.0 && quad.border.dash.is_none();
+        // Under an opaque border, the background stops a pixel past the padding
+        // edge, as a browser clips it, so the outline's soft edge is border only:
+        // painted to the outline, the fill would show through it.
         let background_path = under_border
             .then(|| {
                 almost_padding(
@@ -1885,6 +1883,49 @@ mod tests {
             assert!((0..300).all(|x| blank(x, bottom + 1)), "{border:?}");
             assert!((0..200).all(|y| blank(right + 1, y)), "{border:?}");
         }
+    }
+
+    /// The fill of any quad, not only a CSS box, stays out of an opaque
+    /// border's soft outer edge, as wgpu draws it.
+    #[test]
+    fn a_fill_does_not_show_through_an_opaque_borders_edge() {
+        let mut pixmap = tiny_skia::Pixmap::new(80, 60).unwrap();
+        let mut mask = tiny_skia::Mask::new(80, 60).unwrap();
+        Engine::new().draw_quad(
+            &Quad {
+                bounds: Rectangle {
+                    x: 10.0,
+                    y: 10.0,
+                    width: 60.0,
+                    height: 40.0,
+                },
+                border: Border::default()
+                    .width(2.0)
+                    .rounded(12.0)
+                    .color(Color::from_rgb(0.0, 0.0, 1.0)),
+                ..Quad::default()
+            },
+            &Background::Color(Color::from_rgb(1.0, 0.0, 0.0)),
+            Transformation::IDENTITY,
+            &mut pixmap.as_mut(),
+            &mut mask,
+            EVERYTHING,
+            false,
+            None,
+            crate::core::css::Only::default(),
+        );
+
+        // Along the rounded corner every edge pixel is part covered.
+        for y in 10..22 {
+            for x in 10..22 {
+                let pixel = pixmap.pixel(x, y).unwrap();
+                if pixel.alpha() < 255 {
+                    assert_eq!(pixel.red(), 0, "fill shows at ({x}, {y}): {pixel:?}");
+                }
+            }
+        }
+        // Inside the border, the fill is still there.
+        assert_eq!(pixmap.pixel(40, 30).unwrap().red(), 255);
     }
 
     /// A quad that asks to be snapped fills whole device pixels, as the wgpu
