@@ -103,7 +103,41 @@ impl Engine {
                 .min(quad.bounds.height / 2.0);
         }
 
+        // A browser draws a corner between two drawn sides of a solid border
+        // at a whole pixel of radius.
+        if crate::core::css::ENABLED
+            && warp.is_none()
+            && quad.border.color.a > 0.0
+            && quad.border.dash.is_none()
+        {
+            let scale = transformation.scale_factor();
+            let [top, right, bottom, left] = border_widths.map(|width| width > 0.0);
+            let between = [top && left, top && right, bottom && right, bottom && left];
+
+            for (radius, between) in fill_border_radius.iter_mut().zip(between) {
+                if between {
+                    *radius = (*radius * scale + 1.0e-4).floor() / scale;
+                }
+            }
+        }
+
         let path = rounded_rectangle(quad.bounds, fill_border_radius);
+        let under_border = crate::core::css::ENABLED
+            && max_border_width > 0.0
+            && quad.border.color.a >= 1.0
+            && quad.border.dash.is_none();
+        // Under an opaque border, a browser clips the background to a pixel
+        // short of the padding edge, so the outline's soft edge is border only.
+        let background_path = under_border
+            .then(|| {
+                almost_padding(
+                    quad.bounds,
+                    fill_border_radius,
+                    border_widths,
+                    1.0 / transformation.scale_factor(),
+                )
+            })
+            .flatten();
 
         let shadow = |pixels: &mut tiny_skia::PixmapMut<'_>, mask: &tiny_skia::Mask| {
             if let Some(bounds) = local_shadow
@@ -244,13 +278,13 @@ impl Engine {
 
         // A rounded clip layer's mask spans the whole layer, so only a rect mask
         // can stand in for the damage the path would otherwise be filled across.
-        let part = (!invisible && !force_clip && clip_mask.is_some())
+        let part = (!invisible && !force_clip && !under_border && clip_mask.is_some())
             .then(|| damaged_part(quad.bounds, fill_border_radius, transformation, clip_bounds))
             .flatten();
 
         if !invisible {
             pixels.fill_path(
-                part.as_ref().unwrap_or(&path),
+                part.as_ref().or(background_path.as_ref()).unwrap_or(&path),
                 &paint,
                 tiny_skia::FillRule::EvenOdd,
                 transform,
@@ -283,7 +317,7 @@ impl Engine {
 
             // A stroke along that path follows the outline exactly when every
             // corner is square or rounder than half the width.
-            let mut border_radius = <[f32; 4]>::from(quad.border.radius);
+            let mut border_radius = fill_border_radius;
             let mut strokes_exactly = all_equal;
 
             for radius in &mut border_radius {
@@ -951,6 +985,41 @@ pub(crate) fn border_ring(bounds: Rectangle, radii: [f32; 4], widths: [f32; 4]) 
     }
 
     builder.finish().expect("Build border path")
+}
+
+/// The padding box grown by one device `pixel` into each border side, with
+/// the outline's corners shrunk to match, as Firefox clips a background under
+/// an opaque border.
+fn almost_padding(
+    bounds: Rectangle,
+    radii: [f32; 4],
+    widths: [f32; 4],
+    pixel: f32,
+) -> Option<tiny_skia::Path> {
+    let [top, right, bottom, left] = widths.map(|width| (width - pixel).max(0.0));
+    let [top_left, top_right, bottom_right, bottom_left] = radii;
+    let inner = Rectangle {
+        x: bounds.x + left,
+        y: bounds.y + top,
+        width: (bounds.width - left - right).max(0.0),
+        height: (bounds.height - top - bottom).max(0.0),
+    };
+    if inner.width <= 0.0 || inner.height <= 0.0 {
+        return None;
+    }
+    let corner = |radius: f32, horizontal: f32, vertical: f32| {
+        ((radius - horizontal).max(0.0), (radius - vertical).max(0.0))
+    };
+
+    Some(elliptical_rectangle(
+        inner,
+        [
+            corner(top_left, left, top),
+            corner(top_right, right, top),
+            corner(bottom_right, right, bottom),
+            corner(bottom_left, left, bottom),
+        ],
+    ))
 }
 
 /// A rectangle with quarter-ellipse corners, given as (horizontal, vertical)
