@@ -150,6 +150,13 @@ fn snapped_direction(
         from_corner = tile.from_corner;
         corner = tile.corner;
         grown = tile.grown;
+        // css:begin
+        // A browser moves the tiles of a CSS box to whole pixels but lays
+        // its gradient out on the tile's own size.
+        if ((input.flags.z & 2u) != 0u) {
+            grown = vec2<f32>(1.0);
+        }
+        // css:end
     }
     let first = corner + (direction.xy - from_corner) * grown;
     var second = corner + (direction.zw - from_corner) * grown;
