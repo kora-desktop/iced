@@ -1,6 +1,6 @@
-//! A rounded image's edge: an app's own image keeps it whether `css` is on or
-//! off, and only an image in a CSS box is half covered on the edge itself, as
-//! Firefox draws it. These draw on a GPU, so they are ignored by default:
+//! A rounded image's edge: half covered on the edge itself, as a rounded
+//! quad's is, whether the image is an app's own or in a CSS box. These draw
+//! on a GPU, so they are ignored by default:
 //! `cargo test -p iced_wgpu --features image -- --ignored image_edge_tests`.
 use crate::Renderer;
 use crate::core::image::{Handle, Image, Renderer as _};
@@ -88,8 +88,8 @@ fn assert_edge(pixels: &[u8], edge: f32) {
 
 #[test]
 #[ignore = "needs a GPU adapter"]
-fn an_apps_rounded_image_keeps_its_edge() {
-    assert_edge(&drawn(false), 1.0);
+fn an_apps_rounded_image_is_half_covered_on_its_edge() {
+    assert_edge(&drawn(false), 0.5);
 }
 
 #[cfg(feature = "css")]
