@@ -232,11 +232,8 @@ impl Engine {
                 placed,
                 quad.snap,
                 transformation,
-                if warp.is_some() {
-                    local_bounds
-                } else {
-                    clip_bounds
-                },
+                warp,
+                clip_bounds,
                 css,
             ),
             Background::Color(_) => None,
@@ -843,7 +840,7 @@ pub(crate) fn warped_bounds(bounds: Rectangle, warp: tiny_skia::Transform) -> Op
     })
 }
 
-fn into_transform(transformation: Transformation) -> tiny_skia::Transform {
+pub(crate) fn into_transform(transformation: Transformation) -> tiny_skia::Transform {
     let translation = transformation.translation();
 
     tiny_skia::Transform {
