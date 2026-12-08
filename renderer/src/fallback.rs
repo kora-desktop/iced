@@ -90,6 +90,16 @@ where
         delegate!(self, renderer, renderer.end_group());
     }
 
+    #[cfg(feature = "css")]
+    fn start_css(&mut self) {
+        delegate!(self, renderer, renderer.start_css());
+    }
+
+    #[cfg(feature = "css")]
+    fn end_css(&mut self) {
+        delegate!(self, renderer, renderer.end_css());
+    }
+
     fn start_stretch(&mut self, bounds: Rectangle, intensity: Vector) {
         delegate!(self, renderer, renderer.start_stretch(bounds, intensity));
     }
