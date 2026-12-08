@@ -180,6 +180,29 @@ pub fn draw_layer(
     let radius = layer
         .bounds_radius
         .map(|radius| <[f32; 4]>::from(radius * layout.scale_factor() * scale_factor));
+    // A browser draws a box with perspective as a picture of what it holds,
+    // and smooths only the picture's outline, on the pixels below.
+    // Its boxes keep their level rows on whole pixels first.
+    let outline = if warp.flat().is_none() && radius.is_none() && layer.panels().is_empty() {
+        let transformation = Transformation::scale(scale_factor) * layout;
+        layer
+            .quads
+            .iter()
+            .enumerate()
+            .map(|(index, (quad, _))| {
+                let quad = if layer.is_css(index) {
+                    direct::levelled_quad(*quad, warp.map.rows(), transformation)
+                } else {
+                    *quad
+                };
+                quad.bounds * transformation
+            })
+            .reduce(|a, b| a.union(&b))
+            .and_then(|content| content.intersection(&local))
+    } else {
+        None
+    };
+    let outline = outline.and_then(|outline| Some((outline, Outline::new(outline, &warp.map)?)));
     let Some(path) = through(
         &engine::rounded_rectangle(local, radius.unwrap_or_default()),
         &warp.map,
@@ -407,7 +430,16 @@ pub fn draw_layer(
                 if let Some((picture, x, y)) =
                     drawn_upright(engine, quad, background, css, transformation)
                 {
-                    sample_through(&picture, x, y, pixels, &mask, bounds, warp);
+                    sample_through(
+                        &picture,
+                        x,
+                        y,
+                        outline.as_ref(),
+                        pixels,
+                        &mask,
+                        bounds,
+                        warp,
+                    );
                 }
             }
         }
@@ -970,11 +1002,16 @@ fn drawn_upright(
 }
 
 /// Puts down a picture whose corner is at `(x, y)` before `warp`, sampling
-/// it bilinearly at where each pixel's centre lands back.
+/// it bilinearly at where each pixel's centre lands back, or, outside
+/// `outline`, at the nearest pixel centre inside it: a pixel the outline
+/// only partly covers takes the colour just inside, and the mask alone
+/// smooths it.
+#[allow(clippy::too_many_arguments)]
 fn sample_through(
     picture: &tiny_skia::Pixmap,
     x: f32,
     y: f32,
+    outline: Option<&(Rectangle, Outline)>,
     pixels: &mut tiny_skia::PixmapMut<'_>,
     mask: &tiny_skia::Mask,
     bounds: Rectangle,
@@ -1009,12 +1046,22 @@ fn sample_through(
     for py in shown.y.floor() as usize..(shown.y + shown.height).ceil() as usize {
         for px in shown.x.floor() as usize..(shown.x + shown.width).ceil() as usize {
             let index = py * width + px;
-            let cover = f32::from(coverage[index]) / 255.0;
+            let mut cover = f32::from(coverage[index]) / 255.0;
+            if let Some((_, sides)) = outline {
+                cover *= sides.coverage(px as f32 + 0.5, py as f32 + 0.5);
+            }
             if cover <= 0.0 {
                 continue;
             }
             let Some([u, v]) = warp.back.map([px as f32 + 0.5, py as f32 + 0.5]) else {
                 continue;
+            };
+            let (u, v) = match outline {
+                Some((outline, _)) => (
+                    inside(u, outline.x, outline.width, x),
+                    inside(v, outline.y, outline.height, y),
+                ),
+                None => (u, v),
             };
             let (u, v) = (u - x - 0.5, v - y - 0.5);
             let (i, j) = (u.floor(), v.floor());
@@ -1049,6 +1096,57 @@ fn sample_through(
                 out[index] = pixel;
             }
         }
+    }
+}
+
+/// `at` kept between the centres of the first and last pixels of a picture
+/// whose pixels start at `origin` that a span from `start` of `length` fully
+/// covers, so that its colour never takes in the span's smoothed edge.
+fn inside(at: f32, start: f32, length: f32, origin: f32) -> f32 {
+    const TIE: f32 = 1.0e-3;
+    let first = origin + (start - origin - TIE).ceil() + 0.5;
+    let last = origin + (start + length - origin + TIE).floor() - 0.5;
+    at.min(last).max(first)
+}
+
+/// Where a rectangle lands through a map with perspective, as the four
+/// lines it lands between.
+pub struct Outline([[f32; 3]; 4]);
+
+impl Outline {
+    fn new(rectangle: Rectangle, map: &Homography) -> Option<Self> {
+        let (x0, y0) = (rectangle.x, rectangle.y);
+        let (x1, y1) = (x0 + rectangle.width, y0 + rectangle.height);
+        let corners = [
+            map.map([x0, y0])?,
+            map.map([x1, y0])?,
+            map.map([x1, y1])?,
+            map.map([x0, y1])?,
+        ];
+        let turn: f32 = (0..4)
+            .map(|i| {
+                let ([px, py], [qx, qy]) = (corners[i], corners[(i + 1) % 4]);
+                px * qy - qx * py
+            })
+            .sum();
+        if turn.abs() < 1.0e-6 {
+            return None;
+        }
+        Some(Self(std::array::from_fn(|i| {
+            let ([px, py], [qx, qy]) = (corners[i], corners[(i + 1) % 4]);
+            let length = (qx - px).hypot(qy - py).max(1.0e-6) * turn.signum();
+            let (a, b) = ((qy - py) / length, (px - qx) / length);
+            [a, b, -(a * px + b * py)]
+        })))
+    }
+
+    /// How much of a pixel centred at `(x, y)` is inside, smoothed over a
+    /// pixel across each line.
+    fn coverage(&self, x: f32, y: f32) -> f32 {
+        self.0
+            .iter()
+            .map(|[a, b, c]| (0.5 - (a * x + b * y + c)).clamp(0.0, 1.0))
+            .product()
     }
 }
 
