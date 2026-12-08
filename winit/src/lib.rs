@@ -5121,6 +5121,20 @@ fn first_present() {
     MARKED.call_once(|| debug::trace::mark("first present"));
 }
 
+/// The system trace's name for a window event: its kind, and a touch's phase and finger.
+fn input_name(event: &winit::event::WindowEvent) -> String {
+    match event {
+        winit::event::WindowEvent::Touch(touch) => {
+            format!("input touch {:?} {}", touch.phase, touch.id)
+        }
+        _ => {
+            let text = debug::trace::frame::short(event);
+            let kind = text.split(['(', ' ', '{']).next().unwrap_or_default();
+            format!("input {kind}")
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5224,19 +5238,5 @@ mod tests {
         assert_eq!(merge_control_flow(Wait, WaitUntil(t0), t0), WaitUntil(t0));
         assert_eq!(merge_control_flow(Wait, Poll, t0), Poll);
         assert_eq!(merge_control_flow(WaitUntil(t0 + s(4)), Poll, t0), Poll);
-    }
-}
-
-/// The system trace's name for a window event: its kind, and a touch's phase and finger.
-fn input_name(event: &winit::event::WindowEvent) -> String {
-    match event {
-        winit::event::WindowEvent::Touch(touch) => {
-            format!("input touch {:?} {}", touch.phase, touch.id)
-        }
-        _ => {
-            let text = debug::trace::frame::short(event);
-            let kind = text.split(['(', ' ', '{']).next().unwrap_or_default();
-            format!("input {kind}")
-        }
     }
 }
