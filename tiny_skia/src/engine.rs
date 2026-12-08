@@ -2,6 +2,7 @@ use crate::Primitive;
 use crate::core::renderer::Quad;
 use crate::core::{Background, Color, Gradient, Point, Rectangle, Size, Transformation, Vector};
 use crate::gradient;
+use crate::graphics::group::whole_radius;
 use crate::graphics::{Image, Text};
 use crate::shadow;
 use crate::text;
@@ -9,6 +10,9 @@ use crate::text;
 #[derive(Debug)]
 pub struct Engine {
     text_pipeline: text::Pipeline,
+    /// The pixels per length across and down where a picture drawn upright
+    /// lands, for a CSS box's corners.
+    pub(crate) css_axes: Option<(f32, f32)>,
 
     #[cfg(feature = "image")]
     pub(crate) raster_pipeline: crate::raster::Pipeline,
@@ -20,6 +24,7 @@ impl Engine {
     pub fn new() -> Self {
         Self {
             text_pipeline: text::Pipeline::new(),
+            css_axes: None,
             #[cfg(feature = "image")]
             raster_pipeline: crate::raster::Pipeline::new(),
             #[cfg(feature = "svg")]
@@ -106,26 +111,51 @@ impl Engine {
                 .min(quad.bounds.height / 2.0);
         }
 
-        // A browser draws a corner between two drawn sides of a solid border
-        // at a whole pixel of radius.
+        // A browser draws a corner between two drawn sides of a solid border,
+        // larger than they are wide, at a whole pixel of radius on each axis
+        // of the page, which may make it a quarter ellipse here.
+        let mut corner_radii = fill_border_radius.map(|radius| (radius, radius));
         if crate::core::css::ENABLED
             && css
-            && warp.is_none()
             && quad.border.color.a > 0.0
             && quad.border.dash.is_none()
         {
             let scale = transformation.scale_factor();
-            let [top, right, bottom, left] = border_widths.map(|width| width > 0.0);
-            let between = [top && left, top && right, bottom && right, bottom && left];
-
-            for (radius, between) in fill_border_radius.iter_mut().zip(between) {
+            let (across, down) = match warp {
+                Some(warp) => (
+                    warp.sx.hypot(warp.ky) * scale,
+                    warp.kx.hypot(warp.sy) * scale,
+                ),
+                None => self.css_axes.unwrap_or((scale, scale)),
+            };
+            let [top, right, bottom, left] = border_widths;
+            let between = [top, right, bottom, left].map(|width| width > 0.0);
+            let between = [
+                between[0] && between[3],
+                between[0] && between[1],
+                between[2] && between[1],
+                between[2] && between[3],
+            ];
+            let sides = [(left, top), (right, top), (right, bottom), (left, bottom)];
+            for ((corner, between), (h, v)) in corner_radii.iter_mut().zip(between).zip(sides) {
                 if between {
-                    *radius = (*radius * scale + 1.0e-4).floor() / scale;
+                    *corner = (
+                        whole_radius(corner.0, h, across),
+                        whole_radius(corner.1, v, down),
+                    );
                 }
             }
+            if corner_radii.iter().all(|(h, v)| h == v) {
+                fill_border_radius = corner_radii.map(|(h, _)| h);
+            }
         }
+        let elliptical = corner_radii.iter().any(|(h, v)| h != v);
 
-        let path = rounded_rectangle(quad.bounds, fill_border_radius);
+        let path = if elliptical {
+            elliptical_rectangle(quad.bounds, corner_radii)
+        } else {
+            rounded_rectangle(quad.bounds, fill_border_radius)
+        };
         let under_border = crate::core::css::ENABLED
             && css
             && max_border_width > 0.0
@@ -137,7 +167,7 @@ impl Engine {
             .then(|| {
                 almost_padding(
                     quad.bounds,
-                    fill_border_radius,
+                    corner_radii,
                     border_widths,
                     1.0 / transformation.scale_factor(),
                 )
@@ -284,9 +314,10 @@ impl Engine {
 
         // A rounded clip layer's mask spans the whole layer, so only a rect mask
         // can stand in for the damage the path would otherwise be filled across.
-        let part = (!invisible && !force_clip && !under_border && clip_mask.is_some())
-            .then(|| damaged_part(quad.bounds, fill_border_radius, transformation, clip_bounds))
-            .flatten();
+        let part =
+            (!invisible && !force_clip && !under_border && !elliptical && clip_mask.is_some())
+                .then(|| damaged_part(quad.bounds, fill_border_radius, transformation, clip_bounds))
+                .flatten();
 
         if !invisible {
             pixels.fill_path(
@@ -324,7 +355,7 @@ impl Engine {
             // A stroke along that path follows the outline exactly when every
             // corner is square or rounder than half the width.
             let mut border_radius = fill_border_radius;
-            let mut strokes_exactly = all_equal;
+            let mut strokes_exactly = all_equal && !elliptical;
 
             for radius in &mut border_radius {
                 *radius = if *radius == 0.0 {
@@ -387,7 +418,7 @@ impl Engine {
                 // What CSS paints: the outline minus the padding edge, whose
                 // corners shrink by the width of the side they meet on each axis.
                 pixels.fill_path(
-                    &border_ring(quad.bounds, fill_border_radius, border_widths),
+                    &elliptical_ring(quad.bounds, corner_radii, border_widths),
                     &border_paint,
                     tiny_skia::FillRule::EvenOdd,
                     transform,
@@ -954,12 +985,23 @@ pub(crate) fn rounded_rectangle(bounds: Rectangle, border_radius: [f32; 4]) -> t
 /// The padding edge is inset by each side's width, and each of its corners
 /// shrinks by the width of the side it meets on that axis, so a corner between
 /// sides of different widths is a quarter ellipse.
+#[cfg(feature = "css")]
 pub(crate) fn border_ring(bounds: Rectangle, radii: [f32; 4], widths: [f32; 4]) -> tiny_skia::Path {
+    elliptical_ring(bounds, radii.map(|radius| (radius, radius)), widths)
+}
+
+/// The outline with quarter-ellipse corners, given as (horizontal, vertical)
+/// radii, minus the padding edge.
+fn elliptical_ring(bounds: Rectangle, radii: [(f32, f32); 4], widths: [f32; 4]) -> tiny_skia::Path {
     let [top, right, bottom, left] = widths.map(|width| width.max(0.0));
     let [top_left, top_right, bottom_right, bottom_left] = radii;
 
     let mut builder = tiny_skia::PathBuilder::new();
-    builder.push_path(&rounded_rectangle(bounds, radii));
+    if radii.iter().all(|(h, v)| h == v) {
+        builder.push_path(&rounded_rectangle(bounds, radii.map(|(h, _)| h)));
+    } else {
+        builder.push_path(&elliptical_rectangle(bounds, radii));
+    }
 
     let inner = Rectangle {
         x: bounds.x + left,
@@ -969,8 +1011,8 @@ pub(crate) fn border_ring(bounds: Rectangle, radii: [f32; 4], widths: [f32; 4]) 
     };
 
     if inner.width > 0.0 && inner.height > 0.0 {
-        let corner = |radius: f32, horizontal: f32, vertical: f32| {
-            let corner = ((radius - horizontal).max(0.0), (radius - vertical).max(0.0));
+        let corner = |(h, v): (f32, f32), horizontal: f32, vertical: f32| {
+            let corner = ((h - horizontal).max(0.0), (v - vertical).max(0.0));
 
             if corner.0 > 0.0 && corner.1 > 0.0 {
                 corner
@@ -998,7 +1040,7 @@ pub(crate) fn border_ring(bounds: Rectangle, radii: [f32; 4], widths: [f32; 4]) 
 /// an opaque border.
 fn almost_padding(
     bounds: Rectangle,
-    radii: [f32; 4],
+    radii: [(f32, f32); 4],
     widths: [f32; 4],
     pixel: f32,
 ) -> Option<tiny_skia::Path> {
@@ -1013,8 +1055,8 @@ fn almost_padding(
     if inner.width <= 0.0 || inner.height <= 0.0 {
         return None;
     }
-    let corner = |radius: f32, horizontal: f32, vertical: f32| {
-        ((radius - horizontal).max(0.0), (radius - vertical).max(0.0))
+    let corner = |(h, v): (f32, f32), horizontal: f32, vertical: f32| {
+        ((h - horizontal).max(0.0), (v - vertical).max(0.0))
     };
 
     Some(elliptical_rectangle(
