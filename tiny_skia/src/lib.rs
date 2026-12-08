@@ -222,13 +222,16 @@ impl Renderer {
                             }
                             None => (pixels.width(), pixels.height()),
                         };
+                        // Inside another direct picture, the clip is in that
+                        // picture's pixels, which its warp starts from laid out.
+                        let laid = outer.map_or(Transformation::IDENTITY, |outer| outer.layout);
                         let warp = warp::Warp::new(
                             graphics::group::Homography::new(found.matrix, scale_factor),
                             found.layout,
-                            picture.clip * scale_factor,
-                            picture
-                                .clip_radius
-                                .map(|radius| <[f32; 4]>::from(radius * scale_factor)),
+                            picture.clip * laid * scale_factor,
+                            picture.clip_radius.map(|radius| {
+                                <[f32; 4]>::from(radius * laid.scale_factor() * scale_factor)
+                            }),
                             outer,
                             size,
                         );

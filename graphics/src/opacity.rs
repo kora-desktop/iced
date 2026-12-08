@@ -412,13 +412,15 @@ impl Groups {
                     .find_map(|outer| direct[*outer]);
                 // Drawn in the lengths it was laid out in rather than in the
                 // pixels of its picture.
+                let placed =
+                    Matrix::translate(picture.to_grid.x, picture.to_grid.y) * picture.matrix;
                 let (outer, layout, depth) = match parent {
                     Some(parent) => (
-                        parent.matrix * Matrix::from(parent.layout) * picture.matrix,
+                        parent.matrix * Matrix::from(parent.layout) * placed,
                         parent.layout * picture.unscale,
                         parent.depth + 1,
                     ),
-                    None => (picture.matrix, picture.unscale, 1),
+                    None => (placed, picture.unscale, 1),
                 };
                 let matrix = outer * Matrix::from(layout.inverse());
                 let region = &regions[index];
