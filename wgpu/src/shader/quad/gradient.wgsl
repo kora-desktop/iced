@@ -94,6 +94,9 @@ fn gradient_vs_main(input: GradientVertexInput) -> GradientVertexOutput {
     );
 
     out.position = to_clip(transform * vec4<f32>(vertex_position(input.vertex_index), 0.0, 1.0));
+    // css:begin
+    out.position = to_clip(vec4<f32>(grown_corner(pos, scale, vertex_position(input.vertex_index)), 0.0, 1.0));
+    // css:end
     out.colors_1 = input.colors_1;
     out.colors_2 = input.colors_2;
     out.colors_3 = input.colors_3;
@@ -313,7 +316,11 @@ fn gradient_conic(
 
 @fragment
 fn gradient_fs_main(input: GradientVertexOutput) -> @location(0) vec4<f32> {
-    let local_pos = to_local(input.position.xy);
+    // css:begin
+    let exact_pos = to_local(input.position.xy);
+    let local_pos = inside_layer(exact_pos);
+    // css:end
+    // css:off     let local_pos = to_local(input.position.xy);
     let colors = array<vec4<f32>, 8>(
         unpack_color(input.colors_1.xy),
         unpack_color(input.colors_1.zw),
@@ -370,7 +377,10 @@ fn gradient_fs_main(input: GradientVertexOutput) -> @location(0) vec4<f32> {
     ) / 2.0;
 
     // Trim every output path to the layer's rounded clip.
-    let clip_a = layer_clip_alpha(local_pos);
+    // css:begin
+    let clip_a = layer_clip_alpha(exact_pos);
+    // css:end
+    // css:off     let clip_a = layer_clip_alpha(local_pos);
 
     // A dashed border shows the fill (or nothing, in border-only mode) in its gaps.
     let max_border_width = max(max(input.border_widths.x, input.border_widths.y), max(input.border_widths.z, input.border_widths.w));
