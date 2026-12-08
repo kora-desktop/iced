@@ -49,6 +49,7 @@ impl Target {
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
 
         Self {
@@ -167,13 +168,19 @@ pub struct Compositor<'a> {
     pub format: wgpu::TextureFormat,
     pub engine: &'a crate::Engine,
     pub pictures: &'a [Picture],
+    /// For each picture drawn straight onto the target below instead, where
+    /// it can draw there.
+    pub direct: &'a [Option<Rectangle<u32>>],
     pub viewport: &'a Viewport,
 }
 
 #[derive(Debug)]
 struct Open {
     region: Region,
-    target: Target,
+    /// None for a group drawn straight onto the target below.
+    target: Option<Target>,
+    /// Where a group drawn straight onto the target below can draw there.
+    scissor: Rectangle<u32>,
     /// Nothing was drawn on it yet, not even the clear colour.
     fresh: bool,
 }
@@ -211,14 +218,22 @@ impl Pass {
 
     /// Where a layer draws: the innermost open group, or the base.
     pub fn target(&self) -> &wgpu::TextureView {
-        self.open
-            .last()
-            .map_or(&self.base, |open| &open.target.view)
+        self.texture().map_or(&self.base, |target| &target.view)
+    }
+
+    /// The texture of the innermost group that has one.
+    fn texture(&self) -> Option<&Target> {
+        self.open.iter().rev().find_map(|open| open.target.as_ref())
     }
 
     /// The part of a layer's clip that is on the target.
     pub fn clip(&self, scissor: Rectangle<u32>) -> Rectangle<u32> {
-        let Some(Open { target, .. }) = self.open.last() else {
+        // A layer drawn through a matrix is clipped where it lands.
+        let scissor = match self.open.last() {
+            Some(open) if open.target.is_none() => open.scissor,
+            _ => scissor,
+        };
+        let Some(target) = self.texture() else {
             return scissor;
         };
         let x = scissor.x.min(target.size.width);
@@ -253,7 +268,9 @@ impl Pass {
     pub fn begin<'a>(&mut self, encoder: &'a mut wgpu::CommandEncoder) -> wgpu::RenderPass<'a> {
         let fresh = self
             .open
-            .last_mut()
+            .iter_mut()
+            .rev()
+            .find(|open| open.target.is_some())
             .is_some_and(|open| std::mem::take(&mut open.fresh));
 
         let load = if fresh {
@@ -266,9 +283,8 @@ impl Pass {
         // Every pipeline draws as if on the whole frame. A smaller texture is
         // its top left corner.
         if self
-            .open
-            .last()
-            .is_some_and(|open| open.target.size != self.frame)
+            .texture()
+            .is_some_and(|target| target.size != self.frame)
         {
             pass.set_viewport(
                 0.0,
@@ -296,9 +312,14 @@ impl Pass {
                 region,
                 target,
                 fresh,
+                ..
             }) = self.open.pop()
             else {
                 break;
+            };
+            // Its layers are on the target below already.
+            let Some(target) = target else {
+                continue;
             };
 
             // A group the pool had no room for is left out.
@@ -334,7 +355,13 @@ impl Pass {
                 }
                 self.composite(picture, &target, pool, compositor, encoder);
             } else {
-                if self.open.last().is_some_and(|open| open.fresh) {
+                if self
+                    .open
+                    .iter()
+                    .rev()
+                    .find(|open| open.target.is_some())
+                    .is_some_and(|open| open.fresh)
+                {
                     drop(self.begin(encoder));
                 }
                 compositor.engine.cached_draw_pipeline().render_stretched(
@@ -375,9 +402,9 @@ impl Pass {
             return;
         };
 
-        let sampled = self.sampled || !self.open.is_empty();
+        let sampled = self.sampled || self.texture().is_some();
         let below = (group::blends(picture.blend) && sampled).then(|| {
-            let size = self.open.last().map_or(self.frame, |open| open.target.size);
+            let size = self.texture().map_or(self.frame, |target| target.size);
             let view = self.target().clone();
             Filters {
                 pool,
@@ -411,6 +438,18 @@ impl Pass {
     /// Opens the groups that start at `layer`, outermost first.
     pub fn open(&mut self, layer: usize, pool: &mut Pool, compositor: Compositor<'_>) {
         for region in self.walk.opening(layer) {
+            if let Some(scissor) = region
+                .picture()
+                .and_then(|picture| compositor.direct.get(picture).copied().flatten())
+            {
+                self.open.push(Open {
+                    region: *region,
+                    target: None,
+                    scissor,
+                    fresh: false,
+                });
+                continue;
+            }
             let picture = region
                 .picture()
                 .map(|picture| &compositor.pictures[picture])
@@ -431,7 +470,8 @@ impl Pass {
             };
             self.open.push(Open {
                 region: *region,
-                target,
+                target: Some(target),
+                scissor: Rectangle::default(),
                 fresh: true,
             });
         }
@@ -576,7 +616,7 @@ impl Pipeline {
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("iced_wgpu.group.pipeline_layout"),
-            bind_group_layouts: &[&layout],
+            bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
 

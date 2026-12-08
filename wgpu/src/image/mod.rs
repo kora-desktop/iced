@@ -95,7 +95,7 @@ impl Pipeline {
 
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("iced_wgpu::image pipeline layout"),
-            bind_group_layouts: &[&constant_layout, &texture_layout],
+            bind_group_layouts: &[Some(&constant_layout), Some(&texture_layout)],
             immediate_size: 0,
         });
 
@@ -107,7 +107,7 @@ impl Pipeline {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_main"),
-                buffers: &[wgpu::VertexBufferLayout {
+                buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: mem::size_of::<Instance>() as u64,
                     step_mode: wgpu::VertexStepMode::Instance,
                     attributes: &wgpu::vertex_attr_array!(
@@ -130,7 +130,7 @@ impl Pipeline {
                         // Layer
                         8 => Sint32,
                     ),
-                }],
+                })],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -199,6 +199,7 @@ impl State {
         encoder: &mut wgpu::CommandEncoder,
         cache: &mut Cache,
         images: &Batch,
+        css: crate::core::css::Only<&[usize]>,
         transformation: Transformation,
         scale: f32,
     ) {
@@ -215,7 +216,9 @@ impl State {
 
         let mut batch: Option<(Arc<wgpu::BindGroup>, FilterMethod)> = None;
 
-        for image in images {
+        for (index, image) in images.iter().enumerate() {
+            let first = self.instances.len();
+
             match &image {
                 #[cfg(feature = "image")]
                 Image::Raster {
@@ -314,6 +317,15 @@ impl State {
                 }
                 #[cfg(not(feature = "svg"))]
                 Image::Vector { .. } => continue,
+            }
+
+            if css
+                .get()
+                .is_some_and(|marks| marks.binary_search(&index).is_ok())
+            {
+                for instance in &mut self.instances[first..] {
+                    instance._layer |= CSS_IMAGE;
+                }
             }
         }
 
@@ -535,6 +547,9 @@ impl Layer {
         self.total = 0;
     }
 }
+
+/// The atlas layer's bit that marks an image drawn in a CSS box.
+const CSS_IMAGE: u32 = 1 << 30;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Zeroable, Pod)]

@@ -27,6 +27,7 @@ pub mod image;
 pub mod layer;
 pub mod mesh;
 pub mod opacity;
+pub mod panel;
 pub mod shell;
 pub mod stretch;
 pub mod text;

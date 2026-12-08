@@ -36,7 +36,15 @@ impl Engine {
         clip_mask: &mut tiny_skia::Mask,
         clip_bounds: Rectangle,
         force_clip: bool,
+        warp: Option<tiny_skia::Transform>,
+        css: crate::core::css::Only<bool>,
     ) {
+        // Whether the quad is drawn as a browser draws a CSS box.
+        let css = css.get().copied().unwrap_or(false);
+        // Only `css` draws a box through a warp; without it the code goes.
+        #[cfg(not(feature = "css"))]
+        let warp: Option<tiny_skia::Transform> = warp.and(None);
+        let placed = quad.bounds;
         let snapped;
         let quad = if quad.snap {
             snapped = Quad {
@@ -48,9 +56,16 @@ impl Engine {
             quad
         };
 
-        let physical_bounds = quad.bounds * transformation;
-        let shadow_bounds =
+        let local_bounds = quad.bounds * transformation;
+        let local_shadow =
             (quad.shadow.color.a > 0.0).then(|| shadow::bounds(quad) * transformation);
+        // Through a warp, every test against the clip uses where a box lands.
+        let landed =
+            |bounds: Rectangle| warp.map_or(Some(bounds), |warp| warped_bounds(bounds, warp));
+        let Some(physical_bounds) = landed(local_bounds) else {
+            return;
+        };
+        let shadow_bounds = local_shadow.and_then(landed);
         let fill_damaged = clip_bounds.intersects(&physical_bounds);
 
         // A shadow reaches past its quad, so damage on the shadow alone must still
@@ -59,13 +74,20 @@ impl Engine {
             return;
         }
 
-        let transform = into_transform(transformation);
+        let transform = warp.map_or(into_transform(transformation), |warp| {
+            into_transform(transformation).post_concat(warp)
+        });
+        let force_clip = force_clip || warp.is_some();
 
         // Resolve per-side border widths
-        let border_widths = quad
-            .border
-            .widths()
-            .map(|width| snap_border_width(width, transformation.scale_factor()));
+        // Through a warp, the widths were already put on the pixels they land on.
+        let border_widths = if warp.is_some() {
+            quad.border.widths()
+        } else {
+            quad.border
+                .widths()
+                .map(|width| snap_border_width(width, transformation.scale_factor()))
+        };
         let max_border_width = border_widths[0]
             .max(border_widths[1])
             .max(border_widths[2])
@@ -84,19 +106,68 @@ impl Engine {
                 .min(quad.bounds.height / 2.0);
         }
 
+        // A browser draws a corner between two drawn sides of a solid border
+        // at a whole pixel of radius.
+        if crate::core::css::ENABLED
+            && css
+            && warp.is_none()
+            && quad.border.color.a > 0.0
+            && quad.border.dash.is_none()
+        {
+            let scale = transformation.scale_factor();
+            let [top, right, bottom, left] = border_widths.map(|width| width > 0.0);
+            let between = [top && left, top && right, bottom && right, bottom && left];
+
+            for (radius, between) in fill_border_radius.iter_mut().zip(between) {
+                if between {
+                    *radius = (*radius * scale + 1.0e-4).floor() / scale;
+                }
+            }
+        }
+
         let path = rounded_rectangle(quad.bounds, fill_border_radius);
+        let under_border = crate::core::css::ENABLED
+            && css
+            && max_border_width > 0.0
+            && quad.border.color.a >= 1.0
+            && quad.border.dash.is_none();
+        // Under an opaque border, a browser clips the background to a pixel
+        // short of the padding edge, so the outline's soft edge is border only.
+        let background_path = under_border
+            .then(|| {
+                almost_padding(
+                    quad.bounds,
+                    fill_border_radius,
+                    border_widths,
+                    1.0 / transformation.scale_factor(),
+                )
+            })
+            .flatten();
 
         let shadow = |pixels: &mut tiny_skia::PixmapMut<'_>, mask: &tiny_skia::Mask| {
-            if let Some(bounds) = shadow_bounds
+            if let Some(bounds) = local_shadow
                 && let Some((x, y, pixmap)) = shadow::pixmap(
                     quad,
                     bounds,
                     fill_border_radius,
                     transformation,
-                    clip_bounds,
+                    if warp.is_some() { bounds } else { clip_bounds },
                 )
             {
-                draw_translated(pixels, x, y, &pixmap, mask);
+                match warp {
+                    Some(warp) => pixels.draw_pixmap(
+                        x,
+                        y,
+                        pixmap.as_ref(),
+                        &tiny_skia::PixmapPaint {
+                            quality: tiny_skia::FilterQuality::Bilinear,
+                            ..tiny_skia::PixmapPaint::default()
+                        },
+                        warp,
+                        Some(mask),
+                    ),
+                    None => draw_translated(pixels, x, y, &pixmap, mask),
+                }
             }
         };
 
@@ -114,9 +185,18 @@ impl Engine {
         let clip_mask = (force_clip || !physical_bounds.is_within(&clip_bounds)).then_some(mask);
 
         let sampled = match background {
-            Background::Gradient(gradient) => {
-                gradient::sample(gradient, quad.bounds, transformation, clip_bounds)
-            }
+            Background::Gradient(gradient) => gradient::sample(
+                gradient,
+                quad.bounds,
+                placed,
+                quad.snap,
+                transformation,
+                if warp.is_some() {
+                    local_bounds
+                } else {
+                    clip_bounds
+                },
+            ),
             Background::Color(_) => None,
         };
 
@@ -124,7 +204,7 @@ impl Engine {
             shader: match background {
                 Background::Gradient(_) if sampled.is_some() => sampled.as_ref().map_or(
                     tiny_skia::Shader::SolidColor(tiny_skia::Color::TRANSPARENT),
-                    gradient::Sampled::shader,
+                    |sampled| sampled.shader(warp.is_some()),
                 ),
                 Background::Color(color) => tiny_skia::Shader::SolidColor(into_color(*color)),
                 Background::Gradient(Gradient::Linear(linear)) => {
@@ -203,13 +283,13 @@ impl Engine {
 
         // A rounded clip layer's mask spans the whole layer, so only a rect mask
         // can stand in for the damage the path would otherwise be filled across.
-        let part = (!invisible && !force_clip && clip_mask.is_some())
+        let part = (!invisible && !force_clip && !under_border && clip_mask.is_some())
             .then(|| damaged_part(quad.bounds, fill_border_radius, transformation, clip_bounds))
             .flatten();
 
         if !invisible {
             pixels.fill_path(
-                part.as_ref().unwrap_or(&path),
+                part.as_ref().or(background_path.as_ref()).unwrap_or(&path),
                 &paint,
                 tiny_skia::FillRule::EvenOdd,
                 transform,
@@ -242,7 +322,7 @@ impl Engine {
 
             // A stroke along that path follows the outline exactly when every
             // corner is square or rounder than half the width.
-            let mut border_radius = <[f32; 4]>::from(quad.border.radius);
+            let mut border_radius = fill_border_radius;
             let mut strokes_exactly = all_equal;
 
             for radius in &mut border_radius {
@@ -706,6 +786,20 @@ pub(crate) fn elliptical_gradient(
     .unwrap_or(tiny_skia::Shader::SolidColor(into_color(last)))
 }
 
+/// The box around where `bounds` lands through `warp`.
+pub(crate) fn warped_bounds(bounds: Rectangle, warp: tiny_skia::Transform) -> Option<Rectangle> {
+    let rect = tiny_skia::Rect::from_xywh(bounds.x, bounds.y, bounds.width, bounds.height)?;
+    let landed = tiny_skia::PathBuilder::from_rect(rect)
+        .transform(warp)?
+        .bounds();
+    Some(Rectangle {
+        x: landed.x(),
+        y: landed.y(),
+        width: landed.width(),
+        height: landed.height(),
+    })
+}
+
 fn into_transform(transformation: Transformation) -> tiny_skia::Transform {
     let translation = transformation.translation();
 
@@ -742,7 +836,7 @@ fn snap(bounds: Rectangle, transformation: Transformation) -> Rectangle {
 /// A border `width` snapped as CSS snaps a border width to device pixels at
 /// `scale`: down to a whole pixel, but a border thinner than a pixel is one
 /// pixel wide rather than a faint anti-aliased line.
-fn snap_border_width(width: f32, scale: f32) -> f32 {
+pub(crate) fn snap_border_width(width: f32, scale: f32) -> f32 {
     let physical = width * scale;
 
     if physical > 0.0 && physical < 1.0 {
@@ -859,7 +953,7 @@ pub(crate) fn rounded_rectangle(bounds: Rectangle, border_radius: [f32; 4]) -> t
 /// The padding edge is inset by each side's width, and each of its corners
 /// shrinks by the width of the side it meets on that axis, so a corner between
 /// sides of different widths is a quarter ellipse.
-fn border_ring(bounds: Rectangle, radii: [f32; 4], widths: [f32; 4]) -> tiny_skia::Path {
+pub(crate) fn border_ring(bounds: Rectangle, radii: [f32; 4], widths: [f32; 4]) -> tiny_skia::Path {
     let [top, right, bottom, left] = widths.map(|width| width.max(0.0));
     let [top_left, top_right, bottom_right, bottom_left] = radii;
 
@@ -896,6 +990,41 @@ fn border_ring(bounds: Rectangle, radii: [f32; 4], widths: [f32; 4]) -> tiny_ski
     }
 
     builder.finish().expect("Build border path")
+}
+
+/// The padding box grown by one device `pixel` into each border side, with
+/// the outline's corners shrunk to match, as Firefox clips a background under
+/// an opaque border.
+fn almost_padding(
+    bounds: Rectangle,
+    radii: [f32; 4],
+    widths: [f32; 4],
+    pixel: f32,
+) -> Option<tiny_skia::Path> {
+    let [top, right, bottom, left] = widths.map(|width| (width - pixel).max(0.0));
+    let [top_left, top_right, bottom_right, bottom_left] = radii;
+    let inner = Rectangle {
+        x: bounds.x + left,
+        y: bounds.y + top,
+        width: (bounds.width - left - right).max(0.0),
+        height: (bounds.height - top - bottom).max(0.0),
+    };
+    if inner.width <= 0.0 || inner.height <= 0.0 {
+        return None;
+    }
+    let corner = |radius: f32, horizontal: f32, vertical: f32| {
+        ((radius - horizontal).max(0.0), (radius - vertical).max(0.0))
+    };
+
+    Some(elliptical_rectangle(
+        inner,
+        [
+            corner(top_left, left, top),
+            corner(top_right, right, top),
+            corner(bottom_right, right, bottom),
+            corner(bottom_left, left, bottom),
+        ],
+    ))
 }
 
 /// A rectangle with quarter-ellipse corners, given as (horizontal, vertical)
@@ -1478,6 +1607,8 @@ mod tests {
                             &mut mask,
                             clip,
                             force_clip,
+                            None,
+                            crate::core::css::Only::default(),
                         );
                         pixmap
                     };
@@ -1691,6 +1822,8 @@ mod tests {
                 &mut mask,
                 EVERYTHING,
                 false,
+                None,
+                crate::core::css::Only::default(),
             );
             let opaque = |x: u32, y: u32| pixmap.pixel(x, y).unwrap().alpha() == 255;
             let blank = |x: u32, y: u32| pixmap.pixel(x, y).unwrap().alpha() == 0;
@@ -1730,6 +1863,8 @@ mod tests {
                 &mut mask,
                 EVERYTHING,
                 false,
+                None,
+                crate::core::css::Only::default(),
             );
             let row = |y: u32| {
                 (0..80)
@@ -1791,6 +1926,8 @@ mod tests {
             &mut mask,
             strip,
             false,
+            None,
+            crate::core::css::Only::default(),
         );
 
         assert!(pixmap.pixel(80, 101).unwrap().alpha() > 0);

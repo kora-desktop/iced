@@ -88,7 +88,7 @@ impl Pipeline {
     ) -> Self {
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("iced_wgpu.quad.solid.pipeline"),
-            bind_group_layouts: &[constants_layout],
+            bind_group_layouts: &[Some(constants_layout)],
             immediate_size: 0,
         });
 
@@ -356,7 +356,7 @@ fn build_with(
         vertex: wgpu::VertexState {
             module: shader,
             entry_point: Some(vertex),
-            buffers: &[wgpu::VertexBufferLayout {
+            buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<Solid>() as u64,
                 step_mode: wgpu::VertexStepMode::Instance,
                 attributes: &wgpu::vertex_attr_array!(
@@ -389,7 +389,7 @@ fn build_with(
                     // Border dash [on, off]
                     13 => Float32x2,
                 ),
-            }],
+            })],
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         },
         fragment: Some(wgpu::FragmentState {

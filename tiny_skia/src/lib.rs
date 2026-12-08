@@ -9,10 +9,16 @@ mod filter;
 mod gradient;
 mod group;
 mod layer;
+mod panel;
 mod primitive;
 mod settings;
 mod shadow;
 mod text;
+#[cfg(feature = "css")]
+mod warp;
+#[cfg(not(feature = "css"))]
+#[path = "warp_off.rs"]
+mod warp;
 
 #[cfg(feature = "image")]
 mod raster;
@@ -60,6 +66,9 @@ pub struct Renderer {
     backdrop_layers: Vec<bool>,
     /// The scale factor last hinted, so text lays out for the pixels it lands on.
     scale_factor: Option<f32>,
+    /// How many CSS scopes the quads drawn now are in.
+    #[cfg(feature = "css")]
+    css: core::css::Only<usize>,
     /// Lays out only: images are not decoded to measure them.
     layout_only: bool,
 }
@@ -76,6 +85,8 @@ impl Renderer {
             pending_backdrop: false,
             backdrop_layers: Vec::new(),
             scale_factor: None,
+            #[cfg(feature = "css")]
+            css: core::css::Only::default(),
             layout_only: false,
         }
     }
@@ -103,6 +114,12 @@ impl Renderer {
                     apply_opacity(scaled.opacity, *background, *quad);
                 *background = scaled_background;
                 *quad = scaled_quad;
+            }
+            for (_, panel) in layer.panels.get_mut().into_iter().flatten() {
+                panel.color.a *= scaled.opacity;
+                for side in &mut panel.sides {
+                    side.color.a *= scaled.opacity;
+                }
             }
             for item in &mut layer.text {
                 if let layer::Item::Live(text) = item {
@@ -150,6 +167,25 @@ impl Renderer {
         };
         let walk = graphics::opacity::Walk::new(self.groups.regions());
         let pictures = self.groups.pictures();
+        // Without `css` no group is drawn directly.
+        #[cfg(not(feature = "css"))]
+        let direct: Vec<Option<graphics::opacity::Direct>> = Vec::new();
+        #[cfg(feature = "css")]
+        let direct = {
+            let layers = self.layers.as_slice();
+            let found = self.groups.direct(|range, flat| {
+                layers[range]
+                    .iter()
+                    .all(|layer| warp::drawable(layer, flat))
+            });
+            let mut direct = vec![None; pictures.len()];
+            for (region, found) in self.groups.regions().iter().zip(found) {
+                if let Some(picture) = region.picture() {
+                    direct[picture] = found;
+                }
+            }
+            direct
+        };
         let mut canvases = std::mem::take(&mut self.canvases);
         let size = Size::new(pixels.width(), pixels.height());
 
@@ -188,6 +224,45 @@ impl Renderer {
                     let below = open.last().map_or(damage_bounds, |group| group.damage);
                     let shown = open.iter().all(|group| group.area.is_some());
 
+                    if let Some(found) = region
+                        .picture()
+                        .and_then(|picture| direct.get(picture).copied().flatten())
+                    {
+                        let picture = &pictures[region.picture().unwrap_or_default()];
+                        let outer = open.last().and_then(|group| group.warp.as_ref());
+                        let target = open.iter().rposition(|group| group.warp.is_none());
+                        let size = match target {
+                            Some(target) => {
+                                let pixmap = &canvases.get_mut(target).pixmap;
+                                (pixmap.width(), pixmap.height())
+                            }
+                            None => (pixels.width(), pixels.height()),
+                        };
+                        // Inside another direct picture, the clip is in that
+                        // picture's pixels, which its warp starts from laid out.
+                        let laid = outer.map_or(Transformation::IDENTITY, warp::Warp::layout);
+                        let warp = warp::Warp::new(
+                            graphics::group::Homography::new(found.matrix, scale_factor),
+                            found.layout,
+                            picture.clip * laid * scale_factor,
+                            picture.clip_radius.map(|radius| {
+                                <[f32; 4]>::from(radius * laid.scale_factor() * scale_factor)
+                            }),
+                            outer,
+                            size,
+                        );
+                        open.push(OpenGroup {
+                            region: *region,
+                            area: warp
+                                .is_some()
+                                .then(|| tiny_skia::Rect::from_xywh(0.0, 0.0, 1.0, 1.0))
+                                .flatten(),
+                            damage: below,
+                            warp,
+                        });
+                        continue;
+                    }
+
                     let (area, damage) = if let Some(picture) = region.picture() {
                         let picture = &pictures[picture];
                         let size = group::physical_size(picture, scale_factor, size);
@@ -220,6 +295,7 @@ impl Renderer {
                         region: *region,
                         area,
                         damage,
+                        warp: None,
                     });
                 }
 
@@ -232,6 +308,30 @@ impl Renderer {
                         damage_bounds,
                         scale_factor,
                     ),
+                    Some(group) if group.warp.is_some() => {
+                        if open.iter().all(|group| group.area.is_some())
+                            && let Some(warp) = &group.warp
+                        {
+                            match open.iter().rposition(|group| group.warp.is_none()) {
+                                Some(target) => warp::draw_layer(
+                                    &mut self.engine,
+                                    layer,
+                                    &mut canvases.get_mut(target).pixmap.as_mut(),
+                                    warp,
+                                    group.damage,
+                                    scale_factor,
+                                ),
+                                None => warp::draw_layer(
+                                    &mut self.engine,
+                                    layer,
+                                    pixels,
+                                    warp,
+                                    group.damage,
+                                    scale_factor,
+                                ),
+                            }
+                        }
+                    }
                     Some(group) => {
                         if open.iter().all(|group| group.area.is_some()) {
                             let canvas = canvases.get_mut(open.len() - 1);
@@ -257,6 +357,10 @@ impl Renderer {
                     let Some(area) = group.area else {
                         continue;
                     };
+                    // Its layers are on the canvas below already.
+                    if group.warp.is_some() {
+                        continue;
+                    }
                     let below = open.last().map_or(damage_bounds, |group| group.damage);
                     if let Some(picture) = group.region.picture() {
                         let picture = &pictures[picture];
@@ -342,9 +446,13 @@ fn draw_layer(
         );
     }
 
-    if !layer.quads.is_empty() {
+    if !layer.quads.is_empty() || !layer.panels().is_empty() {
         let render_span = debug::render(debug::Primitive::Quad);
-        for (quad, background) in &layer.quads {
+        let mut panels = layer.panels().iter().peekable();
+        for (index, (quad, background)) in layer.quads.iter().enumerate() {
+            while let Some((_, panel)) = panels.next_if(|(quads, _)| *quads <= index) {
+                panel::draw(*panel, scale_factor, pixels, clip_mask, layer_bounds);
+            }
             engine.draw_quad(
                 quad,
                 background,
@@ -353,7 +461,12 @@ fn draw_layer(
                 clip_mask,
                 layer_bounds,
                 rounded_clip.is_some(),
+                None,
+                crate::core::css::Only::new(layer.is_css(index)),
             );
+        }
+        for (_, panel) in panels {
+            panel::draw(*panel, scale_factor, pixels, clip_mask, layer_bounds);
         }
         render_span.finish();
     }
@@ -428,6 +541,9 @@ struct OpenGroup {
     area: Option<tiny_skia::Rect>,
     /// The physical area its layers draw in.
     damage: Rectangle,
+    /// How its layers land on the canvas below, when they are drawn
+    /// directly onto it.
+    warp: Option<warp::Warp>,
 }
 
 /// The whole physical pixels a composited opacity group draws on within the damaged
@@ -837,15 +953,58 @@ impl core::Renderer for Renderer {
         // No-op
     }
 
-    fn fill_quad(&mut self, quad: renderer::Quad, background: impl Into<Background>) {
+    fn fill_quad(&mut self, mut quad: renderer::Quad, background: impl Into<Background>) {
         let in_group = self.groups.in_group();
+        let in_picture = self.groups.in_composited_picture();
+        // A browser lines up nothing that lands turned.
+        quad.snap &= !self.groups.in_turned_picture();
+        let scale_factor = self.scale_factor.unwrap_or(1.0);
         let (layer, transformation) = self.layers.current_mut();
         let quad = if in_group {
-            layer::scaled(quad, transformation.scale_factor())
+            let scale = transformation.scale_factor();
+            // A picture is drawn at the scale of its box, so its box lands alike.
+            let border = if in_picture {
+                crate::graphics::group::scaled_border(quad.border, scale, scale_factor)
+            } else {
+                quad.border
+            };
+            layer::scaled(renderer::Quad { border, ..quad }, scale)
         } else {
             quad
         };
         layer.draw_quad(quad, background.into(), transformation);
+        #[cfg(feature = "css")]
+        if self.css.get().is_some_and(|depth| *depth > 0) {
+            layer.mark_css();
+        }
+    }
+
+    #[cfg(feature = "css")]
+    fn start_css(&mut self) {
+        if let Some(depth) = self.css.get_mut() {
+            *depth += 1;
+        }
+    }
+
+    #[cfg(feature = "css")]
+    fn end_css(&mut self) {
+        if let Some(depth) = self.css.get_mut() {
+            *depth = depth.saturating_sub(1);
+        }
+    }
+
+    #[cfg(feature = "css")]
+    fn fill_panel(&mut self, panel: renderer::Panel) {
+        let scale_factor = self.scale_factor.unwrap_or(1.0);
+        // A picture that may be drawn through its matrix lands its boxes then.
+        let drawn_through = self.groups.in_picture() && !self.groups.in_composited_picture();
+        let (layer, transformation) = self.layers.current_mut();
+        let panel = if drawn_through {
+            panel
+        } else {
+            crate::graphics::panel::scaled(panel, transformation.scale_factor(), scale_factor)
+        };
+        layer.draw_panel(panel, transformation);
     }
 
     fn allocate_image(

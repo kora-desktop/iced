@@ -42,6 +42,16 @@ impl Step {
     }
 }
 
+/// Where a drop shadow blurred by `sigma` lands, `offset` pixels from what
+/// casts it: a browser moves a sharp one by whole pixels.
+pub fn shadow_offset(offset: Vector, sigma: f32) -> Vector {
+    if crate::core::css::ENABLED && sigma <= 0.0 {
+        Vector::new(offset.x.round(), offset.y.round())
+    } else {
+        offset
+    }
+}
+
 /// What to do for `filters`, with every length `scale` times as long.
 pub fn steps(filters: &[Filter], scale: f32) -> Vec<Step> {
     let mut steps: Vec<Step> = Vec::new();
