@@ -178,7 +178,14 @@ fn to_grid(bounds: Rectangle, at: &Place) -> Vector {
     let corner = bounds.position() * at.transformation;
     let snap = |value: f32| {
         let pixels = value * at.scale_factor;
-        ((pixels + 0.5).floor() - pixels) / scale
+        // A browser measures in sixtieths of a pixel, so a corner half a
+        // pixel off rounds up even when floats land just below the half.
+        let half = if crate::core::css::ENABLED {
+            0.501
+        } else {
+            0.5
+        };
+        ((pixels + half).floor() - pixels) / scale
     };
     Vector::new(snap(corner.x), snap(corner.y))
 }
@@ -217,8 +224,9 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
         Some(transformation) => (at.transformation * transformation, Matrix::IDENTITY),
         None => {
             let matrix = transform.within(at.transformation);
-            // A browser puts the box's corner on the pixel grid first.
-            if composited {
+            // A browser puts the box's corner on the pixel grid first, then
+            // transforms it.
+            if crate::core::css::ENABLED {
                 let shift = to_grid(bounds, &at) * at.transformation;
                 (
                     at.transformation,
@@ -238,12 +246,14 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
     } else {
         region(drawn, reach, matrix, at)
     };
-    let scale = raster_scale(matrix, region, composited)
-        .min(at.frame.width / region.width)
-        .min(at.frame.height / region.height);
     // A browser draws a resampled picture in the box's own lengths, its
-    // corner on a whole pixel of the picture.
-    let region = if composited && matrix != Matrix::IDENTITY && group.tile.is_none() {
+    // corner on a whole pixel of the picture, which can add a pixel each side.
+    let from_box = crate::core::css::ENABLED && matrix != Matrix::IDENTITY && group.tile.is_none();
+    let room = if from_box { 2.0 / at.scale_factor } else { 0.0 };
+    let scale = raster_scale(matrix, region, composited)
+        .min((at.frame.width - room) / region.width)
+        .min((at.frame.height - room) / region.height);
+    let region = if from_box {
         from_corner(region, drawn.position(), scale * at.scale_factor)
     } else {
         region
@@ -315,7 +325,9 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
             unscale: Transformation::translate(region.x, region.y)
                 * Transformation::scale(1.0 / scale),
             // A resampled picture's matrix has it already.
-            to_grid: if group.transform == Matrix::IDENTITY || (composited && moved.is_none()) {
+            to_grid: if group.transform == Matrix::IDENTITY
+                || (crate::core::css::ENABLED && moved.is_none())
+            {
                 Vector::ZERO
             } else {
                 to_grid(bounds, &at) * transformation
@@ -719,7 +731,11 @@ mod tests {
             else {
                 panic!("a picture");
             };
-            assert!(picture.size.width <= 400.0 && picture.size.height <= 300.0);
+            assert!(
+                picture.size.width <= 400.0 && picture.size.height <= 300.0,
+                "{:?}",
+                picture.size
+            );
         }
     }
 
