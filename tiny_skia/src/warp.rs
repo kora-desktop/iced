@@ -265,6 +265,70 @@ pub fn draw_layer(
                         ..*quad
                     },
                 };
+                let transformation = Transformation::scale(scale_factor) * layout;
+                // A browser draws the corners of a stretched box's rounded
+                // border from pieces it caches finer than the page's pixels.
+                if let Some(corners) = upright
+                    .filter(|_| css.get().copied().unwrap_or(false) && upright_pieces(quad))
+                    .and_then(|_| stretched_corners(quad, transformation, flat))
+                {
+                    let mut rest = clip.clone();
+                    let mut outside = tiny_skia::PathBuilder::new();
+                    if let Some(all) = tiny_skia::Rect::from_xywh(
+                        0.0,
+                        0.0,
+                        pixels.width() as f32,
+                        pixels.height() as f32,
+                    ) {
+                        outside.push_rect(all);
+                    }
+                    let mut inside = tiny_skia::PathBuilder::new();
+                    for corner in corners {
+                        outside.push_rect(corner);
+                        inside.push_rect(corner);
+                    }
+                    if let (Some(outside), Some(inside)) = (outside.finish(), inside.finish()) {
+                        rest.intersect_path(
+                            &outside,
+                            tiny_skia::FillRule::EvenOdd,
+                            false,
+                            identity(),
+                        );
+                        engine.draw_quad(
+                            quad,
+                            background,
+                            transformation,
+                            pixels,
+                            &mut rest,
+                            bounds,
+                            true,
+                            Some(flat),
+                            css,
+                        );
+                        let mut pieces = clip.clone();
+                        pieces.intersect_path(
+                            &inside,
+                            tiny_skia::FillRule::Winding,
+                            false,
+                            identity(),
+                        );
+                        // Cached at a power of two per pixel of the page.
+                        engine.css_exact_widths = true;
+                        let _ = textured(
+                            engine,
+                            quad,
+                            background,
+                            css,
+                            transformation,
+                            1.0,
+                            flat,
+                            pixels,
+                            &pieces,
+                        );
+                        engine.css_exact_widths = false;
+                        continue;
+                    }
+                }
                 if upright.is_none()
                     && textured(
                         engine,
@@ -577,6 +641,53 @@ fn border_detail(flat: tiny_skia::Transform, scale_factor: f32, size: Size) -> f
     let cached = power(major).max(power(det / major)) / scale_factor;
     let most = 2048.0 / size.width.max(size.height);
     cached.min(most).max(1.0)
+}
+
+/// The corners of a quad drawn upright through `flat`, on the canvas's whole
+/// pixels, when a browser caches them finer than those pixels: as large as
+/// the corner's radius or the side it meets, whichever is larger.
+fn stretched_corners(
+    quad: &Quad,
+    transformation: Transformation,
+    flat: tiny_skia::Transform,
+) -> Option<[tiny_skia::Rect; 4]> {
+    let local = quad.bounds * transformation;
+    if border_detail(flat, 1.0, local.size()) <= 1.0 {
+        return None;
+    }
+    let scale = transformation.scale_factor();
+    let (across, down) = (flat.sx.abs() * scale, flat.sy.abs() * scale);
+    let [top, right, bottom, left] = quad.border.widths();
+    let most = quad.bounds.width.min(quad.bounds.height) / 2.0;
+    let radii = <[f32; 4]>::from(quad.border.radius).map(|radius| radius.min(most));
+    let sides = [(left, top), (right, top), (right, bottom), (left, bottom)];
+    let mut corners = [tiny_skia::Rect::from_xywh(0.0, 0.0, 1.0, 1.0)?; 4];
+    for (index, (radius, (h, v))) in radii.into_iter().zip(sides).enumerate() {
+        let width = direct::whole_radius(radius, h, across).max(h) * scale;
+        let height = direct::whole_radius(radius, v, down).max(v) * scale;
+        let x = if index == 0 || index == 3 {
+            local.x
+        } else {
+            local.x + local.width - width
+        };
+        let y = if index < 2 {
+            local.y
+        } else {
+            local.y + local.height - height
+        };
+        let mut corner = [
+            tiny_skia::Point::from_xy(x, y),
+            tiny_skia::Point::from_xy(x + width, y + height),
+        ];
+        flat.map_points(&mut corner);
+        corners[index] = tiny_skia::Rect::from_ltrb(
+            corner[0].x.min(corner[1].x).round(),
+            corner[0].y.min(corner[1].y).round(),
+            corner[0].x.max(corner[1].x).round(),
+            corner[0].y.max(corner[1].y).round(),
+        )?;
+    }
+    Some(corners)
 }
 
 /// Whether a browser draws a quad under a rotation, skew or perspective from
