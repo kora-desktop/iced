@@ -234,6 +234,19 @@ pub fn draw_layer(
         while let Some((_, panel)) = panels.next_if(|(quads, _)| *quads <= index) {
             draw_panel(*panel, pixels);
         }
+        // A browser keeps the edges of a CSS box that stay level on whole
+        // pixels, though it snaps nothing else under a skew or perspective.
+        let levelled = |quad: Quad| {
+            if css.get().copied().unwrap_or(false) {
+                direct::levelled_quad(
+                    quad,
+                    warp.map.rows(),
+                    Transformation::scale(scale_factor) * layout,
+                )
+            } else {
+                quad
+            }
+        };
         match flat {
             Some(flat) => {
                 let mut clip = mask.clone();
@@ -258,30 +271,12 @@ pub fn draw_layer(
                         ),
                         ..*quad
                     },
-                    // Under a rotation or skew a browser snaps nothing, but
-                    // the edges a skew leaves level of a CSS box.
-                    None => {
-                        let quad = Quad {
-                            snap: false,
-                            border: direct::landed_border(
-                                quad.border,
-                                layout,
-                                scale_factor,
-                                1.0,
-                                1.0,
-                            ),
-                            ..*quad
-                        };
-                        if css.get().copied().unwrap_or(false) {
-                            direct::levelled_quad(
-                                quad,
-                                warp.map.level(),
-                                Transformation::scale(scale_factor) * layout,
-                            )
-                        } else {
-                            quad
-                        }
-                    }
+                    // Under a rotation or skew a browser snaps nothing else.
+                    None => levelled(Quad {
+                        snap: false,
+                        border: direct::landed_border(quad.border, layout, scale_factor, 1.0, 1.0),
+                        ..*quad
+                    }),
                 };
                 let transformation = Transformation::scale(scale_factor) * layout;
                 // A browser draws the corners of a stretched box's rounded
@@ -379,7 +374,7 @@ pub fn draw_layer(
                 && !upright_pieces(quad) =>
             {
                 projected(
-                    &direct::laid(*quad, layout),
+                    &direct::laid(levelled(*quad), layout),
                     background,
                     scale_factor,
                     pixels,
@@ -390,10 +385,10 @@ pub fn draw_layer(
             None => {
                 let transformation = Transformation::scale(scale_factor) * layout;
                 // Under perspective a browser snaps nothing either.
-                let quad = &Quad {
+                let quad = &levelled(Quad {
                     snap: false,
                     ..*quad
-                };
+                });
                 if let Some((picture, x, y)) =
                     drawn_upright(engine, quad, background, css, transformation)
                 {

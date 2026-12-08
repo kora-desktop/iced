@@ -620,15 +620,14 @@ impl Homography {
         self.0[6].abs() < 1.0e-6 && self.0[7].abs() < 1.0e-6 && (self.0[8] - 1.0).abs() < 1.0e-6
     }
 
-    /// For each axis whose lines across it stay level, as the rows of a box
-    /// skewed only along x do: the scale and shift that take a position on it
-    /// to the target's pixels.
-    pub fn level(&self) -> [Option<(f32, f32)>; 2] {
+    /// How a row lands on the target's pixels when rows stay level, as
+    /// those of a box skewed along x or turned about the x axis do.
+    pub fn rows(&self) -> Option<Line> {
         let m = &self.0;
-        let flat = self.is_flat();
-        [(m[0], m[1], m[2]), (m[4], m[3], m[5])].map(|(scale, across, shift)| {
-            (flat && across == 0.0 && scale > 0.0).then_some((scale, shift))
-        })
+        // y' = (m3 x + m4 y + m5) / (m6 x + m7 y + m8)
+        let line = Line([m[4], m[5], m[7], m[8]]);
+        let [a, b, c, d] = line.0;
+        (m[3] == 0.0 && m[6] == 0.0 && a * d - b * c > 0.0).then_some(line)
     }
 
     /// The box around where a rectangle lands, unless part of it lands
@@ -652,75 +651,74 @@ impl Homography {
     }
 }
 
-/// The edges `lo` and `hi` of a box along an axis whose lines stay level, and
-/// the inner edges of the border `widths` from them, on whole pixels of the
-/// target, as a browser puts the level edges of a skewed box: on a tie, what
-/// is drawn grows. `scale` and `shift` take the axis to the target's pixels;
-/// the edges and widths come back in the box's lengths.
-pub fn level_edges(
-    lo: f32,
-    hi: f32,
-    widths: [f32; 2],
-    scale: f32,
-    shift: f32,
-) -> (f32, f32, [f32; 2]) {
-    const TIE: f32 = 1.0e-3;
-    let back = |pixel: f32| (pixel - shift) / scale;
-    let before = |value: f32| back((value * scale + shift - 0.5 - TIE).ceil());
-    let after = |value: f32| back((value * scale + shift + 0.5 + TIE).floor());
-    let (start, end) = (before(lo), after(hi));
-    let first = if widths[0] > 0.0 {
-        (after(lo + widths[0]) - start).max(0.0)
-    } else {
-        0.0
-    };
-    let second = if widths[1] > 0.0 {
-        (end - before(hi - widths[1])).max(0.0)
-    } else {
-        0.0
-    };
-    (start, end, [first, second])
+/// How positions on one axis land on the target's pixels:
+/// `(a v + b) / (c v + d)` for `[a, b, c, d]`, rising with `v`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Line(pub [f32; 4]);
+
+impl Line {
+    /// Where `value` lands.
+    pub fn to(&self, value: f32) -> f32 {
+        let [a, b, c, d] = self.0;
+        (a * value + b) / (c * value + d)
+    }
+
+    /// What lands at `pixel`.
+    pub fn back(&self, pixel: f32) -> f32 {
+        let [a, b, c, d] = self.0;
+        (d * pixel - b) / (a - c * pixel)
+    }
+
+    /// The line from lengths `scale` and `shift` take to its start.
+    pub fn after(&self, scale: f32, shift: f32) -> Self {
+        let [a, b, c, d] = self.0;
+        Self([a * scale, a * shift + b, c * scale, c * shift + d])
+    }
 }
 
-/// A quad with its edges along each axis `level` keeps level on whole pixels
-/// of the target, as [`level_edges`] puts them; `transformation` takes the
-/// quad's lengths to the pixels `level` starts from.
-pub fn levelled_quad(
-    mut quad: Quad,
-    level: [Option<(f32, f32)>; 2],
-    transformation: Transformation,
-) -> Quad {
-    let (k, t) = (transformation.scale_factor(), transformation.translation());
-    let mut widths = quad.border.widths();
-    let mut edges = [
-        [quad.bounds.x, quad.bounds.x + quad.bounds.width],
-        [quad.bounds.y, quad.bounds.y + quad.bounds.height],
-    ];
-    for (axis, ((scale, shift), sides)) in level
-        .into_iter()
-        .zip([[3, 1], [0, 2]])
-        .enumerate()
-        .filter_map(|(axis, (level, sides))| Some((axis, (level?, sides))))
-    {
-        let offset = [t.x, t.y][axis];
-        let (lo, hi, landed) = level_edges(
-            edges[axis][0],
-            edges[axis][1],
-            sides.map(|side| widths[side]),
-            scale * k,
-            scale * offset + shift,
-        );
-        edges[axis] = [lo, hi];
-        widths[sides[0]] = landed[0];
-        widths[sides[1]] = landed[1];
-    }
-    quad.bounds = Rectangle {
-        x: edges[0][0],
-        y: edges[1][0],
-        width: edges[0][1] - edges[0][0],
-        height: edges[1][1] - edges[1][0],
+/// The edges `lo` and `hi` of a box along an axis whose lines stay level,
+/// and the inner edges of the border `widths` from them, on whole pixels of
+/// the target, as Firefox fills the rows of a skewed or tilted box: a part
+/// starts on the pixel it starts in and ends on the nearest pixel edge.
+/// The edges and widths come back in the box's lengths.
+pub fn level_edges(lo: f32, hi: f32, widths: [f32; 2], line: Line) -> (f32, f32, [f32; 2]) {
+    const TIE: f32 = 1.0e-3;
+    let start = |value: f32| line.back((line.to(value) + TIE).floor());
+    let end = |value: f32| line.back((line.to(value) + 0.5 + TIE).floor());
+    let (first, last) = (start(lo), end(hi));
+    let before = if widths[0] > 0.0 {
+        (end(lo + widths[0]) - first).max(0.0)
+    } else {
+        0.0
     };
-    quad.border.sides = Some(widths);
+    let after = if widths[1] > 0.0 {
+        (last - start(hi - widths[1])).max(0.0)
+    } else {
+        0.0
+    };
+    (first, last, [before, after])
+}
+
+/// A quad with its rows on whole pixels of the target where `rows` keeps
+/// them level, as [`level_edges`] puts them; `transformation` takes the
+/// quad's lengths to the pixels `rows` starts from.
+pub fn levelled_quad(mut quad: Quad, rows: Option<Line>, transformation: Transformation) -> Quad {
+    let Some(rows) = rows else {
+        return quad;
+    };
+    let [top, right, bottom, left] = quad.border.widths();
+    let (y0, y1, [top, bottom]) = level_edges(
+        quad.bounds.y,
+        quad.bounds.y + quad.bounds.height,
+        [top, bottom],
+        rows.after(
+            transformation.scale_factor(),
+            transformation.translation().y,
+        ),
+    );
+    quad.bounds.y = y0;
+    quad.bounds.height = y1 - y0;
+    quad.border.sides = Some([top, right, bottom, left]);
     quad
 }
 
@@ -863,24 +861,44 @@ mod tests {
     };
 
     #[test]
-    fn level_edges_grow_on_a_tie() {
+    fn level_edges_fill_rows_as_firefox_does() {
         // A box 67.5 pixels tall with 4 pixel borders, landing at row 116.
-        let (lo, hi, widths) = level_edges(0.0, 67.5, [4.0, 4.0], 1.0, 116.0);
+        let moved = Line([1.0, 116.0, 0.0, 1.0]);
+        let (lo, hi, widths) = level_edges(0.0, 67.5, [4.0, 4.0], moved);
         assert_eq!((lo, hi, widths), (0.0, 68.0, [4.0, 5.0]));
-        // Starting half a pixel in, it starts a pixel early.
-        let (lo, hi, _) = level_edges(15.5, 28.0, [0.0; 2], 1.0, 96.0);
+        // A part starts on the pixel it starts in.
+        let (lo, hi, _) = level_edges(15.8, 28.2, [0.0; 2], moved);
         assert_eq!((lo, hi), (15.0, 28.0));
+    }
+
+    #[test]
+    fn skewing_along_y_moves_rows() {
+        let turned = Homography::new(Matrix::skew(Degrees(0.0), Degrees(12.0)), 1.5);
+        assert!(turned.rows().is_none());
     }
 
     #[test]
     fn skewing_along_x_keeps_rows_level() {
         let skewed = Homography::new(Matrix::skew(Degrees(12.0), Degrees(0.0)), 1.5);
-        let [columns, rows] = skewed.level();
-        assert!(columns.is_none());
+        let rows = skewed.rows();
         assert!(
-            rows.is_some_and(|(scale, _)| (scale - 1.0).abs() < 1.0e-6),
+            rows.is_some_and(|line| (line.to(1.0) - line.to(0.0) - 1.0).abs() < 1.0e-6),
             "{rows:?}"
         );
+    }
+
+    #[test]
+    fn tilting_back_keeps_rows_level() {
+        let tilted = Homography::new(
+            Matrix::perspective(150.0) * Matrix::rotate_3d(1.0, 0.0, 0.0, Degrees(40.0)),
+            1.0,
+        );
+        assert!(tilted.rows().is_some());
+        let turned = Homography::new(
+            Matrix::perspective(150.0) * Matrix::rotate_3d(0.0, 1.0, 0.0, Degrees(40.0)),
+            1.0,
+        );
+        assert!(turned.rows().is_none());
     }
 
     #[test]

@@ -154,7 +154,7 @@ impl Warp {
                     },
                     ..core
                 },
-                self.map.level(),
+                self.map.rows(),
                 Transformation::scale(scale_factor) * layout,
             );
             quad.position = [landed.bounds.x, landed.bounds.y];
@@ -186,7 +186,7 @@ impl Warp {
             None => {
                 let (k, at) = (self.layout.scale_factor(), self.layout.translation());
                 let shape = graphics::panel::Shape::unsnapped(panel * self.layout, s)?
-                    .levelled(self.map.level());
+                    .levelled(self.map.rows());
                 Some(shape.map([1.0 / k, 1.0 / k], [-at.x * s / k, -at.y * s / k]))
             }
         }
