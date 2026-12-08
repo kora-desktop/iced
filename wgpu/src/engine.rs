@@ -115,6 +115,9 @@ impl Engine {
                 )
             });
 
+        #[cfg(target_os = "ios")]
+        crate::metal::report("engine");
+
         Self {
             format,
 
@@ -236,6 +239,9 @@ impl Engine {
         }
         drop(saving);
         pipeline_cache::save(&self.device);
+
+        #[cfg(target_os = "ios")]
+        crate::metal::report("warm-up");
     }
 
     /// Builds the lazy pipeline a launch recorded as `name`, unless it exists.

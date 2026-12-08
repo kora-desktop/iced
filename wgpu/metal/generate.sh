@@ -8,7 +8,7 @@ cd "$(dirname "$0")"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-ICED_METAL_SOURCES="$work" cargo test -p iced_wgpu --features image,svg --lib \
+ICED_METAL_SOURCES="$work" cargo test -p iced_wgpu --features image,svg,geometry,web-colors --lib \
     metal::tests::write_metal_sources -- --ignored --exact
 
 rm -f ./*.metallib
