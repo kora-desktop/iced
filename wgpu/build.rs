@@ -90,7 +90,7 @@ fn main() {
         }
 
         if *name == "QUAD_GRADIENT_CSS" && !web {
-            let plain = "gradient_linear(input.position.xy, input.direction,";
+            let plain = "gradient_linear(local_pos, input.direction,";
             for (plain, css) in [
                 (
                     plain,

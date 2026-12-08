@@ -154,7 +154,7 @@ fn snapped_direction(
 /// Where a pixel is in the first tile, if it is in any: the tile is packed as a
 /// shadow, which a tiled gradient does not have (see `Batch::add`).
 fn in_tile(input: GradientVertexOutput) -> vec3<f32> {
-    let at = input.position.xy;
+    let at = to_local(input.position.xy);
     if (!is_tiled(input.gradient_type)) {
         return vec3<f32>(at, 1.0);
     }

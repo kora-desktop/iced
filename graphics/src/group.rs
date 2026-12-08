@@ -5,7 +5,7 @@
 //! picture of their own, no larger than the frame, that holds only what can
 //! show. Every renderer then draws them as it draws a frame, and composites
 //! the picture with [`Picture::matrix`].
-use crate::core::renderer::{Blend, Group, Tile};
+use crate::core::renderer::{Blend, Group, Panel, Quad, Tile};
 use crate::core::{Matrix, Point, Rectangle, Size, Transformation, Vector, border};
 use crate::filter;
 
@@ -450,6 +450,15 @@ impl Homography {
         ))
     }
 
+    /// The map that applies `first`, then this one.
+    pub fn after(&self, first: &Self) -> Self {
+        let (a, b) = (&self.0, &first.0);
+        Self(std::array::from_fn(|index| {
+            let (row, column) = (index / 3, index % 3);
+            (0..3).map(|k| a[row * 3 + k] * b[k * 3 + column]).sum()
+        }))
+    }
+
     /// Where a point lands, unless it lands behind the eye.
     pub fn map(&self, [x, y]: [f32; 2]) -> Option<[f32; 2]> {
         let m = &self.0;
@@ -486,6 +495,89 @@ impl Homography {
             Size::new(hi[0] - lo[0], hi[1] - lo[1]),
         ))
     }
+}
+
+/// A quad in the lengths `layout` takes it to.
+pub fn laid(mut quad: Quad, layout: Transformation) -> Quad {
+    let scale = layout.scale_factor();
+    quad.bounds = quad.bounds * layout;
+    quad.border.width *= scale;
+    quad.border.sides = quad
+        .border
+        .sides
+        .map(|sides| sides.map(|side| side * scale));
+    quad.border.radius = quad.border.radius * scale;
+    quad.shadow.offset *= scale;
+    quad.shadow.blur_radius *= scale;
+    quad
+}
+
+/// A border whose widths, laid out on whole pixels and then stretched by
+/// `sx` and `sy`, land on whole pixels again, in the quad's own lengths.
+pub fn landed_border(
+    mut border: border::Border,
+    layout: Transformation,
+    scale_factor: f32,
+    sx: f32,
+    sy: f32,
+) -> border::Border {
+    let k = scale_factor * layout.scale_factor();
+    let (sx, sy) = (sx.abs(), sy.abs());
+    let mut index = 0;
+    border.sides = Some(border.widths().map(|width| {
+        let stretch = if index % 2 == 0 { sy } else { sx };
+        index += 1;
+        if width <= 0.0 {
+            return 0.0;
+        }
+        let laid = (width * k + 1.0e-3).floor().max(1.0);
+        (laid * stretch).round().max(1.0) / stretch / k
+    }));
+    border
+}
+
+/// A panel moved and stretched by `[sx, sy, tx, ty]`, on whole pixels as a browser puts it.
+pub fn upright_panel(mut panel: Panel, [sx, sy, tx, ty]: [f32; 4], scale_factor: f32) -> Panel {
+    let k = scale_factor;
+    let b = panel.bounds;
+    let (x, y) = (b.x * k * sx + tx, b.y * k * sy + ty);
+    panel.bounds = Rectangle {
+        x: x / k,
+        y: y / k,
+        width: b.width * sx,
+        height: b.height * sy,
+    };
+    panel.radii = panel
+        .radii
+        .map(|radius| Size::new(radius.width * sx, radius.height * sy));
+    for (index, side) in panel.sides.iter_mut().enumerate() {
+        let stretch = if index % 2 == 0 { sy } else { sx };
+        if side.width > 0.0 {
+            // Laid out on whole pixels, then stretched onto whole pixels.
+            let laid = (side.width * k + 1.0e-3).floor().max(1.0);
+            side.width = ((laid * stretch).round().max(1.0) + 1.0e-3) / k;
+        }
+    }
+    panel
+}
+
+/// A quad moved and stretched by `[sx, sy, tx, ty]` onto whole pixels, back in its own
+/// lengths.
+pub fn upright_quad(mut quad: Quad, [sx, sy, tx, ty]: [f32; 4], scale_factor: f32) -> Quad {
+    let k = scale_factor;
+    let b = quad.bounds * k;
+    let land =
+        |value: f32, scale: f32, shift: f32| ((value * scale + shift).round() - shift) / scale / k;
+    let (x0, y0) = (land(b.x, sx, tx), land(b.y, sy, ty));
+    let (x1, y1) = (land(b.x + b.width, sx, tx), land(b.y + b.height, sy, ty));
+    quad.bounds = Rectangle {
+        x: x0,
+        y: y0,
+        width: x1 - x0,
+        height: y1 - y0,
+    };
+    quad.snap = false;
+    quad
 }
 
 #[cfg(test)]
