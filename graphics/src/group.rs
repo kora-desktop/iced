@@ -620,6 +620,17 @@ impl Homography {
         self.0[6].abs() < 1.0e-6 && self.0[7].abs() < 1.0e-6 && (self.0[8] - 1.0).abs() < 1.0e-6
     }
 
+    /// For each axis whose lines across it stay level, as the rows of a box
+    /// skewed only along x do: the scale and shift that take a position on it
+    /// to the target's pixels.
+    pub fn level(&self) -> [Option<(f32, f32)>; 2] {
+        let m = &self.0;
+        let flat = self.is_flat();
+        [(m[0], m[1], m[2]), (m[4], m[3], m[5])].map(|(scale, across, shift)| {
+            (flat && across == 0.0 && scale > 0.0).then_some((scale, shift))
+        })
+    }
+
     /// The box around where a rectangle lands, unless part of it lands
     /// behind the eye.
     pub fn bounds(&self, rectangle: Rectangle) -> Option<Rectangle> {
@@ -639,6 +650,78 @@ impl Homography {
             Size::new(hi[0] - lo[0], hi[1] - lo[1]),
         ))
     }
+}
+
+/// The edges `lo` and `hi` of a box along an axis whose lines stay level, and
+/// the inner edges of the border `widths` from them, on whole pixels of the
+/// target, as a browser puts the level edges of a skewed box: on a tie, what
+/// is drawn grows. `scale` and `shift` take the axis to the target's pixels;
+/// the edges and widths come back in the box's lengths.
+pub fn level_edges(
+    lo: f32,
+    hi: f32,
+    widths: [f32; 2],
+    scale: f32,
+    shift: f32,
+) -> (f32, f32, [f32; 2]) {
+    const TIE: f32 = 1.0e-3;
+    let back = |pixel: f32| (pixel - shift) / scale;
+    let before = |value: f32| back((value * scale + shift - 0.5 - TIE).ceil());
+    let after = |value: f32| back((value * scale + shift + 0.5 + TIE).floor());
+    let (start, end) = (before(lo), after(hi));
+    let first = if widths[0] > 0.0 {
+        (after(lo + widths[0]) - start).max(0.0)
+    } else {
+        0.0
+    };
+    let second = if widths[1] > 0.0 {
+        (end - before(hi - widths[1])).max(0.0)
+    } else {
+        0.0
+    };
+    (start, end, [first, second])
+}
+
+/// A quad with its edges along each axis `level` keeps level on whole pixels
+/// of the target, as [`level_edges`] puts them; `transformation` takes the
+/// quad's lengths to the pixels `level` starts from.
+pub fn levelled_quad(
+    mut quad: Quad,
+    level: [Option<(f32, f32)>; 2],
+    transformation: Transformation,
+) -> Quad {
+    let (k, t) = (transformation.scale_factor(), transformation.translation());
+    let mut widths = quad.border.widths();
+    let mut edges = [
+        [quad.bounds.x, quad.bounds.x + quad.bounds.width],
+        [quad.bounds.y, quad.bounds.y + quad.bounds.height],
+    ];
+    for (axis, ((scale, shift), sides)) in level
+        .into_iter()
+        .zip([[3, 1], [0, 2]])
+        .enumerate()
+        .filter_map(|(axis, (level, sides))| Some((axis, (level?, sides))))
+    {
+        let offset = [t.x, t.y][axis];
+        let (lo, hi, landed) = level_edges(
+            edges[axis][0],
+            edges[axis][1],
+            sides.map(|side| widths[side]),
+            scale * k,
+            scale * offset + shift,
+        );
+        edges[axis] = [lo, hi];
+        widths[sides[0]] = landed[0];
+        widths[sides[1]] = landed[1];
+    }
+    quad.bounds = Rectangle {
+        x: edges[0][0],
+        y: edges[1][0],
+        width: edges[0][1] - edges[0][0],
+        height: edges[1][1] - edges[1][0],
+    };
+    quad.border.sides = Some(widths);
+    quad
 }
 
 /// A quad in the lengths `layout` takes it to.
@@ -778,6 +861,27 @@ mod tests {
         width: 100.0,
         height: 80.0,
     };
+
+    #[test]
+    fn level_edges_grow_on_a_tie() {
+        // A box 67.5 pixels tall with 4 pixel borders, landing at row 116.
+        let (lo, hi, widths) = level_edges(0.0, 67.5, [4.0, 4.0], 1.0, 116.0);
+        assert_eq!((lo, hi, widths), (0.0, 68.0, [4.0, 5.0]));
+        // Starting half a pixel in, it starts a pixel early.
+        let (lo, hi, _) = level_edges(15.5, 28.0, [0.0; 2], 1.0, 96.0);
+        assert_eq!((lo, hi), (15.0, 28.0));
+    }
+
+    #[test]
+    fn skewing_along_x_keeps_rows_level() {
+        let skewed = Homography::new(Matrix::skew(Degrees(12.0), Degrees(0.0)), 1.5);
+        let [columns, rows] = skewed.level();
+        assert!(columns.is_none());
+        assert!(
+            rows.is_some_and(|(scale, _)| (scale - 1.0).abs() < 1.0e-6),
+            "{rows:?}"
+        );
+    }
 
     #[test]
     fn moving_needs_no_picture() {
