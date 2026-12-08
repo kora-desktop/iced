@@ -949,9 +949,18 @@ impl core::Renderer for Renderer {
 
     fn fill_quad(&mut self, quad: renderer::Quad, background: impl Into<Background>) {
         let in_group = self.groups.in_group();
+        let in_picture = self.groups.in_composited_picture();
+        let scale_factor = self.scale_factor.unwrap_or(1.0);
         let (layer, transformation) = self.layers.current_mut();
         let quad = if in_group {
-            layer::scaled(quad, transformation.scale_factor())
+            let scale = transformation.scale_factor();
+            // A picture is drawn at the scale of its box, so its box lands alike.
+            let border = if in_picture {
+                crate::graphics::group::scaled_border(quad.border, scale, scale_factor)
+            } else {
+                quad.border
+            };
+            layer::scaled(renderer::Quad { border, ..quad }, scale)
         } else {
             quad
         };
@@ -961,10 +970,10 @@ impl core::Renderer for Renderer {
     #[cfg(feature = "css")]
     fn fill_panel(&mut self, panel: renderer::Panel) {
         let scale_factor = self.scale_factor.unwrap_or(1.0);
-        let in_picture = self.groups.in_picture();
+        // A picture that may be drawn through its matrix lands its boxes then.
+        let drawn_through = self.groups.in_picture() && !self.groups.in_composited_picture();
         let (layer, transformation) = self.layers.current_mut();
-        // A picture's own scale is not the box's.
-        let panel = if in_picture {
+        let panel = if drawn_through {
             panel
         } else {
             crate::graphics::panel::scaled(panel, transformation.scale_factor(), scale_factor)

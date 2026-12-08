@@ -334,6 +334,20 @@ impl Groups {
                 .any(|open| matches!(open, Open::Picture { .. }))
     }
 
+    /// Whether what is drawn now goes into a picture that is composited, as
+    /// one that fades, filters, blends or tiles is, rather than one that may
+    /// be drawn straight through its matrix.
+    pub fn in_composited_picture(&self) -> bool {
+        let picture = self.open.iter().rev().find_map(|open| match open {
+            Open::Picture { picture, .. } => Some(*picture),
+            _ => None,
+        });
+        css::ENABLED
+            && picture
+                .and_then(|picture| self.pictures().get(picture))
+                .is_some_and(|picture| !picture.plain())
+    }
+
     /// Makes the picture being drawn as large as the frame, for what can only
     /// draw on a target of that size.
     pub fn fill_picture(&mut self) {
