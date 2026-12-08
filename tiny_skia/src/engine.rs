@@ -38,6 +38,9 @@ impl Engine {
         force_clip: bool,
         warp: Option<tiny_skia::Transform>,
     ) {
+        // Only `css` draws a box through a warp; without it the code goes.
+        #[cfg(not(feature = "css"))]
+        let warp: Option<tiny_skia::Transform> = warp.and(None);
         let placed = quad.bounds;
         let snapped;
         let quad = if quad.snap {

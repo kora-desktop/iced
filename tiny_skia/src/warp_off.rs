@@ -25,10 +25,6 @@ impl Warp {
     }
 }
 
-pub fn drawable(_layer: &Layer, _flat: bool) -> bool {
-    false
-}
-
 pub fn draw_layer(
     _engine: &mut Engine,
     _layer: &Layer,

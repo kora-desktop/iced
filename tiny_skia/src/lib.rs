@@ -162,6 +162,10 @@ impl Renderer {
         };
         let walk = graphics::opacity::Walk::new(self.groups.regions());
         let pictures = self.groups.pictures();
+        // Without `css` no group is drawn directly.
+        #[cfg(not(feature = "css"))]
+        let direct: Vec<Option<graphics::opacity::Direct>> = Vec::new();
+        #[cfg(feature = "css")]
         let direct = {
             let layers = self.layers.as_slice();
             let found = self.groups.direct(|range, flat| {
@@ -215,7 +219,10 @@ impl Renderer {
                     let below = open.last().map_or(damage_bounds, |group| group.damage);
                     let shown = open.iter().all(|group| group.area.is_some());
 
-                    if let Some(found) = region.picture().and_then(|picture| direct[picture]) {
+                    if let Some(found) = region
+                        .picture()
+                        .and_then(|picture| direct.get(picture).copied().flatten())
+                    {
                         let picture = &pictures[region.picture().unwrap_or_default()];
                         let outer = open.last().and_then(|group| group.warp.as_ref());
                         let target = open.iter().rposition(|group| group.warp.is_none());

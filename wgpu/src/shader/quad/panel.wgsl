@@ -83,11 +83,13 @@ fn panel_vs_main(input: PanelVertexInput) -> PanelVertexOutput {
         );
         hi = lo + to_ - from_;
     }
+    // css:begin
     if (globals.clip_count > 0u && mark == 0u) {
         // Off the pixel grid under a warp, its outer edge is smoothed.
         lo -= vec2<f32>(1.0);
         hi += vec2<f32>(1.0);
     }
+    // css:end
     let at = mix(lo, hi, vertex_position(input.vertex_index));
     out.position = to_clip(vec4<f32>(at, 0.0, 1.0));
     return out;
@@ -332,7 +334,10 @@ fn panel_fs_main(input: PanelVertexOutput) -> @location(0) vec4<f32> {
     }
 
     // Under a warp its edges are off the pixel grid, so they are smoothed.
+    // css:begin
     let warped = globals.clip_count > 0u;
+    // css:end
+    // css:off let warped = false;
     let deep = vec4<f32>(
         p.y - input.edges.y,
         input.edges.z - p.x,
