@@ -258,12 +258,30 @@ pub fn draw_layer(
                         ),
                         ..*quad
                     },
-                    // Under a rotation or skew a browser snaps nothing.
-                    None => Quad {
-                        snap: false,
-                        border: direct::landed_border(quad.border, layout, scale_factor, 1.0, 1.0),
-                        ..*quad
-                    },
+                    // Under a rotation or skew a browser snaps nothing, but
+                    // the edges a skew leaves level of a CSS box.
+                    None => {
+                        let quad = Quad {
+                            snap: false,
+                            border: direct::landed_border(
+                                quad.border,
+                                layout,
+                                scale_factor,
+                                1.0,
+                                1.0,
+                            ),
+                            ..*quad
+                        };
+                        if css.get().copied().unwrap_or(false) {
+                            direct::levelled_quad(
+                                quad,
+                                warp.map.level(),
+                                Transformation::scale(scale_factor) * layout,
+                            )
+                        } else {
+                            quad
+                        }
+                    }
                 };
                 let transformation = Transformation::scale(scale_factor) * layout;
                 // A browser draws the corners of a stretched box's rounded

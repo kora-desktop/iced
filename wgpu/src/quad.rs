@@ -144,6 +144,22 @@ impl Warp {
                 * layout.inverse();
             quad.position = [bounds.x, bounds.y];
             quad.size = [bounds.width, bounds.height];
+        } else if quad.snap & 2 != 0 {
+            // A CSS box keeps the edges its skew leaves level on whole pixels.
+            let landed = group::levelled_quad(
+                renderer::Quad {
+                    border: crate::core::Border {
+                        sides: Some(quad.border_widths),
+                        ..crate::core::Border::default()
+                    },
+                    ..core
+                },
+                self.map.level(),
+                Transformation::scale(scale_factor) * layout,
+            );
+            quad.position = [landed.bounds.x, landed.bounds.y];
+            quad.size = [landed.bounds.width, landed.bounds.height];
+            quad.border_widths = landed.border.widths();
         }
         quad.snap = 0;
         quad
@@ -169,7 +185,8 @@ impl Warp {
             // layer's.
             None => {
                 let (k, at) = (self.layout.scale_factor(), self.layout.translation());
-                let shape = graphics::panel::Shape::unsnapped(panel * self.layout, s)?;
+                let shape = graphics::panel::Shape::unsnapped(panel * self.layout, s)?
+                    .levelled(self.map.level());
                 Some(shape.map([1.0 / k, 1.0 / k], [-at.x * s / k, -at.y * s / k]))
             }
         }
