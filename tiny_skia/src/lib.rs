@@ -224,6 +224,7 @@ impl Renderer {
                         };
                         let warp = warp::Warp::new(
                             graphics::group::Homography::new(found.matrix, scale_factor),
+                            found.layout,
                             picture.clip * scale_factor,
                             picture
                                 .clip_radius

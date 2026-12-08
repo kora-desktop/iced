@@ -1,7 +1,7 @@
 //! Layers drawn straight through a group's matrix, as a browser draws a
 //! transformed box, instead of into a picture that is then resampled.
 use crate::core::renderer::{Panel, Quad};
-use crate::core::{Background, Rectangle, Size};
+use crate::core::{Background, Rectangle, Size, Transformation};
 use crate::engine::{self, Engine};
 use crate::graphics::group::Homography;
 use crate::layer::Layer;
@@ -17,6 +17,9 @@ pub struct Warp {
     pub mask: tiny_skia::Mask,
     /// The box around what the mask keeps.
     pub bounds: Rectangle,
+    /// From the picture's pixels to the lengths its boxes were laid out in,
+    /// which `map` starts from.
+    pub layout: Transformation,
 }
 
 impl Warp {
@@ -25,6 +28,7 @@ impl Warp {
     /// drawn directly too.
     pub fn new(
         map: Homography,
+        layout: Transformation,
         clip: Rectangle,
         radius: Option<[f32; 4]>,
         outer: Option<&Warp>,
@@ -52,6 +56,7 @@ impl Warp {
             back,
             mask,
             bounds,
+            layout,
         })
     }
 
@@ -167,10 +172,11 @@ pub fn draw_layer(
     damage: Rectangle,
     scale_factor: f32,
 ) {
-    let local = layer.bounds * scale_factor;
+    let layout = warp.layout;
+    let local = layer.bounds * layout * scale_factor;
     let radius = layer
         .bounds_radius
-        .map(|radius| <[f32; 4]>::from(radius * scale_factor));
+        .map(|radius| <[f32; 4]>::from(radius * layout.scale_factor() * scale_factor));
     let Some(path) = through(
         &engine::rounded_rectangle(local, radius.unwrap_or_default()),
         &warp.map,
@@ -202,14 +208,14 @@ pub fn draw_layer(
     let mut panels = layer.panels().iter().peekable();
     let draw_panel = |panel, pixels: &mut tiny_skia::PixmapMut<'_>| match upright {
         Some(t) => panel::draw(
-            upright_panel(panel, t, scale_factor),
+            upright_panel(panel * layout, t, scale_factor),
             scale_factor,
             pixels,
             &mask,
             bounds,
         ),
         None => panel::draw_through(
-            panel,
+            panel * layout,
             scale_factor,
             pixels,
             &mask,
@@ -226,8 +232,12 @@ pub fn draw_layer(
             Some(flat) => {
                 let mut clip = mask.clone();
                 let quad = &match upright {
-                    Some(t) => upright_quad(*quad, t, scale_factor),
-                    None => *quad,
+                    Some(t) => upright_quad(laid(*quad, layout), t, scale_factor),
+                    // Under a rotation or skew a browser snaps nothing.
+                    None => Quad {
+                        snap: false,
+                        ..laid(*quad, layout)
+                    },
                 };
                 engine.draw_quad(
                     quad,
@@ -240,7 +250,14 @@ pub fn draw_layer(
                     Some(flat),
                 );
             }
-            None => projected(quad, background, scale_factor, pixels, &mask, &warp.map),
+            None => projected(
+                &laid(*quad, layout),
+                background,
+                scale_factor,
+                pixels,
+                &mask,
+                &warp.map,
+            ),
         }
     }
     for (_, panel) in panels {
@@ -293,6 +310,21 @@ fn projected(
     }
 }
 
+/// A quad in the lengths `layout` takes it to.
+fn laid(mut quad: Quad, layout: Transformation) -> Quad {
+    let scale = layout.scale_factor();
+    quad.bounds = quad.bounds * layout;
+    quad.border.width *= scale;
+    quad.border.sides = quad
+        .border
+        .sides
+        .map(|sides| sides.map(|side| side * scale));
+    quad.border.radius = quad.border.radius * scale;
+    quad.shadow.offset = quad.shadow.offset * scale;
+    quad.shadow.blur_radius *= scale;
+    quad
+}
+
 /// A panel moved and stretched by `t`, on whole pixels as a browser puts it.
 fn upright_panel(mut panel: Panel, t: tiny_skia::Transform, scale_factor: f32) -> Panel {
     let k = scale_factor;
@@ -310,7 +342,9 @@ fn upright_panel(mut panel: Panel, t: tiny_skia::Transform, scale_factor: f32) -
     for (index, side) in panel.sides.iter_mut().enumerate() {
         let stretch = if index % 2 == 0 { t.sy } else { t.sx };
         if side.width > 0.0 {
-            side.width = ((side.width * stretch * k).round().max(1.0) + 1.0e-3) / k;
+            // Laid out on whole pixels, then stretched onto whole pixels.
+            let laid = (side.width * k + 1.0e-3).floor().max(1.0);
+            side.width = ((laid * stretch).round().max(1.0) + 1.0e-3) / k;
         }
     }
     panel
