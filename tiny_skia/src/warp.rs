@@ -1058,8 +1058,8 @@ fn sample_through(
             };
             let (u, v) = match outline {
                 Some((outline, _)) => (
-                    u.min(outline.x + outline.width - 0.5).max(outline.x + 0.5),
-                    v.min(outline.y + outline.height - 0.5).max(outline.y + 0.5),
+                    inside(u, outline.x, outline.width, x),
+                    inside(v, outline.y, outline.height, y),
                 ),
                 None => (u, v),
             };
@@ -1097,6 +1097,16 @@ fn sample_through(
             }
         }
     }
+}
+
+/// `at` kept between the centres of the first and last pixels of a picture
+/// whose pixels start at `origin` that a span from `start` of `length` fully
+/// covers, so that its colour never takes in the span's smoothed edge.
+fn inside(at: f32, start: f32, length: f32, origin: f32) -> f32 {
+    const TIE: f32 = 1.0e-3;
+    let first = origin + (start - origin - TIE).ceil() + 0.5;
+    let last = origin + (start + length - origin + TIE).floor() - 0.5;
+    at.min(last).max(first)
 }
 
 /// Where a rectangle lands through a map with perspective, as the four
