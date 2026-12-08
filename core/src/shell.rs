@@ -93,13 +93,24 @@ impl<'a, Message> Shell<'a, Message> {
     }
 
     /// Requests a new frame to be drawn as soon as possible.
+    #[cfg_attr(feature = "frame-trace", track_caller)]
     pub fn request_redraw(&mut self) {
+        #[cfg(feature = "frame-trace")]
+        if self.redraw_request != window::RedrawRequest::NextFrame {
+            crate::frame_trace::note(std::panic::Location::caller());
+        }
         self.redraw_request = window::RedrawRequest::NextFrame;
     }
 
     /// Requests a new frame to be drawn at the given [`window::RedrawRequest`].
+    #[cfg_attr(feature = "frame-trace", track_caller)]
     pub fn request_redraw_at(&mut self, redraw_request: impl Into<window::RedrawRequest>) {
-        self.redraw_request = self.redraw_request.min(redraw_request.into());
+        let redraw_request = redraw_request.into();
+        #[cfg(feature = "frame-trace")]
+        if redraw_request < self.redraw_request {
+            crate::frame_trace::note(std::panic::Location::caller());
+        }
+        self.redraw_request = self.redraw_request.min(redraw_request);
     }
 
     /// Returns the request a redraw should happen, if any.

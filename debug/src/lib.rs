@@ -361,7 +361,16 @@ mod internal {
     }
 
     pub fn update(_message: &impl std::fmt::Debug) -> Span {
-        Span::new("update")
+        #[cfg(feature = "frame-trace")]
+        {
+            Span(crate::trace::frame::section_with(|| {
+                format!("update {}", crate::trace::frame::short(_message))
+            }))
+        }
+        #[cfg(not(feature = "frame-trace"))]
+        {
+            Span::new("update")
+        }
     }
 
     pub fn view(_window: window::Id) -> Span {
@@ -381,11 +390,29 @@ mod internal {
     }
 
     pub fn prepare(_primitive: Primitive) -> Span {
-        Span::new("prepare")
+        #[cfg(feature = "frame-trace")]
+        {
+            Span(crate::trace::frame::section_with(|| {
+                format!("prepare {_primitive:?}")
+            }))
+        }
+        #[cfg(not(feature = "frame-trace"))]
+        {
+            Span::new("prepare")
+        }
     }
 
     pub fn render(_primitive: Primitive) -> Span {
-        Span::new("render")
+        #[cfg(feature = "frame-trace")]
+        {
+            Span(crate::trace::frame::section_with(|| {
+                format!("render {_primitive:?}")
+            }))
+        }
+        #[cfg(not(feature = "frame-trace"))]
+        {
+            Span::new("render")
+        }
     }
 
     pub fn present(_window: window::Id) -> Span {

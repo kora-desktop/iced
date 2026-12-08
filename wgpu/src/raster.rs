@@ -196,14 +196,14 @@ pub(crate) fn present(frame: Frame) -> Option<Failure> {
     let start = std::time::Instant::now();
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        let _ = queue.submit([commands]);
+        let _ = crate::debug::trace::frame::with_section("submit", || queue.submit([commands]));
 
         // Dropping the frame unpresented keeps the last good one on screen.
         if health.out_of_memory_count() != out_of_memory {
             return Some(Failure::OutOfMemory);
         }
 
-        queue.present(texture);
+        crate::debug::trace::frame::with_section("queue present", || queue.present(texture));
         None
     }));
 
