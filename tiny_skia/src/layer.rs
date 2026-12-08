@@ -268,6 +268,46 @@ impl Layer {
         ));
     }
 
+    /// Around what this layer draws, without the slack damage tracking
+    /// keeps: the rectangles a browser joins into a picture's outline.
+    #[cfg(feature = "css")]
+    pub fn outline(&self, cache: &mut graphics::text::Cache) -> Option<Rectangle> {
+        let quads = self.quads.iter().map(|(quad, _)| {
+            if quad.shadow.color.a > 0.0 {
+                quad.bounds.union(&crate::shadow::bounds(quad))
+            } else {
+                quad.bounds
+            }
+        });
+        let panels = self.panels().iter().map(|(_, panel)| panel.bounds);
+        let text = self.text.iter().flat_map(|item| {
+            let transformation = item.transformation();
+            item.as_slice()
+                .iter()
+                .filter_map(|text| text.laid_out(cache))
+                .map(move |bounds| bounds * transformation)
+                .collect::<Vec<_>>()
+        });
+        let primitives = self.primitives.iter().flat_map(|item| match item {
+            Item::Live(primitive) => vec![primitive.visible_bounds()],
+            Item::Group(primitives, group_bounds, transformation) => primitives
+                .iter()
+                .map(|primitive| primitive.visible_bounds() * *transformation)
+                .filter_map(|bounds| bounds.intersection(group_bounds))
+                .collect(),
+            Item::Cached(_primitives, bounds, _transformation) => vec![*bounds],
+        });
+        let images = self.images.iter().map(Image::bounds);
+
+        quads
+            .chain(panels)
+            .chain(text)
+            .chain(primitives)
+            .chain(images)
+            .filter_map(|bounds| bounds.intersection(&self.bounds))
+            .reduce(|a, b| a.union(&b))
+    }
+
     /// The area this layer draws on, as damage tracking measures it; `None`
     /// when it draws nothing.
     pub fn content_bounds(&self) -> Option<Rectangle> {

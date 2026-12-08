@@ -16,6 +16,14 @@ struct Uniforms {
     area: vec4<f32>,
     // xy: how far a tile is from the next, in tiles. zw: half a pixel.
     step: vec4<f32>,
+    // The lines the outline lands between on the target, in pixels: a x + b y
+    // + c is how far outside each one a point is.
+    sides: array<vec4<f32>, 4>,
+    // Where the texture is sampled within the outline: left, top, right and
+    // bottom.
+    inside: vec4<f32>,
+    // x: 1 when the outline is smoothed.
+    outlined: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -65,9 +73,22 @@ fn inside_clip(position: vec2<f32>) -> f32 {
     return clamp(0.5 - distance, 0.0, 1.0);
 }
 
+// Under perspective, a browser smooths only the outline of what the picture
+// holds, and takes the colour of a pixel it only partly covers from just
+// inside it.
 fn picture(input: VertexOutput) -> vec4<f32> {
-    let color = textureSampleLevel(u_texture, u_sampler, input.uv, 0.0);
-    return color * u.params.z * inside_clip(input.position.xy);
+    var uv = input.uv;
+    var cover = 1.0;
+    if (u.outlined.x > 0.5) {
+        uv = max(min(uv, u.inside.zw), u.inside.xy);
+        let at = input.position.xy;
+        for (var i = 0; i < 4; i++) {
+            let side = u.sides[i];
+            cover *= clamp(0.5 - (side.x * at.x + side.y * at.y + side.z), 0.0, 1.0);
+        }
+    }
+    let color = textureSampleLevel(u_texture, u_sampler, uv, 0.0);
+    return color * u.params.z * inside_clip(input.position.xy) * cover;
 }
 
 @fragment

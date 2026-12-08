@@ -24,6 +24,11 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// The layouts of cached text, kept between frames.
+    pub fn text_cache(&self) -> std::cell::RefMut<'_, crate::graphics::text::Cache> {
+        self.text_pipeline.cache()
+    }
+
     pub fn new() -> Self {
         Self {
             text_pipeline: text::Pipeline::new(),

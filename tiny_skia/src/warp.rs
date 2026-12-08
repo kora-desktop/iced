@@ -3,7 +3,9 @@
 use crate::core::renderer::Quad;
 use crate::core::{Background, Rectangle, Size, Transformation};
 use crate::engine::{self, Engine};
+use crate::graphics::group::inside;
 use crate::graphics::group::{self as direct, Homography};
+use crate::group::Outline;
 use crate::layer::Layer;
 use crate::panel;
 
@@ -1096,57 +1098,6 @@ fn sample_through(
                 out[index] = pixel;
             }
         }
-    }
-}
-
-/// `at` kept between the centres of the first and last pixels of a picture
-/// whose pixels start at `origin` that a span from `start` of `length` fully
-/// covers, so that its colour never takes in the span's smoothed edge.
-fn inside(at: f32, start: f32, length: f32, origin: f32) -> f32 {
-    const TIE: f32 = 1.0e-3;
-    let first = origin + (start - origin - TIE).ceil() + 0.5;
-    let last = origin + (start + length - origin + TIE).floor() - 0.5;
-    at.min(last).max(first)
-}
-
-/// Where a rectangle lands through a map with perspective, as the four
-/// lines it lands between.
-pub struct Outline([[f32; 3]; 4]);
-
-impl Outline {
-    fn new(rectangle: Rectangle, map: &Homography) -> Option<Self> {
-        let (x0, y0) = (rectangle.x, rectangle.y);
-        let (x1, y1) = (x0 + rectangle.width, y0 + rectangle.height);
-        let corners = [
-            map.map([x0, y0])?,
-            map.map([x1, y0])?,
-            map.map([x1, y1])?,
-            map.map([x0, y1])?,
-        ];
-        let turn: f32 = (0..4)
-            .map(|i| {
-                let ([px, py], [qx, qy]) = (corners[i], corners[(i + 1) % 4]);
-                px * qy - qx * py
-            })
-            .sum();
-        if turn.abs() < 1.0e-6 {
-            return None;
-        }
-        Some(Self(std::array::from_fn(|i| {
-            let ([px, py], [qx, qy]) = (corners[i], corners[(i + 1) % 4]);
-            let length = (qx - px).hypot(qy - py).max(1.0e-6) * turn.signum();
-            let (a, b) = ((qy - py) / length, (px - qx) / length);
-            [a, b, -(a * px + b * py)]
-        })))
-    }
-
-    /// How much of a pixel centred at `(x, y)` is inside, smoothed over a
-    /// pixel across each line.
-    fn coverage(&self, x: f32, y: f32) -> f32 {
-        self.0
-            .iter()
-            .map(|[a, b, c]| (0.5 - (a * x + b * y + c)).clamp(0.0, 1.0))
-            .product()
     }
 }
 

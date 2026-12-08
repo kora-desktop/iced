@@ -3,7 +3,7 @@ use crate::blend::blend;
 use crate::core::renderer::Blend;
 use crate::core::{Point, Rectangle, Size, Transformation};
 use crate::engine;
-use crate::graphics::group::Picture;
+use crate::graphics::group::{Homography, Picture, inside};
 
 /// A pixmap a group draws into, and the mask that clips its layers.
 #[derive(Debug)]
@@ -81,12 +81,18 @@ pub fn physical_size(picture: &Picture, scale_factor: f32, frame: Size<u32>) -> 
 }
 
 /// Draws a finished picture onto what is below it, within `damage`.
+///
+/// Under perspective, a browser smooths only the `outline` of what the
+/// picture holds, in its lengths, on the pixels below, and takes the colour
+/// of a pixel the outline only partly covers from just inside it.
+#[allow(clippy::too_many_arguments)]
 pub fn composite(
     target: &mut tiny_skia::PixmapMut<'_>,
     mask: &mut tiny_skia::Mask,
     source: tiny_skia::PixmapRef<'_>,
     size: Size<u32>,
     picture: &Picture,
+    outline: Option<Rectangle>,
     scale_factor: f32,
     damage: Rectangle,
 ) {
@@ -114,6 +120,13 @@ pub fn composite(
     let aligned = picture
         .aligned(scale_factor)
         .filter(|_| picture.tile.is_none());
+    let map = Homography::new(picture.matrix, scale_factor);
+    let outline = outline
+        .filter(|_| picture.tile.is_none() && picture.blend != Blend::Mask && !map.is_flat())
+        .and_then(|outline| {
+            let outline = outline * scale_factor;
+            Some((outline, Outline::new(outline, &map)?))
+        });
     let sampler = match aligned {
         Some((x, y)) => Sampler::Aligned(x, y),
         None => {
@@ -131,6 +144,7 @@ pub fn composite(
                     step: tile.step * scale_factor,
                     size: picture.size * scale_factor,
                 }),
+                outline.as_ref().map(|(outline, _)| *outline),
             )
         }
     };
@@ -149,6 +163,9 @@ pub fn composite(
             let mut opacity = picture.opacity;
             if let Some(mask) = mask {
                 opacity *= f32::from(mask[at]) / 255.0;
+            }
+            if let Some((_, sides)) = &outline {
+                opacity *= sides.coverage(x as f32 + 0.5, y as f32 + 0.5);
             }
             if picture.blend == Blend::Mask {
                 // Outside a rounded clip, nothing is masked.
@@ -185,16 +202,20 @@ struct Tiles {
 
 enum Sampler {
     Aligned(i32, i32),
-    Projected([f32; 16], Option<Tiles>),
+    Projected([f32; 16], Option<Tiles>, Option<Rectangle>),
 }
 
 impl Sampler {
     fn sample(&self, source: &Source<'_>, x: usize, y: usize) -> [f32; 4] {
         match self {
             Self::Aligned(left, top) => source.pixel(x as i32 - left, y as i32 - top),
-            Self::Projected(m, tiles) => {
-                source.projected(m, x as f32 + 0.5, y as f32 + 0.5, tiles.as_ref())
-            }
+            Self::Projected(m, tiles, outline) => source.projected(
+                m,
+                x as f32 + 0.5,
+                y as f32 + 0.5,
+                tiles.as_ref(),
+                outline.as_ref(),
+            ),
         }
     }
 }
@@ -220,7 +241,14 @@ impl Source<'_> {
     }
 
     /// The colour the inverse of a picture's matrix finds for a point below.
-    fn projected(&self, m: &[f32; 16], x: f32, y: f32, tiles: Option<&Tiles>) -> [f32; 4] {
+    fn projected(
+        &self,
+        m: &[f32; 16],
+        x: f32,
+        y: f32,
+        tiles: Option<&Tiles>,
+        outline: Option<&Rectangle>,
+    ) -> [f32; 4] {
         let w = m[3] * x + m[7] * y + m[15];
         if w <= 1.0e-6 {
             return [0.0; 4];
@@ -239,6 +267,10 @@ impl Source<'_> {
             // A tile's edge does not fade into the next one.
             u = u.clamp(0.5, (self.width as f32 - 0.5).max(0.5));
             v = v.clamp(0.5, (self.height as f32 - 0.5).max(0.5));
+        }
+        if let Some(outline) = outline {
+            u = inside(u, outline.x, outline.width, 0.0);
+            v = inside(v, outline.y, outline.height, 0.0);
         }
         let (u, v) = (u - 0.5, v - 0.5);
         if !(u > -1.0 && v > -1.0 && u < self.width as f32 && v < self.height as f32) {
@@ -271,5 +303,24 @@ fn over(target: &mut [u8], color: [f32; 4]) {
     let keep = 1.0 - color[3] / 255.0;
     for (out, value) in target.iter_mut().zip(color) {
         *out = (value + f32::from(*out) * keep).round().min(255.0) as u8;
+    }
+}
+
+/// Where a rectangle lands through a map with perspective, as the four
+/// lines it lands between.
+pub struct Outline([[f32; 3]; 4]);
+
+impl Outline {
+    pub fn new(rectangle: Rectangle, map: &Homography) -> Option<Self> {
+        map.sides(rectangle).map(Self)
+    }
+
+    /// How much of a pixel centred at `(x, y)` is inside, smoothed over a
+    /// pixel across each line.
+    pub fn coverage(&self, x: f32, y: f32) -> f32 {
+        self.0
+            .iter()
+            .map(|[a, b, c]| (0.5 - (a * x + b * y + c)).clamp(0.0, 1.0))
+            .product()
     }
 }

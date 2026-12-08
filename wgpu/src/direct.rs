@@ -4,8 +4,9 @@
 //! which, for both renderers.
 use crate::Renderer;
 use crate::core::{Point, Rectangle, Size, Transformation, css};
-use crate::graphics::Viewport;
-use crate::graphics::group::Homography;
+use crate::graphics::group::{Homography, Picture};
+use crate::graphics::opacity::Region;
+use crate::graphics::{self, Viewport};
 use crate::layer::Layer;
 use crate::quad::{Warp, WarpClip};
 
@@ -45,6 +46,51 @@ fn rounded(bounds: Rectangle, radius: Option<[f32; 4]>, back: Homography) -> War
     }
 }
 
+/// For each picture, around what the layers of its group draw, in its
+/// lengths; a picture inside draws where it lands.
+fn outlines(
+    layers: &[Layer],
+    regions: &[Region],
+    pictures: &[Picture],
+    cache: &mut graphics::text::Cache,
+) -> Vec<Option<Rectangle>> {
+    let mut outlines = vec![None; pictures.len()];
+    for (n, region) in regions.iter().enumerate() {
+        let Some(picture) = region.picture() else {
+            continue;
+        };
+        let end = region.end.min(layers.len());
+        let mut outline: Option<Rectangle> = None;
+        let mut index = region.start;
+        while index < end {
+            // Groups end inner first, so of two over the same layers the
+            // earlier one is inside.
+            let inner = regions
+                .iter()
+                .enumerate()
+                .filter(|(m, inner)| {
+                    *m != n
+                        && inner.start == index
+                        && inner.end <= region.end
+                        && (inner.start > region.start || inner.end < region.end || *m < n)
+                })
+                .filter_map(|(_, inner)| Some((inner.end, inner.picture()?)))
+                .max_by_key(|(end, _)| *end);
+            let (next, bounds) = match inner {
+                Some((end, inner)) => (end.max(index + 1), Some(pictures[inner].area())),
+                None => (index + 1, layers[index].outline(cache)),
+            };
+            outline = match (outline, bounds) {
+                (Some(a), Some(b)) => Some(a.union(&b)),
+                (a, b) => a.or(b),
+            };
+            index = next;
+        }
+        outlines[picture] = outline;
+    }
+    outlines
+}
+
 impl Renderer {
     /// Decides which pictures are drawn directly, keeping where each can draw
     /// for the group passes, and returns the warp of every layer in them.
@@ -56,6 +102,8 @@ impl Renderer {
         let mut warps = vec![None; layers.len()];
         self.direct.clear();
         self.direct.resize(pictures.len(), None);
+        self.outlines = outlines(layers, regions, pictures, &mut self.outline_text);
+        self.outline_text.trim();
 
         // Effects that walk layers by index draw in passes of their own.
         let other_effects = self.blur_state.has_post_blur_content()
