@@ -204,10 +204,30 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
         return Placement::Direct(nowhere());
     }
 
+    // A picture that fades, filters, blends or tiles is never drawn through
+    // its matrix, so it is drawn as a browser draws such a picture.
+    let composited = crate::core::css::ENABLED
+        && (opacity < 1.0
+            || !group.filters.is_empty()
+            || group.blend != Blend::Normal
+            || group.tile.is_some());
+
     // Moving and scaling evenly is drawn at full quality inside the picture.
     let (transformation, matrix) = match moved {
         Some(transformation) => (at.transformation * transformation, Matrix::IDENTITY),
-        None => (at.transformation, transform.within(at.transformation)),
+        None => {
+            let matrix = transform.within(at.transformation);
+            // A browser puts the box's corner on the pixel grid first.
+            if composited {
+                let shift = to_grid(bounds, &at) * at.transformation;
+                (
+                    at.transformation,
+                    Matrix::translate(shift.x, shift.y) * matrix,
+                )
+            } else {
+                (at.transformation, matrix)
+            }
+        }
     };
 
     let filters = filter::steps(&group.filters, transformation.scale_factor());
@@ -221,6 +241,13 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
     let scale = raster_scale(matrix, region)
         .min(at.frame.width / region.width)
         .min(at.frame.height / region.height);
+    // A browser draws a resampled picture in the box's own lengths, its
+    // corner on a whole pixel of the picture.
+    let region = if composited && matrix != Matrix::IDENTITY && group.tile.is_none() {
+        from_corner(region, drawn.position(), scale * at.scale_factor)
+    } else {
+        region
+    };
     let size = Size::new(region.width * scale, region.height * scale);
 
     let tile = group.tile.map(|tile| {
@@ -287,7 +314,8 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
             full: false,
             unscale: Transformation::translate(region.x, region.y)
                 * Transformation::scale(1.0 / scale),
-            to_grid: if group.transform == Matrix::IDENTITY {
+            // A resampled picture's matrix has it already.
+            to_grid: if group.transform == Matrix::IDENTITY || (composited && moved.is_none()) {
                 Vector::ZERO
             } else {
                 to_grid(bounds, &at) * transformation
@@ -375,6 +403,21 @@ fn fit(region: Rectangle, visible: Rectangle, size: Size) -> Rectangle {
     Rectangle::new(Point::new(x, y), Size::new(width, height))
 }
 
+/// `region` grown to whole pixels counted from `corner`, `pixels` to a length.
+fn from_corner(region: Rectangle, corner: Point, pixels: f32) -> Rectangle {
+    let left = ((region.x - corner.x) * pixels + 1.0e-3).floor();
+    let top = ((region.y - corner.y) * pixels + 1.0e-3).floor();
+    let right = ((region.x + region.width - corner.x) * pixels - 1.0e-3).ceil();
+    let bottom = ((region.y + region.height - corner.y) * pixels - 1.0e-3).ceil();
+    Rectangle::new(
+        Point::new(corner.x + left / pixels, corner.y + top / pixels),
+        Size::new(
+            (right - left).max(1.0) / pixels,
+            (bottom - top).max(1.0) / pixels,
+        ),
+    )
+}
+
 /// How far to enlarge the contents of a picture so that `matrix` does not
 /// stretch its pixels. It moves in steps, so that a group that grows slowly
 /// does not draw its text at a new size on every frame.
@@ -382,6 +425,10 @@ fn raster_scale(matrix: Matrix, region: Rectangle) -> f32 {
     let scale = matrix.scale_at(region.center());
     if !scale.is_finite() || (scale - 1.0).abs() < 1.0e-3 {
         return 1.0;
+    }
+    // A browser draws a still transform at its own scale.
+    if crate::core::css::ENABLED {
+        return scale.clamp(1.0 / 16.0, MAX_SCALE);
     }
 
     let steps = (scale.max(1.0e-3).log2() * 2.0 - 1.0e-3).ceil();
@@ -534,6 +581,21 @@ pub fn landed_border(
         (laid * stretch).round().max(1.0) / stretch / k
     }));
     border
+}
+
+/// A quad's border scaled evenly by `scale` inside a group, its widths laid out
+/// on whole pixels and then landed on whole pixels again, as a browser draws
+/// a scaled box. It keeps one width for every side when it had one.
+pub fn scaled_border(border: border::Border, scale: f32, scale_factor: f32) -> border::Border {
+    if !crate::core::css::ENABLED || (scale - 1.0).abs() < 1.0e-6 || scale <= 0.0 {
+        return border;
+    }
+    let mut landed = landed_border(border, Transformation::IDENTITY, scale_factor, scale, scale);
+    if border.sides.is_none() {
+        landed.width = landed.widths()[0];
+        landed.sides = None;
+    }
+    landed
 }
 
 /// A panel moved and stretched by `[sx, sy, tx, ty]`, on whole pixels as a browser puts it.
