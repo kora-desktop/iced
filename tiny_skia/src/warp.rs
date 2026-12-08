@@ -272,6 +272,7 @@ pub fn draw_layer(
                         background,
                         css,
                         Transformation::scale(scale_factor) * layout,
+                        scale_factor,
                         flat,
                         pixels,
                         &clip,
@@ -335,6 +336,7 @@ fn textured(
     background: &Background,
     css: crate::core::css::Only<bool>,
     transformation: Transformation,
+    scale_factor: f32,
     flat: tiny_skia::Transform,
     pixels: &mut tiny_skia::PixmapMut<'_>,
     clip: &tiny_skia::Mask,
@@ -342,20 +344,227 @@ fn textured(
     if !upright_pieces(quad) {
         return false;
     }
-    if let Some((picture, x, y)) = drawn_upright(engine, quad, background, css, transformation) {
-        pixels.draw_pixmap(
-            0,
-            0,
-            picture.as_ref(),
-            &tiny_skia::PixmapPaint {
-                quality: tiny_skia::FilterQuality::Bilinear,
-                ..tiny_skia::PixmapPaint::default()
+    let detail = if css.get().copied().unwrap_or(false) {
+        border_detail(flat, scale_factor, (quad.bounds * transformation).size())
+    } else {
+        1.0
+    };
+    if detail <= 1.0 {
+        if let Some((picture, x, y)) = drawn_upright(engine, quad, background, css, transformation)
+        {
+            pixels.draw_pixmap(
+                0,
+                0,
+                picture.as_ref(),
+                &tiny_skia::PixmapPaint {
+                    quality: tiny_skia::FilterQuality::Bilinear,
+                    ..tiny_skia::PixmapPaint::default()
+                },
+                tiny_skia::Transform::from_translate(x, y).post_concat(flat),
+                Some(clip),
+            );
+        }
+        return true;
+    }
+    // Drawn finer, its corners still round to the page's pixels.
+    let scale = transformation.scale_factor();
+    let [top, right, bottom, left] = quad.border.widths().map(|width| width > 0.0);
+    let between = [top && left, top && right, bottom && right, bottom && left];
+    let mut radius = <[f32; 4]>::from(quad.border.radius);
+    for (radius, between) in radius.iter_mut().zip(between) {
+        if between {
+            *radius = (*radius * scale + 1.0e-4).floor() / scale;
+        }
+    }
+    let quad = &Quad {
+        border: crate::core::Border {
+            radius: crate::core::border::Radius {
+                top_left: radius[0],
+                top_right: radius[1],
+                bottom_right: radius[2],
+                bottom_left: radius[3],
             },
-            tiny_skia::Transform::from_translate(x, y).post_concat(flat),
-            Some(clip),
-        );
+            ..quad.border
+        },
+        ..*quad
+    };
+    let transformation = Transformation::scale(detail) * transformation;
+    let Some((mut picture, x, y)) = drawn_upright(engine, quad, background, css, transformation)
+    else {
+        return true;
+    };
+    // The cached pieces reach to the box's edge, and the edge itself is
+    // smoothed where it lands rather than in the picture.
+    let local = quad.bounds * transformation;
+    stretch_edges(
+        &mut picture,
+        local.x - x,
+        local.y - y,
+        local.width,
+        local.height,
+    );
+    let place = tiny_skia::Transform::from_scale(1.0 / detail, 1.0 / detail).post_concat(flat);
+    if let Some(back) = place.invert() {
+        sample_smoothed(&picture, x, y, local, back, place, pixels, clip);
     }
     true
+}
+
+/// Puts down a picture whose corner is at `(x, y)` before `place`, sampling
+/// it bilinearly, and smooths the edge of the box `local` it holds where it
+/// lands, as WebRender smooths the edge of a transformed piece.
+#[allow(clippy::too_many_arguments)]
+fn sample_smoothed(
+    picture: &tiny_skia::Pixmap,
+    x: f32,
+    y: f32,
+    local: Rectangle,
+    back: tiny_skia::Transform,
+    place: tiny_skia::Transform,
+    pixels: &mut tiny_skia::PixmapMut<'_>,
+    mask: &tiny_skia::Mask,
+) {
+    let Some(rect) = tiny_skia::Rect::from_xywh(local.x, local.y, local.width, local.height) else {
+        return;
+    };
+    let Some(path) = tiny_skia::PathBuilder::from_rect(rect).transform(place) else {
+        return;
+    };
+    let frame = Rectangle::with_size(Size::new(pixels.width() as f32, pixels.height() as f32));
+    let Some(shown) = rectangle(path.bounds()).expand(1.0).intersection(&frame) else {
+        return;
+    };
+    // How far one pixel reaches in the picture, as a shader's fwidth.
+    let reach = (back.sx.abs() + back.kx.abs()).hypot(back.ky.abs() + back.sy.abs());
+    let range = 0.35355 * reach;
+    let (w, h) = (picture.width() as i32, picture.height() as i32);
+    let texels = picture.pixels();
+    let texel = |i: i32, j: i32| -> [f32; 4] {
+        let c = texels[(j.clamp(0, h - 1) * w + i.clamp(0, w - 1)) as usize];
+        [c.red(), c.green(), c.blue(), c.alpha()].map(f32::from)
+    };
+    let width = pixels.width() as usize;
+    let coverage = mask.data();
+    let out = pixels.pixels_mut();
+    for py in shown.y.floor() as usize..(shown.y + shown.height).ceil() as usize {
+        for px in shown.x.floor() as usize..(shown.x + shown.width).ceil() as usize {
+            let index = py * width + px;
+            let cover = f32::from(coverage[index]) / 255.0;
+            if cover <= 0.0 {
+                continue;
+            }
+            let (cx, cy) = (px as f32 + 0.5, py as f32 + 0.5);
+            let u = back.sx * cx + back.kx * cy + back.tx;
+            let v = back.ky * cx + back.sy * cy + back.ty;
+            // The distance outside the box, negative inside, as WebRender's
+            // signed_distance_rect, smoothed as its distance_aa.
+            let (dx, dy) = (
+                (local.x - u).max(u - local.x - local.width),
+                (local.y - v).max(v - local.y - local.height),
+            );
+            let distance = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0);
+            let along = distance / range;
+            let edge = if along <= -0.5 + 1.0e-4 {
+                1.0
+            } else if along >= 0.5 - 1.0e-4 {
+                continue;
+            } else {
+                0.5 + along * (0.843_102_7 * along * along - 1.144_536)
+            };
+            let (u, v) = (u - x - 0.5, v - y - 0.5);
+            let (i, j) = (u.floor(), v.floor());
+            let (fu, fv) = (u - i, v - j);
+            let (i, j) = (i as i32, j as i32);
+            let [a, b, c, d] = [
+                texel(i, j),
+                texel(i + 1, j),
+                texel(i, j + 1),
+                texel(i + 1, j + 1),
+            ];
+            let mut color = [0.0; 4];
+            for k in 0..4 {
+                color[k] = ((a[k] * (1.0 - fu) + b[k] * fu) * (1.0 - fv)
+                    + (c[k] * (1.0 - fu) + d[k] * fu) * fv)
+                    * cover
+                    * edge;
+            }
+            if color[3] <= 0.0 {
+                continue;
+            }
+            let under = out[index];
+            let keep = 1.0 - color[3] / 255.0;
+            let blend =
+                |top: f32, below: u8| (top + f32::from(below) * keep).round().min(255.0) as u8;
+            let alpha = blend(color[3], under.alpha());
+            if let Some(pixel) = tiny_skia::PremultipliedColorU8::from_rgba(
+                blend(color[0], under.red()).min(alpha),
+                blend(color[1], under.green()).min(alpha),
+                blend(color[2], under.blue()).min(alpha),
+                alpha,
+            ) {
+                out[index] = pixel;
+            }
+        }
+    }
+}
+
+/// Repeats the outermost whole rows and columns of a box drawn into a
+/// picture at `(left, top)`, `width` by `height`, out to the picture's edge.
+fn stretch_edges(picture: &mut tiny_skia::Pixmap, left: f32, top: f32, width: f32, height: f32) {
+    let (w, h) = (picture.width() as usize, picture.height() as usize);
+    if w == 0 || h == 0 {
+        return;
+    }
+    let first_x = (left.ceil() as usize).min(w - 1);
+    let last_x = (((left + width).floor() as usize).max(first_x + 1) - 1).min(w - 1);
+    let first_y = (top.ceil() as usize).min(h - 1);
+    let last_y = (((top + height).floor() as usize).max(first_y + 1) - 1).min(h - 1);
+    let texels = picture.pixels_mut();
+    for row in 0..h {
+        let line = &mut texels[row * w..(row + 1) * w];
+        let (start, end) = (line[first_x], line[last_x]);
+        line[..first_x].fill(start);
+        line[last_x + 1..].fill(end);
+    }
+    for row in 0..first_y {
+        texels.copy_within(first_y * w..(first_y + 1) * w, row * w);
+    }
+    for row in last_y + 1..h {
+        texels.copy_within(last_y * w..(last_y + 1) * w, row * w);
+    }
+}
+
+/// How many times finer than the device's pixels Firefox draws a border it
+/// puts down through `flat`: WebRender caches it at the larger of the
+/// matrix's two scales, each rounded to a power of two, per CSS pixel, and
+/// at most 2048 pixels across; never coarser than the device. `size` is the
+/// box in device pixels.
+fn border_detail(flat: tiny_skia::Transform, scale_factor: f32, size: Size) -> f32 {
+    let major = flat.sx.hypot(flat.ky);
+    let det = (flat.sx * flat.sy - flat.kx * flat.ky).abs();
+    if major <= 0.0 || det <= 0.0 {
+        return 1.0;
+    }
+    let power = |scale: f32| {
+        let (scale, inverse) = if scale < 1.0 {
+            (1.0 / scale, true)
+        } else {
+            (scale, false)
+        };
+        let power = scale.log2();
+        let power = if (power - power.round()).abs() < 1.0e-5 {
+            power.round()
+        } else if inverse {
+            power.floor()
+        } else {
+            power.ceil()
+        };
+        let scale = power.exp2();
+        if inverse { 1.0 / scale } else { scale }
+    };
+    let cached = power(major).max(power(det / major)) / scale_factor;
+    let most = 2048.0 / size.width.max(size.height);
+    cached.min(most).max(1.0)
 }
 
 /// Whether a browser draws a quad under a rotation, skew or perspective from
