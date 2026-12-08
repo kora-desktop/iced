@@ -33,6 +33,27 @@ pub enum Item {
     },
 }
 
+#[cfg(feature = "css")]
+impl Item {
+    /// Around the text this item lays out, measured with `cache`.
+    pub fn bounds(&self, cache: &mut BufferCache) -> Option<Rectangle> {
+        let (transformation, text) = match self {
+            Self::Group {
+                transformation,
+                text,
+            } => (transformation, text.as_slice()),
+            Self::Cached {
+                transformation,
+                cache,
+            } => (transformation, &cache.text[..]),
+        };
+        text.iter()
+            .filter_map(|text| text.laid_out(cache))
+            .map(|bounds| bounds * *transformation)
+            .reduce(|a, b| a.union(&b))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Cache {
     id: Id,

@@ -35,7 +35,7 @@ masks@1.25 25
 masks@1.5 0
 masks@2 0
 tiles@1 0
-tiles@1.25 876
+tiles@1.25 120
 tiles@1.5 0
 tiles@2 0
 gradients@1 1710

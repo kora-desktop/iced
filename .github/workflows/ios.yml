@@ -48,3 +48,23 @@ jobs:
             ${{ runner.temp }}/ios-demo/shots
             ${{ runner.temp }}/ios-demo/*.log
             ${{ runner.temp }}/ios-demo/*.txt
+  metal-libraries:
+    name: Precompiled Metal libraries are current
+    # macOS 26 reports MSL 4.0; the sources and their keys depend on it.
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup default 1.95.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Compare the pipelines' sources with the libraries
+        run: ICED_METAL_SOURCES_OUT="$RUNNER_TEMP/metal-sources" wgpu/metal/check.sh
+      - name: Upload the generated sources
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: metal-sources
+          path: ${{ runner.temp }}/metal-sources

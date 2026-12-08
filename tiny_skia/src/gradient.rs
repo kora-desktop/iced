@@ -11,6 +11,8 @@ pub struct Sampled {
     pixmap: tiny_skia::Pixmap,
     /// From a pixel to the quad's own coordinates.
     transform: tiny_skia::Transform,
+    /// Whether its pixels are the canvas's own, worked out through a warp.
+    on_canvas: bool,
 }
 
 impl Sampled {
@@ -19,7 +21,7 @@ impl Sampled {
         tiny_skia::Pattern::new(
             self.pixmap.as_ref(),
             tiny_skia::SpreadMode::Pad,
-            if smooth {
+            if smooth && !self.on_canvas {
                 tiny_skia::FilterQuality::Bilinear
             } else {
                 tiny_skia::FilterQuality::Nearest
@@ -31,7 +33,8 @@ impl Sampled {
 }
 
 /// Works out a gradient over the part of `bounds` that shows, for a quad that was
-/// `placed` before it moved to whole pixels. Returns `None` if
+/// `placed` before it moved to whole pixels, and that lands on the canvas
+/// through `warp`, if any, clipped there to `clip`. Returns `None` if
 /// tiny-skia can draw it, none of it shows, or the `css` feature is off.
 pub fn sample(
     gradient: &Gradient,
@@ -39,6 +42,7 @@ pub fn sample(
     placed: Rectangle,
     snap: bool,
     transformation: Transformation,
+    warp: Option<tiny_skia::Transform>,
     clip: Rectangle,
     css: bool,
 ) -> Option<Sampled> {
@@ -76,10 +80,24 @@ pub fn sample(
         return None;
     }
 
+    // A browser repeats a tile for each pixel of the canvas, so the seams of
+    // turned tiles stay sharp; they are worked out there.
+    let through = warp.filter(|_| tile.is_some());
+    let drawn = bounds * transformation;
+    let to_quad = match through {
+        Some(warp) => crate::engine::into_transform(transformation)
+            .post_concat(warp)
+            .invert()?,
+        None => crate::engine::into_transform(transformation.inverse()),
+    };
     // Past the edges, for what antialiasing touches.
-    let shown = (bounds * transformation)
-        .expand(1.0)
-        .intersection(&clip.expand(1.0))?;
+    let shown = match (through, warp) {
+        (Some(warp), _) => crate::engine::warped_bounds(drawn, warp)?
+            .expand(1.0)
+            .intersection(&clip.expand(1.0))?,
+        (None, Some(_)) => drawn.expand(1.0),
+        (None, None) => drawn.expand(1.0).intersection(&clip.expand(1.0))?,
+    };
     let (left, top) = (shown.x.floor(), shown.y.floor());
     let width = ((shown.x + shown.width).ceil() - left) as u32;
     let height = ((shown.y + shown.height).ceil() - top) as u32;
@@ -118,7 +136,6 @@ pub fn sample(
         let y = (point.y - corner.y).rem_euclid(tile.step.height.max(size.height));
         (x < size.width && y < size.height).then_some(Point::new(corner.x + x, corner.y + y))
     };
-    let inverse = transformation.inverse();
     let wheel = matches!(gradient, Gradient::Conic(_)) && !clockwise && !special;
     let color = |point: Point| {
         let at = place(point);
@@ -139,7 +156,9 @@ pub fn sample(
     for (index, pixel) in pixmap.pixels_mut().iter_mut().enumerate() {
         let x = left + (index as u32 % width) as f32 + 0.5;
         let y = top + (index as u32 / width) as f32 + 0.5;
-        let Some(point) = in_tile(Point::new(x, y) * inverse) else {
+        let mut at = [tiny_skia::Point::from_xy(x, y)];
+        to_quad.map_points(&mut at);
+        let Some(point) = in_tile(Point::new(at[0].x, at[0].y)) else {
             continue;
         };
         let [r, g, b, a] = match texels {
@@ -176,11 +195,10 @@ pub fn sample(
         }
     }
 
-    let corner = Point::new(left, top) * inverse;
-    let scale = inverse.scale_factor();
     Some(Sampled {
         pixmap,
-        transform: tiny_skia::Transform::from_row(scale, 0.0, 0.0, scale, corner.x, corner.y),
+        transform: tiny_skia::Transform::from_translate(left, top).post_concat(to_quad),
+        on_canvas: through.is_some(),
     })
 }
 
