@@ -74,6 +74,9 @@ fn solid_vs_main(input: SolidVertexInput) -> SolidVertexOutput {
     );
 
     out.position = to_clip(transform * vec4<f32>(vertex_position(input.vertex_index), 0.0, 1.0));
+    // css:begin
+    out.position = to_clip(vec4<f32>(grown_corner(pos, scale, vertex_position(input.vertex_index)), 0.0, 1.0));
+    // css:end
     out.color = premultiply(input.color);
     out.border_color = premultiply(input.border_color);
     out.pos = input.pos * globals.scale + pos_snap;
@@ -103,7 +106,11 @@ fn solid_vs_main(input: SolidVertexInput) -> SolidVertexOutput {
 fn solid_fs_main(
     input: SolidVertexOutput
 ) -> @location(0) vec4<f32> {
-    let local_pos = to_local(input.position.xy);
+    // css:begin
+    let exact_pos = to_local(input.position.xy);
+    let local_pos = inside_layer(exact_pos);
+    // css:end
+    // css:off     let local_pos = to_local(input.position.xy);
     var dist = rounded_box_sdf(
         -(local_pos - input.pos - input.scale * 0.5) * 2.0,
         input.scale,
@@ -136,6 +143,7 @@ fn solid_fs_main(
             dist = warped.x;
             padding_dist = warped.y;
         }
+        padding_dist = padding_on_target(local_pos, input.pos, input.scale, input.border_radius, bw, padding_dist);
         // css:end
     }
 
@@ -171,7 +179,10 @@ fn solid_fs_main(
     let quad_color = mixed_color * quad_alpha;
 
     // Trim the fragment (fill + shadow) to the layer's rounded clip.
-    let clip_a = layer_clip_alpha(local_pos);
+    // css:begin
+    let clip_a = layer_clip_alpha(exact_pos);
+    // css:end
+    // css:off     let clip_a = layer_clip_alpha(local_pos);
 
     // An outset shadow is only painted outside the box.
     if input.shadow_color.a > 0.0 && !bool(input.shadow_inset) && quad_alpha < 1.0 {
@@ -197,7 +208,11 @@ fn solid_fs_main(
 fn solid_fs_plain(
     input: SolidVertexOutput
 ) -> @location(0) vec4<f32> {
-    let local_pos = to_local(input.position.xy);
+    // css:begin
+    let exact_pos = to_local(input.position.xy);
+    let local_pos = inside_layer(exact_pos);
+    // css:end
+    // css:off     let local_pos = to_local(input.position.xy);
     var dist = rounded_box_sdf(
         -(local_pos - input.pos - input.scale * 0.5) * 2.0,
         input.scale,
@@ -226,11 +241,15 @@ fn solid_fs_plain(
             dist = warped.x;
             padding_dist = warped.y;
         }
+        padding_dist = padding_on_target(local_pos, input.pos, input.scale, input.border_radius, bw, padding_dist);
         // css:end
         mixed_color = border_over(input.color, input.border_color, border_fraction(dist, padding_dist) * 1.0);
     }
 
-    return mixed_color * edge_coverage(dist) * layer_clip_alpha(local_pos);
+    // css:begin
+    return mixed_color * edge_coverage(dist) * layer_clip_alpha(exact_pos);
+    // css:end
+    // css:off     return mixed_color * edge_coverage(dist) * layer_clip_alpha(local_pos);
 }
 
 // Quads with no shadow or dash, unclipped, as nine cells: the middle one, whose pixels are all

@@ -6,10 +6,10 @@ nested@1 148
 nested@1.25 505
 nested@1.5 274
 nested@2 359
-perspective@1 13
-perspective@1.25 613
-perspective@1.5 338
-perspective@2 183
+perspective@1 11
+perspective@1.25 536
+perspective@1.5 15
+perspective@2 20
 pictures@1 18
 pictures@1.25 0
 pictures@1.5 6
