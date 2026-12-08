@@ -35,7 +35,7 @@ masks@1.25 25
 masks@1.5 0
 masks@2 0
 tiles@1 0
-tiles@1.25 1430
+tiles@1.25 1170
 tiles@1.5 0
 tiles@2 0
 gradients@1 1710
@@ -158,7 +158,7 @@ tiles-more@1 528
 tiles-more@1.25 165
 tiles-more@1.5 585
 tiles-more@2 516
-tiles-group@1 11533
-tiles-group@1.25 12491
-tiles-group@1.5 20182
-tiles-group@2 21361
+tiles-group@1 3807
+tiles-group@1.25 6727
+tiles-group@1.5 6989
+tiles-group@2 6225
