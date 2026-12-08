@@ -249,7 +249,11 @@ fn along(
             Box::new(move |point| {
                 let from = point - center;
                 let y = if clockwise { from.y } else { -from.y };
-                let turn = if css { browser_atan2(y, from.x) } else { y.atan2(from.x) };
+                let turn = if css {
+                    browser_atan2(y, from.x)
+                } else {
+                    y.atan2(from.x)
+                };
                 ((turn - angle.0) / TAU).rem_euclid(1.0)
             })
         }
