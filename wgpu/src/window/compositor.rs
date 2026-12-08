@@ -507,6 +507,13 @@ async fn instance_for(backends: wgpu::Backends, display: Option<Display>) -> wgp
         && backends != wgpu::Backends::VULKAN
         && std::env::var_os("WGPU_BACKEND").is_none()
     {
+        // Starting a Vulkan driver to learn again that it fails costs every launch tens of ms.
+        let remembered = crate::graphics::disk_cache::directory().map(known_bad_vulkan::file);
+
+        if remembered.as_deref().is_some_and(known_bad_vulkan::read) {
+            return new_instance(backends.difference(wgpu::Backends::VULKAN), display).await;
+        }
+
         let vulkan = new_instance(wgpu::Backends::VULKAN, display).await;
         let options = wgpu::RequestAdapterOptions {
             power_preference: power_preference(),
@@ -523,6 +530,10 @@ async fn instance_for(backends: wgpu::Backends, display: Option<Display>) -> wgp
             }
 
             log::warn!("{} on Vulkan is known to fail; drawing with GL", info.name);
+
+            if let Some(file) = remembered {
+                known_bad_vulkan::write(&file, &info);
+            }
 
             return new_instance(backends.difference(wgpu::Backends::VULKAN), display).await;
         }
@@ -582,13 +593,45 @@ impl wgpu::rwh::HasDisplayHandle for Display {
 /// Like Flutter's Impeller, Vulkan on PowerVR GPUs older than the CXT series: building a
 /// pipeline runs out of memory there, which loses the device.
 fn known_bad(info: &wgpu::AdapterInfo) -> bool {
+    info.backend == wgpu::Backend::Vulkan && known_bad_on_vulkan(info.vendor, &info.name)
+}
+
+fn known_bad_on_vulkan(vendor: u32, name: &str) -> bool {
     const IMAGINATION: u32 = 0x1010;
 
-    info.backend == wgpu::Backend::Vulkan
-        && info.vendor == IMAGINATION
-        && !["CXT", "DXT"]
-            .iter()
-            .any(|series| info.name.contains(series))
+    vendor == IMAGINATION && !["CXT", "DXT"].iter().any(|series| name.contains(series))
+}
+
+/// The Vulkan adapter found known to fail, kept in the cache directory so later launches go
+/// straight to GL. Its vendor and name are checked against [`known_bad_on_vulkan`] again on every
+/// read, so a change to that list takes effect. Any rule beyond vendor and name (a driver version,
+/// say) must also be saved in the file, or the cache would skip it.
+#[cfg(any(test, target_os = "android"))]
+mod known_bad_vulkan {
+    use std::path::{Path, PathBuf};
+
+    pub fn file(directory: &Path) -> PathBuf {
+        directory.join("iced_wgpu-known-bad-vulkan.txt")
+    }
+
+    /// Whether `file` names an adapter that is still known to fail.
+    pub fn read(file: &Path) -> bool {
+        let Ok(text) = std::fs::read_to_string(file) else {
+            return false;
+        };
+        let Some((vendor, name)) = text.split_once(' ') else {
+            return false;
+        };
+
+        u32::from_str_radix(vendor, 16)
+            .is_ok_and(|vendor| super::known_bad_on_vulkan(vendor, name.trim_end()))
+    }
+
+    pub fn write(file: &Path, info: &wgpu::AdapterInfo) {
+        if let Err(error) = std::fs::write(file, format!("{:x} {}\n", info.vendor, info.name)) {
+            log::warn!("Remembering the Vulkan adapter known to fail: {error}");
+        }
+    }
 }
 
 /// `adapter`, or the first adapter of another of the `backends` that can draw to `surface`
@@ -1441,5 +1484,39 @@ mod driver_tests {
             0x13B5,
             wgpu::Backend::Vulkan
         )));
+    }
+
+    #[test]
+    fn a_vulkan_adapter_known_to_fail_is_remembered() {
+        use super::known_bad_vulkan::{file, read, write};
+
+        let directory =
+            std::env::temp_dir().join(format!("iced-known-bad-vulkan-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("create a test directory");
+        let file = file(&directory);
+
+        assert!(!read(&file), "nothing remembered yet");
+
+        write(
+            &file,
+            &adapter("PowerVR Rogue GE8320", 0x1010, wgpu::Backend::Vulkan),
+        );
+        assert!(read(&file));
+
+        // A later list that no longer names the adapter probes Vulkan again.
+        write(
+            &file,
+            &adapter(
+                "PowerVR D-Series DXT-48-1536",
+                0x1010,
+                wgpu::Backend::Vulkan,
+            ),
+        );
+        assert!(!read(&file));
+
+        std::fs::write(&file, "not a vendor").expect("write the file");
+        assert!(!read(&file));
+
+        std::fs::remove_dir_all(&directory).expect("remove the test directory");
     }
 }
