@@ -1905,7 +1905,7 @@ mod tests {
                     .color(Color::from_rgb(0.0, 0.0, 1.0)),
                 ..Quad::default()
             },
-            &Background::Color(Color::from_rgb(1.0, 0.0, 0.0)),
+            &Background::Color(Color::from_rgb(0.0, 1.0, 0.0)),
             Transformation::IDENTITY,
             &mut pixmap.as_mut(),
             &mut mask,
@@ -1915,17 +1915,19 @@ mod tests {
             crate::core::css::Only::default(),
         );
 
-        // Along the rounded corner every edge pixel is part covered.
-        for y in 10..22 {
-            for x in 10..22 {
-                let pixel = pixmap.pixel(x, y).unwrap();
-                if pixel.alpha() < 255 {
-                    assert_eq!(pixel.red(), 0, "fill shows at ({x}, {y}): {pixel:?}");
-                }
-            }
-        }
+        // Along the rounded corner, the outline's part-covered pixels are
+        // border, give or take rounding (the old way left up to a quarter of
+        // the fill there).
+        let worst = (10..22)
+            .flat_map(|y| (10..22).map(move |x| (x, y)))
+            .map(|(x, y)| pixmap.pixel(x, y).unwrap())
+            .filter(|pixel| pixel.alpha() < 255)
+            .map(|pixel| pixel.green())
+            .max()
+            .unwrap_or(0);
+        assert!(worst <= 2, "fill shows on the outline's edge: {worst}");
         // Inside the border, the fill is still there.
-        assert_eq!(pixmap.pixel(40, 30).unwrap().red(), 255);
+        assert_eq!(pixmap.pixel(40, 30).unwrap().green(), 255);
     }
 
     /// A quad that asks to be snapped fills whole device pixels, as the wgpu
