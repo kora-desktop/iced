@@ -130,6 +130,13 @@ fn solid_fs_main(
                 bw
             );
         }
+        // css:begin
+        let warped = warped_distances(local_pos, input.pos, input.scale, input.border_radius, bw, input.border_color, input.border_dash);
+        if globals.clip_count > 0u && warped.z > 0.0 {
+            dist = warped.x;
+            padding_dist = warped.y;
+        }
+        // css:end
     }
 
     // An inset shadow goes over the background and under the border.
@@ -213,6 +220,13 @@ fn solid_fs_plain(
                 bw
             );
         }
+        // css:begin
+        let warped = warped_distances(local_pos, input.pos, input.scale, input.border_radius, bw, input.border_color, input.border_dash);
+        if globals.clip_count > 0u && warped.z > 0.0 {
+            dist = warped.x;
+            padding_dist = warped.y;
+        }
+        // css:end
         mixed_color = border_over(input.color, input.border_color, border_fraction(dist, padding_dist) * 1.0);
     }
 
