@@ -344,6 +344,40 @@ fn textured(
     if !upright_pieces(quad) {
         return false;
     }
+    // Its corners round to the page's pixels on each axis, wherever the
+    // picture lands.
+    let scale = transformation.scale_factor();
+    engine.css_axes = Some((
+        flat.sx.hypot(flat.ky) * scale,
+        flat.kx.hypot(flat.sy) * scale,
+    ));
+    let drawn = textured_pieces(
+        engine,
+        quad,
+        background,
+        css,
+        transformation,
+        scale_factor,
+        flat,
+        pixels,
+        clip,
+    );
+    engine.css_axes = None;
+    drawn
+}
+
+#[allow(clippy::too_many_arguments)]
+fn textured_pieces(
+    engine: &mut Engine,
+    quad: &Quad,
+    background: &Background,
+    css: crate::core::css::Only<bool>,
+    transformation: Transformation,
+    scale_factor: f32,
+    flat: tiny_skia::Transform,
+    pixels: &mut tiny_skia::PixmapMut<'_>,
+    clip: &tiny_skia::Mask,
+) -> bool {
     let detail = if css.get().copied().unwrap_or(false) {
         border_detail(flat, scale_factor, (quad.bounds * transformation).size())
     } else {
@@ -366,28 +400,6 @@ fn textured(
         }
         return true;
     }
-    // Drawn finer, its corners still round to the page's pixels.
-    let scale = transformation.scale_factor();
-    let [top, right, bottom, left] = quad.border.widths().map(|width| width > 0.0);
-    let between = [top && left, top && right, bottom && right, bottom && left];
-    let mut radius = <[f32; 4]>::from(quad.border.radius);
-    for (radius, between) in radius.iter_mut().zip(between) {
-        if between {
-            *radius = (*radius * scale + 1.0e-4).floor() / scale;
-        }
-    }
-    let quad = &Quad {
-        border: crate::core::Border {
-            radius: crate::core::border::Radius {
-                top_left: radius[0],
-                top_right: radius[1],
-                bottom_right: radius[2],
-                bottom_left: radius[3],
-            },
-            ..quad.border
-        },
-        ..*quad
-    };
     let transformation = Transformation::scale(detail) * transformation;
     let Some((mut picture, x, y)) = drawn_upright(engine, quad, background, css, transformation)
     else {
