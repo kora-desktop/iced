@@ -48,7 +48,11 @@ fn gradient_vs_main(input: GradientVertexInput) -> GradientVertexOutput {
     // Unpack flags: x = shadow_inset, y = shadow_spread_radius (bitcast), z = snap, w = border_only
     let shadow_inset = bool(input.flags.x);
     let shadow_spread_radius = bitcast<f32>(input.flags.y);
-    let snap = bool(input.flags.z);
+    // css:begin
+    // The second bit marks a CSS box.
+    let snap = (input.flags.z & 1u) != 0u;
+    // css:end
+    // css:off     let snap = bool(input.flags.z);
 
     let box_pos = input.position_and_scale.xy * globals.scale;
     let box_size = input.position_and_scale.zw * globals.scale;
@@ -106,8 +110,17 @@ fn gradient_vs_main(input: GradientVertexInput) -> GradientVertexOutput {
     // Store original position/scale (without shadow expansion) for proper gradient sampling
     out.position_and_scale = vec4<f32>(input.position_and_scale.xy * globals.scale + pos_snap, input.position_and_scale.zw * globals.scale + scale_snap);
     out.border_color = premultiply(input.border_color);
-    out.border_radius = border_radius * globals.scale;
     out.border_widths = snap_border_widths(input.border_widths * globals.scale);
+    out.border_radius = corner_radii(
+        border_radius * globals.scale,
+        out.border_widths,
+        // css:begin
+        // Only a CSS box takes a browser's corners.
+        select(vec4(0.0), input.border_color, (input.flags.z & 2u) != 0u),
+        // css:end
+        // css:off         input.border_color,
+        input.border_dash,
+    );
     out.shadow_color = premultiply(input.shadow_color);
     out.shadow_offset = input.shadow.xy * globals.scale;
     out.shadow_blur_spread_dash = vec4<f32>(

@@ -631,10 +631,18 @@ fn masks(renderer: &mut impl Target) {
         bounds,
         |renderer| card(renderer, bounds, "Fade out"),
         |renderer| {
-            fill(
-                renderer,
-                bounds,
-                across(90.0, Color::BLACK, Color::TRANSPARENT),
+            // A mask is painted like a background: inside the rounded border box.
+            let Background::Gradient(fade) = across(90.0, Color::BLACK, Color::TRANSPARENT) else {
+                unreachable!()
+            };
+            renderer.fill_quad(
+                Quad {
+                    bounds,
+                    border: border::rounded(10.0),
+                    snap: true,
+                    ..Quad::default()
+                },
+                Background::Gradient(fade.premultiplied().rounded()),
             );
         },
     );
@@ -952,7 +960,7 @@ fn backdrop(renderer: &mut impl Target) {
         fade_end: 1.0,
         saturation: 1.5,
         software: true,
-        snap: false,
+        snap: true,
     });
     renderer.with_post_blur_layer(bounds, |renderer| {
         renderer.fill_quad(

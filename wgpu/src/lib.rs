@@ -75,6 +75,8 @@ mod image;
 mod blur_tests;
 #[cfg(test)]
 mod health_tests;
+#[cfg(all(test, feature = "image"))]
+mod image_edge_tests;
 #[cfg(all(test, feature = "image", feature = "svg"))]
 mod image_order_tests;
 #[cfg(all(test, feature = "image"))]
@@ -122,6 +124,8 @@ pub struct Renderer {
     default_text_size: Pixels,
     layers: layer::Stack,
     scale_factor: Option<f32>,
+    /// How many CSS scopes the quads drawn now are in.
+    css: core::css::Only<usize>,
     groups: graphics::opacity::Groups,
     group_pool: group::Pool,
     /// For each picture drawn straight onto the target below, where it can
@@ -231,6 +235,7 @@ impl Renderer {
             default_text_size,
             layers: layer::Stack::new(),
             scale_factor: None,
+            css: core::css::Only::default(),
             groups: graphics::opacity::Groups::new(),
             group_pool: group::Pool::default(),
             direct: Vec::new(),
@@ -773,6 +778,7 @@ impl Renderer {
                     encoder,
                     &mut self.image_cache.borrow_mut(),
                     &layer.images,
+                    core::css::Only::new(layer.css_images.get().map_or(&[][..], Vec::as_slice)),
                     viewport.projection(),
                     scale_factor,
                 );
@@ -2710,7 +2716,27 @@ impl core::Renderer for Renderer {
         } else {
             quad
         };
-        layer.draw_quad(quad, background.into(), transformation);
+        let css = self.css.get().is_some_and(|depth| *depth > 0);
+        layer.draw_quad(
+            quad,
+            background.into(),
+            transformation,
+            core::css::Only::new(css),
+        );
+    }
+
+    #[cfg(feature = "css")]
+    fn start_css(&mut self) {
+        if let Some(depth) = self.css.get_mut() {
+            *depth += 1;
+        }
+    }
+
+    #[cfg(feature = "css")]
+    fn end_css(&mut self) {
+        if let Some(depth) = self.css.get_mut() {
+            *depth = depth.saturating_sub(1);
+        }
     }
 
     #[cfg(feature = "css")]
@@ -3219,6 +3245,10 @@ impl core::image::Renderer for Renderer {
     fn draw_image(&mut self, image: core::Image, bounds: Rectangle, clip_bounds: Rectangle) {
         let (layer, transformation) = self.layers.current_mut();
         layer.draw_raster(image, bounds, clip_bounds, transformation);
+        #[cfg(feature = "css")]
+        if self.css.get().is_some_and(|depth| *depth > 0) {
+            layer.mark_css_image();
+        }
     }
 }
 
@@ -3231,6 +3261,10 @@ impl core::svg::Renderer for Renderer {
     fn draw_svg(&mut self, svg: core::Svg, bounds: Rectangle, clip_bounds: Rectangle) {
         let (layer, transformation) = self.layers.current_mut();
         layer.draw_svg(svg, bounds, clip_bounds, transformation);
+        #[cfg(feature = "css")]
+        if self.css.get().is_some_and(|depth| *depth > 0) {
+            layer.mark_css_image();
+        }
     }
 }
 

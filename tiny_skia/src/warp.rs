@@ -230,6 +230,7 @@ pub fn draw_layer(
         ),
     };
     for (index, (quad, background)) in layer.quads.iter().enumerate() {
+        let css = crate::core::css::Only::new(layer.is_css(index));
         while let Some((_, panel)) = panels.next_if(|(quads, _)| *quads <= index) {
             draw_panel(*panel, pixels);
         }
@@ -269,6 +270,7 @@ pub fn draw_layer(
                         engine,
                         quad,
                         background,
+                        css,
                         Transformation::scale(scale_factor) * layout,
                         flat,
                         pixels,
@@ -286,6 +288,7 @@ pub fn draw_layer(
                     bounds,
                     true,
                     Some(flat),
+                    css,
                 );
             }
             None if matches!(background, Background::Color(_))
@@ -309,7 +312,7 @@ pub fn draw_layer(
                     ..*quad
                 };
                 if let Some((picture, x, y)) =
-                    drawn_upright(engine, quad, background, transformation)
+                    drawn_upright(engine, quad, background, css, transformation)
                 {
                     sample_through(&picture, x, y, pixels, &mask, bounds, warp);
                 }
@@ -330,6 +333,7 @@ fn textured(
     engine: &mut Engine,
     quad: &Quad,
     background: &Background,
+    css: crate::core::css::Only<bool>,
     transformation: Transformation,
     flat: tiny_skia::Transform,
     pixels: &mut tiny_skia::PixmapMut<'_>,
@@ -338,7 +342,7 @@ fn textured(
     if !upright_pieces(quad) {
         return false;
     }
-    if let Some((picture, x, y)) = drawn_upright(engine, quad, background, transformation) {
+    if let Some((picture, x, y)) = drawn_upright(engine, quad, background, css, transformation) {
         pixels.draw_pixmap(
             0,
             0,
@@ -370,6 +374,7 @@ fn drawn_upright(
     engine: &mut Engine,
     quad: &Quad,
     background: &Background,
+    css: crate::core::css::Only<bool>,
     transformation: Transformation,
 ) -> Option<(tiny_skia::Pixmap, f32, f32)> {
     let local = quad.bounds * transformation;
@@ -393,6 +398,7 @@ fn drawn_upright(
         Rectangle::new(crate::core::Point::ORIGIN, Size::new(width, height)),
         false,
         None,
+        css,
     );
     Some((picture, x, y))
 }
