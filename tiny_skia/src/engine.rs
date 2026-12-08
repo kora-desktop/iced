@@ -704,7 +704,9 @@ impl Engine {
                     );
                 }
 
-                let center = physical_bounds.center();
+                // Turned on its own centre, as wgpu turns it; the clip bounds
+                // can be a whole canvas or a card around it.
+                let center = drawn.center();
                 let radians = f32::from(image.rotation);
 
                 let transform = tiny_skia::Transform::identity().post_rotate_at(
