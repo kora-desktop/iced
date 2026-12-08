@@ -42,15 +42,69 @@ pub enum Mark {
     },
 }
 
+/// Puts the widths of the border of a [`Panel`] drawn scaled by `scale` on
+/// whole pixels, as a browser lays the box out on the pixel grid before it
+/// scales it and draws its edges on the grid again.
+pub fn scaled(mut panel: Panel, scale: f32, scale_factor: f32) -> Panel {
+    if (scale - 1.0).abs() < 1.0e-6 || scale <= 0.0 {
+        return panel;
+    }
+    for side in &mut panel.sides {
+        let laid = whole(side.width * scale_factor);
+        if laid > 0.0 {
+            side.width = (laid * scale).round().max(1.0) / (scale * scale_factor);
+        }
+    }
+    panel
+}
+
+/// A width on whole pixels, as a browser lays a border out.
+fn whole(width: f32) -> f32 {
+    if width > 0.0 && width < 1.0 {
+        1.0
+    } else {
+        (width + 1.0e-3).floor().max(0.0)
+    }
+}
+
 /// The most dots or dashes in a corner.
 const MOST: usize = 256;
 
 impl Shape {
     /// Puts a [`Panel`] on the pixel grid, or nothing if it covers no pixel.
     pub fn new(panel: Panel, scale_factor: f32) -> Option<Self> {
-        let panel = panel.fitted() * Transformation::scale(scale_factor);
+        Self::placed(panel, scale_factor, true)
+    }
+
+    /// Lays a [`Panel`] out where it is, off the pixel grid, as a browser
+    /// does under a rotation, skew or perspective.
+    pub fn unsnapped(panel: Panel, scale_factor: f32) -> Option<Self> {
+        Self::placed(panel, scale_factor, false)
+    }
+
+    /// The shape moved and stretched by a positive `scale`, then moved by
+    /// `shift`, in pixels.
+    pub fn map(mut self, scale: [f32; 2], shift: [f32; 2]) -> Self {
+        let [sx, sy] = scale;
+        self.lo = [self.lo[0] * sx + shift[0], self.lo[1] * sy + shift[1]];
+        self.hi = [self.hi[0] * sx + shift[0], self.hi[1] * sy + shift[1]];
+        self.radii = self.radii.map(|radius| [radius[0] * sx, radius[1] * sy]);
+        for (index, width) in self.widths.iter_mut().enumerate() {
+            *width *= if index % 2 == 0 { sy } else { sx };
+        }
+        self
+    }
+
+    fn placed(panel: Panel, scale_factor: f32, grid: bool) -> Option<Self> {
+        let mut panel = panel.fitted() * Transformation::scale(scale_factor);
         let bounds = panel.bounds;
-        let snap = |value: f32| (value + 0.001).round_ties_even();
+        let snap = |value: f32| {
+            if grid {
+                (value + 0.001).round_ties_even()
+            } else {
+                value
+            }
+        };
         let lo = [snap(bounds.x), snap(bounds.y)];
         let hi = [
             snap(bounds.x + bounds.width),
@@ -59,19 +113,27 @@ impl Shape {
         if !(lo[0] < hi[0] && lo[1] < hi[1]) {
             return None;
         }
+        if panel.exact {
+            // The radii keep to the box on the pixel grid, as a browser clips.
+            panel.bounds = crate::core::Rectangle {
+                x: lo[0],
+                y: lo[1],
+                width: hi[0] - lo[0],
+                height: hi[1] - lo[1],
+            };
+            panel = panel.fitted();
+        }
 
         let widths = panel.sides.map(|side| {
             if side.style == Style::None {
                 0.0
-            } else if side.width > 0.0 && side.width < 1.0 {
-                1.0
             } else {
-                (side.width + 1.0e-3).floor().max(0.0)
+                whole(side.width)
             }
         });
         // A corner as large as its curve is a whole number of pixels.
         let whole = |radius: f32, width: f32| {
-            if radius > width {
+            if radius > width && !panel.exact {
                 (radius + 1.0e-3).floor().max(width)
             } else {
                 radius

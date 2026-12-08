@@ -64,11 +64,35 @@ const SHADERS: &[(&str, &[&str])] = &[
     ),
 ];
 
+/// The shader without what only `css` needs: the lines between
+/// `// css:begin` and `// css:end` go, and a `// css:off ` line takes their
+/// place.
+fn without_css(source: &str) -> String {
+    let mut kept = String::with_capacity(source.len());
+    let mut skipping = false;
+    for line in source.lines() {
+        let code = line.trim_start();
+        if code == "// css:begin" {
+            skipping = true;
+        } else if code == "// css:end" {
+            skipping = false;
+        } else if let Some(instead) = code.strip_prefix("// css:off ") {
+            kept.push_str(instead);
+            kept.push('\n');
+        } else if !skipping {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    kept
+}
+
 fn main() {
     let shader_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("src/shader");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     // WebGPU takes WGSL as it is, and WebGL gets fewer inter-stage varyings.
     let web = env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32");
+    let css = env::var_os("CARGO_FEATURE_CSS").is_some();
 
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-changed={}", shader_dir.display());
@@ -89,13 +113,41 @@ fn main() {
             source.push('\n');
         }
 
+        if !css {
+            source = without_css(&source);
+        }
+
         if *name == "QUAD_GRADIENT_CSS" && !web {
-            let plain = "gradient_linear(input.position.xy, input.direction,";
-            assert!(source.contains(plain), "no gradient to replace in {name}");
-            source = source.replace(
-                plain,
-                "gradient_flagged(input.position.xy, input.direction, input.gradient_type,",
-            );
+            let plain = "gradient_linear(local_pos, input.direction,";
+            for (plain, css) in [
+                (
+                    plain,
+                    "gradient_css(input, input.direction, input.gradient_type,",
+                ),
+                (
+                    "out.direction = input.direction * globals.scale;",
+                    "out.direction = snapped_direction(input, box_pos, box_size, pos_snap, scale_snap);",
+                ),
+                (
+                    "out.gradient_type = input.gradient_type;",
+                    "out.gradient_type = smoothed_type(input);",
+                ),
+                (
+                    "out.shadow_offset = input.shadow.xy * globals.scale;",
+                    "out.shadow_offset = tile_corner(input, input.shadow.xy * globals.scale);",
+                ),
+                (
+                    "out.shadow_inset = input.flags.x;",
+                    "out.shadow_blur_spread_dash = tile_size(input, out.shadow_blur_spread_dash);
+    out.shadow_inset = input.flags.x;",
+                ),
+            ] {
+                assert!(
+                    source.contains(plain),
+                    "nothing to replace in {name}: {plain}"
+                );
+                source = source.replace(plain, css);
+            }
         }
 
         let stem = name.to_lowercase();

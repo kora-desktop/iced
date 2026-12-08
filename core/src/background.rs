@@ -80,6 +80,25 @@ impl From<gradient::Conic> for Background {
     }
 }
 
+#[cfg(feature = "css")]
+impl Background {
+    /// Moves and scales what does not follow the quad of `bounds` it fills:
+    /// where a gradient is tiled, and how far a rounded one stretches.
+    #[doc(hidden)]
+    pub fn moved(self, bounds: crate::Rectangle, transformation: crate::Transformation) -> Self {
+        match self {
+            Background::Gradient(gradient) => {
+                let gradient = gradient.sized(bounds.size());
+                match gradient.mode().tile {
+                    Some(tile) => gradient.tiled(tile * transformation).into(),
+                    None => gradient.into(),
+                }
+            }
+            Background::Color(_) => self,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Background;
