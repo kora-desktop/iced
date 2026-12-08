@@ -13,6 +13,9 @@ pub struct Engine {
     /// The pixels per length across and down where a picture drawn upright
     /// lands, for a CSS box's corners.
     pub(crate) css_axes: Option<(f32, f32)>,
+    /// Whether a CSS box's border widths keep their lengths, for a piece of
+    /// it cached finer than the pixels it lands on.
+    pub(crate) css_exact_widths: bool,
 
     #[cfg(feature = "image")]
     pub(crate) raster_pipeline: crate::raster::Pipeline,
@@ -25,6 +28,7 @@ impl Engine {
         Self {
             text_pipeline: text::Pipeline::new(),
             css_axes: None,
+            css_exact_widths: false,
             #[cfg(feature = "image")]
             raster_pipeline: crate::raster::Pipeline::new(),
             #[cfg(feature = "svg")]
@@ -85,8 +89,9 @@ impl Engine {
         let force_clip = force_clip || warp.is_some();
 
         // Resolve per-side border widths
-        // Through a warp, the widths were already put on the pixels they land on.
-        let border_widths = if warp.is_some() {
+        // Through a warp, or into a piece cached for one, the widths were
+        // already put on the pixels they land on.
+        let border_widths = if warp.is_some() || self.css_exact_widths {
             quad.border.widths()
         } else {
             quad.border
