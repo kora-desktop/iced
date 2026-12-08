@@ -122,6 +122,8 @@ pub struct Renderer {
     default_text_size: Pixels,
     layers: layer::Stack,
     scale_factor: Option<f32>,
+    /// How many CSS scopes the quads drawn now are in.
+    css: core::css::Only<usize>,
     groups: graphics::opacity::Groups,
     group_pool: group::Pool,
     /// For each picture drawn straight onto the target below, where it can
@@ -231,6 +233,7 @@ impl Renderer {
             default_text_size,
             layers: layer::Stack::new(),
             scale_factor: None,
+            css: core::css::Only::default(),
             groups: graphics::opacity::Groups::new(),
             group_pool: group::Pool::default(),
             direct: Vec::new(),
@@ -2706,7 +2709,27 @@ impl core::Renderer for Renderer {
         } else {
             quad
         };
-        layer.draw_quad(quad, background.into(), transformation);
+        let css = self.css.get().is_some_and(|depth| *depth > 0);
+        layer.draw_quad(
+            quad,
+            background.into(),
+            transformation,
+            core::css::Only::new(css),
+        );
+    }
+
+    #[cfg(feature = "css")]
+    fn start_css(&mut self) {
+        if let Some(depth) = self.css.get_mut() {
+            *depth += 1;
+        }
+    }
+
+    #[cfg(feature = "css")]
+    fn end_css(&mut self) {
+        if let Some(depth) = self.css.get_mut() {
+            *depth = depth.saturating_sub(1);
+        }
     }
 
     #[cfg(feature = "css")]

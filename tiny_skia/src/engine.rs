@@ -37,7 +37,10 @@ impl Engine {
         clip_bounds: Rectangle,
         force_clip: bool,
         warp: Option<tiny_skia::Transform>,
+        css: crate::core::css::Only<bool>,
     ) {
+        // Whether the quad is drawn as a browser draws a CSS box.
+        let css = css.get().copied().unwrap_or(false);
         // Only `css` draws a box through a warp; without it the code goes.
         #[cfg(not(feature = "css"))]
         let warp: Option<tiny_skia::Transform> = warp.and(None);
@@ -106,6 +109,7 @@ impl Engine {
         // A browser draws a corner between two drawn sides of a solid border
         // at a whole pixel of radius.
         if crate::core::css::ENABLED
+            && css
             && warp.is_none()
             && quad.border.color.a > 0.0
             && quad.border.dash.is_none()
@@ -123,6 +127,7 @@ impl Engine {
 
         let path = rounded_rectangle(quad.bounds, fill_border_radius);
         let under_border = crate::core::css::ENABLED
+            && css
             && max_border_width > 0.0
             && quad.border.color.a >= 1.0
             && quad.border.dash.is_none();
@@ -1603,6 +1608,7 @@ mod tests {
                             clip,
                             force_clip,
                             None,
+                            crate::core::css::Only::default(),
                         );
                         pixmap
                     };
@@ -1817,6 +1823,7 @@ mod tests {
                 EVERYTHING,
                 false,
                 None,
+                crate::core::css::Only::default(),
             );
             let opaque = |x: u32, y: u32| pixmap.pixel(x, y).unwrap().alpha() == 255;
             let blank = |x: u32, y: u32| pixmap.pixel(x, y).unwrap().alpha() == 0;
@@ -1857,6 +1864,7 @@ mod tests {
                 EVERYTHING,
                 false,
                 None,
+                crate::core::css::Only::default(),
             );
             let row = |y: u32| {
                 (0..80)
@@ -1919,6 +1927,7 @@ mod tests {
             strip,
             false,
             None,
+            crate::core::css::Only::default(),
         );
 
         assert!(pixmap.pixel(80, 101).unwrap().alpha() > 0);

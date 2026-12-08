@@ -72,7 +72,11 @@ fn gradient_vs_main(input: GradientVertexInput) -> GradientVertexOutput {
 
     // Unpack input flags: x = shadow_inset, y = snap, z = border_only
     let shadow_inset = bool(input.flags.x);
-    let snap = bool(input.flags.y);
+    // css:begin
+    // The second bit marks a CSS box.
+    let snap = (input.flags.y & 1u) != 0u;
+    // css:end
+    // css:off     let snap = bool(input.flags.y);
     let border_only = input.flags.z;
 
     let box_pos = input.position_and_scale.xy * globals.scale;
