@@ -4,6 +4,7 @@ pub mod window;
 
 mod backdrop;
 mod blend;
+mod curve;
 mod engine;
 mod filter;
 mod gradient;

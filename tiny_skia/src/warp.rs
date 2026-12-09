@@ -43,12 +43,22 @@ impl Warp {
                 let mut mask = outer.mask.clone();
                 let path = through(&path, &outer.map)?;
                 let bounds = rectangle(path.bounds()).intersection(&outer.bounds)?;
-                mask.intersect_path(&path, tiny_skia::FillRule::Winding, true, identity());
+                mask.intersect_path(
+                    &crate::curve::fine(&path, identity()),
+                    tiny_skia::FillRule::Winding,
+                    true,
+                    identity(),
+                );
                 (mask, bounds)
             }
             None => {
                 let mut mask = tiny_skia::Mask::new(size.0, size.1)?;
-                mask.fill_path(&path, tiny_skia::FillRule::Winding, true, identity());
+                mask.fill_path(
+                    &crate::curve::fine(&path, identity()),
+                    tiny_skia::FillRule::Winding,
+                    true,
+                    identity(),
+                );
                 (mask, clip)
             }
         };
@@ -218,7 +228,12 @@ pub fn draw_layer(
         return;
     };
     let mut mask = warp.mask.clone();
-    mask.intersect_path(&path, tiny_skia::FillRule::Winding, true, identity());
+    mask.intersect_path(
+        &crate::curve::fine(&path, identity()),
+        tiny_skia::FillRule::Winding,
+        true,
+        identity(),
+    );
     if let Some(damage) =
         tiny_skia::Rect::from_xywh(damage.x, damage.y, damage.width, damage.height)
     {
@@ -1116,7 +1131,7 @@ fn projected(
     let fill = |path: tiny_skia::Path, color, pixels: &mut tiny_skia::PixmapMut<'_>| {
         if let Some(path) = through(&path, map) {
             pixels.fill_path(
-                &path,
+                &crate::curve::fine(&path, identity()),
                 &tiny_skia::Paint {
                     shader: tiny_skia::Shader::SolidColor(engine::into_color(color)),
                     anti_alias: true,

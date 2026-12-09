@@ -334,7 +334,10 @@ impl Engine {
 
         if !invisible {
             pixels.fill_path(
-                part.as_ref().or(background_path.as_ref()).unwrap_or(&path),
+                &crate::curve::fine(
+                    part.as_ref().or(background_path.as_ref()).unwrap_or(&path),
+                    transform,
+                ),
                 &paint,
                 tiny_skia::FillRule::EvenOdd,
                 transform,
@@ -386,7 +389,8 @@ impl Engine {
             if strokes_exactly {
                 let border_path = rounded_rectangle(border_bounds, border_radius);
 
-                pixels.stroke_path(
+                crate::curve::stroke(
+                    pixels,
                     &border_path,
                     &border_paint,
                     &tiny_skia::Stroke {
@@ -405,18 +409,29 @@ impl Engine {
                 let outline = match clip_mask {
                     Some(clip_mask) => {
                         let mut mask = clip_mask.clone();
-                        mask.intersect_path(&path, tiny_skia::FillRule::EvenOdd, true, transform);
+                        mask.intersect_path(
+                            &crate::curve::fine(&path, transform),
+                            tiny_skia::FillRule::EvenOdd,
+                            true,
+                            transform,
+                        );
                         mask
                     }
                     None => {
                         let mut mask = tiny_skia::Mask::new(pixels.width(), pixels.height())
                             .expect("Create border mask");
-                        mask.fill_path(&path, tiny_skia::FillRule::EvenOdd, true, transform);
+                        mask.fill_path(
+                            &crate::curve::fine(&path, transform),
+                            tiny_skia::FillRule::EvenOdd,
+                            true,
+                            transform,
+                        );
                         mask
                     }
                 };
 
-                pixels.stroke_path(
+                crate::curve::stroke(
+                    pixels,
                     &rounded_rectangle(border_bounds, border_radius),
                     &border_paint,
                     &tiny_skia::Stroke {
@@ -431,7 +446,10 @@ impl Engine {
                 // What CSS paints: the outline minus the padding edge, whose
                 // corners shrink by the width of the side they meet on each axis.
                 pixels.fill_path(
-                    &elliptical_ring(quad.bounds, corner_radii, border_widths),
+                    &crate::curve::fine(
+                        &elliptical_ring(quad.bounds, corner_radii, border_widths),
+                        transform,
+                    ),
                     &border_paint,
                     tiny_skia::FillRule::EvenOdd,
                     transform,
@@ -632,7 +650,7 @@ impl Engine {
                     (!physical_bounds.is_within(&clip_bounds)).then_some(clip_mask as &_);
 
                 pixels.fill_path(
-                    path,
+                    &crate::curve::fine(path, into_transform(transformation)),
                     paint,
                     *rule,
                     into_transform(transformation),
@@ -662,7 +680,8 @@ impl Engine {
                 let clip_mask =
                     (!physical_bounds.is_within(&clip_bounds)).then_some(clip_mask as &_);
 
-                pixels.stroke_path(
+                crate::curve::stroke(
+                    pixels,
                     path,
                     paint,
                     stroke,
@@ -910,20 +929,6 @@ pub(crate) fn rounded_rectangle(bounds: Rectangle, border_radius: [f32; 4]) -> t
             tiny_skia::Rect::from_xywh(bounds.x, bounds.y, bounds.width, bounds.height)
                 .expect("Build quad rectangle"),
         );
-    }
-
-    if top_left == top_right
-        && top_left == bottom_right
-        && top_left == bottom_left
-        && top_left == bounds.width / 2.0
-        && top_left == bounds.height / 2.0
-    {
-        return tiny_skia::PathBuilder::from_circle(
-            bounds.x + bounds.width / 2.0,
-            bounds.y + bounds.height / 2.0,
-            top_left,
-        )
-        .expect("Build circle path");
     }
 
     let mut builder = tiny_skia::PathBuilder::new();
@@ -1199,14 +1204,6 @@ fn damaged_part(
     clip_bounds: Rectangle,
 ) -> Option<tiny_skia::Path> {
     let [top_left, top_right, bottom_right, bottom_left] = radii;
-    // `rounded_rectangle` draws this one as a circle, whose arcs differ.
-    if radii.iter().all(|radius| *radius == top_left)
-        && top_left == bounds.width / 2.0
-        && top_left == bounds.height / 2.0
-    {
-        return None;
-    }
-
     let scale = transformation.scale_factor();
     let physical = bounds * transformation;
     let visible = physical.intersection(&clip_bounds)?;
@@ -1475,7 +1472,7 @@ pub fn adjust_clip_mask_rounded(
 
     // Anti-alias so the rounded corners are smooth, matching the card border.
     clip_mask.fill_path(
-        &path,
+        &crate::curve::fine(&path, tiny_skia::Transform::default()),
         tiny_skia::FillRule::EvenOdd,
         true,
         tiny_skia::Transform::default(),
