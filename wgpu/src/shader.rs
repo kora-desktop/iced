@@ -66,4 +66,22 @@ mod tests {
             assert_eq!(bincode::serialize(&parsed).unwrap(), shader.naga);
         }
     }
+
+    /// A driver inlines every call, so each call of the shadow blur is a copy of its loop: old
+    /// PowerVR Vulkan drivers run out of memory compiling four. The quad shaders call it once.
+    #[test]
+    fn quad_shaders_blur_shadows_once() {
+        for shader in [QUAD_SOLID, QUAD_GRADIENT, QUAD_GRADIENT_CSS] {
+            for (function, uses) in [
+                // The definition, and the one call: in `shadow_coverage` and in `blurred_box`.
+                ("blurred_box(", 2),
+                ("blurred_rows(", 2),
+                // Only the definitions: the fragment shaders call `shadow_coverage` directly.
+                ("outset_shadow_alpha(", 1),
+                ("inset_shadow_band(", 1),
+            ] {
+                assert_eq!(shader.wgsl.matches(function).count(), uses, "{function}");
+            }
+        }
+    }
 }
