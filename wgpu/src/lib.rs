@@ -91,6 +91,7 @@ mod opacity_tests;
 #[cfg(test)]
 mod text_clip_tests;
 
+use crate::gpu_stats::Counted as _;
 use buffer::Buffer;
 
 use iced_debug as debug;
@@ -850,7 +851,7 @@ impl Renderer {
         use std::mem::ManuallyDrop;
 
         let mut render_pass =
-            ManuallyDrop::new(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            ManuallyDrop::new(encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("iced_wgpu render pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: frame,
@@ -979,7 +980,7 @@ impl Renderer {
                         }
                     }
                     render_pass =
-                        ManuallyDrop::new(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        ManuallyDrop::new(encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("iced_wgpu render pass"),
                             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                                 view: &current,
@@ -1142,6 +1143,12 @@ impl Renderer {
 
             if !layer.triangles.is_empty() {
                 let _ = ManuallyDrop::into_inner(render_pass);
+                crate::gpu_stats::with(|s| {
+                    s.mesh_layers += 1;
+                    s.meshes += layer.triangles.len() as u32;
+                    s.mesh_px += f64::from(physical_bounds.width) * f64::from(physical_bounds.height);
+                    s.big.push(format!("mesh-layer {:.0}x{:.0}@{:.0},{:.0}", physical_bounds.width, physical_bounds.height, physical_bounds.x, physical_bounds.y));
+                });
 
                 let render_span = debug::render(debug::Primitive::Triangle);
                 mesh_layer += self.triangle.render(
@@ -1156,7 +1163,7 @@ impl Renderer {
                 render_span.finish();
 
                 render_pass =
-                    ManuallyDrop::new(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    ManuallyDrop::new(encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("iced_wgpu render pass"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                             view: &current,
@@ -1236,6 +1243,7 @@ impl Renderer {
 
                 if !need_render.is_empty() {
                     let _ = ManuallyDrop::into_inner(render_pass);
+                    crate::gpu_stats::with(|s| s.primitive_breaks += 1);
 
                     for (instance, clip_bounds) in need_render {
                         instance.primitive.render(
@@ -1247,7 +1255,7 @@ impl Renderer {
                     }
 
                     render_pass =
-                        ManuallyDrop::new(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        ManuallyDrop::new(encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("iced_wgpu render pass"),
                             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                                 view: &current,
@@ -1813,7 +1821,7 @@ impl Renderer {
 
         // Create a render pass for post-blur content
         let mut render_pass =
-            std::mem::ManuallyDrop::new(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            std::mem::ManuallyDrop::new(encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("iced_wgpu post-blur render pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: frame,
@@ -1942,7 +1950,7 @@ impl Renderer {
                     scale,
                 );
 
-                render_pass = std::mem::ManuallyDrop::new(encoder.begin_render_pass(
+                render_pass = std::mem::ManuallyDrop::new(encoder.counted().begin_render_pass(
                     &wgpu::RenderPassDescriptor {
                         label: Some("iced_wgpu post-blur render pass"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2040,7 +2048,7 @@ impl Renderer {
                         );
                     }
 
-                    render_pass = std::mem::ManuallyDrop::new(encoder.begin_render_pass(
+                    render_pass = std::mem::ManuallyDrop::new(encoder.counted().begin_render_pass(
                         &wgpu::RenderPassDescriptor {
                             label: Some("iced_wgpu post-blur render pass"),
                             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2166,7 +2174,7 @@ impl Renderer {
         // Clear the offscreen texture
         {
             let offscreen_view = self.gradient_fade.texture_view().unwrap();
-            let _clear_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let _clear_pass = encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("iced_wgpu.gradient_fade.clear_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: offscreen_view,
@@ -2190,7 +2198,7 @@ impl Renderer {
 
             let offscreen_view = self.gradient_fade.texture_view().unwrap();
             let mut render_pass =
-                ManuallyDrop::new(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                ManuallyDrop::new(encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("iced_wgpu.gradient_fade.layer_render_pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: offscreen_view,
@@ -2379,7 +2387,7 @@ impl Renderer {
         // Clear the offscreen texture
         {
             let offscreen_view = self.cached_scale_state.texture_view().unwrap();
-            let _clear_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let _clear_pass = encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("iced_wgpu.cached_scale.clear_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: offscreen_view,
@@ -2404,7 +2412,7 @@ impl Renderer {
 
             let offscreen_view = self.cached_scale_state.texture_view().unwrap();
             let mut render_pass =
-                ManuallyDrop::new(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                ManuallyDrop::new(encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("iced_wgpu.cached_scale.layer_render_pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: offscreen_view,
@@ -2619,7 +2627,7 @@ impl Renderer {
         // Clear the texture
         {
             let view = self.cached_draw_state.texture_view(region.key).unwrap();
-            let _clear_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let _clear_pass = encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("iced_wgpu.cached_draw.clear_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view,
@@ -2643,7 +2651,7 @@ impl Renderer {
 
             let view = self.cached_draw_state.texture_view(region.key).unwrap();
             let mut render_pass =
-                ManuallyDrop::new(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                ManuallyDrop::new(encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("iced_wgpu.cached_draw.layer_render_pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view,

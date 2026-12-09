@@ -368,6 +368,7 @@ impl State {
         quads: &Batch,
         render_pass: &mut wgpu::RenderPass<'a>,
     ) {
+        let quad_index = layer;
         if let Some(layer) = self.layers.get(layer) {
             render_pass.set_scissor_rect(bounds.x, bounds.y, bounds.width, bounds.height);
 
@@ -385,7 +386,8 @@ impl State {
                     let outer_px = crate::gpu_stats::area(outer, clip);
                     if outer_px > 0.25 * s.viewport_px {
                         s.big.push(format!(
-                            "{:.0}x{:.0} a={:.2} r={:.0} fx={} clipped={}",
+                            "q{} {:.0}x{:.0} a={:.2} r={:.0} fx={} clipped={}",
+                            quad_index,
                             outer[2] - outer[0],
                             outer[3] - outer[1],
                             solid.color.components()[3],
@@ -428,7 +430,7 @@ impl State {
                     ];
                     s.gradient_px += crate::gpu_stats::area(r, clip);
                 }
-                for panel in quads.panels.get().into_iter().flatten() {
+                for (panel, _) in quads.panels.get().into_iter().flatten() {
                     let b = panel.bounds;
                     let r = [
                         b.x * scale,

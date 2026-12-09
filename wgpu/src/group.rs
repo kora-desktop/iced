@@ -4,6 +4,7 @@
 //! and composited at its opacity, or through its stretch. A group with a
 //! [`Picture`] (see [`crate::graphics::group`]) is drawn in the corner of a
 //! texture no larger than the picture, and composited through its matrix.
+use crate::gpu_stats::Counted as _;
 use crate::core::renderer::{Blend, Tile};
 use crate::core::{Matrix, Rectangle, Size, Transformation};
 use crate::filter::Filters;
@@ -517,7 +518,7 @@ fn begin_pass<'a>(
     view: &wgpu::TextureView,
     load: wgpu::LoadOp<wgpu::Color>,
 ) -> wgpu::RenderPass<'a> {
-    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+    encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("iced_wgpu render pass"),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
             view,

@@ -1,4 +1,5 @@
 //! The filters of a group (see [`crate::graphics::filter`]).
+use crate::gpu_stats::Counted as _;
 use crate::core::{Rectangle, Size};
 use crate::graphics::filter::Step;
 use crate::graphics::{self, color};
@@ -291,7 +292,7 @@ impl Filters<'_, '_> {
             ],
         });
 
-        let mut pass = self.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = self.encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("iced_wgpu.filter.pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target.view(),

@@ -21,6 +21,15 @@ pub struct Stats {
     pub offscreen: u32,
     pub blur_regions: u32,
     pub frame_offscreen: bool,
+    pub passes: u32,
+    pub pass_sites: Vec<String>,
+    pub mesh_layers: u32,
+    pub meshes: u32,
+    pub mesh_px: f64,
+    pub msaa: bool,
+    pub primitive_breaks: u32,
+    pub image_uploads: u32,
+    pub image_upload_bytes: u64,
     pub big: Vec<String>,
 }
 
@@ -46,6 +55,24 @@ pub fn area(r: [f32; 4], clip: [f32; 4]) -> f64 {
     f64::from(w) * f64::from(h)
 }
 
+/// Counts each render pass a frame begins.
+pub trait Counted {
+    #[track_caller]
+    fn counted(&mut self) -> &mut Self;
+}
+
+impl Counted for wgpu::CommandEncoder {
+    #[track_caller]
+    fn counted(&mut self) -> &mut Self {
+        let at = std::panic::Location::caller();
+        with(|s| {
+            s.passes += 1;
+            s.pass_sites.push(format!("{}:{}", at.file().rsplit('/').next().unwrap_or(""), at.line()));
+        });
+        self
+    }
+}
+
 pub fn finish() {
     if !enabled() {
         return;
@@ -61,8 +88,26 @@ pub fn finish() {
             + s.gradient_px
             + s.panel_px
             + s.image_px;
+        let (glyphs, glyph_px, text_uploads, text_upload_bytes, text_prepares) =
+            cryoglyph::lab_stats::take();
+        let glyph_px = glyph_px as f64;
+        let blended = shaded - s.mid_opaque_px + glyph_px;
         eprintln!(
-            "GPUSTATS draws={} solids={} runs={} mid_opaque={:.2} mid_blend={:.2} edge={:.2} full={:.2} full_fx={:.2} grad={:.2} panel={:.2} images={} image={:.2} text_layers={} text_items={} offscreen={} blur={} frame_offscreen={} shaded={:.2} big={:?}",
+            "GPUSTATS passes={} mesh_layers={} meshes={} mesh={:.3} msaa={} prim_breaks={} glyphs={} glyph={:.3} blended={:.2} text_prepares={} text_up={}/{}B image_up={}/{}B draws={} solids={} runs={} mid_opaque={:.2} mid_blend={:.2} edge={:.2} full={:.2} full_fx={:.2} grad={:.2} panel={:.2} images={} image={:.2} text_layers={} text_items={} offscreen={} blur={} frame_offscreen={} shaded={:.2} big={:?} pass_sites={:?}",
+            s.passes,
+            s.mesh_layers,
+            s.meshes,
+            s.mesh_px / v,
+            s.msaa,
+            s.primitive_breaks,
+            glyphs,
+            glyph_px / v,
+            blended / v,
+            text_prepares,
+            text_uploads,
+            text_upload_bytes,
+            s.image_uploads,
+            s.image_upload_bytes,
             s.draws,
             s.solids,
             s.split_runs,
@@ -80,8 +125,9 @@ pub fn finish() {
             s.offscreen,
             s.blur_regions,
             s.frame_offscreen,
-            shaded / v,
+            (shaded + glyph_px) / v,
             s.big,
+            s.pass_sites,
         );
     });
 }

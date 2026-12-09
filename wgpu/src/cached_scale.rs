@@ -13,6 +13,7 @@
 //! 4. During rendering, layers in the region are rendered to an offscreen texture
 //!    then composited back as a scaled quad with bilinear filtering
 
+use crate::gpu_stats::Counted as _;
 use crate::core::{Rectangle, Size};
 use crate::graphics::Viewport;
 use wgpu::util::DeviceExt;
@@ -381,7 +382,7 @@ impl Pipeline {
             }],
         });
 
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(label),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target,

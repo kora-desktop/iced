@@ -1,3 +1,4 @@
+use crate::gpu_stats::Counted as _;
 use wgpu::util::DeviceExt;
 
 pub fn convert(
@@ -160,7 +161,7 @@ pub fn convert(
         }],
     });
 
-    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+    let mut pass = encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("iced_wgpu.offscreen.blit.render_pass"),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
             view,

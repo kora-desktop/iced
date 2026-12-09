@@ -1,6 +1,7 @@
 //! Draw meshes of triangles.
 mod msaa;
 
+use crate::gpu_stats::Counted as _;
 use crate::Buffer;
 use crate::core::{Point, Rectangle, Size, Transformation, Vector};
 use crate::graphics::Antialiasing;
@@ -300,11 +301,12 @@ fn render<'a>(
     bounds: Rectangle,
     group: impl Iterator<Item = (&'a Layer, &'a [Mesh], Transformation)>,
 ) {
+    crate::gpu_stats::with(|s| s.msaa |= msaa.is_some());
     {
         let mut render_pass = if let Some((_state, pipeline)) = &mut msaa {
             pipeline.render_pass(encoder)
         } else {
-            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("iced_wgpu.triangle.render_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: target,

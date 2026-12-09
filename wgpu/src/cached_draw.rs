@@ -15,6 +15,7 @@
 //! 4. During render: layers in the region are rendered to both the main target
 //!    AND the persistent texture. The texture persists for use by `draw_cached()`.
 
+use crate::gpu_stats::Counted as _;
 use crate::core::{Rectangle, Size};
 use crate::graphics::Viewport;
 use crate::graphics::stretch::Stretch;
@@ -279,7 +280,7 @@ impl Pipeline {
             }],
         });
 
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("iced_wgpu.cached_draw.render_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target,

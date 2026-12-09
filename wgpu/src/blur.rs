@@ -6,6 +6,7 @@
 //! The implementation uses a two-pass Gaussian blur (horizontal + vertical)
 //! for efficient O(n) blur instead of O(n²).
 
+use crate::gpu_stats::Counted as _;
 use crate::core::{Rectangle, Size};
 use crate::graphics::Viewport;
 use wgpu::util::DeviceExt;
@@ -676,7 +677,7 @@ impl Pipeline {
         target_height: f32,
         mode: BlurPassMode,
     ) {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("iced_wgpu.blur.render_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target,

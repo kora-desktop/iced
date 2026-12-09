@@ -1,3 +1,4 @@
+use crate::gpu_stats::Counted as _;
 use crate::core::{Size, Transformation};
 use crate::graphics;
 
@@ -137,7 +138,7 @@ impl Pipeline {
         let targets = self.targets.read().expect("Read MSAA targets");
         let targets = targets.as_ref().unwrap();
 
-        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("iced_wgpu.triangle.render_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &targets.attachment,
@@ -308,7 +309,7 @@ impl State {
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
     ) {
-        let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut render_pass = encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("iced_wgpu::triangle::msaa render pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target,

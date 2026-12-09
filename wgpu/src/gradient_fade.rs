@@ -10,6 +10,7 @@
 //! 4. During rendering, layers within gradient fade regions are rendered to an offscreen
 //!    texture, then composited back with gradient alpha
 
+use crate::gpu_stats::Counted as _;
 use crate::core::{Rectangle, Size};
 use crate::graphics::Viewport;
 use wgpu::util::DeviceExt;
@@ -290,7 +291,7 @@ impl Pipeline {
             }],
         });
 
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("iced_wgpu.gradient_fade.render_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target,
