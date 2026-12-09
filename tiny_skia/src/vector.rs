@@ -115,27 +115,12 @@ impl Cache {
     fn load(&mut self, handle: &Handle) -> Option<&usvg::Tree> {
         let id = handle.id();
 
-        // The text system's own database: the fonts the program bundled,
-        // the ones it loaded and the system's, so `<text>` in a picture is
-        // set in the same faces as the text beside it. A database of its
-        // own held neither, and a generic family that named a font this
-        // machine has not got left every `<text>` undrawn.
-        let fontdb = crate::graphics::text::font_database();
-
-        let options = usvg::Options {
-            font_family: fontdb
-                .family_name(&usvg::fontdb::Family::SansSerif)
-                .to_owned(),
-            fontdb,
-            ..usvg::Options::default()
-        };
-
         if let hash_map::Entry::Vacant(entry) = self.trees.entry(id) {
             let svg = match handle.data() {
                 Data::Path(path) => crate::graphics::file::read_to_string(path)
                     .ok()
-                    .and_then(|contents| usvg::Tree::from_str(&contents, &options).ok()),
-                Data::Bytes(bytes) => usvg::Tree::from_data(bytes, &options).ok(),
+                    .and_then(|contents| crate::graphics::svg::parse(contents.as_bytes()).ok()),
+                Data::Bytes(bytes) => crate::graphics::svg::parse(bytes).ok(),
             };
 
             let _ = entry.insert(svg);

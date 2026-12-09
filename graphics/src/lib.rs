@@ -30,6 +30,8 @@ pub mod opacity;
 pub mod panel;
 pub mod shell;
 pub mod stretch;
+#[cfg(feature = "svg")]
+pub mod svg;
 pub mod text;
 
 #[cfg(feature = "geometry")]

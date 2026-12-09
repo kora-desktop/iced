@@ -210,8 +210,9 @@ struct Mark {
 
 impl Mark {
     fn parse(svg: &[u8]) -> io::Result<Self> {
-        let tree = usvg::Tree::from_data(svg, &usvg::Options::default())
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let tree =
+            usvg::Tree::from_data(svg, &usvg::Options::default(), &usvg::Resolvers::default())
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         Ok(Self { tree })
     }
 

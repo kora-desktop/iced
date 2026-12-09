@@ -239,7 +239,9 @@ png = "0.18"
 pulldown-cmark = "0.12"
 qrcode = { version = "0.13", default-features = false }
 raw-window-handle = "0.6"
-resvg = "0.45"
+# Fonts come from the text system (`iced_graphics::svg`), not a fontdb of resvg's own.
+resvg = { version = "0.51", default-features = false, features = ["text", "svgz", "raster-images"] }
+skrifa = "0.50"
 rfd = "0.16"
 rustc-hash = "2.0"
 semver = "1.0"
@@ -253,7 +255,7 @@ smol_str = "0.2"
 softbuffer = { git = "https://github.com/playtron-os/softbuffer.git", rev = "4274b3ff771e5c79f98d4842beb20a38860e7fe8", default-features = false }
 sysinfo = "0.33"
 thiserror = "2"
-tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 tokio = "1.0"
 tracing = "0.1"
 two-face = { version = "0.4", default-features = false, features = ["syntect-default-fancy"] }

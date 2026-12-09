@@ -850,6 +850,7 @@ pub(crate) fn elliptical_gradient(
 
     tiny_skia::RadialGradient::new(
         tiny_skia::Point::from_xy(0.0, 0.0),
+        0.0,
         tiny_skia::Point::from_xy(0.0, 0.0),
         1.0,
         stops
