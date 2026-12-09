@@ -462,16 +462,38 @@ impl Pipeline {
         }
     }
 
+    /// Lab: builds the full solid pipeline (or the gradient one) from `source`, for the
+    /// pipeline self-test.
+    #[cfg(target_os = "android")]
+    pub(crate) fn lab_build(&self, gradient: bool, source: wgpu::ShaderSource<'static>) {
+        let shader = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("iced_wgpu.quad.lab.shader"),
+                source,
+            });
+
+        if gradient {
+            let _ = gradient::Pipeline::with_module(
+                &self.device,
+                self.format,
+                &self.constant_layout,
+                &shader,
+            );
+        } else {
+            let _ = self.solid.lab_full(&shader);
+        }
+    }
+
     pub(crate) fn gradient(&self) -> &gradient::Pipeline {
         crate::pipeline_cache::used(crate::pipeline_cache::QUAD_GRADIENT);
         self.gradient.get_or_init(|| {
+            #[cfg(not(test))]
+            let shader = crate::shader::QUAD_GRADIENT;
+            #[cfg(test)]
+            let shader = crate::shader::lab::quad_gradient();
             let pipeline = crate::debug::trace::with("quad gradient pipeline", || {
-                gradient::Pipeline::new(
-                    &self.device,
-                    self.format,
-                    &self.constant_layout,
-                    crate::shader::QUAD_GRADIENT,
-                )
+                gradient::Pipeline::new(&self.device, self.format, &self.constant_layout, shader)
             });
             crate::pipeline_cache::built(&self.device);
             pipeline

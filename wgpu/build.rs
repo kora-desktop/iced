@@ -62,6 +62,21 @@ const SHADERS: &[(&str, &[&str])] = &[
             "color/linear_rgb.wgsl",
         ],
     ),
+    // Lab: the quad shaders before the blur had one call site, for the pipeline self-test.
+    (
+        "LAB_QUAD_SOLID_BEFORE",
+        &["color.wgsl", "lab/quad_before.wgsl", "vertex.wgsl", "lab/solid_before.wgsl"],
+    ),
+    (
+        "LAB_QUAD_GRADIENT_BEFORE",
+        &[
+            "lab/quad_before.wgsl",
+            "vertex.wgsl",
+            "lab/gradient_before.wgsl",
+            "color.wgsl",
+            "color/linear_rgb.wgsl",
+        ],
+    ),
 ];
 
 /// The shader without what only `css` needs: the lines between
@@ -171,7 +186,7 @@ fn main() {
 
         writeln!(
             code,
-            "pub(crate) const {name}: Prepared = Prepared {{ \
+            "#[allow(dead_code)] pub(crate) const {name}: Prepared = Prepared {{ \
              wgsl: include_str!({:?}), naga: {naga} }};",
             wgsl.display().to_string(),
         )

@@ -69,20 +69,30 @@ impl Pipeline {
         constants_layout: &wgpu::BindGroupLayout,
         shader: crate::shader::Prepared,
     ) -> Self {
+        // On the web this is the WebGL variant, with fewer inter-stage varyings (see build.rs).
+        let shader = shader.create(device, "iced_wgpu.quad.gradient.shader");
+
+        Self::with_module(device, format, constants_layout, &shader)
+    }
+
+    /// The pipeline drawing with `shader`.
+    pub fn with_module(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        constants_layout: &wgpu::BindGroupLayout,
+        shader: &wgpu::ShaderModule,
+    ) -> Self {
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("iced_wgpu.quad.gradient.pipeline"),
             bind_group_layouts: &[Some(constants_layout)],
             immediate_size: 0,
         });
 
-        // On the web this is the WebGL variant, with fewer inter-stage varyings (see build.rs).
-        let shader = shader.create(device, "iced_wgpu.quad.gradient.shader");
-
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("iced_wgpu.quad.gradient.pipeline"),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
-                module: &shader,
+                module: shader,
                 entry_point: Some("gradient_vs_main"),
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<Gradient>() as u64,
@@ -285,7 +295,7 @@ impl Pipeline {
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
+                module: shader,
                 entry_point: Some("gradient_fs_main"),
                 targets: &quad::color_target_state(format),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),

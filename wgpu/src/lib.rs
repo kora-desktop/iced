@@ -86,6 +86,8 @@ mod mesh_tests;
 #[cfg(test)]
 mod opacity_tests;
 #[cfg(test)]
+mod quad_shadow_tests;
+#[cfg(test)]
 mod text_clip_tests;
 
 use buffer::Buffer;

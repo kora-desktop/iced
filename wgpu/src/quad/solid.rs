@@ -92,7 +92,11 @@ impl Pipeline {
             immediate_size: 0,
         });
 
-        let shader = crate::shader::QUAD_SOLID.create(device, "iced_wgpu.quad.solid.shader");
+        #[cfg(not(test))]
+        let source = crate::shader::QUAD_SOLID;
+        #[cfg(test)]
+        let source = crate::shader::lab::quad_solid();
+        let shader = source.create(device, "iced_wgpu.quad.solid.shader");
         let plain = build(device, format, &layout, &shader, "solid_fs_plain");
         let fill = build_with(
             device,
@@ -154,6 +158,12 @@ impl Pipeline {
             crate::pipeline_cache::built(&self.device);
             pipeline
         })
+    }
+
+    /// Lab: the full pipeline from another shader module, for the pipeline self-test.
+    #[cfg(target_os = "android")]
+    pub(crate) fn lab_full(&self, shader: &wgpu::ShaderModule) -> wgpu::RenderPipeline {
+        build(&self.device, self.format, &self.layout, shader, "solid_fs_main")
     }
 
     /// The pipeline that draws quads with a shadow or a dashed border.
