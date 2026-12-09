@@ -20,29 +20,31 @@ struct GradientVertexInput {
     @location(15) border_dash: vec2<f32>,
 }
 
+/// What the vertex shader worked out for one instance. Only the position and the instance
+/// cross to the fragment shader, which works the rest out again from the instance's data, so the
+/// pipeline needs two inter-stage variables on any GPU.
 struct GradientVertexOutput {
-    @builtin(position) position: vec4<f32>,
-    @location(0) @interpolate(flat) colors_1: vec4<u32>,
-    @location(1) @interpolate(flat) colors_2: vec4<u32>,
-    @location(2) @interpolate(flat) colors_3: vec4<u32>,
-    @location(3) @interpolate(flat) colors_4: vec4<u32>,
-    @location(4) @interpolate(flat) offsets: vec4<u32>,
-    @location(5) direction: vec4<f32>,  // Linear: start/end, Radial: center/radius
-    @location(6) @interpolate(flat) gradient_type: u32,
-    @location(7) position_and_scale: vec4<f32>,
-    @location(8) border_color: vec4<f32>,
-    @location(9) border_radius: vec4<f32>,
-    @location(10) border_widths: vec4<f32>,
-    @location(11) shadow_color: vec4<f32>,
-    @location(12) shadow_offset: vec2<f32>,
+    position: vec4<f32>,
+    colors_1: vec4<u32>,
+    colors_2: vec4<u32>,
+    colors_3: vec4<u32>,
+    colors_4: vec4<u32>,
+    offsets: vec4<u32>,
+    direction: vec4<f32>,  // Linear: start/end, Radial: center/radius
+    gradient_type: u32,
+    position_and_scale: vec4<f32>,
+    border_color: vec4<f32>,
+    border_radius: vec4<f32>,
+    border_widths: vec4<f32>,
+    shadow_color: vec4<f32>,
+    shadow_offset: vec2<f32>,
     // Packed: x = shadow_blur_radius, y = shadow_spread_radius, zw = border dash
-    @location(13) shadow_blur_spread_dash: vec4<f32>,
-    @location(14) @interpolate(flat) shadow_inset: u32,
-    @location(15) @interpolate(flat) border_only: u32,
+    shadow_blur_spread_dash: vec4<f32>,
+    shadow_inset: u32,
+    border_only: u32,
 }
 
-@vertex
-fn gradient_vs_main(input: GradientVertexInput) -> GradientVertexOutput {
+fn gradient_instance(input: GradientVertexInput) -> GradientVertexOutput {
     var out: GradientVertexOutput;
 
     // Unpack flags: x = shadow_inset, y = shadow_spread_radius (bitcast), z = snap, w = border_only
@@ -314,8 +316,7 @@ fn gradient_conic(
     return color + mix(-noise_granularity, noise_granularity, random(raw_position));
 }
 
-@fragment
-fn gradient_fs_main(input: GradientVertexOutput) -> @location(0) vec4<f32> {
+fn gradient_fragment(input: GradientVertexOutput) -> vec4<f32> {
     // css:begin
     let exact_pos = to_local(input.position.xy);
     let local_pos = inside_layer(exact_pos);
@@ -471,4 +472,58 @@ fn gradient_fs_main(input: GradientVertexOutput) -> @location(0) vec4<f32> {
     }
 
     return quad_color * clip_a;
+}
+
+struct GradientVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) instance: u32,
+}
+
+/// The instances, as the vertex buffer holds them: 15 words of four each (see `gradient.rs`).
+@group(1) @binding(0) var<storage, read> gradient_instances: array<vec4<u32>>;
+
+/// An instance as its vertex attributes would read it.
+fn gradient_instance_input(instance: u32) -> GradientVertexInput {
+    let at = instance * 15u;
+    let i = array<vec4<u32>, 15>(
+        gradient_instances[at], gradient_instances[at + 1u], gradient_instances[at + 2u],
+        gradient_instances[at + 3u], gradient_instances[at + 4u], gradient_instances[at + 5u],
+        gradient_instances[at + 6u], gradient_instances[at + 7u], gradient_instances[at + 8u],
+        gradient_instances[at + 9u], gradient_instances[at + 10u], gradient_instances[at + 11u],
+        gradient_instances[at + 12u], gradient_instances[at + 13u], gradient_instances[at + 14u],
+    );
+    return GradientVertexInput(
+        0u,
+        i[0],
+        i[1],
+        i[2],
+        i[3],
+        i[4],
+        bitcast<vec4<f32>>(i[5]),
+        i[6].x,
+        i[6].yzw,
+        bitcast<vec4<f32>>(i[7]),
+        bitcast<vec4<f32>>(i[8]),
+        bitcast<vec4<f32>>(i[9]),
+        bitcast<vec4<f32>>(i[10]),
+        bitcast<vec4<f32>>(i[11]),
+        bitcast<vec3<f32>>(i[12].xyz),
+        vec4<u32>(i[12].w, i[13].xyz),
+        bitcast<vec2<f32>>(vec2<u32>(i[13].w, i[14].x)),
+    );
+}
+
+@vertex
+fn gradient_vs_main(
+    input: GradientVertexInput,
+    @builtin(instance_index) instance: u32,
+) -> GradientVarying {
+    return GradientVarying(gradient_instance(input).position, instance);
+}
+
+@fragment
+fn gradient_fs_main(crossed: GradientVarying) -> @location(0) vec4<f32> {
+    var input = gradient_instance(gradient_instance_input(crossed.instance));
+    input.position = crossed.position;
+    return gradient_fragment(input);
 }

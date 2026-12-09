@@ -22,25 +22,95 @@ unsafe impl Pod for Gradient {}
 #[allow(unsafe_code)]
 unsafe impl Zeroable for Gradient {}
 
+/// A [`Gradient`] padded to whole `vec4<u32>`s, which the fragment shader reads from storage.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+struct Instance {
+    gradient: Gradient,
+    padding: [u32; 3],
+}
+
+#[allow(unsafe_code)]
+unsafe impl Pod for Instance {}
+
+#[allow(unsafe_code)]
+unsafe impl Zeroable for Instance {}
+
+const _: () = assert!(std::mem::size_of::<Instance>() == 15 * 16);
+
+/// The layout of the instances the fragment shader reads (see `quad/gradient.wgsl`).
+#[cfg(not(target_arch = "wasm32"))]
+fn instance_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("iced_wgpu.quad.gradient.instances layout"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<Instance>() as u64),
+            },
+            count: None,
+        }],
+    })
+}
+
 #[derive(Debug)]
 pub struct Layer {
-    instances: Buffer<Gradient>,
+    instances: Buffer<Instance>,
+    staged: Vec<Instance>,
+    #[cfg(not(target_arch = "wasm32"))]
+    layout: wgpu::BindGroupLayout,
+    #[cfg(not(target_arch = "wasm32"))]
+    bind_group: wgpu::BindGroup,
     instance_count: usize,
 }
 
 impl Layer {
     pub fn new(device: &wgpu::Device) -> Self {
+        // The web draws the WebGL variant, which reads its instances as vertex attributes only.
+        #[cfg(not(target_arch = "wasm32"))]
+        let usage =
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+        #[cfg(target_arch = "wasm32")]
+        let usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
+
         let instances = Buffer::new(
             device,
             "iced_wgpu.quad.gradient.buffer",
             quad::INITIAL_INSTANCES,
-            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            usage,
         );
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let layout = instance_layout(device);
+
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            bind_group: Self::bind_group(device, &layout, &instances),
+            #[cfg(not(target_arch = "wasm32"))]
+            layout,
             instances,
+            staged: Vec::new(),
             instance_count: 0,
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn bind_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        instances: &Buffer<Instance>,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("iced_wgpu.quad.gradient.instances"),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: instances.raw.as_entire_binding(),
+            }],
+        })
     }
 
     pub fn prepare(
@@ -50,8 +120,20 @@ impl Layer {
         belt: &mut wgpu::util::StagingBelt,
         instances: &[Gradient],
     ) {
-        let _ = self.instances.resize(device, instances.len());
-        let _ = self.instances.write(encoder, belt, 0, instances);
+        self.staged.clear();
+        self.staged
+            .extend(instances.iter().map(|&gradient| Instance {
+                gradient,
+                padding: [0; 3],
+            }));
+
+        if self.instances.resize(device, instances.len()) {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.bind_group = Self::bind_group(device, &self.layout, &self.instances);
+            }
+        }
+        let _ = self.instances.write(encoder, belt, 0, &self.staged);
 
         self.instance_count = instances.len();
     }
@@ -71,6 +153,9 @@ impl Pipeline {
     ) -> Self {
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("iced_wgpu.quad.gradient.pipeline"),
+            #[cfg(not(target_arch = "wasm32"))]
+            bind_group_layouts: &[Some(constants_layout), Some(&instance_layout(device))],
+            #[cfg(target_arch = "wasm32")]
             bind_group_layouts: &[Some(constants_layout)],
             immediate_size: 0,
         });
@@ -85,7 +170,7 @@ impl Pipeline {
                 module: &shader,
                 entry_point: Some("gradient_vs_main"),
                 buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Gradient>() as u64,
+                    array_stride: std::mem::size_of::<Instance>() as u64,
                     step_mode: wgpu::VertexStepMode::Instance,
                     // WebGL2 has stricter attribute limits, so we use a reduced layout
                     // that skips colors_3, colors_4, and _padding (WebGL only uses 4 stops anyway).
@@ -317,8 +402,68 @@ impl Pipeline {
     ) {
         render_pass.set_pipeline(&self.pipeline);
         render_pass.set_bind_group(0, constants, &[]);
+        #[cfg(not(target_arch = "wasm32"))]
+        render_pass.set_bind_group(1, &layer.bind_group, &[]);
         render_pass.set_vertex_buffer(0, layer.instances.slice(..));
 
         render_pass.draw(0..6, range.start as u32..range.end as u32);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use futures::executor::block_on;
+
+    /// Only the position and the instance cross to the fragment shader, so the pipelines build
+    /// on GPUs with few inter-stage variables, such as PowerVR's GLES with 15.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn needs_two_inter_stage_variables() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY),
+            flags: wgpu::InstanceFlags::empty(),
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .expect("a GPU adapter");
+        let (device, _queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: wgpu::Limits {
+                max_bind_groups: 2,
+                max_inter_stage_shader_variables: 2,
+                ..wgpu::Limits::downlevel_defaults()
+            },
+            ..wgpu::DeviceDescriptor::default()
+        }))
+        .expect("a device");
+
+        let constants = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+
+        for shader in [
+            crate::shader::QUAD_GRADIENT,
+            crate::shader::QUAD_GRADIENT_CSS,
+        ] {
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let _pipeline = Pipeline::new(
+                &device,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                &constants,
+                shader,
+            );
+            let error = block_on(scope.pop());
+            assert!(error.is_none(), "{error:?}");
+        }
     }
 }
