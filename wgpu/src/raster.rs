@@ -193,7 +193,7 @@ pub(crate) fn present(frame: Frame) -> Option<Failure> {
     } = frame;
 
     let out_of_memory = health.out_of_memory_count();
-    let start = std::time::Instant::now();
+    let start = crate::core::time::Instant::now();
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let _ = crate::debug::trace::frame::with_section("submit", || queue.submit([commands]));
