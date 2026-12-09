@@ -53,8 +53,8 @@ mod direct {
     }
 }
 mod engine;
-pub mod gpu_stats;
 mod filter;
+pub mod gpu_stats;
 mod group;
 mod metal;
 mod pipeline_cache;
@@ -90,6 +90,8 @@ mod image_turn_tests;
 mod mesh_tests;
 #[cfg(test)]
 mod opacity_tests;
+#[cfg(test)]
+mod pass_tests;
 #[cfg(test)]
 mod text_clip_tests;
 
@@ -136,6 +138,9 @@ pub struct Renderer {
     /// Draws the ground as quads, for tests that compare.
     #[cfg(test)]
     keep_ground: bool,
+    /// Composites every group where its layers come, for tests that compare.
+    #[cfg(test)]
+    keep_groups: bool,
     /// How many CSS scopes the quads drawn now are in.
     css: core::css::Only<usize>,
     groups: graphics::opacity::Groups,
@@ -187,6 +192,17 @@ pub struct Renderer {
 }
 
 /// What composites a group onto the target below it.
+/// How many groups a frame draws ahead of itself: each holds a texture the size of the frame
+/// until the frame is drawn.
+const MAX_LIFTED: usize = 4;
+
+/// A group drawn on a texture ahead of the frame.
+struct Lifted {
+    region: graphics::opacity::Region,
+    /// None when it draws nothing.
+    target: Option<group::Target>,
+}
+
 fn compositor<'a>(
     engine: &'a Engine,
     groups: &'a graphics::opacity::Groups,
@@ -296,6 +312,8 @@ impl Renderer {
             ground: None,
             #[cfg(test)]
             keep_ground: false,
+            #[cfg(test)]
+            keep_groups: false,
 
             engine,
         }
@@ -871,6 +889,210 @@ impl Renderer {
         crate::gpu_stats::ground_off()
     }
 
+    fn keeps_groups(&self) -> bool {
+        #[cfg(test)]
+        return self.keep_groups;
+        #[cfg(not(test))]
+        crate::gpu_stats::groups_off()
+    }
+
+    /// Whether the layers draw one thing at most, and [`Self::scale_group`] fades it: a
+    /// quad without a shadow, or an image. Such a group looks the same with its opacity in
+    /// its colour, and needs no texture.
+    fn draws_once(&self, start: usize, end: usize) -> bool {
+        let layers = self.layers.as_slice();
+        let end = end.min(layers.len());
+        let mut drawn = 0;
+
+        for layer in &layers[start.min(end)..end] {
+            // A coloured glyph ignores the colour of its text.
+            if !layer.text.is_empty()
+                || !layer.triangles.is_empty()
+                || !layer.primitives.is_empty()
+                || !layer.quads.fades()
+                || !layer.overlay_quads.fades()
+            {
+                return false;
+            }
+            drawn += layer.quads.len() + layer.overlay_quads.len() + layer.images.len();
+        }
+
+        // A group inside it is composited onto it.
+        drawn <= 1
+            && !self
+                .groups
+                .regions()
+                .iter()
+                .any(|region| region.start >= start)
+    }
+
+    /// Draws the groups that can be drawn ahead of the frame, each on a texture of its own,
+    /// and returns them with the groups left to the walk over the layers. A group drawn
+    /// where its layers come ends the frame's pass and begins another after it, and on a
+    /// tiled GPU every pass stores the whole frame and the next loads it again.
+    fn lift(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        viewport: &Viewport,
+    ) -> (Vec<Lifted>, Vec<graphics::opacity::Region>) {
+        let keeps = self.keeps_groups();
+        let regions = self.groups.regions();
+        // An effect, or a group that blends with the frame, reads what is under it.
+        if keeps || self.groups.blends_frame() || self.blur_state.has_regions() {
+            return (Vec::new(), regions.to_vec());
+        }
+
+        let layers = self.layers.as_slice();
+        let alone = |region: &graphics::opacity::Region| {
+            regions
+                .iter()
+                .filter(|other| other.start < region.end && region.start < other.end)
+                .count()
+                == 1
+        };
+        // Meshes and custom primitives begin passes of their own.
+        let plain = |region: &graphics::opacity::Region| {
+            region.picture().is_none()
+                && region.start < region.end
+                && region.end <= layers.len()
+                && layers[region.start..region.end]
+                    .iter()
+                    .all(|layer| layer.triangles.is_empty() && layer.primitives.is_empty())
+        };
+
+        let mut ahead = Vec::new();
+        let mut rest = Vec::new();
+        for region in regions.iter().copied() {
+            if ahead.len() < MAX_LIFTED && alone(&region) && plain(&region) {
+                ahead.push(region);
+            } else {
+                rest.push(region);
+            }
+        }
+
+        let scale_factor = viewport.scale_factor();
+        let frame = Rectangle::<f32>::from(Rectangle::with_size(viewport.physical_size()));
+        let mut lifted = Vec::with_capacity(ahead.len());
+
+        for region in ahead {
+            let shown = region.opacity > 0.0 || region.stretch.is_some();
+            let drawn = layers[region.start..region.end].iter().any(|layer| {
+                !(layer.quads.is_empty()
+                    && layer.overlay_quads.is_empty()
+                    && layer.text.is_empty()
+                    && layer.images.is_empty())
+            });
+            if !(shown && drawn) {
+                lifted.push(Lifted {
+                    region,
+                    target: None,
+                });
+                continue;
+            }
+
+            let target = self.group_pool.acquire(
+                compositor(
+                    &self.engine,
+                    &self.groups,
+                    &self.direct,
+                    &self.outlines,
+                    viewport,
+                ),
+                viewport.physical_size(),
+                true,
+                false,
+            );
+            let mut pass = group::begin_pass(
+                encoder,
+                target.view(),
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            );
+
+            let mut quad_layer = 0;
+            let mut overlay_quad_layer = 0;
+            let mut text_layer = 0;
+            #[cfg(any(feature = "svg", feature = "image"))]
+            let mut image_layer = 0;
+
+            for (index, layer) in layers[..region.end].iter().enumerate() {
+                // A layer off the frame was not prepared, and has no place in the buffers.
+                let Some(scissor) = frame
+                    .intersection(&(layer.bounds * scale_factor))
+                    .and_then(Rectangle::snap)
+                else {
+                    continue;
+                };
+                let inside = index >= region.start;
+
+                if !layer.quads.is_empty() {
+                    if inside {
+                        self.quad.render(
+                            &self.engine.quad_pipeline,
+                            quad_layer,
+                            scissor,
+                            &layer.quads,
+                            0,
+                            &mut pass,
+                        );
+                    }
+                    quad_layer += 1;
+                }
+
+                #[cfg(any(feature = "svg", feature = "image"))]
+                if !layer.images.is_empty() {
+                    if inside {
+                        self.image.render(
+                            &self.engine.image_pipeline,
+                            image_layer,
+                            scissor,
+                            &mut pass,
+                        );
+                    }
+                    image_layer += 1;
+                }
+
+                if inside && !layer.text.is_empty() {
+                    text_layer += self.text.render(
+                        &self.engine.text_pipeline,
+                        &self.text_viewport,
+                        text_layer,
+                        &layer.text,
+                        scissor,
+                        &mut pass,
+                    );
+                } else {
+                    text_layer += layer
+                        .text
+                        .iter()
+                        .filter(|item| matches!(item, text::Item::Group { .. }))
+                        .count();
+                }
+
+                if !layer.overlay_quads.is_empty() {
+                    if inside {
+                        self.overlay_quad.render(
+                            &self.engine.quad_pipeline,
+                            overlay_quad_layer,
+                            scissor,
+                            &layer.overlay_quads,
+                            0,
+                            &mut pass,
+                        );
+                    }
+                    overlay_quad_layer += 1;
+                }
+            }
+            drop(pass);
+
+            lifted.push(Lifted {
+                region,
+                target: Some(target),
+            });
+        }
+
+        (lifted, rest)
+    }
+
     fn render(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -911,22 +1133,25 @@ impl Renderer {
         let layer_count = self.layers.as_slice().len();
 
         crate::gpu_stats::with(|s| {
-            s.viewport_px =
-                f64::from(physical_bounds.width) * f64::from(physical_bounds.height);
+            s.viewport_px = f64::from(physical_bounds.width) * f64::from(physical_bounds.height);
             s.offscreen = (fade_regions.len()
                 + scale_regions.len()
                 + cached_draw_regions.len()
                 + cached_draw_composites.len()) as u32;
         });
+        let effects = !(fade_regions.is_empty()
+            && scale_regions.is_empty()
+            && cached_draw_regions.is_empty()
+            && cached_draw_composites.is_empty());
+        let (lifted, regions) = if effects {
+            (Vec::new(), self.groups.regions().to_vec())
+        } else {
+            self.lift(encoder, viewport)
+        };
 
         // Composited opacity groups: each draws into its own texture, which
         // is composited once onto the target below it when the group ends.
-        let mut groups = group::Pass::new(
-            self.groups.regions(),
-            frame,
-            self.groups.blends_frame(),
-            viewport,
-        );
+        let mut groups = group::Pass::new(&regions, frame, self.groups.blends_frame(), viewport);
         let mut current = frame.clone();
 
         // The first layer's ground becomes the clear color, unless an effect draws that layer
@@ -938,12 +1163,15 @@ impl Renderer {
                 && cached_draw_composites.is_empty()
                 && !self.groups.blends_frame()
                 && !groups.opens_at(0)
+                && lifted.iter().all(|group| group.region.start > 0)
         });
         let ground_solids = ground.map_or(0, |(solids, _)| solids);
         let ground_color = ground.map(|(_, color)| color);
 
-        let mut render_pass =
-            ManuallyDrop::new(encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
+        #[cfg(test)]
+        pass_tests::began();
+        let mut render_pass = ManuallyDrop::new(encoder.counted().begin_render_pass(
+            &wgpu::RenderPassDescriptor {
                 label: Some("iced_wgpu render pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: frame,
@@ -970,7 +1198,8 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
-            }));
+            },
+        ));
 
         // Use index-based loop so we can call &mut self methods for gradient
         // fade compositing between layers without borrow conflicts.
@@ -1021,8 +1250,8 @@ impl Renderer {
                             composites_applied[i] = true;
                         }
                     }
-                    render_pass =
-                        ManuallyDrop::new(encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
+                    render_pass = ManuallyDrop::new(encoder.counted().begin_render_pass(
+                        &wgpu::RenderPassDescriptor {
                             label: Some("iced_wgpu render pass"),
                             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                                 view: &current,
@@ -1037,7 +1266,8 @@ impl Renderer {
                             timestamp_writes: None,
                             occlusion_query_set: None,
                             multiview_mask: None,
-                        }));
+                        },
+                    ));
                 }
             }
 
@@ -1059,6 +1289,59 @@ impl Renderer {
                 );
                 current = groups.target().clone();
                 render_pass = ManuallyDrop::new(groups.begin(encoder));
+            }
+
+            // A group drawn ahead of the frame is composited where its first layer comes.
+            if let Some(group) = lifted
+                .iter()
+                .find(|group| group.region.start <= layer_index && layer_index < group.region.end)
+            {
+                if let Some(target) = group
+                    .target
+                    .as_ref()
+                    .filter(|_| layer_index == group.region.start)
+                {
+                    render_pass.set_scissor_rect(
+                        0,
+                        0,
+                        viewport.physical_width(),
+                        viewport.physical_height(),
+                    );
+                    self.engine.cached_draw_pipeline().draw_stretched(
+                        &self.engine.device,
+                        &mut render_pass,
+                        target.view(),
+                        Rectangle::with_size(viewport.logical_size()),
+                        group.region.opacity,
+                        group.region.stretch,
+                        viewport,
+                    );
+                }
+
+                // Its layers were prepared, and keep their place in the buffers.
+                let layer = &self.layers.as_slice()[layer_index];
+                if physical_bounds
+                    .intersection(&(layer.bounds * scale_factor))
+                    .and_then(Rectangle::snap)
+                    .is_some()
+                {
+                    if !layer.quads.is_empty() {
+                        quad_layer += 1;
+                    }
+                    if !layer.overlay_quads.is_empty() {
+                        overlay_quad_layer += 1;
+                    }
+                    text_layer += layer
+                        .text
+                        .iter()
+                        .filter(|item| matches!(item, text::Item::Group { .. }))
+                        .count();
+                    #[cfg(any(feature = "svg", feature = "image"))]
+                    if !layer.images.is_empty() {
+                        image_layer += 1;
+                    }
+                }
+                continue;
             }
 
             let layer = &self.layers.as_slice()[layer_index];
@@ -1189,8 +1472,15 @@ impl Renderer {
                 crate::gpu_stats::with(|s| {
                     s.mesh_layers += 1;
                     s.meshes += layer.triangles.len() as u32;
-                    s.mesh_px += f64::from(physical_bounds.width) * f64::from(physical_bounds.height);
-                    s.big.push(format!("mesh-layer {:.0}x{:.0}@{:.0},{:.0}", physical_bounds.width, physical_bounds.height, physical_bounds.x, physical_bounds.y));
+                    s.mesh_px +=
+                        f64::from(physical_bounds.width) * f64::from(physical_bounds.height);
+                    s.big.push(format!(
+                        "mesh-layer {:.0}x{:.0}@{:.0},{:.0}",
+                        physical_bounds.width,
+                        physical_bounds.height,
+                        physical_bounds.x,
+                        physical_bounds.y
+                    ));
                 });
 
                 let render_span = debug::render(debug::Primitive::Triangle);
@@ -1205,8 +1495,8 @@ impl Renderer {
                 );
                 render_span.finish();
 
-                render_pass =
-                    ManuallyDrop::new(encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
+                render_pass = ManuallyDrop::new(encoder.counted().begin_render_pass(
+                    &wgpu::RenderPassDescriptor {
                         label: Some("iced_wgpu render pass"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                             view: &current,
@@ -1221,7 +1511,8 @@ impl Renderer {
                         timestamp_writes: None,
                         occlusion_query_set: None,
                         multiview_mask: None,
-                    }));
+                    },
+                ));
             }
 
             if !layer.primitives.is_empty() {
@@ -1297,8 +1588,8 @@ impl Renderer {
                         );
                     }
 
-                    render_pass =
-                        ManuallyDrop::new(encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
+                    render_pass = ManuallyDrop::new(encoder.counted().begin_render_pass(
+                        &wgpu::RenderPassDescriptor {
                             label: Some("iced_wgpu render pass"),
                             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                                 view: &current,
@@ -1313,7 +1604,8 @@ impl Renderer {
                             timestamp_writes: None,
                             occlusion_query_set: None,
                             multiview_mask: None,
-                        }));
+                        },
+                    ));
                 }
 
                 render_span.finish();
@@ -1333,7 +1625,8 @@ impl Renderer {
                     for image in &layer.images {
                         let b = image.bounds() * scale_factor;
                         s.images += 1;
-                        let px = crate::gpu_stats::area([b.x, b.y, b.x + b.width, b.y + b.height], clip);
+                        let px =
+                            crate::gpu_stats::area([b.x, b.y, b.x + b.width, b.y + b.height], clip);
                         if px > 0.25 * s.viewport_px {
                             s.big.push(format!("image {:.0}x{:.0}", b.width, b.height));
                         }
@@ -1388,6 +1681,10 @@ impl Renderer {
         }
 
         let _ = ManuallyDrop::into_inner(render_pass);
+
+        for target in lifted.into_iter().filter_map(|group| group.target) {
+            self.group_pool.release(target);
+        }
 
         groups.finish(
             &mut self.group_pool,
@@ -1864,8 +2161,8 @@ impl Renderer {
         let mut image_layer = 0;
 
         // Create a render pass for post-blur content
-        let mut render_pass =
-            std::mem::ManuallyDrop::new(encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut render_pass = std::mem::ManuallyDrop::new(encoder.counted().begin_render_pass(
+            &wgpu::RenderPassDescriptor {
                 label: Some("iced_wgpu post-blur render pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: frame,
@@ -1880,7 +2177,8 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
-            }));
+            },
+        ));
 
         let mut groups = group::Pass::new(self.groups.regions(), frame, false, viewport);
         let mut target = frame.clone();
@@ -2220,22 +2518,24 @@ impl Renderer {
         // Clear the offscreen texture
         {
             let offscreen_view = self.gradient_fade.texture_view().unwrap();
-            let _clear_pass = encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("iced_wgpu.gradient_fade.clear_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: offscreen_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
+            let _clear_pass = encoder
+                .counted()
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("iced_wgpu.gradient_fade.clear_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: offscreen_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
         }
 
         // Render layers to offscreen texture
@@ -2243,8 +2543,8 @@ impl Renderer {
             use std::mem::ManuallyDrop;
 
             let offscreen_view = self.gradient_fade.texture_view().unwrap();
-            let mut render_pass =
-                ManuallyDrop::new(encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut render_pass = ManuallyDrop::new(encoder.counted().begin_render_pass(
+                &wgpu::RenderPassDescriptor {
                     label: Some("iced_wgpu.gradient_fade.layer_render_pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: offscreen_view,
@@ -2259,7 +2559,8 @@ impl Renderer {
                     timestamp_writes: None,
                     occlusion_query_set: None,
                     multiview_mask: None,
-                }));
+                },
+            ));
 
             // Set viewport and scissor for the offscreen render pass
             render_pass.set_viewport(
@@ -2434,22 +2735,24 @@ impl Renderer {
         // Clear the offscreen texture
         {
             let offscreen_view = self.cached_scale_state.texture_view().unwrap();
-            let _clear_pass = encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("iced_wgpu.cached_scale.clear_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: offscreen_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
+            let _clear_pass = encoder
+                .counted()
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("iced_wgpu.cached_scale.clear_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: offscreen_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
         }
 
         // Render layers to offscreen texture.
@@ -2458,8 +2761,8 @@ impl Renderer {
             use std::mem::ManuallyDrop;
 
             let offscreen_view = self.cached_scale_state.texture_view().unwrap();
-            let mut render_pass =
-                ManuallyDrop::new(encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut render_pass = ManuallyDrop::new(encoder.counted().begin_render_pass(
+                &wgpu::RenderPassDescriptor {
                     label: Some("iced_wgpu.cached_scale.layer_render_pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: offscreen_view,
@@ -2474,7 +2777,8 @@ impl Renderer {
                     timestamp_writes: None,
                     occlusion_query_set: None,
                     multiview_mask: None,
-                }));
+                },
+            ));
 
             render_pass.set_viewport(
                 0.0,
@@ -2675,22 +2979,24 @@ impl Renderer {
         // Clear the texture
         {
             let view = self.cached_draw_state.texture_view(region.key).unwrap();
-            let _clear_pass = encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("iced_wgpu.cached_draw.clear_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
+            let _clear_pass = encoder
+                .counted()
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("iced_wgpu.cached_draw.clear_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
         }
 
         // Render layers to the persistent texture
@@ -2698,8 +3004,8 @@ impl Renderer {
             use std::mem::ManuallyDrop;
 
             let view = self.cached_draw_state.texture_view(region.key).unwrap();
-            let mut render_pass =
-                ManuallyDrop::new(encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut render_pass = ManuallyDrop::new(encoder.counted().begin_render_pass(
+                &wgpu::RenderPassDescriptor {
                     label: Some("iced_wgpu.cached_draw.layer_render_pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view,
@@ -2714,7 +3020,8 @@ impl Renderer {
                     timestamp_writes: None,
                     occlusion_query_set: None,
                     multiview_mask: None,
-                }));
+                },
+            ));
 
             render_pass.set_viewport(
                 0.0,
@@ -2956,7 +3263,10 @@ impl core::Renderer for Renderer {
             graphics::opacity::Start::Composite => {
                 crate::gpu_stats::with(|s| {
                     let b = bounds * self.layers.transformation();
-                    s.groups.push(format!("opacity={opacity:.2} at {:.0},{:.0} {:.0}x{:.0}", b.x, b.y, b.width, b.height));
+                    s.groups.push(format!(
+                        "opacity={opacity:.2} at {:.0},{:.0} {:.0}x{:.0}",
+                        b.x, b.y, b.width, b.height
+                    ));
                 });
                 self.groups.fill_picture();
                 self.layers.split();
@@ -2970,7 +3280,18 @@ impl core::Renderer for Renderer {
             graphics::opacity::End::Pass => {}
             graphics::opacity::End::Close => {
                 self.layers.flush();
-                if let Some(scaled) = self.groups.close(self.layers.active_count()) {
+                let end = self.layers.active_count();
+                let once = !self.keeps_groups()
+                    && self
+                        .groups
+                        .fading()
+                        .is_some_and(|start| self.draws_once(start, end));
+                let scaled = if once {
+                    self.groups.close_scaled(end)
+                } else {
+                    self.groups.close(end)
+                };
+                if let Some(scaled) = scaled {
                     self.scale_group(scaled);
                 }
                 self.layers.split();
@@ -3002,7 +3323,10 @@ impl core::Renderer for Renderer {
             graphics::opacity::Start::Pass => {}
             graphics::opacity::Start::Composite => {
                 crate::gpu_stats::with(|s| {
-                    s.groups.push(format!("stretch {intensity:?} at {:.0},{:.0} {:.0}x{:.0}", bounds.x, bounds.y, bounds.width, bounds.height));
+                    s.groups.push(format!(
+                        "stretch {intensity:?} at {:.0},{:.0} {:.0}x{:.0}",
+                        bounds.x, bounds.y, bounds.width, bounds.height
+                    ));
                 });
                 self.groups.fill_picture();
                 self.layers.split();

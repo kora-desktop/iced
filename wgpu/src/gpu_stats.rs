@@ -51,7 +51,11 @@ fn property(name: &str) -> Option<String> {
     // SAFETY: `value` has room for PROP_VALUE_MAX bytes, as the call requires.
     let len = unsafe { __system_property_get(name.as_ptr(), value.as_mut_ptr()) };
     // SAFETY: the call wrote a NUL-terminated string.
-    (len > 0).then(|| unsafe { CStr::from_ptr(value.as_ptr()) }.to_string_lossy().into_owned())
+    (len > 0).then(|| {
+        unsafe { CStr::from_ptr(value.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    })
 }
 
 #[cfg(not(target_os = "android"))]
@@ -75,6 +79,18 @@ pub fn ground_off() -> bool {
         let off = std::env::var("ICED_GROUND").as_deref() == Ok("0")
             || property("debug.iced.ground").as_deref() == Some("0");
         log::warn!("GPUSTATS ground {}", if off { "off" } else { "on" });
+        off
+    })
+}
+
+/// `ICED_GROUPS=0`, or `debug.iced.groups` = 0 on Android: composite every group where its
+/// layers come, and fade none in its colour (A/B).
+pub fn groups_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| {
+        let off = std::env::var("ICED_GROUPS").as_deref() == Ok("0")
+            || property("debug.iced.groups").as_deref() == Some("0");
+        log::warn!("GPUSTATS groups {}", if off { "off" } else { "on" });
         off
     })
 }
@@ -104,7 +120,11 @@ impl Counted for wgpu::CommandEncoder {
         let at = std::panic::Location::caller();
         with(|s| {
             s.passes += 1;
-            s.pass_sites.push(format!("{}:{}", at.file().rsplit('/').next().unwrap_or(""), at.line()));
+            s.pass_sites.push(format!(
+                "{}:{}",
+                at.file().rsplit('/').next().unwrap_or(""),
+                at.line()
+            ));
         });
         self
     }

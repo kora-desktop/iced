@@ -1,9 +1,9 @@
 //! Draw meshes of triangles.
 mod msaa;
 
-use crate::gpu_stats::Counted as _;
 use crate::Buffer;
 use crate::core::{Point, Rectangle, Size, Transformation, Vector};
+use crate::gpu_stats::Counted as _;
 use crate::graphics::Antialiasing;
 use crate::graphics::mesh::{self, Mesh};
 
@@ -306,22 +306,24 @@ fn render<'a>(
         let mut render_pass = if let Some((_state, pipeline)) = &mut msaa {
             pipeline.render_pass(encoder)
         } else {
-            encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("iced_wgpu.triangle.render_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            })
+            encoder
+                .counted()
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("iced_wgpu.triangle.render_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: target,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                })
         };
 
         for (layer, meshes, transformation) in group {

@@ -6,8 +6,8 @@
 //! The implementation uses a two-pass Gaussian blur (horizontal + vertical)
 //! for efficient O(n) blur instead of O(n²).
 
-use crate::gpu_stats::Counted as _;
 use crate::core::{Rectangle, Size};
+use crate::gpu_stats::Counted as _;
 use crate::graphics::Viewport;
 use wgpu::util::DeviceExt;
 
@@ -677,22 +677,24 @@ impl Pipeline {
         target_height: f32,
         mode: BlurPassMode,
     ) {
-        let mut pass = encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("iced_wgpu.blur.render_pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
+        let mut pass = encoder
+            .counted()
+            .begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("iced_wgpu.blur.render_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
 
         // Set viewport to match actual content size (textures may be larger due to grow-only policy)
         pass.set_viewport(0.0, 0.0, target_width, target_height, 0.0, 1.0);

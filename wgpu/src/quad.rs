@@ -869,6 +869,23 @@ impl Batch {
             && self.panels.get().is_none_or(Vec::is_empty)
     }
 
+    /// How many quads the [`Layer`] holds.
+    pub fn len(&self) -> usize {
+        self.order.iter().map(|(_, count)| count).sum()
+    }
+
+    /// Whether [`Self::scale_opacity`] fades all the quads draw: it leaves a shadow as it
+    /// is, and a panel's sides overlap.
+    pub fn fades(&self) -> bool {
+        let shadowless = |quad: &Quad| quad.shadow_color.components()[3] <= 0.0;
+        self.solids.iter().all(|solid| shadowless(&solid.quad))
+            && self
+                .gradients
+                .iter()
+                .all(|gradient| shadowless(&gradient.quad))
+            && self.panels.get().is_none_or(Vec::is_empty)
+    }
+
     /// Adds a [`Quad`] with the provided `Background` type to the quad [`Layer`].
     pub fn add(&mut self, mut quad: Quad, background: &Background) {
         let kind = match background {
@@ -1166,7 +1183,7 @@ mod tests {
                     solid(b, SCREEN, Color::BLACK, |q| {
                         q.border_widths = [1.0; 4];
                         q.border_color = color::pack(Color::WHITE);
-                    })
+                    });
                 }),
             ),
             (
@@ -1175,7 +1192,7 @@ mod tests {
                     solid(b, SCREEN, Color::BLACK, |q| {
                         q.shadow_color = color::pack(Color::BLACK);
                         q.shadow_blur_radius = 4.0;
-                    })
+                    });
                 }),
             ),
             (
@@ -1189,7 +1206,7 @@ mod tests {
                         },
                         Color::BLACK,
                         |_| {},
-                    )
+                    );
                 }),
             ),
             (

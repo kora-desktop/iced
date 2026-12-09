@@ -226,6 +226,35 @@ impl Groups {
         None
     }
 
+    /// The first layer of the group [`End::Close`] asked to close, when its
+    /// opacity alone composites it: no stretch, and no backdrop inside.
+    pub fn fading(&self) -> Option<usize> {
+        match self.open.last() {
+            Some(Open::Composite {
+                start,
+                stretch: None,
+                backdrop: false,
+                ..
+            }) => Some(*start),
+            _ => None,
+        }
+    }
+
+    /// Closes the group [`End::Close`] asked for as one whose recorded layers
+    /// are scaled by its opacity instead of composited. Only a group that
+    /// draws nothing over itself looks the same that way.
+    pub fn close_scaled(&mut self, end: usize) -> Option<Scaled> {
+        let Some(Open::Composite { start, opacity, .. }) = self.open.pop() else {
+            return None;
+        };
+
+        (opacity < 1.0 && end > start).then_some(Scaled {
+            start,
+            end,
+            opacity,
+        })
+    }
+
     /// Records a backdrop blur, or a layer drawn over one: every open group
     /// holds it and is scaled instead of composited.
     pub fn mark_backdrop(&mut self) {
@@ -542,6 +571,24 @@ mod tests {
         assert_eq!(groups.end(), End::Pass);
         assert!(groups.regions().is_empty());
         assert!(!groups.tracks_layers());
+    }
+
+    #[test]
+    fn a_group_that_draws_once_is_scaled_instead() {
+        let mut groups = Groups::new();
+        assert_eq!(groups.start(0.5), Start::Composite);
+        groups.open(2);
+        assert_eq!(groups.end(), End::Close);
+        assert_eq!(groups.fading(), Some(2));
+        assert_eq!(
+            groups.close_scaled(3),
+            Some(Scaled {
+                start: 2,
+                end: 3,
+                opacity: 0.5,
+            })
+        );
+        assert!(groups.regions().is_empty());
     }
 
     #[test]

@@ -161,22 +161,24 @@ pub fn convert(
         }],
     });
 
-    let mut pass = encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("iced_wgpu.offscreen.blit.render_pass"),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view,
-            depth_slice: None,
-            resolve_target: None,
-            ops: wgpu::Operations {
-                load: wgpu::LoadOp::Load,
-                store: wgpu::StoreOp::Store,
-            },
-        })],
-        depth_stencil_attachment: None,
-        timestamp_writes: None,
-        occlusion_query_set: None,
-        multiview_mask: None,
-    });
+    let mut pass = encoder
+        .counted()
+        .begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("iced_wgpu.offscreen.blit.render_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
 
     pass.set_pipeline(&pipeline);
     pass.set_bind_group(0, &constant_bind_group, &[]);

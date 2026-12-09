@@ -1,6 +1,6 @@
 //! The filters of a group (see [`crate::graphics::filter`]).
-use crate::gpu_stats::Counted as _;
 use crate::core::{Rectangle, Size};
+use crate::gpu_stats::Counted as _;
 use crate::graphics::filter::Step;
 use crate::graphics::{self, color};
 use crate::group::{Compositor, Pool, Target};
@@ -292,22 +292,25 @@ impl Filters<'_, '_> {
             ],
         });
 
-        let mut pass = self.encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("iced_wgpu.filter.pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target.view(),
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
+        let mut pass = self
+            .encoder
+            .counted()
+            .begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("iced_wgpu.filter.pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target.view(),
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
         let area = target.clip(size);
         pass.set_scissor_rect(0, 0, area.width, area.height);
         pass.set_pipeline(&pipeline.pipeline);

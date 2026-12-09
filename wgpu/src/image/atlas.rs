@@ -413,7 +413,8 @@ impl Atlas {
 
         crate::gpu_stats::with(|s| {
             s.image_uploads += 1;
-            s.image_upload_bytes += u64::from(bytes_per_row as u32) * u64::from(height + padding.height * 2);
+            s.image_upload_bytes +=
+                u64::from(bytes_per_row as u32) * u64::from(height + padding.height * 2);
         });
         // Copy actual image
         encoder.copy_buffer_to_texture(

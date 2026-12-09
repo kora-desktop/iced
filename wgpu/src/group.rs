@@ -4,10 +4,10 @@
 //! and composited at its opacity, or through its stretch. A group with a
 //! [`Picture`] (see [`crate::graphics::group`]) is drawn in the corner of a
 //! texture no larger than the picture, and composited through its matrix.
-use crate::gpu_stats::Counted as _;
 use crate::core::renderer::{Blend, Tile};
 use crate::core::{Matrix, Rectangle, Size, Transformation};
 use crate::filter::Filters;
+use crate::gpu_stats::Counted as _;
 use crate::graphics::Viewport;
 use crate::graphics::group::{self, Picture};
 use crate::graphics::opacity::{Region, Walk};
@@ -513,27 +513,32 @@ impl Pass {
     }
 }
 
-fn begin_pass<'a>(
+pub(crate) fn begin_pass<'a>(
     encoder: &'a mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
     load: wgpu::LoadOp<wgpu::Color>,
 ) -> wgpu::RenderPass<'a> {
-    encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("iced_wgpu render pass"),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view,
-            depth_slice: None,
-            resolve_target: None,
-            ops: wgpu::Operations {
-                load,
-                store: wgpu::StoreOp::Store,
-            },
-        })],
-        depth_stencil_attachment: None,
-        timestamp_writes: None,
-        occlusion_query_set: None,
-        multiview_mask: None,
-    })
+    #[cfg(test)]
+    crate::pass_tests::began();
+
+    encoder
+        .counted()
+        .begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("iced_wgpu render pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        })
 }
 
 /// The size of a picture in whole pixels.

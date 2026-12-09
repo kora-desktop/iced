@@ -13,8 +13,8 @@
 //! 4. During rendering, layers in the region are rendered to an offscreen texture
 //!    then composited back as a scaled quad with bilinear filtering
 
-use crate::gpu_stats::Counted as _;
 use crate::core::{Rectangle, Size};
+use crate::gpu_stats::Counted as _;
 use crate::graphics::Viewport;
 use wgpu::util::DeviceExt;
 
@@ -382,22 +382,24 @@ impl Pipeline {
             }],
         });
 
-        let mut pass = encoder.counted().begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some(label),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
+        let mut pass = encoder
+            .counted()
+            .begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(label),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
 
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &constant_bind_group, &[]);
