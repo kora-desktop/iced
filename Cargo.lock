@@ -1400,7 +1400,7 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 [[package]]
 name = "cryoglyph"
 version = "0.1.0"
-source = "git+https://github.com/playtron-os/cryoglyph.git?rev=cc984d18290c119bc5ba05a89e7671d61c67cc81#cc984d18290c119bc5ba05a89e7671d61c67cc81"
+source = "git+https://github.com/playtron-os/cryoglyph.git?rev=ee141d9589898b8c7b1908375938029edb990df9#ee141d9589898b8c7b1908375938029edb990df9"
 dependencies = [
  "bincode 1.3.3",
  "cosmic-text",
@@ -4085,7 +4085,7 @@ checksum = "13d2233c9842d08cfe13f9eac96e207ca6a2ea10b80259ebe8ad0268be27d2af"
 [[package]]
 name = "naga"
 version = "31.0.1"
-source = "git+https://github.com/playtron-os/wgpu.git?rev=8168e787545bc3880d742b0f6e27293c81503549#8168e787545bc3880d742b0f6e27293c81503549"
+source = "git+https://github.com/playtron-os/wgpu.git?rev=770860d1d5ef9080321086cde23d6e3a08c4741b#770860d1d5ef9080321086cde23d6e3a08c4741b"
 dependencies = [
  "arrayvec",
  "bit-set 0.11.1",
@@ -4111,7 +4111,7 @@ dependencies = [
 [[package]]
 name = "naga-types"
 version = "31.0.1"
-source = "git+https://github.com/playtron-os/wgpu.git?rev=8168e787545bc3880d742b0f6e27293c81503549#8168e787545bc3880d742b0f6e27293c81503549"
+source = "git+https://github.com/playtron-os/wgpu.git?rev=770860d1d5ef9080321086cde23d6e3a08c4741b#770860d1d5ef9080321086cde23d6e3a08c4741b"
 dependencies = [
  "bytemuck",
  "hashbrown 0.17.1",
@@ -7708,7 +7708,7 @@ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 [[package]]
 name = "wgpu"
 version = "31.0.1"
-source = "git+https://github.com/playtron-os/wgpu.git?rev=8168e787545bc3880d742b0f6e27293c81503549#8168e787545bc3880d742b0f6e27293c81503549"
+source = "git+https://github.com/playtron-os/wgpu.git?rev=770860d1d5ef9080321086cde23d6e3a08c4741b#770860d1d5ef9080321086cde23d6e3a08c4741b"
 dependencies = [
  "arrayvec",
  "bitflags 2.13.1",
@@ -7737,7 +7737,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core"
 version = "31.0.1"
-source = "git+https://github.com/playtron-os/wgpu.git?rev=8168e787545bc3880d742b0f6e27293c81503549#8168e787545bc3880d742b0f6e27293c81503549"
+source = "git+https://github.com/playtron-os/wgpu.git?rev=770860d1d5ef9080321086cde23d6e3a08c4741b#770860d1d5ef9080321086cde23d6e3a08c4741b"
 dependencies = [
  "arrayvec",
  "bit-set 0.11.1",
@@ -7772,7 +7772,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-apple"
 version = "31.0.1"
-source = "git+https://github.com/playtron-os/wgpu.git?rev=8168e787545bc3880d742b0f6e27293c81503549#8168e787545bc3880d742b0f6e27293c81503549"
+source = "git+https://github.com/playtron-os/wgpu.git?rev=770860d1d5ef9080321086cde23d6e3a08c4741b#770860d1d5ef9080321086cde23d6e3a08c4741b"
 dependencies = [
  "wgpu-hal",
 ]
@@ -7780,7 +7780,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-emscripten"
 version = "31.0.1"
-source = "git+https://github.com/playtron-os/wgpu.git?rev=8168e787545bc3880d742b0f6e27293c81503549#8168e787545bc3880d742b0f6e27293c81503549"
+source = "git+https://github.com/playtron-os/wgpu.git?rev=770860d1d5ef9080321086cde23d6e3a08c4741b#770860d1d5ef9080321086cde23d6e3a08c4741b"
 dependencies = [
  "wgpu-hal",
 ]
@@ -7788,7 +7788,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-linux-android-bsd"
 version = "31.0.1"
-source = "git+https://github.com/playtron-os/wgpu.git?rev=8168e787545bc3880d742b0f6e27293c81503549#8168e787545bc3880d742b0f6e27293c81503549"
+source = "git+https://github.com/playtron-os/wgpu.git?rev=770860d1d5ef9080321086cde23d6e3a08c4741b#770860d1d5ef9080321086cde23d6e3a08c4741b"
 dependencies = [
  "wgpu-hal",
 ]
@@ -7796,7 +7796,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-wasm"
 version = "31.0.1"
-source = "git+https://github.com/playtron-os/wgpu.git?rev=8168e787545bc3880d742b0f6e27293c81503549#8168e787545bc3880d742b0f6e27293c81503549"
+source = "git+https://github.com/playtron-os/wgpu.git?rev=770860d1d5ef9080321086cde23d6e3a08c4741b#770860d1d5ef9080321086cde23d6e3a08c4741b"
 dependencies = [
  "wgpu-hal",
 ]
@@ -7804,7 +7804,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-windows"
 version = "31.0.1"
-source = "git+https://github.com/playtron-os/wgpu.git?rev=8168e787545bc3880d742b0f6e27293c81503549#8168e787545bc3880d742b0f6e27293c81503549"
+source = "git+https://github.com/playtron-os/wgpu.git?rev=770860d1d5ef9080321086cde23d6e3a08c4741b#770860d1d5ef9080321086cde23d6e3a08c4741b"
 dependencies = [
  "wgpu-hal",
 ]
@@ -7812,7 +7812,7 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "31.0.1"
-source = "git+https://github.com/playtron-os/wgpu.git?rev=8168e787545bc3880d742b0f6e27293c81503549#8168e787545bc3880d742b0f6e27293c81503549"
+source = "git+https://github.com/playtron-os/wgpu.git?rev=770860d1d5ef9080321086cde23d6e3a08c4741b#770860d1d5ef9080321086cde23d6e3a08c4741b"
 dependencies = [
  "android_system_properties",
  "arrayvec",
@@ -7865,7 +7865,7 @@ dependencies = [
 [[package]]
 name = "wgpu-naga-bridge"
 version = "31.0.1"
-source = "git+https://github.com/playtron-os/wgpu.git?rev=8168e787545bc3880d742b0f6e27293c81503549#8168e787545bc3880d742b0f6e27293c81503549"
+source = "git+https://github.com/playtron-os/wgpu.git?rev=770860d1d5ef9080321086cde23d6e3a08c4741b#770860d1d5ef9080321086cde23d6e3a08c4741b"
 dependencies = [
  "naga",
  "wgpu-types",
@@ -7874,7 +7874,7 @@ dependencies = [
 [[package]]
 name = "wgpu-sync"
 version = "31.0.1"
-source = "git+https://github.com/playtron-os/wgpu.git?rev=8168e787545bc3880d742b0f6e27293c81503549#8168e787545bc3880d742b0f6e27293c81503549"
+source = "git+https://github.com/playtron-os/wgpu.git?rev=770860d1d5ef9080321086cde23d6e3a08c4741b#770860d1d5ef9080321086cde23d6e3a08c4741b"
 dependencies = [
  "cfg-if",
  "lock_api",
@@ -7887,7 +7887,7 @@ dependencies = [
 [[package]]
 name = "wgpu-types"
 version = "31.0.1"
-source = "git+https://github.com/playtron-os/wgpu.git?rev=8168e787545bc3880d742b0f6e27293c81503549#8168e787545bc3880d742b0f6e27293c81503549"
+source = "git+https://github.com/playtron-os/wgpu.git?rev=770860d1d5ef9080321086cde23d6e3a08c4741b#770860d1d5ef9080321086cde23d6e3a08c4741b"
 dependencies = [
  "bitflags 2.13.1",
  "bytemuck",
