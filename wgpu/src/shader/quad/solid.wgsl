@@ -111,6 +111,11 @@ fn solid_fs_main(
     let local_pos = inside_layer(exact_pos);
     // css:end
     // css:off     let local_pos = to_local(input.position.xy);
+    // css:begin
+    if input.shadow_color.a <= 0.0 && drawn_upright(input.scale, input.border_radius, input.border_widths) {
+        return upright_sampled(local_pos, input.pos, input.scale, input.border_radius, input.border_widths, input.color, input.border_color, input.border_dash) * layer_clip_alpha(exact_pos);
+    }
+    // css:end
     var dist = rounded_box_sdf(
         -(local_pos - input.pos - input.scale * 0.5) * 2.0,
         input.scale,
@@ -213,6 +218,11 @@ fn solid_fs_plain(
     let local_pos = inside_layer(exact_pos);
     // css:end
     // css:off     let local_pos = to_local(input.position.xy);
+    // css:begin
+    if drawn_upright(input.scale, input.border_radius, input.border_widths) {
+        return upright_sampled(local_pos, input.pos, input.scale, input.border_radius, input.border_widths, input.color, input.border_color, input.border_dash) * layer_clip_alpha(exact_pos);
+    }
+    // css:end
     var dist = rounded_box_sdf(
         -(local_pos - input.pos - input.scale * 0.5) * 2.0,
         input.scale,
