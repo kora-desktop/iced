@@ -141,6 +141,9 @@ pub struct Renderer {
     /// Composites every group where its layers come, for tests that compare.
     #[cfg(test)]
     keep_groups: bool,
+    /// How many solids the last frame left out for its ground.
+    #[cfg(test)]
+    ground_skipped: usize,
     /// How many CSS scopes the quads drawn now are in.
     css: core::css::Only<usize>,
     groups: graphics::opacity::Groups,
@@ -314,6 +317,8 @@ impl Renderer {
             keep_ground: false,
             #[cfg(test)]
             keep_groups: false,
+            #[cfg(test)]
+            ground_skipped: 0,
 
             engine,
         }
@@ -725,12 +730,13 @@ impl Renderer {
                 self.ground = (layer.bounds_radius.is_none()
                     && !self.keeps_ground()
                     && warps.first().is_none_or(Option::is_none)
-                    && clip_bounds.x <= physical_bounds.x
-                    && clip_bounds.y <= physical_bounds.y
-                    && clip_bounds.x + clip_bounds.width >= physical_bounds.width
-                    && clip_bounds.y + clip_bounds.height >= physical_bounds.height)
-                    .then(|| layer.quads.ground(scale_factor, physical_bounds))
-                    .flatten();
+                    // The scissor the layer is drawn with is the whole frame.
+                    && physical_bounds
+                        .intersection(&clip_bounds)
+                        .and_then(Rectangle::snap)
+                        == physical_bounds.snap())
+                .then(|| layer.quads.ground(scale_factor, physical_bounds))
+                .flatten();
             }
 
             if physical_bounds
@@ -1157,16 +1163,21 @@ impl Renderer {
         // The first layer's ground becomes the clear color, unless an effect draws that layer
         // somewhere other than the frame.
         let ground = self.ground.take().filter(|_| {
-            fade_regions.is_empty()
-                && scale_regions.is_empty()
-                && cached_draw_regions.is_empty()
-                && cached_draw_composites.is_empty()
+            fade_regions.iter().all(|region| region.start_layer > 0)
+                && scale_regions.iter().all(|region| region.start_layer > 0)
+                && cached_draw_regions
+                    .iter()
+                    .all(|region| region.start_layer > 0)
                 && !self.groups.blends_frame()
                 && !groups.opens_at(0)
                 && lifted.iter().all(|group| group.region.start > 0)
         });
         let ground_solids = ground.map_or(0, |(solids, _)| solids);
         let ground_color = ground.map(|(_, color)| color);
+        #[cfg(test)]
+        {
+            self.ground_skipped = ground_solids;
+        }
 
         #[cfg(test)]
         pass_tests::began();
