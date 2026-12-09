@@ -17,6 +17,8 @@ workspace = true
 default = ["x11", "wayland"]
 a11y = ["dep:iced_accessibility", "iced_program/a11y"]
 debug = ["iced_debug/enable"]
+# Names each message in a profiling trace, so the message type must be Debug.
+frame-trace = ["iced_debug/frame-trace", "iced_program/frame-trace"]
 sysinfo = ["dep:sysinfo"]
 hinting = []
 unconditional-rendering = []

@@ -270,4 +270,64 @@ pub mod frame {
         let _ = write!(capped, "{value:?}");
         capped.0
     }
+
+    /// The variant name of `value`'s debug text and, for a variant that holds another, the
+    /// inner one (`Chat(Scroll`): never a field, so no user content reaches a trace.
+    pub fn variant(value: &impl std::fmt::Debug) -> String {
+        let text = short(value);
+        let mut name = String::new();
+        let mut rest = text.as_str();
+        for depth in 0..2 {
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
+                .unwrap_or(rest.len());
+            name.push_str(&rest[..end]);
+            rest = &rest[end..];
+            match rest.strip_prefix('(') {
+                Some(inner)
+                    if depth == 0 && inner.starts_with(|c: char| c.is_ascii_uppercase()) =>
+                {
+                    name.push('(');
+                    rest = inner;
+                }
+                _ => break,
+            }
+        }
+        name
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::frame::variant;
+
+    #[derive(Debug)]
+    #[allow(dead_code)]
+    enum Inner {
+        Scroll(f32),
+        Idle,
+    }
+
+    #[derive(Debug)]
+    #[allow(dead_code)]
+    enum Message {
+        Chat(Inner),
+        Typed(String),
+        Pick { name: String },
+        Tick,
+    }
+
+    #[test]
+    fn variant_names_hold_no_fields() {
+        assert_eq!(variant(&Message::Chat(Inner::Scroll(3.0))), "Chat(Scroll");
+        assert_eq!(variant(&Message::Chat(Inner::Idle)), "Chat(Idle");
+        assert_eq!(variant(&Message::Typed("secret".into())), "Typed");
+        assert_eq!(
+            variant(&Message::Pick {
+                name: "secret".into()
+            }),
+            "Pick"
+        );
+        assert_eq!(variant(&Message::Tick), "Tick");
+    }
 }
