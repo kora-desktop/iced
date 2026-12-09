@@ -430,29 +430,38 @@ fn blurred_rows(p: vec2<f32>, first: f32, last: f32, lo: vec2<f32>, hi: vec2<f32
     }
     return alpha;
 }
-
 // Coverage at `p` of the box from `lo` to `hi` (corner radii `rx`, `ry`) blurred
 // by a Gaussian of standard deviation `sigma`, as CSS blurs a box-shadow. Rows
 // clear of the corners are integrated exactly, the rest in slices.
+//
+// The rows the corners reach are summed by one call to `blurred_rows` in a loop,
+// and a shader calls this function once (see `shadow_coverage`): each call is a
+// copy of the sliced loop, and old PowerVR Vulkan drivers run out of memory
+// compiling four.
 fn blurred_box(p: vec2<f32>, lo: vec2<f32>, hi: vec2<f32>, rx: vec4<f32>, ry: vec4<f32>, sigma: f32) -> f32 {
     if hi.x <= lo.x || hi.y <= lo.y {
         return 0.0;
     }
     let top = max(ry.x, ry.y);
     let bottom = max(ry.z, ry.w);
-    if top + bottom >= hi.y - lo.y {
-        return blurred_rows(p, lo.y, hi.y, lo, hi, rx, ry, sigma);
+    // The top corners' rows and then the bottom corners', or every row when they meet.
+    let meet = top + bottom >= hi.y - lo.y;
+    var alpha = 0.0;
+    if !meet {
+        let a = max(lo.y + top, p.y - 3.0 * sigma);
+        let b = min(hi.y - bottom, p.y + 3.0 * sigma);
+        if b > a {
+            alpha = (normal_cdf((b - p.y) / sigma) - normal_cdf((a - p.y) / sigma))
+                * (normal_cdf((hi.x - p.x) / sigma) - normal_cdf((lo.x - p.x) / sigma));
+        }
     }
-    let a = max(lo.y + top, p.y - 3.0 * sigma);
-    let b = min(hi.y - bottom, p.y + 3.0 * sigma);
-    var straight = 0.0;
-    if b > a {
-        straight = (normal_cdf((b - p.y) / sigma) - normal_cdf((a - p.y) / sigma))
-            * (normal_cdf((hi.x - p.x) / sigma) - normal_cdf((lo.x - p.x) / sigma));
+    let bands = select(2, 1, meet);
+    for (var band = 0; band < bands; band++) {
+        let first = select(hi.y - bottom, lo.y, band == 0);
+        let last = select(hi.y, select(lo.y + top, hi.y, meet), band == 0);
+        alpha += blurred_rows(p, first, last, lo, hi, rx, ry, sigma);
     }
-    return straight
-        + blurred_rows(p, lo.y, lo.y + top, lo, hi, rx, ry, sigma)
-        + blurred_rows(p, hi.y - bottom, hi.y, lo, hi, rx, ry, sigma);
+    return alpha;
 }
 
 // CSS's corner radii for a shadow whose box grows by `outset` (shrinks when
@@ -466,45 +475,65 @@ fn spread_radii(radii: vec4<f32>, outset: f32) -> vec4<f32> {
     return radii + outset * (vec4(1.0) + r * r * r);
 }
 
-// What an outset box-shadow covers at `p`: the box at `pos` with `size` and
-// `radii`, moved by `offset`, grown by `spread` and blurred by a Gaussian of
-// standard deviation half `blur`.
-fn outset_shadow_alpha(p: vec2<f32>, pos: vec2<f32>, size: vec2<f32>, radii: vec4<f32>, offset: vec2<f32>, blur: f32, spread: f32) -> f32 {
-    let lo = pos + offset - vec2(spread);
-    let hi = pos + size + offset + vec2(spread);
-    let corners = spread_radii(radii, spread);
+// How much of a quad's box-shadow shows at `p`.
+//
+// An outset shadow covers the box at `pos` with `size` and `radii`, moved by
+// `offset`, grown by `spread` and blurred by a Gaussian of standard deviation
+// half `blur`; it is only painted outside the box.
+//
+// An inset shadow fills the padding box (`padding_distance`; `lo` to `hi` with
+// corner radii `rx`, `ry`) but for a hole: the padding box moved by `offset`,
+// shrunk by `spread` and blurred by half `blur`. Its band is a share of the
+// quad's coverage (`outer_distance`).
+//
+// One function for both keeps one copy of the blur in a shader.
+fn shadow_coverage(p: vec2<f32>, inset: bool, outer_distance: f32, padding_distance: f32, pos: vec2<f32>, size: vec2<f32>, radii: vec4<f32>, lo: vec2<f32>, hi: vec2<f32>, rx: vec4<f32>, ry: vec4<f32>, offset: vec2<f32>, blur: f32, spread: f32) -> f32 {
+    var box_lo = pos + offset - vec2(spread);
+    var box_hi = pos + size + offset + vec2(spread);
+    var box_rx = spread_radii(radii, spread);
+    var box_ry = box_rx;
+    if inset {
+        box_lo = lo + offset + vec2(spread);
+        box_hi = hi + offset - vec2(spread);
+        box_rx = spread_radii(rx, -spread);
+        box_ry = spread_radii(ry, -spread);
+    }
+
     // A deviation under a quarter pixel is too small to see: draw it sharp.
     if blur < 0.5 {
-        if hi.x <= lo.x || hi.y <= lo.y {
-            return 0.0;
+        let empty = box_hi.x <= box_lo.x || box_hi.y <= box_lo.y;
+        if !inset {
+            if empty {
+                return 0.0;
+            }
+            return edge_coverage(rounded_box_sdf(-(p - (box_lo + box_hi) * 0.5) * 2.0, box_hi - box_lo, box_rx * 2.0) / 2.0);
         }
-        return edge_coverage(rounded_box_sdf(-(p - (lo + hi) * 0.5) * 2.0, hi - lo, corners * 2.0) / 2.0);
-    }
-    return blurred_box(p, lo, hi, corners, corners, blur * 0.5);
-}
-
-// How much of an inset box-shadow shows at `p`, as a share of the quad's
-// coverage (`outer_distance`). It fills the padding box (`padding_distance`;
-// `lo` to `hi` with corner radii `rx`, `ry`) but for a hole: the padding box
-// moved by `offset`, shrunk by `spread` and blurred by half `blur`.
-fn inset_shadow_band(p: vec2<f32>, outer_distance: f32, padding_distance: f32, lo: vec2<f32>, hi: vec2<f32>, rx: vec4<f32>, ry: vec4<f32>, offset: vec2<f32>, blur: f32, spread: f32) -> f32 {
-    let hole_lo = lo + offset + vec2(spread);
-    let hole_hi = hi + offset - vec2(spread);
-    let hole_rx = spread_radii(rx, -spread);
-    let hole_ry = spread_radii(ry, -spread);
-    var band: f32;
-    if blur < 0.5 {
         // The padding box outside the hole, so coincident edges cancel rather
         // than casting a halo.
         var hole = 1.0e5;
-        if hole_hi.x > hole_lo.x && hole_hi.y > hole_lo.y {
-            hole = rounded_box_sdf(-(p - (hole_lo + hole_hi) * 0.5) * 2.0, hole_hi - hole_lo, min(hole_rx, hole_ry) * 2.0) / 2.0;
+        if !empty {
+            hole = rounded_box_sdf(-(p - (box_lo + box_hi) * 0.5) * 2.0, box_hi - box_lo, min(box_rx, box_ry) * 2.0) / 2.0;
         }
-        band = stroke_coverage(padding_distance, hole);
-    } else {
-        band = edge_coverage(padding_distance) * (1.0 - blurred_box(p, hole_lo, hole_hi, hole_rx, hole_ry, blur * 0.5));
+        let band = stroke_coverage(padding_distance, hole);
+        return min(band / max(edge_coverage(outer_distance), 0.001), 1.0);
     }
+
+    let covered = blurred_box(p, box_lo, box_hi, box_rx, box_ry, blur * 0.5);
+    if !inset {
+        return covered;
+    }
+    let band = edge_coverage(padding_distance) * (1.0 - covered);
     return min(band / max(edge_coverage(outer_distance), 0.001), 1.0);
+}
+
+// What an outset box-shadow covers at `p` (see `shadow_coverage`).
+fn outset_shadow_alpha(p: vec2<f32>, pos: vec2<f32>, size: vec2<f32>, radii: vec4<f32>, offset: vec2<f32>, blur: f32, spread: f32) -> f32 {
+    return shadow_coverage(p, false, 0.0, 0.0, pos, size, radii, vec2(0.0), vec2(0.0), vec4(0.0), vec4(0.0), offset, blur, spread);
+}
+
+// How much of an inset box-shadow shows at `p` (see `shadow_coverage`).
+fn inset_shadow_band(p: vec2<f32>, outer_distance: f32, padding_distance: f32, lo: vec2<f32>, hi: vec2<f32>, rx: vec4<f32>, ry: vec4<f32>, offset: vec2<f32>, blur: f32, spread: f32) -> f32 {
+    return shadow_coverage(p, true, outer_distance, padding_distance, vec2(0.0), vec2(0.0), vec4(0.0), lo, hi, rx, ry, offset, blur, spread);
 }
 
 // Coverage (1 = keep, 0 = discard) of a fragment under the layer's rounded
