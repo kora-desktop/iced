@@ -357,6 +357,19 @@ impl Compositor {
     }
 }
 
+/// Asks for frames drawn straight into the window on Android's GL, skipping the copy wgpu
+/// makes into it there. Other backends and platforms ignore it.
+#[cfg(target_os = "android")]
+fn draw_into_window(surface: &wgpu::Surface<'_>) {
+    // SAFETY: only reads the surface to set a flag its next configure reads.
+    if let Some(surface) = unsafe { surface.as_hal::<wgpu::hal::api::Gles>() } {
+        surface.set_direct_present(true);
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn draw_into_window(_surface: &wgpu::Surface<'_>) {}
+
 /// An engine made before its window existed, for the format it guessed the window takes.
 #[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
 #[derive(Clone)]
@@ -866,6 +879,7 @@ mod early {
                     settings.present_mode,
                     (width, height),
                 );
+                draw_into_window(&surface);
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     surface.configure(&ready.engine.device, &config);
                 }))
@@ -1217,6 +1231,7 @@ impl graphics::Compositor for Compositor {
         // Wrap surface.configure in catch_unwind to handle Wayland broken pipe
         // errors (EPIPE / os error 32) that can occur during rapid window
         // resize or maximize/unmaximize transitions.
+        draw_into_window(surface);
         let device = &self.engine.device;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             surface.configure(device, &config);
