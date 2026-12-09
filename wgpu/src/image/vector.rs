@@ -58,28 +58,13 @@ impl Cache {
             return self.svgs.get(&handle.id()).unwrap();
         }
 
-        // The text system's own database: the fonts the program bundled,
-        // the ones it loaded and the system's, so `<text>` in a picture is
-        // set in the same faces as the text beside it. A database of its
-        // own held neither, and a generic family that named a font this
-        // machine has not got left every `<text>` undrawn.
-        let fontdb = crate::graphics::text::font_database();
-
-        let options = usvg::Options {
-            font_family: fontdb
-                .family_name(&usvg::fontdb::Family::SansSerif)
-                .to_owned(),
-            fontdb,
-            ..usvg::Options::default()
-        };
-
         let svg = match handle.data() {
             svg::Data::Path(path) => crate::graphics::file::read_to_string(path)
                 .ok()
-                .and_then(|contents| usvg::Tree::from_str(&contents, &options).ok())
+                .and_then(|contents| crate::graphics::svg::parse(contents.as_bytes()).ok())
                 .map(Svg::Loaded)
                 .unwrap_or(Svg::NotFound),
-            svg::Data::Bytes(bytes) => match usvg::Tree::from_data(bytes, &options) {
+            svg::Data::Bytes(bytes) => match crate::graphics::svg::parse(bytes) {
                 Ok(tree) => Svg::Loaded(tree),
                 Err(_) => Svg::NotFound,
             },

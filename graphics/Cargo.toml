@@ -20,7 +20,7 @@ all-features = true
 [features]
 geometry = ["lyon_path"]
 image = ["dep:image", "dep:jxl-oxide", "kamadak-exif"]
-svg = []
+svg = ["dep:resvg", "dep:skrifa"]
 web-colors = []
 css = ["iced_core/css"]
 fira-sans = []
@@ -50,6 +50,12 @@ kamadak-exif.optional = true
 
 lyon_path.workspace = true
 lyon_path.optional = true
+
+resvg.workspace = true
+resvg.optional = true
+
+skrifa.workspace = true
+skrifa.optional = true
 
 [dev-dependencies]
 criterion = "0.5"
