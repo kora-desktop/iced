@@ -366,12 +366,16 @@ impl State {
         layer: usize,
         bounds: Rectangle<u32>,
         quads: &Batch,
+        skip: usize,
         render_pass: &mut wgpu::RenderPass<'a>,
     ) {
         let quad_index = layer;
         if let Some(layer) = self.layers.get(layer) {
             render_pass.set_scissor_rect(bounds.x, bounds.y, bounds.width, bounds.height);
 
+            // The first `skip` solids lead the order (see `Batch::ground`), so dropping them
+            // only shortens the first run.
+            let mut skip = skip;
             crate::gpu_stats::with(|s| {
                 let clip = [
                     bounds.x as f32,
@@ -380,7 +384,7 @@ impl State {
                     (bounds.y + bounds.height) as f32,
                 ];
                 let scale = layer.scale;
-                for solid in &quads.solids {
+                for solid in &quads.solids[skip.min(quads.solids.len())..] {
                     s.solids += 1;
                     let (outer, middle) = solid.cells(scale);
                     let outer_px = crate::gpu_stats::area(outer, clip);
@@ -448,7 +452,17 @@ impl State {
             let mut gradient_offset = 0;
             let mut panel_offset = 0;
 
-            for (kind, count) in &quads.order {
+            for &(kind, count) in &quads.order {
+                let mut count = count;
+                if kind == Kind::Solid && skip > 0 {
+                    let dropped = skip.min(count);
+                    skip -= dropped;
+                    solid_offset += dropped;
+                    count -= dropped;
+                    if count == 0 {
+                        continue;
+                    }
+                }
                 match kind {
                     Kind::Solid if layer.unclipped => {
                         let solids = &quads.solids[solid_offset..solid_offset + count];
@@ -834,6 +848,21 @@ impl Batch {
             .reduce(|a, b| a.union(&b))
     }
 
+    /// How many leading solids a frame can leave out because the last of them covers
+    /// `target` (physical pixels) with an opaque plain color, and that color: clearing to it
+    /// draws the same pixels without shading them.
+    pub fn ground(&self, scale: f32, target: Rectangle) -> Option<(usize, color::Packed)> {
+        let &(Kind::Solid, count) = self.order.first()? else {
+            return None;
+        };
+
+        let last = self.solids[..count]
+            .iter()
+            .rposition(|solid| solid.covers(scale, target))?;
+
+        Some((last + 1, self.solids[last].color))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.solids.is_empty()
             && self.gradients.is_empty()
@@ -1033,5 +1062,176 @@ impl Default for Uniforms {
             _clip_padding: [0; 3],
             clips: [[0.0; 20]; WARP_CLIPS],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SCREEN: Rectangle = Rectangle {
+        x: 0.0,
+        y: 0.0,
+        width: 360.0,
+        height: 800.0,
+    };
+
+    fn solid(batch: &mut Batch, bounds: Rectangle, color: Color, change: impl FnOnce(&mut Quad)) {
+        let mut quad = Quad::zeroed();
+        quad.position = [bounds.x, bounds.y];
+        quad.size = [bounds.width, bounds.height];
+        change(&mut quad);
+        batch.add(quad, &Background::Color(color));
+    }
+
+    fn ground(batch: &mut Batch) {
+        solid(batch, SCREEN, Color::from_rgb(0.1, 0.1, 0.1), |_| {});
+    }
+
+    /// The window's and the chat pane's grounds, then bubbles and a translucent bar.
+    fn chat() -> Batch {
+        let mut batch = Batch::default();
+        ground(&mut batch);
+        ground(&mut batch);
+        for row in 0..6 {
+            let y = 60.0 + row as f32 * 110.0;
+            solid(
+                &mut batch,
+                Rectangle::new([16.0, y].into(), [280.0, 90.0].into()),
+                Color::from_rgb(0.15, 0.15, 0.15),
+                |quad| {
+                    quad.border_radius = [16.0; 4];
+                },
+            );
+        }
+        solid(
+            &mut batch,
+            Rectangle::new([0.0, 0.0].into(), [360.0, 48.0].into()),
+            Color::from_rgba(0.0, 0.0, 0.0, 0.5),
+            |_| {},
+        );
+        batch
+    }
+
+    fn area(solid: &Solid, scale: f32) -> f32 {
+        solid.quad.size[0] * solid.quad.size[1] * scale * scale
+    }
+
+    #[test]
+    fn a_chat_clears_to_its_grounds_and_shades_under_half_the_screen() {
+        let scale = 2.0;
+        let batch = chat();
+        let target = SCREEN * scale;
+
+        let (skipped, color) = batch.ground(scale, target).expect("a ground");
+        assert_eq!(skipped, 2);
+        assert_eq!(
+            color.components(),
+            color::pack(Color::from_rgb(0.1, 0.1, 0.1)).components()
+        );
+
+        let screen = target.width * target.height;
+        let all: f32 = batch.solids.iter().map(|solid| area(solid, scale)).sum();
+        let drawn: f32 = batch.solids[skipped..]
+            .iter()
+            .map(|solid| area(solid, scale))
+            .sum();
+        assert!(
+            all / screen > 2.0,
+            "the scene stacks two grounds: {}",
+            all / screen
+        );
+        assert!(
+            drawn / screen < 0.6,
+            "shaded {} of the screen",
+            drawn / screen
+        );
+    }
+
+    #[test]
+    fn only_a_plain_opaque_quad_over_the_whole_target_is_a_ground() {
+        let target = SCREEN;
+        let cases: [(&str, Box<dyn Fn(&mut Batch)>); 6] = [
+            (
+                "translucent",
+                Box::new(|b| solid(b, SCREEN, Color::from_rgba(0.1, 0.1, 0.1, 0.9), |_| {})),
+            ),
+            (
+                "rounded",
+                Box::new(|b| solid(b, SCREEN, Color::BLACK, |q| q.border_radius = [4.0; 4])),
+            ),
+            (
+                "bordered",
+                Box::new(|b| {
+                    solid(b, SCREEN, Color::BLACK, |q| {
+                        q.border_widths = [1.0; 4];
+                        q.border_color = color::pack(Color::WHITE);
+                    })
+                }),
+            ),
+            (
+                "shadowed",
+                Box::new(|b| {
+                    solid(b, SCREEN, Color::BLACK, |q| {
+                        q.shadow_color = color::pack(Color::BLACK);
+                        q.shadow_blur_radius = 4.0;
+                    })
+                }),
+            ),
+            (
+                "short",
+                Box::new(|b| {
+                    solid(
+                        b,
+                        Rectangle {
+                            height: 799.0,
+                            ..SCREEN
+                        },
+                        Color::BLACK,
+                        |_| {},
+                    )
+                }),
+            ),
+            (
+                "moved",
+                Box::new(|b| solid(b, Rectangle { x: 0.5, ..SCREEN }, Color::BLACK, |_| {})),
+            ),
+        ];
+
+        for (name, add) in cases {
+            let mut batch = Batch::default();
+            add(&mut batch);
+            assert!(batch.ground(1.0, target).is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_ground_after_other_kinds_is_drawn() {
+        let mut batch = Batch::default();
+        let gradient = crate::core::gradient::Linear::new(0.0)
+            .add_stop(0.0, Color::BLACK)
+            .add_stop(1.0, Color::WHITE);
+        batch.add(Quad::zeroed(), &Background::Gradient(gradient.into()));
+        ground(&mut batch);
+        assert!(batch.ground(1.0, SCREEN).is_none());
+    }
+
+    #[test]
+    fn the_last_covering_quad_of_the_leading_run_is_the_ground() {
+        let mut batch = Batch::default();
+        ground(&mut batch);
+        solid(&mut batch, SCREEN, Color::from_rgb(0.3, 0.2, 0.1), |_| {});
+        solid(
+            &mut batch,
+            Rectangle::new([10.0, 10.0].into(), [20.0, 20.0].into()),
+            Color::WHITE,
+            |_| {},
+        );
+        let (skipped, color) = batch.ground(1.0, SCREEN).expect("a ground");
+        assert_eq!(skipped, 2);
+        assert_eq!(
+            color.components(),
+            color::pack(Color::from_rgb(0.3, 0.2, 0.1)).components()
+        );
     }
 }

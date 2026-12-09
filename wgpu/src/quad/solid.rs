@@ -1,4 +1,5 @@
 use crate::Buffer;
+use crate::core::Rectangle;
 use crate::graphics::{Shell, color};
 use crate::quad::{self, Quad};
 
@@ -292,6 +293,27 @@ impl Solid {
     /// Whether the quad has a shadow or a dashed border, which only the full shader draws.
     pub fn has_effects(&self) -> bool {
         self.quad.shadow_color.components()[3] > 0.0 || self.quad.border_dash[0] > 0.0
+    }
+
+    /// Whether the quad paints every pixel of `target` (physical pixels) with its opaque
+    /// fill: no border, rounding or effect, and its box, before snapping, holds the target.
+    pub fn covers(&self, scale: f32, target: Rectangle) -> bool {
+        let quad = &self.quad;
+        let [x, y] = quad.position.map(|v| v * scale);
+        let [width, height] = quad.size.map(|v| v * scale);
+        let bordered =
+            quad.border_widths.iter().any(|w| *w > 0.0) && quad.border_color.components()[3] > 0.0;
+
+        self.is_opaque()
+            && !self.has_effects()
+            && !bordered
+            && quad.border_only == 0
+            && quad.snap <= 1
+            && quad.border_radius == [0.0; 4]
+            && x <= target.x
+            && y <= target.y
+            && x + width >= target.x + target.width
+            && y + height >= target.y + target.height
     }
 
     pub(crate) fn is_opaque(&self) -> bool {
