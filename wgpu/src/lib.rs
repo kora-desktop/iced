@@ -192,18 +192,21 @@ pub struct Renderer {
     recall_belt: bool,
 }
 
-/// What composites a group onto the target below it.
-/// How many groups a frame draws ahead of itself: each holds a texture the size of the frame
-/// until the frame is drawn.
+/// How many textures a frame draws groups on ahead of itself: each is the size of the frame
+/// and lives until the frame is drawn. Groups that do not overlap on the frame share one.
 const MAX_LIFTED: usize = 4;
 
 /// A group drawn on a texture ahead of the frame.
 struct Lifted {
     region: graphics::opacity::Region,
-    /// None when it draws nothing.
-    target: Option<group::Target>,
+    /// Where its layers draw on the frame, in physical pixels; the whole frame when it is
+    /// stretched.
+    extent: Rectangle<u32>,
+    /// The texture it is drawn on; None when it draws nothing on the frame.
+    target: Option<usize>,
 }
 
+/// What composites a group onto the target below it.
 fn compositor<'a>(
     engine: &'a Engine,
     groups: &'a graphics::opacity::Groups,
@@ -897,9 +900,14 @@ impl Renderer {
     }
 
     /// Whether the layers draw one thing at most, and [`Self::scale_group`] fades it: a
-    /// quad without a shadow, or an image. Such a group looks the same with its opacity in
+    /// quad without a shadow or border, or an image. Such a group looks the same with its opacity in
     /// its colour, and needs no texture.
     fn draws_once(&self, start: usize, end: usize) -> bool {
+        // A replay adds no layer, and a capture would keep the fade.
+        if self.cached_draw_state.touches(start, end) {
+            return false;
+        }
+
         let layers = self.layers.as_slice();
         let end = end.min(layers.len());
         let mut drawn = 0;
@@ -926,20 +934,24 @@ impl Renderer {
                 .any(|region| region.start >= start)
     }
 
-    /// Draws the groups that can be drawn ahead of the frame, each on a texture of its own,
-    /// and returns them with the groups left to the walk over the layers. A group drawn
-    /// where its layers come ends the frame's pass and begins another after it, and on a
+    /// Draws the groups that can be drawn ahead of the frame on textures of their own, and
+    /// returns them, their textures, and the groups left to the walk over the layers. A group
+    /// drawn where its layers come ends the frame's pass and begins another after it, and on a
     /// tiled GPU every pass stores the whole frame and the next loads it again.
     fn lift(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         viewport: &Viewport,
-    ) -> (Vec<Lifted>, Vec<graphics::opacity::Region>) {
+    ) -> (
+        Vec<Lifted>,
+        Vec<group::Target>,
+        Vec<graphics::opacity::Region>,
+    ) {
         let keeps = self.keeps_groups();
         let regions = self.groups.regions();
         // An effect, or a group that blends with the frame, reads what is under it.
         if keeps || self.groups.blends_frame() || self.blur_state.has_regions() {
-            return (Vec::new(), regions.to_vec());
+            return (Vec::new(), Vec::new(), regions.to_vec());
         }
 
         let layers = self.layers.as_slice();
@@ -960,35 +972,117 @@ impl Renderer {
                     .all(|layer| layer.triangles.is_empty() && layer.primitives.is_empty())
         };
 
-        let mut ahead = Vec::new();
-        let mut rest = Vec::new();
-        for region in regions.iter().copied() {
-            if ahead.len() < MAX_LIFTED && alone(&region) && plain(&region) {
-                ahead.push(region);
-            } else {
-                rest.push(region);
-            }
-        }
-
         let scale_factor = viewport.scale_factor();
         let frame = Rectangle::<f32>::from(Rectangle::with_size(viewport.physical_size()));
-        let mut lifted = Vec::with_capacity(ahead.len());
+        // A layer off the frame was not prepared, and has no place in the buffers.
+        let on_frame = |layer: &Layer| {
+            frame
+                .intersection(&(layer.bounds * scale_factor))
+                .and_then(Rectangle::snap)
+        };
+        // Where a layer draws on the frame: its quads' boxes when it holds only quads, with
+        // two pixels more each side for their snapped and smoothed edges.
+        let reach = |layer: &Layer| {
+            let only_quads = layer.text.is_empty() && layer.images.is_empty();
+            let quads = [&layer.quads, &layer.overlay_quads]
+                .into_iter()
+                .filter(|batch| !batch.is_empty())
+                .map(quad::Batch::bounds)
+                .reduce(|all, bounds| Some(all?.union(&bounds?)))
+                .flatten();
 
-        for region in ahead {
+            let clip = layer.bounds * scale_factor;
+            let drawn = match quads {
+                // A quad of no width still smooths the pixels by its edges.
+                Some(quads) if only_quads => {
+                    (quads * scale_factor).expand(2.0).intersection(&clip)?
+                }
+                _ => clip,
+            };
+            frame.intersection(&drawn)
+        };
+
+        let mut lifted = Vec::new();
+        let mut rest = Vec::new();
+        // What each texture holds so far: groups that do not overlap on the frame share one.
+        let mut held: Vec<Vec<Rectangle>> = Vec::new();
+
+        for region in regions.iter().copied() {
+            if !(alone(&region) && plain(&region)) {
+                rest.push(region);
+                continue;
+            }
+
             let shown = region.opacity > 0.0 || region.stretch.is_some();
-            let drawn = layers[region.start..region.end].iter().any(|layer| {
-                !(layer.quads.is_empty()
-                    && layer.overlay_quads.is_empty()
-                    && layer.text.is_empty()
-                    && layer.images.is_empty())
-            });
-            if !(shown && drawn) {
+            let extent = layers[region.start..region.end]
+                .iter()
+                .filter(|layer| {
+                    !(layer.quads.is_empty()
+                        && layer.overlay_quads.is_empty()
+                        && layer.text.is_empty()
+                        && layer.images.is_empty())
+                })
+                .filter(|layer| on_frame(layer).is_some())
+                .filter_map(reach)
+                .filter_map(Rectangle::snap)
+                .map(Rectangle::<f32>::from)
+                .reduce(|extent, layer| extent.union(&layer))
+                .filter(|_| shown);
+
+            let Some(extent) = extent else {
                 lifted.push(Lifted {
                     region,
+                    extent: Rectangle::default(),
                     target: None,
                 });
                 continue;
-            }
+            };
+            // A stretch moves its pixels on the frame.
+            let extent = if region.stretch.is_some() {
+                frame
+            } else {
+                extent
+            };
+
+            let target = match held
+                .iter()
+                .position(|held| held.iter().all(|other| !other.intersects(&extent)))
+            {
+                Some(target) => target,
+                None if held.len() < MAX_LIFTED => {
+                    held.push(Vec::new());
+                    held.len() - 1
+                }
+                None => {
+                    rest.push(region);
+                    continue;
+                }
+            };
+            held[target].push(extent);
+
+            lifted.push(Lifted {
+                region,
+                extent: extent.snap().unwrap_or_default(),
+                target: Some(target),
+            });
+        }
+
+        let mut targets = Vec::with_capacity(held.len());
+
+        for index in 0..held.len() {
+            let inside = |layer: usize| {
+                lifted.iter().any(|group| {
+                    group.target == Some(index)
+                        && group.region.start <= layer
+                        && layer < group.region.end
+                })
+            };
+            let end = lifted
+                .iter()
+                .filter(|group| group.target == Some(index))
+                .map(|group| group.region.end)
+                .max()
+                .unwrap_or(0);
 
             let target = self.group_pool.acquire(
                 compositor(
@@ -1014,15 +1108,11 @@ impl Renderer {
             #[cfg(any(feature = "svg", feature = "image"))]
             let mut image_layer = 0;
 
-            for (index, layer) in layers[..region.end].iter().enumerate() {
-                // A layer off the frame was not prepared, and has no place in the buffers.
-                let Some(scissor) = frame
-                    .intersection(&(layer.bounds * scale_factor))
-                    .and_then(Rectangle::snap)
-                else {
+            for (index, layer) in layers[..end].iter().enumerate() {
+                let Some(scissor) = on_frame(layer) else {
                     continue;
                 };
-                let inside = index >= region.start;
+                let inside = inside(index);
 
                 if !layer.quads.is_empty() {
                     if inside {
@@ -1084,13 +1174,10 @@ impl Renderer {
             }
             drop(pass);
 
-            lifted.push(Lifted {
-                region,
-                target: Some(target),
-            });
+            targets.push(target);
         }
 
-        (lifted, rest)
+        (lifted, targets, rest)
     }
 
     fn render(
@@ -1136,8 +1223,8 @@ impl Renderer {
             && scale_regions.is_empty()
             && cached_draw_regions.is_empty()
             && cached_draw_composites.is_empty());
-        let (lifted, regions) = if effects {
-            (Vec::new(), self.groups.regions().to_vec())
+        let (lifted, lifted_targets, regions) = if effects {
+            (Vec::new(), Vec::new(), self.groups.regions().to_vec())
         } else {
             self.lift(encoder, viewport)
         };
@@ -1292,21 +1379,14 @@ impl Renderer {
                 .iter()
                 .find(|group| group.region.start <= layer_index && layer_index < group.region.end)
             {
-                if let Some(target) = group
-                    .target
-                    .as_ref()
-                    .filter(|_| layer_index == group.region.start)
-                {
-                    render_pass.set_scissor_rect(
-                        0,
-                        0,
-                        viewport.physical_width(),
-                        viewport.physical_height(),
-                    );
+                if let Some(target) = group.target.filter(|_| layer_index == group.region.start) {
+                    // Its texture may hold other groups elsewhere on the frame.
+                    let extent = group.extent;
+                    render_pass.set_scissor_rect(extent.x, extent.y, extent.width, extent.height);
                     self.engine.cached_draw_pipeline().draw_stretched(
                         &self.engine.device,
                         &mut render_pass,
-                        target.view(),
+                        lifted_targets[target].view(),
                         Rectangle::with_size(viewport.logical_size()),
                         group.region.opacity,
                         group.region.stretch,
@@ -1638,7 +1718,7 @@ impl Renderer {
 
         let _ = ManuallyDrop::into_inner(render_pass);
 
-        for target in lifted.into_iter().filter_map(|group| group.target) {
+        for target in lifted_targets {
             self.group_pool.release(target);
         }
 

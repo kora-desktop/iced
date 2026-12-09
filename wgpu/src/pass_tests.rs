@@ -4,7 +4,9 @@
 //! `cargo test -p iced_wgpu -- --ignored pass_tests` on a machine with one.
 use crate::Renderer;
 use crate::core::renderer::{Headless, Quad};
-use crate::core::{Border, Color, Font, Pixels, Rectangle, Renderer as _, Size};
+use crate::core::{
+    Background, Border, Color, Font, Pixels, Rectangle, Renderer as _, Size, gradient,
+};
 use crate::graphics::Viewport;
 
 use std::cell::Cell;
@@ -102,13 +104,23 @@ fn frame(renderer: &mut Renderer, scale: u32) -> (u32, Vec<u8>) {
 /// The passes `scene` takes, and how far any channel of it is from the same scene with every
 /// group composited where its layers come.
 fn against_kept(scene: impl Fn(&mut Renderer), scale: u32) -> (u32, u8) {
-    let mut ahead = renderer(false);
-    scene(&mut ahead);
-    let (passes, pixels) = frame(&mut ahead, scale);
+    against_kept_after(|renderer, _| scene(renderer), 1, scale)
+}
 
-    let mut kept = renderer(true);
-    scene(&mut kept);
-    let (_, expected) = frame(&mut kept, scale);
+/// [`against_kept`] for the last of `frames` frames, each drawn by `scene` with its number.
+fn against_kept_after(scene: impl Fn(&mut Renderer, u32), frames: u32, scale: u32) -> (u32, u8) {
+    let draw = |renderer: &mut Renderer| {
+        let mut last = (0, Vec::new());
+        for number in 0..frames {
+            renderer.reset(screen());
+            scene(renderer, number);
+            last = frame(renderer, scale);
+        }
+        last
+    };
+
+    let (passes, pixels) = draw(&mut renderer(false));
+    let (_, expected) = draw(&mut renderer(true));
 
     assert_eq!(pixels.len(), expected.len());
     let apart = pixels
@@ -174,8 +186,136 @@ fn layers_after_a_group_drawn_ahead_keep_their_place() {
     };
     let (passes, apart) = against_kept(scene, 1);
 
-    assert_eq!(passes, 3);
+    // The buttons do not overlap, so one texture holds both.
+    assert_eq!(passes, 2);
     assert!(apart <= 2, "{apart} apart");
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn groups_that_overlap_are_drawn_on_textures_of_their_own() {
+    let scene = |renderer: &mut Renderer| {
+        list(renderer);
+        button(renderer, 8.0, 0.5);
+        button(renderer, 18.0, 0.7);
+    };
+
+    assert_eq!(against_kept(scene, 1), (3, 0));
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn a_bordered_quad_is_faded_on_a_texture() {
+    // Faded apart, the fill would show through the border.
+    for background in [
+        Background::Color(Color::WHITE),
+        Background::Gradient(
+            gradient::Linear::new(0.0)
+                .add_stop(0.0, Color::WHITE)
+                .add_stop(1.0, Color::from_rgb(0.8, 0.9, 1.0))
+                .into(),
+        ),
+    ] {
+        let scene = |renderer: &mut Renderer| {
+            list(renderer);
+            let bounds = Rectangle::new([8.0, 60.0].into(), Size::new(40.0, 16.0));
+            renderer.with_opacity(bounds, 0.45, |renderer| {
+                renderer.fill_quad(
+                    Quad {
+                        bounds,
+                        border: Border::default()
+                            .color(Color::BLACK)
+                            .width(3.0)
+                            .rounded(4.0),
+                        ..Quad::default()
+                    },
+                    background,
+                );
+            });
+        };
+
+        let (passes, apart) = against_kept(scene, 2);
+        assert_eq!(passes, 2);
+        assert!(apart <= 2, "{apart} apart");
+    }
+}
+
+/// Draws `content` and keeps it as `key`.
+fn capture(renderer: &mut Renderer, key: u64, content: impl FnOnce(&mut Renderer)) {
+    renderer.with_cached_draw(key, screen(), content);
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn a_replay_in_a_faded_group_is_faded() {
+    let scene = |renderer: &mut Renderer, number: u32| {
+        list(renderer);
+        if number == 0 {
+            capture(renderer, 1, |renderer| button(renderer, 8.0, 1.0));
+        } else {
+            renderer.with_opacity(screen(), 0.45, |renderer| {
+                renderer.draw_cached(1, screen(), 1.0);
+            });
+        }
+    };
+
+    let (_, apart) = against_kept_after(scene, 2, 1);
+    assert!(apart <= 2, "{apart} apart");
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn a_capture_in_a_faded_group_is_kept_unfaded() {
+    let scene = |renderer: &mut Renderer, number: u32| {
+        list(renderer);
+        if number == 0 {
+            renderer.with_opacity(screen(), 0.45, |renderer| {
+                capture(renderer, 2, |renderer| mark(renderer));
+            });
+        } else {
+            renderer.draw_cached(2, screen(), 1.0);
+        }
+    };
+
+    let (_, apart) = against_kept_after(scene, 2, 1);
+    assert!(apart <= 2, "{apart} apart");
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn a_group_off_the_frame_takes_no_pass() {
+    let off = Rectangle::new([200.0, 300.0].into(), Size::new(40.0, 20.0));
+    // A clip of no size.
+    let nothing = Rectangle::new([30.0, 30.0].into(), Size::ZERO);
+    let scene = |renderer: &mut Renderer| {
+        list(renderer);
+        renderer.with_opacity(off, 0.5, |renderer| {
+            quad(renderer, off, 6.0, Color::from_rgb(0.3, 0.4, 0.9));
+            quad(renderer, off, 2.0, Color::WHITE);
+        });
+        renderer.with_layer(nothing, |renderer| button(renderer, 8.0, 0.5));
+    };
+
+    assert_eq!(against_kept(scene, 1), (1, 0));
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn a_group_of_quads_of_no_width_is_drawn() {
+    // Each smooths the pixels by its edge.
+    let line = |x: f32| Rectangle::new([x, 20.0].into(), Size::new(0.0, 30.0));
+    let scene = |renderer: &mut Renderer| {
+        list(renderer);
+        renderer.with_opacity(screen(), 0.8, |renderer| {
+            quad(renderer, line(20.5), 0.0, Color::from_rgb(0.9, 0.1, 0.1));
+            quad(renderer, line(30.25), 0.0, Color::WHITE);
+        });
+    };
+
+    for scale in [1, 2] {
+        let (_, apart) = against_kept(scene, scale);
+        assert!(apart <= 2, "{apart} apart at {scale}");
+    }
 }
 
 #[test]

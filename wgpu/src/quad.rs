@@ -802,15 +802,43 @@ impl Batch {
     }
 
     /// Whether [`Self::scale_opacity`] fades all the quads draw: it leaves a shadow as it
-    /// is, and a panel's sides overlap.
+    /// is, a faded fill shows through a faded border, and a panel's sides overlap.
     pub fn fades(&self) -> bool {
-        let shadowless = |quad: &Quad| quad.shadow_color.components()[3] <= 0.0;
-        self.solids.iter().all(|solid| shadowless(&solid.quad))
+        let fades = |quad: &Quad, filled: bool| {
+            let bordered = quad.border_widths.iter().any(|width| *width > 0.0)
+                && quad.border_color.components()[3] > 0.0;
+
+            !(bordered && filled) && quad.shadow_color.components()[3] <= 0.0
+        };
+        self.solids
+            .iter()
+            .all(|solid| fades(&solid.quad, solid.color.components()[3] > 0.0))
             && self
                 .gradients
                 .iter()
-                .all(|gradient| shadowless(&gradient.quad))
+                .all(|gradient| fades(&gradient.quad, true))
             && self.panels.get().is_none_or(Vec::is_empty)
+    }
+
+    /// The box the quads draw in, in the coordinates of their positions, or None when a
+    /// shadow or a panel may draw outside their boxes.
+    pub fn bounds(&self) -> Option<Rectangle> {
+        let boxed = |quad: &Quad| {
+            (quad.shadow_color.components()[3] <= 0.0)
+                .then(|| Rectangle::new(quad.position.into(), quad.size.into()))
+        };
+
+        if self.panels.get().is_some_and(|panels| !panels.is_empty()) {
+            return None;
+        }
+
+        self.solids
+            .iter()
+            .map(|solid| &solid.quad)
+            .chain(self.gradients.iter().map(|gradient| &gradient.quad))
+            .map(boxed)
+            .reduce(|all, quad| Some(all?.union(&quad?)))
+            .flatten()
     }
 
     /// Adds a [`Quad`] with the provided `Background` type to the quad [`Layer`].

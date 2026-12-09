@@ -419,6 +419,19 @@ impl State {
         });
     }
 
+    /// Whether a capture starts, or a replay is drawn, in the layers `start..=end`.
+    pub fn touches(&self, start: usize, end: usize) -> bool {
+        let within = |layer: usize| start <= layer && layer <= end;
+
+        self.composite_requests
+            .iter()
+            .any(|composite| within(composite.at_layer))
+            || self
+                .completed_regions
+                .iter()
+                .any(|region| within(region.start_layer))
+    }
+
     /// Returns completed regions and clears the per-frame list.
     pub fn take_regions(&mut self) -> Vec<CachedDrawRegion> {
         std::mem::take(&mut self.completed_regions)
