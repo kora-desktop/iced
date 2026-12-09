@@ -48,11 +48,12 @@ pub fn draw(
             .min(bounds.width / 2.0)
             .min(bounds.height / 2.0)
     });
+    let transform = tiny_skia::Transform::from_translate(-(left as f32), -(top as f32));
     mask.fill_path(
-        &crate::engine::rounded_rectangle(bounds, radii),
+        &crate::curve::fine(&crate::engine::rounded_rectangle(bounds, radii), transform),
         tiny_skia::FillRule::Winding,
         true,
-        tiny_skia::Transform::from_translate(-(left as f32), -(top as f32)),
+        transform,
     );
 
     let sigma = f64::from(filter.radius.max(0.0)) * f64::from(scale);
