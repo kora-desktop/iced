@@ -38,6 +38,86 @@ fn to_local(frag_pos: vec2<f32>) -> vec2<f32> {
     // css:off return frag_pos;
 }
 
+// css:begin
+// Whether the layer is drawn through a map with perspective. A browser then
+// draws it as a picture in its own pixels and smooths only the picture's
+// outline, on the target's pixels.
+fn projective() -> bool {
+    let m = globals.forward;
+    return m[0].z != 0.0 || m[1].z != 0.0;
+}
+
+// How the target's pixels move per pixel of the layer at `at`: the columns
+// are the steps along its x and y.
+fn steps(at: vec2<f32>) -> mat2x2<f32> {
+    let m = globals.forward;
+    let landed = m * vec3<f32>(at, 1.0);
+    let on = landed.xy / landed.z;
+    return mat2x2<f32>(
+        (m[0].xy - on * m[0].z) / landed.z,
+        (m[1].xy - on * m[1].z) / landed.z,
+    );
+}
+
+// A distance `away` in the layer's pixels that changes by `slope` per pixel
+// of the layer, measured in the target's pixels instead.
+fn on_target(at: vec2<f32>, away: f32, slope: vec2<f32>) -> f32 {
+    let j = steps(at);
+    let det = j[0].x * j[1].y - j[1].x * j[0].y;
+    let across = vec2(j[1].y * slope.x - j[0].y * slope.y, -j[1].x * slope.x + j[0].x * slope.y) / det;
+    return away / max(length(across), 1e-4);
+}
+
+fn clip_away(clip: WarpClip, at: vec2<f32>) -> f32 {
+    let middle = clip.bounds.xy + clip.bounds.zw * 0.5;
+    return rounded_box_sdf(-(at - middle) * 2.0, clip.bounds.zw, clip.radius * 2.0) / 2.0;
+}
+
+// Where a pixel of the target takes its colour from in the layer's own
+// pixels: under perspective, a pixel the picture's outline only partly
+// covers takes the colour just inside it.
+fn inside_layer(at: vec2<f32>) -> vec2<f32> {
+    if globals.clip_count == 0u || !projective() {
+        return at;
+    }
+    let bounds = globals.clips[0].bounds;
+    let lo = bounds.xy + 0.5;
+    return clamp(at, lo, max(lo, bounds.xy + bounds.zw - 0.5));
+}
+
+// The distance `inner` from `at` to the padding edge of a box at `pos` of
+// `size`, measured so that under perspective the edge is smoothed over at
+// least a pixel of the target where the box shrinks, as a browser smooths
+// the picture it draws of the box.
+fn padding_on_target(at: vec2<f32>, pos: vec2<f32>, size: vec2<f32>, radius: vec4<f32>, widths: vec4<f32>, inner: f32) -> f32 {
+    if !projective() {
+        return inner;
+    }
+    let x = vec2(0.25, 0.0);
+    let y = vec2(0.0, 0.25);
+    let device = on_target(at, inner, vec2(
+        padding_edge_distance(at + x, pos, size, radius, widths) - padding_edge_distance(at - x, pos, size, radius, widths),
+        padding_edge_distance(at + y, pos, size, radius, widths) - padding_edge_distance(at - y, pos, size, radius, widths),
+    ) * 2.0);
+    return sign(inner) * min(abs(inner), abs(device));
+}
+
+// A corner of a box at `pos` of `size`, grown outwards so that its pixels
+// reach every pixel of the target it touches.
+fn grown_corner(pos: vec2<f32>, size: vec2<f32>, corner: vec2<f32>) -> vec2<f32> {
+    let at = pos + corner * size;
+    var grow = vec2(0.5);
+    if projective() {
+        let j = steps(at);
+        let det = j[0].x * j[1].y - j[1].x * j[0].y;
+        // One pixel of the target, in the layer's pixels.
+        let back = mat2x2<f32>(vec2(j[1].y, -j[0].y), vec2(-j[1].x, j[0].x)) * (1.0 / det);
+        grow = max(grow, vec2(length(back[0]) + length(back[1])));
+    }
+    return at + (corner * 2.0 - 1.0) * grow;
+}
+// css:end
+
 // Where a point in the layer's own pixels lands, in clip space.
 fn to_clip(at: vec4<f32>) -> vec4<f32> {
     // css:begin
@@ -349,7 +429,13 @@ fn layer_clip_alpha(frag_pos: vec2<f32>) -> f32 {
             let mapped = clip.back * vec3<f32>(target_pos, 1.0);
             let at = mapped.xy / mapped.z;
             let middle = clip.bounds.xy + clip.bounds.zw * 0.5;
-            let away = rounded_box_sdf(-(at - middle) * 2.0, clip.bounds.zw, clip.radius * 2.0) / 2.0;
+            var away = clip_away(clip, at);
+            if i == 0u && projective() {
+                away = on_target(at, away, vec2(
+                    clip_away(clip, at + vec2(0.25, 0.0)) - clip_away(clip, at - vec2(0.25, 0.0)),
+                    clip_away(clip, at + vec2(0.0, 0.25)) - clip_away(clip, at - vec2(0.0, 0.25)),
+                ) * 2.0);
+            }
             alpha *= clamp(0.5 - away, 0.0, 1.0);
         }
     }
