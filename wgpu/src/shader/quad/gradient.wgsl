@@ -370,6 +370,12 @@ fn gradient_fs_main(input: GradientVertexOutput) -> @location(0) vec4<f32> {
     let pos = input.position_and_scale.xy;
     let scale = input.position_and_scale.zw;
 
+    // css:begin
+    if input.shadow_color.a <= 0.0 && !bool(input.border_only) && drawn_upright(scale, input.border_radius, input.border_widths) {
+        return upright_sampled(local_pos, pos, scale, input.border_radius, input.border_widths, mixed_color, input.border_color, input.shadow_blur_spread_dash.zw) * layer_clip_alpha(exact_pos);
+    }
+    // css:end
+
     var dist: f32 = rounded_box_sdf(
         -(local_pos - pos - scale / 2.0) * 2.0,
         scale,
