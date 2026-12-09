@@ -646,6 +646,31 @@ impl Homography {
         })
     }
 
+    /// Where the samples of the pixel centred at `(x, y)` lie, so that where
+    /// this map shrinks what it takes from, about one sample is taken per
+    /// pixel of that; at most 8 across and down. A browser draws such a box
+    /// on the target, so its edges inside are smoothed over the target's
+    /// pixels rather than over the picture's.
+    pub fn samples(&self, x: f32, y: f32) -> impl Iterator<Item = [f32; 2]> + use<> {
+        let count = |dx: f32, dy: f32| {
+            let (Some([x0, y0]), Some([x1, y1])) = (
+                self.map([x - dx / 2.0, y - dy / 2.0]),
+                self.map([x + dx / 2.0, y + dy / 2.0]),
+            ) else {
+                return 1;
+            };
+            let length = (x1 - x0).hypot(y1 - y0);
+            if length.is_finite() {
+                ((length + 0.5).floor() as usize).clamp(1, 8)
+            } else {
+                1
+            }
+        };
+        let (across, down) = (count(1.0, 0.0), count(0.0, 1.0));
+        let at = |index: usize, count: usize| (index as f32 + 0.5) / count as f32 - 0.5;
+        (0..down).flat_map(move |j| (0..across).map(move |i| [x + at(i, across), y + at(j, down)]))
+    }
+
     /// Whether lines that are apart stay parallel.
     pub fn is_flat(&self) -> bool {
         self.0[6].abs() < 1.0e-6 && self.0[7].abs() < 1.0e-6 && (self.0[8] - 1.0).abs() < 1.0e-6
@@ -942,6 +967,17 @@ mod tests {
         width: 100.0,
         height: 80.0,
     };
+
+    #[test]
+    fn a_pixel_takes_one_sample_per_pixel_it_lands_on() {
+        // Back from the target, x shrinks 2.3 times and y 1.2 times.
+        let back = Homography([2.3, 0.0, 0.0, 0.0, 1.2, 0.0, 0.0, 0.0, 1.0]);
+        let samples: Vec<_> = back.samples(10.5, 20.5).collect();
+        assert_eq!(samples, [[10.25, 20.5], [10.75, 20.5]]);
+        // A turn alone keeps one sample at the centre.
+        let turn = Homography::new(Matrix::rotate(Degrees(30.0)), 1.0);
+        assert_eq!(turn.samples(3.5, 4.5).collect::<Vec<_>>(), [[3.5, 4.5]]);
+    }
 
     #[test]
     fn level_edges_fill_rows_as_firefox_does() {

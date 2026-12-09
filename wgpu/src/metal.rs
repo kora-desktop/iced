@@ -17,6 +17,21 @@ pub(crate) fn register() {
     });
 }
 
+/// Puts in the launch trace how many shaders the libraries covered so far: every one counted as
+/// missed or failed was compiled from source, which costs a first launch most of its start.
+#[cfg(target_os = "ios")]
+pub(crate) fn report(step: &str) {
+    let wgpu::hal::metal::precompiled::Stats {
+        loaded,
+        missed,
+        failed,
+    } = wgpu::hal::metal::precompiled::stats();
+
+    crate::debug::trace::mark(&format!(
+        "metal libraries after {step}: {loaded} loaded, {missed} missed, {failed} failed"
+    ));
+}
+
 /// Writes the source of every pipeline's libraries to `$ICED_METAL_SOURCES`, for
 /// `metal/generate.sh` and `metal/check.sh`. macOS generates the same source as iOS.
 ///
@@ -34,6 +49,42 @@ mod tests {
     const OLDER: &[(u8, u8)] = &[(3, 2)];
 
     const NATIVE_HEADER: &str = "// language: metal4.0\n";
+
+    /// The format the iOS window picks its surface in (BGRA on Metal).
+    fn surface_format() -> wgpu::TextureFormat {
+        if crate::graphics::color::GAMMA_CORRECTION {
+            wgpu::TextureFormat::Bgra8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Bgra8Unorm
+        }
+    }
+
+    /// Builds the engine the way a phone does and creates every pipeline.
+    fn create_every_pipeline() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::METAL,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = futures::executor::block_on(
+            instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+        )
+        .expect("a Metal adapter");
+        let (device, queue) =
+            futures::executor::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .expect("a Metal device");
+
+        let engine = Engine::new(
+            &adapter,
+            device,
+            queue,
+            surface_format(),
+            Some(Antialiasing::MSAAx4),
+            Shell::headless(),
+        );
+        for name in pipeline_cache::LAZY {
+            engine.build_lazy(name);
+        }
+    }
 
     #[test]
     #[ignore = "run by metal/generate.sh on a Mac"]
@@ -59,24 +110,49 @@ mod tests {
             ),
         )
         .expect("write the adapter");
-        let (device, queue) =
-            futures::executor::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-                .expect("a Metal device");
+        drop(adapter);
 
-        let engine = Engine::new(
-            &adapter,
-            device,
-            queue,
-            wgpu::TextureFormat::Bgra8UnormSrgb,
-            Some(Antialiasing::MSAAx4),
-            Shell::headless(),
-        );
-        for name in pipeline_cache::LAZY {
-            engine.build_lazy(name);
-        }
+        create_every_pipeline();
 
         wgpu::hal::metal::precompiled::dump_sources_to(None);
         add_older_versions(Path::new(&directory));
+    }
+
+    /// Every pipeline the renderer creates finds a committed library: the lookup a phone does,
+    /// with the keys of `metal/*.metallib`, created the way the phone app does (features and
+    /// surface format).
+    #[test]
+    #[ignore = "run by metal/check.sh on a Mac"]
+    fn every_pipeline_finds_a_library() {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("metal");
+        let libraries: Vec<_> = std::fs::read_dir(directory)
+            .expect("the libraries")
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                let name = path.file_name()?.to_str()?;
+                let key = u64::from_str_radix(name.strip_suffix(".metallib")?, 16).ok()?;
+                let metallib: &'static [u8] =
+                    Box::leak(std::fs::read(&path).ok()?.into_boxed_slice());
+
+                Some(wgpu::hal::metal::precompiled::PrecompiledLibrary { key, metallib })
+            })
+            .collect();
+        assert!(!libraries.is_empty(), "no committed library");
+        wgpu::hal::metal::precompiled::register_precompiled_libraries(Box::leak(
+            libraries.into_boxed_slice(),
+        ));
+
+        create_every_pipeline();
+
+        let stats = wgpu::hal::metal::precompiled::stats();
+        assert_eq!(
+            stats.missed, 0,
+            "pipelines compile from source on a phone: {stats:?}, run metal/generate.sh"
+        );
+        assert!(
+            stats.loaded + stats.failed > 0,
+            "no pipeline looked a library up"
+        );
     }
 
     fn add_older_versions(directory: &Path) {
