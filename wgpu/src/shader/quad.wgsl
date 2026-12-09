@@ -430,6 +430,7 @@ fn blurred_rows(p: vec2<f32>, first: f32, last: f32, lo: vec2<f32>, hi: vec2<f32
     }
     return alpha;
 }
+
 // Coverage at `p` of the box from `lo` to `hi` (corner radii `rx`, `ry`) blurred
 // by a Gaussian of standard deviation `sigma`, as CSS blurs a box-shadow. Rows
 // clear of the corners are integrated exactly, the rest in slices.
