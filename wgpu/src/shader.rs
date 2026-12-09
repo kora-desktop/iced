@@ -20,7 +20,7 @@ impl Prepared {
         })
     }
 
-    fn source(self, _label: &str) -> wgpu::ShaderSource<'static> {
+    pub(crate) fn source(self, _label: &str) -> wgpu::ShaderSource<'static> {
         #[cfg(not(target_arch = "wasm32"))]
         if !self.naga.is_empty() {
             match bincode::deserialize::<naga::Module>(self.naga) {
@@ -32,6 +32,40 @@ impl Prepared {
         }
 
         wgpu::ShaderSource::Wgsl(Cow::Borrowed(self.wgsl))
+    }
+}
+
+/// Lab: tests draw with the quad shaders from before the blur had one call site.
+#[cfg(test)]
+pub(crate) mod lab {
+    use std::cell::Cell;
+
+    std::thread_local! {
+        static BEFORE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Runs `f` with renderers made on this thread drawing quads with the old shaders.
+    pub fn before<T>(f: impl FnOnce() -> T) -> T {
+        BEFORE.with(|before| before.set(true));
+        let result = f();
+        BEFORE.with(|before| before.set(false));
+        result
+    }
+
+    pub fn quad_solid() -> super::Prepared {
+        if BEFORE.with(Cell::get) {
+            super::LAB_QUAD_SOLID_BEFORE
+        } else {
+            super::QUAD_SOLID
+        }
+    }
+
+    pub fn quad_gradient() -> super::Prepared {
+        if BEFORE.with(Cell::get) {
+            super::LAB_QUAD_GRADIENT_BEFORE
+        } else {
+            super::QUAD_GRADIENT
+        }
     }
 }
 

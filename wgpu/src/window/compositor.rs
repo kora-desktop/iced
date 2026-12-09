@@ -9,6 +9,10 @@ use crate::{Engine, Renderer};
 
 use std::sync::{Arc, OnceLock};
 
+#[cfg(target_os = "android")]
+#[path = "selftest.rs"]
+mod selftest;
+
 /// Frames queued ahead of the display. On iOS the compositor keeps a presented
 /// drawable a vsync longer than the display does, so with the two drawables of a
 /// latency of 1 every `nextDrawable` waits a whole vsync and frames halve. Android's
@@ -410,12 +414,8 @@ fn device_limits(adapter: wgpu::Limits) -> impl Iterator<Item = wgpu::Limits> {
 }
 
 /// Opens a device on `adapter` and builds the engine's pipelines for `format`.
-async fn open(
-    adapter: &wgpu::Adapter,
-    format: wgpu::TextureFormat,
-    antialiasing: Option<graphics::Antialiasing>,
-    shell: Shell,
-) -> Result<Engine, Error> {
+/// The features a device is asked for.
+fn device_features(adapter: &wgpu::Adapter) -> wgpu::Features {
     // Request SHADER_F16 only if the adapter supports it (e.g., not available in WebGL2)
     let mut required_features = if adapter.features().contains(wgpu::Features::SHADER_F16) {
         wgpu::Features::SHADER_F16
@@ -431,7 +431,19 @@ async fn open(
         required_features |= wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
     }
 
-    required_features |= crate::pipeline_cache::feature(adapter);
+    required_features | crate::pipeline_cache::feature(adapter)
+}
+
+async fn open(
+    adapter: &wgpu::Adapter,
+    format: wgpu::TextureFormat,
+    antialiasing: Option<graphics::Antialiasing>,
+    shell: Shell,
+) -> Result<Engine, Error> {
+    #[cfg(target_os = "android")]
+    selftest::run_once(adapter, format, antialiasing).await;
+
+    let required_features = device_features(adapter);
 
     let mut errors = Vec::new();
 

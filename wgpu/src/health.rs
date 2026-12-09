@@ -17,6 +17,12 @@ pub fn lost_backends() -> wgpu::Backends {
     wgpu::Backends::from_bits_truncate(LOST_BACKENDS.load(Ordering::Acquire))
 }
 
+/// Lab: forgets the losses of the pipeline self-test's devices, which drew nothing.
+#[cfg(target_os = "android")]
+pub(crate) fn lab_forget_lost_backends() {
+    LOST_BACKENDS.store(0, Ordering::Release);
+}
+
 /// What went wrong on a device since it was created.
 #[derive(Debug, Default)]
 pub struct Health {
