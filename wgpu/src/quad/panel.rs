@@ -54,9 +54,12 @@ impl Instance {
         }
     }
 
-    /// Adds what draws a panel.
-    fn add(shape: &Shape, to: &mut Vec<Self>) {
+    /// Adds what draws a panel, its edges smoothed when off the pixel grid.
+    fn add(shape: &Shape, snap: bool, to: &mut Vec<Self>) {
         let mut panel = Self::new(shape);
+        if !snap {
+            panel.flags |= 1 << 24;
+        }
         let first = to.len();
         to.push(panel);
         for corner in 0..4 {
@@ -122,20 +125,20 @@ impl Layer {
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         belt: &mut wgpu::util::StagingBelt,
-        panels: &[renderer::Panel],
+        panels: &[(renderer::Panel, bool)],
         scale: f32,
         warp: Option<&super::Warp>,
     ) {
         self.instances.clear();
         self.starts.clear();
         self.starts.push(0);
-        for panel in panels {
+        for &(panel, snap) in panels {
             let shape = match warp {
-                Some(warp) => warp.panel(*panel),
-                None => Shape::new(*panel, scale),
+                Some(warp) => warp.panel(panel, snap),
+                None => Shape::placed(panel, scale, snap),
             };
             if let Some(shape) = shape {
-                Instance::add(&shape, &mut self.instances);
+                Instance::add(&shape, snap, &mut self.instances);
             }
             self.starts.push(self.instances.len() as u32);
         }

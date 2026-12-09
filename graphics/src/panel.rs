@@ -114,7 +114,8 @@ impl Shape {
         self
     }
 
-    fn placed(panel: Panel, scale_factor: f32, grid: bool) -> Option<Self> {
+    /// Lays a [`Panel`] out on the pixel grid when `grid`, else where it is.
+    pub fn placed(panel: Panel, scale_factor: f32, grid: bool) -> Option<Self> {
         let mut panel = panel.fitted() * Transformation::scale(scale_factor);
         let bounds = panel.bounds;
         let snap = |value: f32| {

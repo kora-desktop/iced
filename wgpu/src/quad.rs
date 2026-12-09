@@ -84,7 +84,7 @@ impl Warp {
         match *self {}
     }
 
-    fn panel(&self, _panel: Panel) -> Option<graphics::panel::Shape> {
+    fn panel(&self, _panel: Panel, _snap: bool) -> Option<graphics::panel::Shape> {
         match *self {}
     }
 }
@@ -196,14 +196,15 @@ impl Warp {
 
     /// A panel in the layer's pixels, as a browser lays it out under the
     /// warp.
-    fn panel(&self, panel: Panel) -> Option<graphics::panel::Shape> {
+    fn panel(&self, panel: Panel, snap: bool) -> Option<graphics::panel::Shape> {
         let s = self.scale_factor;
         match self.upright().filter(|t| t[0] > 0.0 && t[1] > 0.0) {
             Some(t) => {
                 // On whole pixels of the target, then back in the layer's.
-                let shape = graphics::panel::Shape::new(
+                let shape = graphics::panel::Shape::placed(
                     group::upright_panel(panel * self.layout, t, s),
                     s,
+                    snap,
                 )?;
                 let (k, at) = (self.layout.scale_factor(), self.layout.translation());
                 let (sx, sy) = (t[0] * k, t[1] * k);
@@ -669,8 +670,9 @@ pub struct Batch {
     /// The gradient quads of the [`Layer`].
     gradients: Vec<Gradient>,
 
-    /// The panels of the [`Layer`].
-    panels: css::Only<Vec<Panel>>,
+    /// The panels of the [`Layer`], each with whether it lands on whole
+    /// pixels.
+    panels: css::Only<Vec<(Panel, bool)>>,
 
     /// The quad order of the [`Layer`].
     order: Order,
@@ -695,7 +697,7 @@ impl Batch {
             gradient.gradient.scale_alpha(opacity);
             gradient.quad.border_color = gradient.quad.border_color.scale_alpha(opacity);
         }
-        for panel in self.panels.get_mut().into_iter().flatten() {
+        for (panel, _) in self.panels.get_mut().into_iter().flatten() {
             panel.color.a *= opacity;
             for side in &mut panel.sides {
                 side.color.a *= opacity;
@@ -745,7 +747,7 @@ impl Batch {
                     .get()
                     .into_iter()
                     .flatten()
-                    .map(|panel| panel.bounds),
+                    .map(|(panel, _)| panel.bounds),
             )
             .reduce(|a, b| a.union(&b))
     }
@@ -802,9 +804,9 @@ impl Batch {
     }
 
     /// Adds a [`renderer::Panel`] to the quad [`Layer`].
-    pub fn add_panel(&mut self, panel: renderer::Panel) {
+    pub fn add_panel(&mut self, panel: renderer::Panel, snap: bool) {
         if let Some(panels) = self.panels.get_mut() {
-            panels.push(panel);
+            panels.push((panel, snap));
             self.push(Kind::Panel);
         }
     }

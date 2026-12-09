@@ -249,11 +249,12 @@ pub fn draw_layer(
     // A browser puts a box that is only moved and stretched on whole pixels.
     let upright = flat.filter(|t| t.kx == 0.0 && t.ky == 0.0 && t.sx != 0.0 && t.sy != 0.0);
     let mut panels = layer.panels().iter().peekable();
-    let draw_panel = |panel, pixels: &mut tiny_skia::PixmapMut<'_>| match upright
+    let draw_panel = |panel, snap, pixels: &mut tiny_skia::PixmapMut<'_>| match upright
         .filter(|t| t.sx > 0.0 && t.sy > 0.0)
     {
         Some(t) => panel::draw(
             direct::upright_panel(panel * layout, [t.sx, t.sy, t.tx, t.ty], scale_factor),
+            snap,
             scale_factor,
             pixels,
             &mask,
@@ -271,8 +272,8 @@ pub fn draw_layer(
     };
     for (index, (quad, background)) in layer.quads.iter().enumerate() {
         let css = crate::core::css::Only::new(layer.is_css(index));
-        while let Some((_, panel)) = panels.next_if(|(quads, _)| *quads <= index) {
-            draw_panel(*panel, pixels);
+        while let Some((_, panel, snap)) = panels.next_if(|(quads, ..)| *quads <= index) {
+            draw_panel(*panel, *snap, pixels);
         }
         // A browser keeps the edges of a CSS box that stay level on whole
         // pixels, though it snaps nothing else under a skew or perspective.
@@ -462,8 +463,8 @@ pub fn draw_layer(
             }
         }
     }
-    for (_, panel) in panels {
-        draw_panel(*panel, pixels);
+    for (_, panel, snap) in panels {
+        draw_panel(*panel, *snap, pixels);
     }
 }
 
