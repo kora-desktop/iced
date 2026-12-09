@@ -1,6 +1,11 @@
 struct Globals {
     transform: mat4x4<f32>,
     scale: f32,
+    // css:begin
+    // How much the layout of a layer drawn through a map stretches its
+    // lengths: the map starts from lengths this much larger than its pixels.
+    laid: f32,
+    // css:end
     // Rounded clip applied to the whole layer (physical px). `clip_bounds` is
     // [x, y, w, h]; `clip_radius` is per-corner. Ordinary layers pass a huge
     // rectangle with zero radius, so `layer_clip_alpha` stays 1.0 everywhere.
@@ -107,6 +112,11 @@ fn padding_on_target(at: vec2<f32>, pos: vec2<f32>, size: vec2<f32>, radius: vec
 fn grown_corner(pos: vec2<f32>, size: vec2<f32>, corner: vec2<f32>) -> vec2<f32> {
     let at = pos + corner * size;
     var grow = vec2(0.5);
+    // A picture sampled bilinearly reaches a pixel past its smoothed edge.
+    let m = globals.forward;
+    if globals.clip_count > 0u && (m[0].y != 0.0 || m[1].x != 0.0) {
+        grow = vec2(1.5 / globals.laid);
+    }
     if projective() {
         let j = steps(at);
         let det = j[0].x * j[1].y - j[1].x * j[0].y;
@@ -253,6 +263,75 @@ fn warped_distances(frag_pos: vec2<f32>, pos: vec2<f32>, size: vec2<f32>, radius
     let outline = elliptical_padding_distance(frag_pos, pos, size, across, down, vec4(0.0));
     let padding = elliptical_padding_distance(frag_pos, pos, size, across, down, widths);
     return vec3(outline, padding, 1.0);
+}
+
+// A scale rounded to a power of two, up from one and down below one.
+fn power_of_two(scale: f32) -> f32 {
+    let inverse = scale < 1.0;
+    let power = log2(select(scale, 1.0 / scale, inverse));
+    var whole = select(ceil(power), floor(power), inverse);
+    if abs(power - round(power)) < 1.0e-5 {
+        whole = round(power);
+    }
+    return select(exp2(whole), exp2(-whole), inverse);
+}
+
+// How many times finer than the pixels of its layout a browser draws a box
+// of `size` it puts down through the layer's flat map, at `scale` pixels per
+// CSS pixel: WebRender caches it at the larger of the map's two scales, each
+// a power of two, per CSS pixel, at most 2048 pixels across, and never
+// coarser than the target.
+fn upright_detail(size: vec2<f32>, scale: f32) -> f32 {
+    let m = globals.forward;
+    let major = length(m[0].xy) / globals.laid;
+    let det = abs(m[0].x * m[1].y - m[0].y * m[1].x) / (globals.laid * globals.laid);
+    if major <= 0.0 || det <= 0.0 {
+        return 1.0;
+    }
+    let cached = max(power_of_two(major), power_of_two(det / major)) / scale;
+    return max(min(cached, 2048.0 / (max(size.x, size.y) * globals.laid)), 1.0);
+}
+
+// Whether a browser draws a box in a layer drawn through a rotation or skew
+// from a picture of it drawn upright in the pixels of its layout: a rounded
+// border without a shadow, which the caller checks. A map that stretches
+// has its corners cached finer than that, which is not drawn here.
+fn drawn_upright(size: vec2<f32>, radius: vec4<f32>, widths: vec4<f32>) -> bool {
+    let m = globals.forward;
+    return globals.clip_count > 0u && !projective()
+        && (m[0].y != 0.0 || m[1].x != 0.0)
+        && any(radius > vec4(0.0)) && any(widths > vec4(0.0))
+        && upright_detail(size, 1.0) <= 1.0;
+}
+
+// The colour of a box drawn upright at `at`, smoothed over pixels of the
+// picture `step` long rather than the target's.
+fn upright_texel(at: vec2<f32>, step: f32, pos: vec2<f32>, size: vec2<f32>, radius: vec4<f32>, widths: vec4<f32>, fill: vec4<f32>, border: vec4<f32>, dash: vec2<f32>) -> vec4<f32> {
+    var dist = rounded_box_sdf(-(at - pos - size * 0.5) * 2.0, size, radius * 2.0) / 2.0;
+    var padding = padding_edge_distance(at, pos, size, radius, widths);
+    let warped = warped_distances(at, pos, size, radius, widths, border, dash);
+    if warped.z > 0.0 {
+        dist = warped.x;
+        padding = warped.y;
+    }
+    let dashed = dash_coverage(at, pos, size, radius, dash, max(max(widths.x, widths.y), max(widths.z, widths.w)) / 2.0);
+    return border_over(fill, border, border_fraction(dist / step, padding / step) * dashed) * edge_coverage(dist / step);
+}
+
+// A box drawn upright into a picture of the pixels of its layout, a pixel
+// larger all round, then put down through the layer's map with bilinear
+// sampling, as a browser draws the rounded border of a rotated or skewed box.
+fn upright_sampled(at: vec2<f32>, pos: vec2<f32>, size: vec2<f32>, radius: vec4<f32>, widths: vec4<f32>, fill: vec4<f32>, border: vec4<f32>, dash: vec2<f32>) -> vec4<f32> {
+    let step = 1.0 / globals.laid;
+    let corner = pos - vec2(step);
+    let f = (at - corner) / step - vec2(0.5);
+    let first = corner + (floor(f) + vec2(0.5)) * step;
+    let t = fract(f);
+    let a = upright_texel(first, step, pos, size, radius, widths, fill, border, dash);
+    let b = upright_texel(first + vec2(step, 0.0), step, pos, size, radius, widths, fill, border, dash);
+    let c = upright_texel(first + vec2(0.0, step), step, pos, size, radius, widths, fill, border, dash);
+    let d = upright_texel(first + vec2(step, step), step, pos, size, radius, widths, fill, border, dash);
+    return mix(mix(a, b, t.x), mix(c, d, t.x), t.y);
 }
 // css:end
 
