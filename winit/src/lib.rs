@@ -1859,6 +1859,9 @@ async fn run_instance<P>(
                             };
                             accumulated_clipboard.merge(&mut intermediate_clipboard);
 
+                            // A pass that goes round again asks for no frame of its own.
+                            let _ = crate::core::frame_trace::take_caller();
+
                             if redraw_count >= 2 {
                                 log::trace!(
                                     "More than 3 consecutive RedrawRequested events \
@@ -2251,6 +2254,9 @@ async fn run_instance<P>(
                                                 renderer,
                                                 &mut messages,
                                             );
+
+                                            // Nothing reads this update's redraw request.
+                                            let _ = crate::core::frame_trace::take_caller();
 
                                             // Draw the popup
                                             popup_ui.draw(
@@ -2863,6 +2869,9 @@ async fn run_instance<P>(
                                     clipboard: mut clipboard_requests,
                                     ..
                                 } => {
+                                    // An outdated tree asks for no frame; drop what its widgets noted.
+                                    let _ = crate::core::frame_trace::take_caller();
+
                                     if let Some(ref mut comp) = compositor {
                                         resolve_dnd_icon_elements::<P, _>(
                                             &mut clipboard_requests,
@@ -2954,6 +2963,9 @@ async fn run_instance<P>(
                                         renderer,
                                         &mut messages,
                                     );
+
+                                    // Nothing reads this update's redraw request.
+                                    let _ = crate::core::frame_trace::take_caller();
 
                                     // A keyboard popup's keys and focus reach subscriptions
                                     // under its own ID, as a window's do; pointer input stays

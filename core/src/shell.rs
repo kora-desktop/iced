@@ -96,9 +96,10 @@ impl<'a, Message> Shell<'a, Message> {
     #[cfg_attr(feature = "frame-trace", track_caller)]
     pub fn request_redraw(&mut self) {
         #[cfg(feature = "frame-trace")]
-        if self.redraw_request != window::RedrawRequest::NextFrame {
-            crate::frame_trace::note(std::panic::Location::caller());
-        }
+        crate::frame_trace::note(
+            window::RedrawRequest::NextFrame,
+            std::panic::Location::caller(),
+        );
         self.redraw_request = window::RedrawRequest::NextFrame;
     }
 
@@ -107,9 +108,7 @@ impl<'a, Message> Shell<'a, Message> {
     pub fn request_redraw_at(&mut self, redraw_request: impl Into<window::RedrawRequest>) {
         let redraw_request = redraw_request.into();
         #[cfg(feature = "frame-trace")]
-        if redraw_request < self.redraw_request {
-            crate::frame_trace::note(std::panic::Location::caller());
-        }
+        crate::frame_trace::note(redraw_request, std::panic::Location::caller());
         self.redraw_request = self.redraw_request.min(redraw_request);
     }
 
