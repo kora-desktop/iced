@@ -879,7 +879,7 @@ mod early {
                     settings.present_mode,
                     (width, height),
                 );
-                draw_into_window(&surface);
+                super::draw_into_window(&surface);
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     surface.configure(&ready.engine.device, &config);
                 }))
