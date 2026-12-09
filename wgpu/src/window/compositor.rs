@@ -360,6 +360,7 @@ impl Compositor {
 /// Asks for frames drawn straight into the window on Android's GL, skipping the copy wgpu
 /// makes into it there. Other backends and platforms ignore it.
 #[cfg(target_os = "android")]
+#[allow(unsafe_code)]
 fn draw_into_window(surface: &wgpu::Surface<'_>) {
     // SAFETY: only reads the surface to set a flag its next configure reads.
     if let Some(surface) = unsafe { surface.as_hal::<wgpu::hal::api::Gles>() } {
