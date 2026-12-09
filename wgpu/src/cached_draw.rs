@@ -208,6 +208,49 @@ impl Pipeline {
         stretch: Option<Stretch>,
         viewport: &Viewport,
     ) {
+        #[cfg(test)]
+        crate::pass_tests::began();
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("iced_wgpu.cached_draw.render_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+
+        self.draw_stretched(
+            device,
+            &mut pass,
+            source_texture,
+            bounds,
+            opacity,
+            stretch,
+            viewport,
+        );
+    }
+
+    /// Composites a cached texture in a pass that is open on the target, with the given
+    /// opacity and distorted by `stretch` within its bounds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_stretched(
+        &self,
+        device: &wgpu::Device,
+        pass: &mut wgpu::RenderPass<'_>,
+        source_texture: &wgpu::TextureView,
+        bounds: Rectangle,
+        opacity: f32,
+        stretch: Option<Stretch>,
+        viewport: &Viewport,
+    ) {
         let physical_size = viewport.physical_size();
         let scale_factor = viewport.scale_factor();
 
@@ -277,23 +320,6 @@ impl Pipeline {
                 binding: 0,
                 resource: wgpu::BindingResource::TextureView(source_texture),
             }],
-        });
-
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("iced_wgpu.cached_draw.render_pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
         });
 
         pass.set_pipeline(&self.pipeline);
