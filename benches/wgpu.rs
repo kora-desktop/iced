@@ -47,6 +47,23 @@ pub fn wgpu_benchmark(c: &mut Criterion) {
         benchmark(b, &adapter, &device, &queue, |_| scene(1_000));
     });
 
+    c.bench_function("wgpu - solid quads (heavy)", |b| {
+        benchmark(b, &adapter, &device, &queue, |_| quads(32, false));
+    });
+    c.bench_function("wgpu - gradient quads (light)", |b| {
+        benchmark(b, &adapter, &device, &queue, |_| quads(1, true));
+    });
+    c.bench_function("wgpu - gradient quads (heavy)", |b| {
+        benchmark(b, &adapter, &device, &queue, |_| quads(32, true));
+    });
+
+    c.bench_function("wgpu - solid quads, presented again (heavy)", |b| {
+        benchmark_with(b, &adapter, &device, &queue, false, |_| quads(32, false));
+    });
+    c.bench_function("wgpu - gradient quads, presented again (heavy)", |b| {
+        benchmark_with(b, &adapter, &device, &queue, false, |_| quads(32, true));
+    });
+
     c.bench_function("wgpu - layered text (light)", |b| {
         benchmark(b, &adapter, &device, &queue, |_| layered_text(10));
     });
@@ -76,6 +93,20 @@ fn benchmark<'a>(
     adapter: &wgpu::Adapter,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
+    view: impl Fn(usize) -> Element<'a, (), Theme, Renderer>,
+) {
+    benchmark_with(bencher, adapter, device, queue, true, view);
+}
+
+/// With `redraw` off the scene is built and drawn once, and each iteration only
+/// presents it again: layout and widget drawing drop out and what is left is the
+/// renderer's own work, preparation plus the GPU.
+fn benchmark_with<'a>(
+    bencher: &mut Bencher<'_>,
+    adapter: &wgpu::Adapter,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    redraw: bool,
     view: impl Fn(usize) -> Element<'a, (), Theme, Renderer>,
 ) {
     use iced_wgpu::graphics;
@@ -120,16 +151,16 @@ fn benchmark<'a>(
     let mut i = 0;
     let mut cache = Some(runtime::user_interface::Cache::default());
 
-    bencher.iter(|| {
+    let mut draw = |renderer: &mut Renderer, i: usize| {
         let mut user_interface = runtime::UserInterface::build(
             view(i),
             viewport.logical_size(),
             cache.take().unwrap(),
-            &mut renderer,
+            renderer,
         );
 
         user_interface.draw(
-            &mut renderer,
+            renderer,
             &Theme::Dark,
             &core::renderer::Style {
                 text_color: Color::WHITE,
@@ -138,6 +169,16 @@ fn benchmark<'a>(
         );
 
         cache = Some(user_interface.into_cache());
+    };
+
+    if !redraw {
+        draw(&mut renderer, 0);
+    }
+
+    bencher.iter(|| {
+        if redraw {
+            draw(&mut renderer, i);
+        }
 
         let submission = renderer.present(Some(Color::BLACK), format, &texture_view, &viewport);
 
@@ -240,4 +281,56 @@ fn advanced_shaping<'a, Message: 'a>(n: usize, i: usize) -> Element<'a, Message,
         .size(10),
     )
     .into()
+}
+
+/// Rounded, bordered cells filling the viewport, `layers` deep. The gradient
+/// variant paints every cell with a four-stop linear gradient, the solid one
+/// with a flat colour, so the pair differs only in the quad pipeline used.
+fn quads<'a, Message: 'a>(layers: usize, gradient: bool) -> Element<'a, Message, Theme, Renderer> {
+    use iced::widget::{column, container, row};
+    use iced::{Background, Border, Gradient, gradient};
+
+    const COLUMNS: usize = 8;
+    const ROWS: usize = 4;
+
+    let cell = move |layer: usize, x: usize, y: usize| {
+        let t = ((x + y + layer) % 7) as f32 / 7.0;
+        let background = if gradient {
+            Background::Gradient(Gradient::Linear(
+                gradient::Linear::new(0.5 + t)
+                    .add_stop(0.0, Color::from_rgb(0.9, 0.2 + t * 0.5, 0.2))
+                    .add_stop(0.35, Color::from_rgb(0.9, 0.8, 0.2 + t * 0.5))
+                    .add_stop(0.7, Color::from_rgb(0.2, 0.8, 0.5))
+                    .add_stop(1.0, Color::from_rgb(0.2 + t * 0.5, 0.3, 0.9)),
+            ))
+        } else {
+            Background::Color(Color::from_rgb(0.9, 0.5 + t * 0.4, 0.3))
+        };
+
+        container("")
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(background),
+                border: Border {
+                    color: Color::WHITE,
+                    width: 2.0,
+                    radius: 10.0.into(),
+                    ..Border::default()
+                },
+                ..container::Style::default()
+            })
+    };
+
+    let layer = move |layer: usize| {
+        column((0..ROWS).map(|y| {
+            row((0..COLUMNS).map(|x| cell(layer, x, y).into()))
+                .height(Length::Fill)
+                .into()
+        }))
+        .width(Length::Fill)
+        .height(Length::Fill)
+    };
+
+    stack((0..layers).map(|i| layer(i).into())).into()
 }
