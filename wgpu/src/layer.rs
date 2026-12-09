@@ -96,8 +96,13 @@ impl Layer {
     }
 
     #[cfg(feature = "css")]
-    pub fn draw_panel(&mut self, panel: renderer::Panel, transformation: Transformation) {
-        self.quads.add_panel(panel * transformation);
+    pub fn draw_panel(
+        &mut self,
+        panel: renderer::Panel,
+        transformation: Transformation,
+        snap: bool,
+    ) {
+        self.quads.add_panel(panel * transformation, snap);
     }
 
     pub fn draw_paragraph(

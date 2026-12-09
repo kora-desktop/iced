@@ -2810,13 +2810,15 @@ impl core::Renderer for Renderer {
         let scale_factor = self.scale_factor.unwrap_or(1.0);
         // A picture that may be drawn through its matrix lands its boxes then.
         let drawn_through = self.groups.in_picture() && !self.groups.in_composited_picture();
+        // A browser lines up nothing that lands turned.
+        let snap = !self.groups.in_turned_picture();
         let (layer, transformation) = self.layers.current_mut();
         let panel = if drawn_through {
             panel
         } else {
             crate::graphics::panel::scaled(panel, transformation.scale_factor(), scale_factor)
         };
-        layer.draw_panel(panel, transformation);
+        layer.draw_panel(panel, transformation, snap);
     }
 
     fn allocate_image(

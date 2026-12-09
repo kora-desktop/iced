@@ -22,8 +22,8 @@ mod grids;
 #[path = "css/scenes.rs"]
 mod scenes;
 
-use iced_graphics::core::renderer::{Group, Headless};
-use iced_graphics::core::{Color, Degrees, Font, Matrix, Pixels, Rectangle, Size};
+use iced_graphics::core::renderer::{Group, Headless, Panel, Quad};
+use iced_graphics::core::{Color, Degrees, Font, Matrix, Pixels, Rectangle, Size, border};
 use scenes::{Scene, Target};
 
 const SIZE: Size<u32> = Size::new(320, 200);
@@ -302,6 +302,69 @@ fn text_keeps_a_perspective_box_outline() {
 #[ignore = "needs a GPU adapter"]
 fn text_keeps_a_perspective_box_outline_on_a_gpu() {
     text_keeps_the_outline::<iced_wgpu::Renderer>("wgpu");
+}
+
+/// A `clip-path` drawn as a panel in a turned box lands where the same shape
+/// drawn as a quad lands: off the pixel grid, as a browser draws it.
+fn turned_panel_lands_like_a_quad<R: Target + Headless>(renderer: &str) {
+    let bounds = scenes::rect(225.0, 20.0, 80.0, 60.0);
+    let shape = bounds.shrink(10.0);
+    let turned = Matrix::rotate(Degrees(20.0)).around(bounds.center());
+    for scale in SCALES {
+        let [quad, panel] = [false, true].map(|panel| {
+            paint::<R>(renderer, scale, |renderer| {
+                renderer.with_group(bounds, &turned.into(), |renderer| {
+                    renderer.with_mask(
+                        bounds,
+                        |renderer| scenes::fill(renderer, bounds, Color::BLACK),
+                        |renderer| {
+                            if panel {
+                                renderer.fill_panel(Panel {
+                                    bounds: shape,
+                                    radii: [Size::new(15.0, 15.0); 4],
+                                    color: Color::BLACK,
+                                    exact: true,
+                                    ..Panel::default()
+                                });
+                            } else {
+                                renderer.fill_quad(
+                                    Quad {
+                                        bounds: shape,
+                                        border: border::rounded(15.0),
+                                        snap: true,
+                                        ..Quad::default()
+                                    },
+                                    Color::BLACK,
+                                );
+                            }
+                        },
+                    );
+                });
+            })
+        });
+        let worst = quad
+            .iter()
+            .zip(&panel)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        println!("@{scale}: {worst}");
+        assert!(
+            worst <= 40,
+            "@{scale}: the panel is {worst} levels off the quad"
+        );
+    }
+}
+
+#[test]
+fn a_turned_panel_lands_like_a_quad() {
+    turned_panel_lands_like_a_quad::<iced_tiny_skia::Renderer>("tiny-skia");
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn a_turned_panel_lands_like_a_quad_on_a_gpu() {
+    turned_panel_lands_like_a_quad::<iced_wgpu::Renderer>("wgpu");
 }
 
 /// Writes what both renderers draw of every scene at every scale.

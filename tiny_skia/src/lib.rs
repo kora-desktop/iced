@@ -115,7 +115,7 @@ impl Renderer {
                 *background = scaled_background;
                 *quad = scaled_quad;
             }
-            for (_, panel) in layer.panels.get_mut().into_iter().flatten() {
+            for (_, panel, _) in layer.panels.get_mut().into_iter().flatten() {
                 panel.color.a *= scaled.opacity;
                 for side in &mut panel.sides {
                     side.color.a *= scaled.opacity;
@@ -460,8 +460,8 @@ fn draw_layer(
         let render_span = debug::render(debug::Primitive::Quad);
         let mut panels = layer.panels().iter().peekable();
         for (index, (quad, background)) in layer.quads.iter().enumerate() {
-            while let Some((_, panel)) = panels.next_if(|(quads, _)| *quads <= index) {
-                panel::draw(*panel, scale_factor, pixels, clip_mask, layer_bounds);
+            while let Some((_, panel, snap)) = panels.next_if(|(quads, ..)| *quads <= index) {
+                panel::draw(*panel, *snap, scale_factor, pixels, clip_mask, layer_bounds);
             }
             engine.draw_quad(
                 quad,
@@ -475,8 +475,8 @@ fn draw_layer(
                 crate::core::css::Only::new(layer.is_css(index)),
             );
         }
-        for (_, panel) in panels {
-            panel::draw(*panel, scale_factor, pixels, clip_mask, layer_bounds);
+        for (_, panel, snap) in panels {
+            panel::draw(*panel, *snap, scale_factor, pixels, clip_mask, layer_bounds);
         }
         render_span.finish();
     }
@@ -1064,13 +1064,15 @@ impl core::Renderer for Renderer {
         let scale_factor = self.scale_factor.unwrap_or(1.0);
         // A picture that may be drawn through its matrix lands its boxes then.
         let drawn_through = self.groups.in_picture() && !self.groups.in_composited_picture();
+        // A browser lines up nothing that lands turned.
+        let snap = !self.groups.in_turned_picture();
         let (layer, transformation) = self.layers.current_mut();
         let panel = if drawn_through {
             panel
         } else {
             crate::graphics::panel::scaled(panel, transformation.scale_factor(), scale_factor)
         };
-        layer.draw_panel(panel, transformation);
+        layer.draw_panel(panel, transformation, snap);
     }
 
     fn allocate_image(

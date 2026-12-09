@@ -66,7 +66,7 @@ fn panel_vs_main(input: PanelVertexInput) -> PanelVertexOutput {
     let mark = (input.fill.z >> 20u) & 3u;
     if (mark != 0u) {
         // The part of its corner that a mark is in, from the outer corner.
-        let corner = i32(input.fill.z >> 22u);
+        let corner = i32((input.fill.z >> 22u) & 3u);
         let size = corner_size(corner, out);
         var from_ = vec2<f32>(0.0);
         var to_ = size;
@@ -84,8 +84,9 @@ fn panel_vs_main(input: PanelVertexInput) -> PanelVertexOutput {
         hi = lo + to_ - from_;
     }
     // css:begin
-    if (globals.clip_count > 0u && mark == 0u) {
-        // Off the pixel grid under a warp, its outer edge is smoothed.
+    let loose = globals.clip_count > 0u || ((input.fill.z >> 24u) & 1u) != 0u;
+    if (loose && mark == 0u) {
+        // Off the pixel grid, its outer edge is smoothed.
         lo -= vec2<f32>(1.0);
         hi += vec2<f32>(1.0);
     }
@@ -313,11 +314,13 @@ fn panel_fs_main(input: PanelVertexOutput) -> @location(0) vec4<f32> {
 
     var corner = -1;
     var fill = 1.0;
+    var curved = false;
     for (var i = 3; i >= 0; i--) {
         let q = corner_position(i, p, input.edges);
         let r = vec2<f32>(input.rx[i], input.ry[i]);
         if (all(q < r)) {
             fill *= edge_coverage(ellipse_distance(q - r, r));
+            curved = true;
         }
         if (all(q < corner_size(i, input))) {
             corner = i;
@@ -326,16 +329,17 @@ fn panel_fs_main(input: PanelVertexOutput) -> @location(0) vec4<f32> {
 
     if (((input.fill.z >> 20u) & 3u) != 0u) {
         // A mark, which keeps to its own corner.
-        if (corner != i32(input.fill.z >> 22u)) {
+        if (corner != i32((input.fill.z >> 22u) & 3u)) {
             return vec4<f32>(0.0);
         }
         return corner_color(corner, corner_position(corner, p, input.edges), input)
             * layer_clip_alpha(p);
     }
 
-    // Under a warp its edges are off the pixel grid, so they are smoothed.
+    // Under a warp, or turned, its edges are off the pixel grid, so they are
+    // smoothed.
     // css:begin
-    let warped = globals.clip_count > 0u;
+    let warped = globals.clip_count > 0u || ((input.fill.z >> 24u) & 1u) != 0u;
     // css:end
     // css:off let warped = false;
     let deep = vec4<f32>(
@@ -366,7 +370,8 @@ fn panel_fs_main(input: PanelVertexOutput) -> @location(0) vec4<f32> {
     }
 
     var color = line + unpack_color(input.fill.xy) * fill * (1.0 - line.a);
-    if (warped) {
+    // A curve is smoothed already, its straight sides only past it.
+    if (warped && !curved) {
         color *= edge_coverage(-min(min(deep.x, deep.y), min(deep.z, deep.w)));
     }
     return color * layer_clip_alpha(p);

@@ -10,14 +10,16 @@ use std::f32::consts::FRAC_1_SQRT_2;
 type Vec2 = [f32; 2];
 type Vec4 = [f32; 4];
 
+/// Draws a panel, on whole pixels when `snap`.
 pub fn draw(
     panel: Panel,
+    snap: bool,
     scale_factor: f32,
     pixels: &mut tiny_skia::PixmapMut<'_>,
     clip_mask: &tiny_skia::Mask,
     clip_bounds: Rectangle,
 ) {
-    let Some(shape) = Shape::new(panel, scale_factor) else {
+    let Some(shape) = Shape::placed(panel, scale_factor, snap) else {
         return;
     };
     let frame = Rectangle::with_size(crate::core::Size::new(
@@ -44,17 +46,28 @@ pub fn draw(
     };
 
     let painter = Painter::new(shape);
-    for (index, pixel) in picture.pixels_mut().iter_mut().enumerate() {
-        let x = left + (index as u32 % width) as f32 + 0.5;
-        let y = top + (index as u32 / width) as f32 + 0.5;
-        let [r, g, b, a] = painter.color_at([x, y]).map(byte);
+    if snap {
+        for (index, pixel) in picture.pixels_mut().iter_mut().enumerate() {
+            let x = left + (index as u32 % width) as f32 + 0.5;
+            let y = top + (index as u32 / width) as f32 + 0.5;
+            let [r, g, b, a] = painter.color_at([x, y]).map(byte);
 
-        // The pixels have blue first.
-        if let Some(color) =
-            tiny_skia::PremultipliedColorU8::from_rgba(b.min(a), g.min(a), r.min(a), a)
-        {
-            *pixel = color;
+            // The pixels have blue first.
+            if let Some(color) =
+                tiny_skia::PremultipliedColorU8::from_rgba(b.min(a), g.min(a), r.min(a), a)
+            {
+                *pixel = color;
+            }
         }
+    } else {
+        // Off the grid, a straight edge cuts pixels too, so each is sampled.
+        let local = Rectangle {
+            x: shape.lo[0],
+            y: shape.lo[1],
+            width: shape.hi[0] - shape.lo[0],
+            height: shape.hi[1] - shape.lo[1],
+        };
+        sample(&painter, &mut picture, [left, top], local, Some);
     }
 
     pixels.draw_pixmap(
@@ -67,8 +80,7 @@ pub fn draw(
     );
 }
 
-/// How many samples a side each pixel takes through a warp.
-#[cfg(feature = "css")]
+/// How many samples a side each pixel takes off the pixel grid.
 const SAMPLES: usize = 4;
 
 thread_local! {
@@ -122,6 +134,31 @@ pub fn draw_through(
     };
 
     let painter = Painter::new(shape);
+    sample(&painter, &mut picture, [left, top], local, |at| {
+        back.map(at)
+    });
+
+    pixels.draw_pixmap(
+        left as i32,
+        top as i32,
+        picture.as_ref(),
+        &tiny_skia::PixmapPaint::default(),
+        tiny_skia::Transform::identity(),
+        Some(clip_mask),
+    );
+}
+
+/// Paints `picture`, whose corner is at `corner`, each pixel averaging the
+/// colors at [`SAMPLES`] by [`SAMPLES`] points, found in the panel's pixels
+/// through `back`. Nothing of the panel is outside `local`, its box.
+fn sample(
+    painter: &Painter,
+    picture: &mut tiny_skia::Pixmap,
+    [left, top]: Vec2,
+    local: Rectangle,
+    back: impl Fn(Vec2) -> Option<Vec2>,
+) {
+    let width = picture.width();
     let step = 1.0 / SAMPLES as f32;
     let share = 1.0 / (SAMPLES * SAMPLES) as f32;
     SHARPNESS.with(|sharpness| sharpness.set(SAMPLES as f32));
@@ -134,10 +171,9 @@ pub fn draw_through(
                 x + ((i % SAMPLES) as f32 + 0.5) * step,
                 y + ((i / SAMPLES) as f32 + 0.5) * step,
             ];
-            let Some(p) = back.map(at) else {
+            let Some(p) = back(at) else {
                 continue;
             };
-            // Nothing of the panel is outside its box.
             if p[0] < local.x
                 || p[1] < local.y
                 || p[0] >= local.x + local.width
@@ -160,15 +196,6 @@ pub fn draw_through(
         }
     }
     SHARPNESS.with(|sharpness| sharpness.set(1.0));
-
-    pixels.draw_pixmap(
-        left as i32,
-        top as i32,
-        picture.as_ref(),
-        &tiny_skia::PixmapPaint::default(),
-        tiny_skia::Transform::identity(),
-        Some(clip_mask),
-    );
 }
 
 fn byte(value: f32) -> u8 {
