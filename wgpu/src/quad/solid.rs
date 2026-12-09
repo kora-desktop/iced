@@ -163,7 +163,13 @@ impl Pipeline {
     /// Lab: the full pipeline from another shader module, for the pipeline self-test.
     #[cfg(target_os = "android")]
     pub(crate) fn lab_full(&self, shader: &wgpu::ShaderModule) -> wgpu::RenderPipeline {
-        build(&self.device, self.format, &self.layout, shader, "solid_fs_main")
+        build(
+            &self.device,
+            self.format,
+            &self.layout,
+            shader,
+            "solid_fs_main",
+        )
     }
 
     /// The pipeline that draws quads with a shadow or a dashed border.

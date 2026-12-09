@@ -166,7 +166,14 @@ async fn run(
     ]
     .map(|filter| device.push_error_scope(filter));
 
-    let engine = Engine::new(adapter, device, queue, format, antialiasing, Shell::headless());
+    let engine = Engine::new(
+        adapter,
+        device,
+        queue,
+        format,
+        antialiasing,
+        Shell::headless(),
+    );
 
     pipeline_cache::ahead(|| match build {
         Build::Engine => {}
@@ -214,7 +221,5 @@ fn no_blur(shader: crate::shader::Prepared) -> wgpu::ShaderSource<'static> {
         log::warn!("pipeline selftest: no blur call to leave out");
     }
 
-    wgpu::ShaderSource::Wgsl(Cow::Owned(
-        shader.wgsl.replace(BLUR, "let covered = 0.0;"),
-    ))
+    wgpu::ShaderSource::Wgsl(Cow::Owned(shader.wgsl.replace(BLUR, "let covered = 0.0;")))
 }

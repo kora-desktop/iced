@@ -6,7 +6,7 @@ use crate::Renderer;
 use crate::core::renderer::{Headless, Quad};
 use crate::core::{
     Background, Border, Color, Font, Gradient, Pixels, Radians, Rectangle, Renderer as _, Shadow,
-    Size, Vector, gradient, border,
+    Size, Vector, border, gradient,
 };
 use crate::graphics::Viewport;
 
@@ -27,8 +27,7 @@ fn scene(renderer: &mut Renderer) {
     let radii = [0.0, 6.0, 40.0];
 
     for (row, gradient) in [false, true].into_iter().enumerate() {
-        for (column, (offset, blur_radius, spread_radius, inset)) in
-            shadows.into_iter().enumerate()
+        for (column, (offset, blur_radius, spread_radius, inset)) in shadows.into_iter().enumerate()
         {
             let radius = radii[(row + column) % radii.len()];
             let bounds = Rectangle::new(
@@ -102,8 +101,5 @@ fn shadows_draw_as_before() {
 
     // Some shadow must be drawn, or the comparison proves nothing.
     assert!(now.iter().any(|&channel| channel < 200));
-    assert!(
-        worst <= 1,
-        "{different} channels differ, by up to {worst}"
-    );
+    assert!(worst <= 1, "{different} channels differ, by up to {worst}");
 }

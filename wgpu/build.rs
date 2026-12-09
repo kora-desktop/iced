@@ -65,7 +65,12 @@ const SHADERS: &[(&str, &[&str])] = &[
     // Lab: the quad shaders before the blur had one call site, for the pipeline self-test.
     (
         "LAB_QUAD_SOLID_BEFORE",
-        &["color.wgsl", "lab/quad_before.wgsl", "vertex.wgsl", "lab/solid_before.wgsl"],
+        &[
+            "color.wgsl",
+            "lab/quad_before.wgsl",
+            "vertex.wgsl",
+            "lab/solid_before.wgsl",
+        ],
     ),
     (
         "LAB_QUAD_GRADIENT_BEFORE",
