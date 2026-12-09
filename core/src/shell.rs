@@ -141,6 +141,12 @@ impl<'a, Message> Shell<'a, Message> {
         self.clipboard.write = Some(content);
     }
 
+    /// Requests the runtime to publish the given text as the primary selection,
+    /// which a middle click pastes and other programs read on Linux.
+    pub fn write_primary(&mut self, text: String) {
+        self.clipboard.primary_write = Some(text);
+    }
+
     /// Returns the [`Clipboard`] requests of the [`Shell`], mutably.
     pub fn clipboard_mut(&mut self) -> &mut Clipboard {
         &mut self.clipboard
