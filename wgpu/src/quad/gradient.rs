@@ -14,6 +14,20 @@ pub struct Gradient {
 
     /// The [`Quad`] data of the [`Gradient`].
     pub quad: Quad,
+
+    /// Pads the instance to whole `vec4<u32>`s, which the fragment shader reads from storage.
+    padding: [u32; 3],
+}
+
+impl Gradient {
+    /// A quad filled with the packed gradient.
+    pub fn new(gradient: gradient::Packed, quad: Quad) -> Self {
+        Self {
+            gradient,
+            quad,
+            padding: [0; 3],
+        }
+    }
 }
 
 #[allow(unsafe_code)]
@@ -22,21 +36,7 @@ unsafe impl Pod for Gradient {}
 #[allow(unsafe_code)]
 unsafe impl Zeroable for Gradient {}
 
-/// A [`Gradient`] padded to whole `vec4<u32>`s, which the fragment shader reads from storage.
-#[derive(Clone, Copy, Debug)]
-#[repr(C)]
-struct Instance {
-    gradient: Gradient,
-    padding: [u32; 3],
-}
-
-#[allow(unsafe_code)]
-unsafe impl Pod for Instance {}
-
-#[allow(unsafe_code)]
-unsafe impl Zeroable for Instance {}
-
-const _: () = assert!(std::mem::size_of::<Instance>() == 15 * 16);
+const _: () = assert!(std::mem::size_of::<Gradient>() == 15 * 16);
 
 /// The layout of the instances the fragment shader reads (see `quad/gradient.wgsl`).
 #[cfg(not(target_arch = "wasm32"))]
@@ -49,7 +49,7 @@ fn instance_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Storage { read_only: true },
                 has_dynamic_offset: false,
-                min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<Instance>() as u64),
+                min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<Gradient>() as u64),
             },
             count: None,
         }],
@@ -58,8 +58,7 @@ fn instance_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
 
 #[derive(Debug)]
 pub struct Layer {
-    instances: Buffer<Instance>,
-    staged: Vec<Instance>,
+    instances: Buffer<Gradient>,
     #[cfg(not(target_arch = "wasm32"))]
     layout: wgpu::BindGroupLayout,
     #[cfg(not(target_arch = "wasm32"))]
@@ -92,7 +91,6 @@ impl Layer {
             #[cfg(not(target_arch = "wasm32"))]
             layout,
             instances,
-            staged: Vec::new(),
             instance_count: 0,
         }
     }
@@ -101,7 +99,7 @@ impl Layer {
     fn bind_group(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
-        instances: &Buffer<Instance>,
+        instances: &Buffer<Gradient>,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("iced_wgpu.quad.gradient.instances"),
@@ -120,20 +118,13 @@ impl Layer {
         belt: &mut wgpu::util::StagingBelt,
         instances: &[Gradient],
     ) {
-        self.staged.clear();
-        self.staged
-            .extend(instances.iter().map(|&gradient| Instance {
-                gradient,
-                padding: [0; 3],
-            }));
-
         if self.instances.resize(device, instances.len()) {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 self.bind_group = Self::bind_group(device, &self.layout, &self.instances);
             }
         }
-        let _ = self.instances.write(encoder, belt, 0, &self.staged);
+        let _ = self.instances.write(encoder, belt, 0, instances);
 
         self.instance_count = instances.len();
     }
@@ -170,7 +161,7 @@ impl Pipeline {
                 module: &shader,
                 entry_point: Some("gradient_vs_main"),
                 buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Instance>() as u64,
+                    array_stride: std::mem::size_of::<Gradient>() as u64,
                     step_mode: wgpu::VertexStepMode::Instance,
                     // WebGL2 has stricter attribute limits, so we use a reduced layout
                     // that skips colors_3, colors_4, and _padding (WebGL only uses 4 stops anyway).
@@ -415,11 +406,14 @@ mod tests {
     use super::*;
     use futures::executor::block_on;
 
-    /// Only the position and the instance cross to the fragment shader, so the pipelines build
-    /// on GPUs with few inter-stage variables, such as PowerVR's GLES with 15.
+    /// The fewest inter-stage variables of a GPU we ship to: PowerVR GE8320's GLES reports 15
+    /// (`MAX_VARYING_VECTORS`), the GLES 3.0 minimum and wgpu's downlevel default. The pipelines
+    /// use seven.
+    const FEWEST_INTER_STAGE_VARIABLES: u32 = 15;
+
     #[test]
     #[ignore = "needs a GPU adapter"]
-    fn needs_two_inter_stage_variables() {
+    fn fits_the_fewest_inter_stage_variables() {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY),
             flags: wgpu::InstanceFlags::empty(),
@@ -430,7 +424,7 @@ mod tests {
         let (device, _queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             required_limits: wgpu::Limits {
                 max_bind_groups: 2,
-                max_inter_stage_shader_variables: 2,
+                max_inter_stage_shader_variables: FEWEST_INTER_STAGE_VARIABLES,
                 ..wgpu::Limits::downlevel_defaults()
             },
             ..wgpu::DeviceDescriptor::default()
@@ -465,5 +459,86 @@ mod tests {
             let error = block_on(scope.pop());
             assert!(error.is_none(), "{error:?}");
         }
+    }
+
+    /// A gradient drawn after other instances reads its own colors and border from the
+    /// instance buffer, not the first instance's.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn a_later_instance_reads_its_own_data() {
+        use crate::Renderer;
+        use crate::core::renderer::{Headless, Quad};
+        use crate::core::{
+            Background, Border, Color, Font, Pixels, Point, Rectangle, Renderer as _, Size,
+        };
+        use crate::graphics::Viewport;
+
+        const SIZE: u32 = 80;
+        let mut renderer = block_on(<Renderer as Headless>::new(
+            Font::DEFAULT,
+            Pixels(16.0),
+            None,
+        ))
+        .expect("a GPU adapter");
+        renderer.reset(Rectangle::with_size(Size::new(SIZE as f32, SIZE as f32)));
+
+        let gradient = |from: Color, to: Color| {
+            Background::Gradient(crate::core::Gradient::Linear(
+                crate::core::gradient::Linear::new(0.0)
+                    .add_stop(0.0, from)
+                    .add_stop(1.0, to),
+            ))
+        };
+        let quad = |x: f32, y: f32, border: Border| Quad {
+            bounds: Rectangle::new(Point::new(x, y), Size::new(40.0, 40.0)),
+            border,
+            ..Quad::default()
+        };
+        // Solid, gradient, solid, gradient: the second gradient is instance 1 of its batch.
+        renderer.fill_quad(quad(0.0, 0.0, Border::default()), Color::WHITE);
+        renderer.fill_quad(
+            quad(40.0, 0.0, Border::default()),
+            gradient(
+                Color::from_rgb(1.0, 0.0, 0.0),
+                Color::from_rgb(1.0, 0.0, 0.0),
+            ),
+        );
+        renderer.fill_quad(quad(0.0, 40.0, Border::default()), Color::WHITE);
+        renderer.fill_quad(
+            quad(
+                40.0,
+                40.0,
+                Border {
+                    color: Color::from_rgb(1.0, 1.0, 0.0),
+                    width: 6.0,
+                    ..Border::default()
+                },
+            ),
+            gradient(
+                Color::from_rgb(0.0, 0.0, 1.0),
+                Color::from_rgb(0.0, 1.0, 0.0),
+            ),
+        );
+
+        let pixels = renderer.screenshot(
+            &Viewport::with_physical_size(Size::new(SIZE, SIZE), 1.0),
+            Color::BLACK,
+        );
+        let at = |x: u32, y: u32| {
+            let i = ((y * SIZE + x) * 4) as usize;
+            [pixels[i], pixels[i + 1], pixels[i + 2]]
+        };
+
+        assert_eq!(at(60, 20), [255, 0, 0], "the first gradient");
+        assert_eq!(at(42, 60), [255, 255, 0], "the second gradient's border");
+        // Opposite corners inside the border, at either end of the second gradient: one bluer
+        // and one greener, whichever way it runs.
+        let ([_, g1, b1], [_, g2, b2]) = (at(48, 48), at(72, 72));
+        assert!(
+            (b1 > g1 && g2 > b2) || (g1 > b1 && b2 > g2),
+            "the second gradient's stops: {:?} {:?}",
+            at(48, 48),
+            at(72, 72)
+        );
     }
 }

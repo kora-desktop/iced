@@ -20,9 +20,7 @@ struct GradientVertexInput {
     @location(15) border_dash: vec2<f32>,
 }
 
-/// What the vertex shader worked out for one instance. Only the position and the instance
-/// cross to the fragment shader, which works the rest out again from the instance's data, so the
-/// pipeline needs two inter-stage variables on any GPU.
+/// What the vertex shader worked out for one instance.
 struct GradientVertexOutput {
     position: vec4<f32>,
     colors_1: vec4<u32>,
@@ -474,56 +472,62 @@ fn gradient_fragment(input: GradientVertexOutput) -> vec4<f32> {
     return quad_color * clip_a;
 }
 
+/// What crosses to the fragment shader: the values the vertex shader works out, seven
+/// variables. The colors and offsets stay in the instance buffer, read by the instance's index,
+/// so the pipeline fits the 15 inter-stage variables of GLES 3.0.
 struct GradientVarying {
     @builtin(position) position: vec4<f32>,
-    @location(0) @interpolate(flat) instance: u32,
+    // x = instance, y = gradient type, z = shadow_inset, w = border_only
+    @location(0) @interpolate(flat) ids: vec4<u32>,
+    @location(1) @interpolate(flat) direction: vec4<f32>,
+    @location(2) @interpolate(flat) position_and_scale: vec4<f32>,
+    @location(3) @interpolate(flat) border_radius: vec4<f32>,
+    @location(4) @interpolate(flat) border_widths: vec4<f32>,
+    @location(5) @interpolate(flat) shadow_offset: vec2<f32>,
+    @location(6) @interpolate(flat) shadow_blur_spread_dash: vec4<f32>,
 }
 
 /// The instances, as the vertex buffer holds them: 15 words of four each (see `gradient.rs`).
 @group(1) @binding(0) var<storage, read> gradient_instances: array<vec4<u32>>;
-
-/// An instance as its vertex attributes would read it.
-fn gradient_instance_input(instance: u32) -> GradientVertexInput {
-    let at = instance * 15u;
-    let i = array<vec4<u32>, 15>(
-        gradient_instances[at], gradient_instances[at + 1u], gradient_instances[at + 2u],
-        gradient_instances[at + 3u], gradient_instances[at + 4u], gradient_instances[at + 5u],
-        gradient_instances[at + 6u], gradient_instances[at + 7u], gradient_instances[at + 8u],
-        gradient_instances[at + 9u], gradient_instances[at + 10u], gradient_instances[at + 11u],
-        gradient_instances[at + 12u], gradient_instances[at + 13u], gradient_instances[at + 14u],
-    );
-    return GradientVertexInput(
-        0u,
-        i[0],
-        i[1],
-        i[2],
-        i[3],
-        i[4],
-        bitcast<vec4<f32>>(i[5]),
-        i[6].x,
-        i[6].yzw,
-        bitcast<vec4<f32>>(i[7]),
-        bitcast<vec4<f32>>(i[8]),
-        bitcast<vec4<f32>>(i[9]),
-        bitcast<vec4<f32>>(i[10]),
-        bitcast<vec4<f32>>(i[11]),
-        bitcast<vec3<f32>>(i[12].xyz),
-        vec4<u32>(i[12].w, i[13].xyz),
-        bitcast<vec2<f32>>(vec2<u32>(i[13].w, i[14].x)),
-    );
-}
 
 @vertex
 fn gradient_vs_main(
     input: GradientVertexInput,
     @builtin(instance_index) instance: u32,
 ) -> GradientVarying {
-    return GradientVarying(gradient_instance(input).position, instance);
+    let out = gradient_instance(input);
+    return GradientVarying(
+        out.position,
+        vec4<u32>(instance, out.gradient_type, out.shadow_inset, out.border_only),
+        out.direction,
+        out.position_and_scale,
+        out.border_radius,
+        out.border_widths,
+        out.shadow_offset,
+        out.shadow_blur_spread_dash,
+    );
 }
 
 @fragment
 fn gradient_fs_main(crossed: GradientVarying) -> @location(0) vec4<f32> {
-    var input = gradient_instance(gradient_instance_input(crossed.instance));
+    let at = crossed.ids.x * 15u;
+    var input: GradientVertexOutput;
     input.position = crossed.position;
+    input.colors_1 = gradient_instances[at];
+    input.colors_2 = gradient_instances[at + 1u];
+    input.colors_3 = gradient_instances[at + 2u];
+    input.colors_4 = gradient_instances[at + 3u];
+    input.offsets = gradient_instances[at + 4u];
+    input.direction = crossed.direction;
+    input.gradient_type = crossed.ids.y;
+    input.position_and_scale = crossed.position_and_scale;
+    input.border_color = premultiply(bitcast<vec4<f32>>(gradient_instances[at + 8u]));
+    input.border_radius = crossed.border_radius;
+    input.border_widths = crossed.border_widths;
+    input.shadow_color = premultiply(bitcast<vec4<f32>>(gradient_instances[at + 11u]));
+    input.shadow_offset = crossed.shadow_offset;
+    input.shadow_blur_spread_dash = crossed.shadow_blur_spread_dash;
+    input.shadow_inset = crossed.ids.z;
+    input.border_only = crossed.ids.w;
     return gradient_fragment(input);
 }
