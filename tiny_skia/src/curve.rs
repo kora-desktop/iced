@@ -108,7 +108,7 @@ pub(crate) fn stroke(
 }
 
 /// Whether tiny-skia draws this stroke as a hairline (its `treat_as_hairline`).
-fn hairline(
+pub(crate) fn hairline(
     paint: &tiny_skia::Paint<'_>,
     stroke: &tiny_skia::Stroke,
     transform: Transform,
