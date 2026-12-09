@@ -1170,6 +1170,19 @@ where
         // Track focus state before processing event to detect unfocus
         let was_focused = state::<Renderer>(tree).is_focused();
 
+        if !self.is_secure && ends_selection(event) {
+            let state = state::<Renderer>(tree);
+            let selected = state
+                .is_focused
+                .as_ref()
+                .and(state.cursor.selection(&self.value))
+                .map(|(start, end)| self.value.select(start, end).to_string());
+
+            if let Some(text) = publish_primary(&mut state.primary, selected) {
+                shell.write_primary(text);
+            }
+        }
+
         // Typing hides the selection handles and the menu.
         if matches!(
             event,
@@ -2234,6 +2247,34 @@ struct HistoryEntry {
     cursor: Cursor,
 }
 
+/// Whether `event` ends a selection gesture: a press of the pointer or a key let go.
+///
+/// A selection is published once it is made rather than on every step of a drag.
+pub(crate) fn ends_selection(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+            | Event::Keyboard(keyboard::Event::KeyReleased { .. })
+    )
+}
+
+/// The text to publish as the primary selection, if `selected` is new.
+///
+/// A cleared selection leaves the last one published, as other Linux programs do.
+pub(crate) fn publish_primary(
+    published: &mut Option<String>,
+    selected: Option<String>,
+) -> Option<String> {
+    let selected = selected.filter(|text| !text.is_empty());
+
+    if selected == *published {
+        return None;
+    }
+
+    published.clone_from(&selected);
+    selected
+}
+
 /// Debounce timeout for grouping edits - if user pauses longer than this, start new undo group
 const UNDO_DEBOUNCE_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -2267,6 +2308,8 @@ pub struct State<P: text::Paragraph> {
     touch_paste: bool,
     /// The word a long press selected: dragging on extends by whole words.
     touch_word: (usize, usize),
+    /// The text last published as the primary selection.
+    primary: Option<String>,
     /// The previous status before the last border color transition (for animation).
     previous_status: Option<Status>,
     /// When the last border status transition started.
