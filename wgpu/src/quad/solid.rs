@@ -292,8 +292,10 @@ impl Solid {
     }
 
     /// Whether the quad paints every pixel of `target` (physical pixels) with its opaque
-    /// fill: no border, rounding or effect, and its box, before snapping, holds the target.
+    /// fill: no border, rounding or effect, and its box holds the target once its edges are
+    /// on whole pixels, as the shader puts them: 1600 points at 1.2 are 1919.9999 pixels.
     pub fn covers(&self, scale: f32, target: Rectangle) -> bool {
+        let snap = |edge: f32| (edge + 0.001).round();
         let quad = &self.quad;
         let [x, y] = quad.position.map(|v| v * scale);
         let [width, height] = quad.size.map(|v| v * scale);
@@ -306,10 +308,10 @@ impl Solid {
             && quad.border_only == 0
             && quad.snap <= 1
             && quad.border_radius == [0.0; 4]
-            && x <= target.x
-            && y <= target.y
-            && x + width >= target.x + target.width
-            && y + height >= target.y + target.height
+            && snap(x) <= target.x
+            && snap(y) <= target.y
+            && snap(x + width) >= target.x + target.width
+            && snap(y + height) >= target.y + target.height
     }
 
     fn is_opaque(&self) -> bool {
