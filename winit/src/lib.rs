@@ -158,6 +158,7 @@ pub fn run<P>(program: P) -> Result<(), Error>
 where
     P: Program + 'static,
     P::Theme: theme::Base,
+    P::Message: program::message::MaybeDebug,
 {
     use winit::event_loop::EventLoop;
 
@@ -1047,6 +1048,7 @@ async fn run_instance<P>(
 ) where
     P: Program + 'static,
     P::Theme: theme::Base,
+    P::Message: program::message::MaybeDebug,
 {
     #[cfg(feature = "hinting")]
     use crate::core::Renderer as _;
@@ -2893,6 +2895,7 @@ async fn run_instance<P>(
                                 }
                             }
 
+                            let broadcast = debug::trace::frame::section("broadcast");
                             for (event, status) in window_events.into_iter().zip(statuses) {
                                 if status == crate::core::event::Status::Ignored
                                     && is_palette_shortcut(&event)
@@ -2905,6 +2908,7 @@ async fn run_instance<P>(
                                     status,
                                 });
                             }
+                            drop(broadcast);
 
                             interact_span.finish();
                         }
@@ -3002,6 +3006,7 @@ async fn run_instance<P>(
                             }
                         }
 
+                        let broadcast = debug::trace::frame::section("broadcast");
                         for (id, event) in events.drain(..) {
                             runtime.broadcast(subscription::Event::Interaction {
                                 window: id,
@@ -3009,6 +3014,7 @@ async fn run_instance<P>(
                                 status: core::event::Status::Ignored,
                             });
                         }
+                        drop(broadcast);
 
                         // If mouse click (or other event) changed focus state, broadcast FocusChanged
                         if take_focus_dirty() {
@@ -3065,6 +3071,7 @@ async fn run_instance<P>(
                                 }
                             }
 
+                            let actions_section = debug::trace::frame::section("actions");
                             for action in actions {
                                 run_action(
                                     action,
@@ -3092,6 +3099,7 @@ async fn run_instance<P>(
                                     &mut pending_announcements,
                                 );
                             }
+                            drop(actions_section);
 
                             for (_id, window) in window_manager.iter_mut() {
                                 window.request_frame("messages");
@@ -3258,6 +3266,18 @@ where
     user_interface
 }
 
+/// The variant of a message for a trace; empty unless the `frame-trace` feature makes
+/// messages `Debug`.
+#[cfg(feature = "frame-trace")]
+fn message_name<M: program::message::MaybeDebug>(message: &M) -> String {
+    debug::trace::frame::variant(message)
+}
+
+#[cfg(not(feature = "frame-trace"))]
+fn message_name<M>(_message: &M) -> String {
+    String::new()
+}
+
 fn update<P: Program, E: Executor>(
     program: &mut program::Instance<P>,
     runtime: &mut Runtime<E, Proxy<P::Message>, Action<P::Message>>,
@@ -3265,6 +3285,7 @@ fn update<P: Program, E: Executor>(
 ) -> Vec<Action<P::Message>>
 where
     P::Theme: theme::Base,
+    P::Message: program::message::MaybeDebug,
 {
     use futures::futures;
 
@@ -3273,6 +3294,8 @@ where
 
     while !messages.is_empty() {
         for message in messages.drain(..) {
+            let _update =
+                debug::trace::frame::section_with(|| format!("update {}", message_name(&message)));
             let task = runtime.enter(|| program.update(message));
 
             if let Some(mut stream) = runtime::task::into_stream(task) {
@@ -3303,10 +3326,12 @@ where
         messages.append(&mut outputs);
     }
 
+    let subscription_section = debug::trace::frame::section("subscription");
     let subscription = runtime.enter(|| program.subscription());
     let recipes = subscription::into_recipes(subscription.map(Action::Output));
 
     runtime.track(recipes);
+    drop(subscription_section);
 
     actions
 }
