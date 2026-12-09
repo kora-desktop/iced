@@ -316,3 +316,96 @@ fn a_focused_field_leaves_ctrl_k_to_the_window() {
     }
     assert!(messages.is_empty(), "Ctrl+K types nothing");
 }
+
+/// What a key let go in `input` publishes as the primary selection.
+fn primary_after_release(
+    input: &mut TextInput<'_, (), Theme, ()>,
+    tree: &mut Tree,
+) -> Option<String> {
+    let bounds = Rectangle::with_size(Size::new(300.0, 50.0));
+    let node = input.layout(
+        tree,
+        &(),
+        &layout::Limits::new(Size::ZERO, bounds.size()),
+        None,
+    );
+    let key = keyboard::Key::Named(keyboard::key::Named::Shift);
+    let event = Event::Keyboard(keyboard::Event::KeyReleased {
+        key: key.clone(),
+        modified_key: key,
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+    });
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    input.update(
+        tree,
+        &event,
+        Layout::new(&node),
+        mouse::Cursor::Unavailable,
+        &(),
+        &mut shell,
+        &bounds,
+    );
+    shell.clipboard_mut().primary_write.take()
+}
+
+#[test]
+fn a_finished_selection_becomes_the_primary_selection_once() {
+    let mut input = TextInput::new("", "Hello world").on_input(|_| ());
+    let mut tree = focused(&input, 0);
+    tree.state
+        .downcast_mut::<State<()>>()
+        .cursor
+        .select_range(6, 11);
+
+    assert_eq!(
+        primary_after_release(&mut input, &mut tree).as_deref(),
+        Some("world")
+    );
+    assert_eq!(
+        primary_after_release(&mut input, &mut tree),
+        None,
+        "an unchanged selection is not published again"
+    );
+}
+
+#[test]
+fn a_secure_field_never_publishes_a_primary_selection() {
+    let mut input = TextInput::new("", "hunter2").on_input(|_| ()).secure(true);
+    let mut tree = focused(&input, 0);
+    tree.state
+        .downcast_mut::<State<()>>()
+        .cursor
+        .select_range(0, 7);
+
+    assert_eq!(primary_after_release(&mut input, &mut tree), None);
+}
+
+#[test]
+fn an_unfocused_field_publishes_nothing() {
+    let mut input = TextInput::new("", "Hello world").on_input(|_| ());
+    let mut tree = Tree::new(&input as &dyn Widget<(), Theme, ()>);
+    tree.state
+        .downcast_mut::<State<()>>()
+        .cursor
+        .select_range(0, 5);
+
+    assert_eq!(primary_after_release(&mut input, &mut tree), None);
+}
+
+#[test]
+fn a_cleared_selection_keeps_the_last_primary_selection() {
+    let mut published = Some("world".to_owned());
+
+    assert_eq!(publish_primary(&mut published, None), None);
+    assert_eq!(publish_primary(&mut published, Some(String::new())), None);
+    assert_eq!(
+        publish_primary(&mut published, Some("world".to_owned())),
+        Some("world".to_owned()),
+        "selecting the same text again after clearing it publishes it again"
+    );
+}
