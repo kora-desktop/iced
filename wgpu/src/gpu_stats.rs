@@ -37,9 +37,45 @@ thread_local! {
     static STATS: RefCell<Stats> = RefCell::new(Stats::default());
 }
 
+/// An Android system property, read once per name by the callers below.
+#[cfg(target_os = "android")]
+#[allow(unsafe_code)]
+fn property(name: &str) -> Option<String> {
+    use std::ffi::{CStr, CString, c_char, c_int};
+    unsafe extern "C" {
+        fn __system_property_get(name: *const c_char, value: *mut c_char) -> c_int;
+    }
+    let name = CString::new(name).ok()?;
+    let mut value = [0 as c_char; 92];
+    // SAFETY: `value` has room for PROP_VALUE_MAX bytes, as the call requires.
+    let len = unsafe { __system_property_get(name.as_ptr(), value.as_mut_ptr()) };
+    // SAFETY: the call wrote a NUL-terminated string.
+    (len > 0).then(|| unsafe { CStr::from_ptr(value.as_ptr()) }.to_string_lossy().into_owned())
+}
+
+#[cfg(not(target_os = "android"))]
+fn property(_name: &str) -> Option<String> {
+    None
+}
+
+/// `ICED_GPU_STATS` set, or `debug.iced.gpu_stats` = 1 on Android.
 pub fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("ICED_GPU_STATS").is_some())
+    *ON.get_or_init(|| {
+        std::env::var_os("ICED_GPU_STATS").is_some()
+            || property("debug.iced.gpu_stats").as_deref() == Some("1")
+    })
+}
+
+/// `ICED_GROUND=0`, or `debug.iced.ground` = 0 on Android: draw the ground as quads (A/B).
+pub fn ground_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| {
+        let off = std::env::var("ICED_GROUND").as_deref() == Ok("0")
+            || property("debug.iced.ground").as_deref() == Some("0");
+        log::warn!("GPUSTATS ground {}", if off { "off" } else { "on" });
+        off
+    })
 }
 
 pub fn with(f: impl FnOnce(&mut Stats)) {
@@ -92,7 +128,7 @@ pub fn finish() {
             cryoglyph::lab_stats::take();
         let glyph_px = glyph_px as f64;
         let blended = shaded - s.mid_opaque_px + glyph_px;
-        eprintln!(
+        let line = format!(
             "GPUSTATS passes={} mesh_layers={} meshes={} mesh={:.3} msaa={} prim_breaks={} glyphs={} glyph={:.3} blended={:.2} text_prepares={} text_up={}/{}B image_up={}/{}B draws={} solids={} runs={} mid_opaque={:.2} mid_blend={:.2} edge={:.2} full={:.2} full_fx={:.2} grad={:.2} panel={:.2} images={} image={:.2} text_layers={} text_items={} offscreen={} blur={} frame_offscreen={} shaded={:.2} big={:?} pass_sites={:?}",
             s.passes,
             s.mesh_layers,
@@ -129,5 +165,10 @@ pub fn finish() {
             s.big,
             s.pass_sites,
         );
+        if cfg!(target_os = "android") {
+            log::warn!("{line}");
+        } else {
+            eprintln!("{line}");
+        }
     });
 }

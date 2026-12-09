@@ -217,7 +217,7 @@ bytemuck = { version = "1.0", features = ["derive"] }
 bytes = "1.6"
 cargo-hot = { version = "0.1", package = "cargo-hot-protocol" }
 cosmic-text = { git = "https://github.com/playtron-os/cosmic-text.git", rev = "24765cbb3ba99dc001d82ee96cf773bd71bb7a22", features = ["shape-run-cache", "kern-fast-path"] }
-cryoglyph = { git = "https://github.com/playtron-os/cryoglyph.git", rev = "555468a35f31d3fb0a56f92cc180a6031015cd1c" }
+cryoglyph = { git = "https://github.com/playtron-os/cryoglyph.git", rev = "ac9848b1a0a7e5b8ce5f56f9a5562a6587098fca" }
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 glam = "0.25"
 guillotiere = "0.6"

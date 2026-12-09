@@ -868,7 +868,7 @@ impl Renderer {
         #[cfg(test)]
         return self.keep_ground;
         #[cfg(not(test))]
-        false
+        crate::gpu_stats::ground_off()
     }
 
     fn render(
