@@ -53,6 +53,7 @@ mod direct {
     }
 }
 mod engine;
+pub mod gpu_stats;
 mod filter;
 mod group;
 mod metal;
@@ -384,6 +385,10 @@ impl Renderer {
             let blends = self.groups.blends_frame();
             let copyable = target_texture
                 .is_some_and(|texture| texture.usage().contains(wgpu::TextureUsages::COPY_SRC));
+            crate::gpu_stats::with(|s| {
+                s.blur_regions = u32::from(self.blur_state.has_regions());
+                s.frame_offscreen = (self.blur_state.has_regions() && !copyable) || blends;
+            });
             if (self.blur_state.has_regions() && !copyable) || blends {
                 self.draw_with_offscreen_blur(&mut encoder, target, clear_color, viewport);
             } else {
@@ -905,6 +910,15 @@ impl Renderer {
 
         let layer_count = self.layers.as_slice().len();
 
+        crate::gpu_stats::with(|s| {
+            s.viewport_px =
+                f64::from(physical_bounds.width) * f64::from(physical_bounds.height);
+            s.offscreen = (fade_regions.len()
+                + scale_regions.len()
+                + cached_draw_regions.len()
+                + cached_draw_composites.len()) as u32;
+        });
+
         // Composited opacity groups: each draws into its own texture, which
         // is composited once onto the target below it when the group ends.
         let mut groups = group::Pass::new(
@@ -1257,6 +1271,24 @@ impl Renderer {
             #[cfg(any(feature = "svg", feature = "image"))]
             if !layer.images.is_empty() {
                 let render_span = debug::render(debug::Primitive::Image);
+                crate::gpu_stats::with(|s| {
+                    let clip = [
+                        scissor_rect.x as f32,
+                        scissor_rect.y as f32,
+                        (scissor_rect.x + scissor_rect.width) as f32,
+                        (scissor_rect.y + scissor_rect.height) as f32,
+                    ];
+                    s.draws += 1;
+                    for image in &layer.images {
+                        let b = image.bounds() * scale_factor;
+                        s.images += 1;
+                        let px = crate::gpu_stats::area([b.x, b.y, b.x + b.width, b.y + b.height], clip);
+                        if px > 0.25 * s.viewport_px {
+                            s.big.push(format!("image {:.0}x{:.0}", b.width, b.height));
+                        }
+                        s.image_px += px;
+                    }
+                });
                 self.image.render(
                     &self.engine.image_pipeline,
                     image_layer,
@@ -1270,6 +1302,11 @@ impl Renderer {
 
             if !layer.text.is_empty() {
                 let render_span = debug::render(debug::Primitive::Text);
+                crate::gpu_stats::with(|s| {
+                    s.draws += 1;
+                    s.text_layers += 1;
+                    s.text_items += layer.text.len() as u32;
+                });
                 text_layer += self.text.render(
                     &self.engine.text_pipeline,
                     &self.text_viewport,
@@ -1350,6 +1387,7 @@ impl Renderer {
                 })
                 .count()
         });
+        crate::gpu_stats::finish();
     }
 
     /// How many times the backdrop of `blur` is halved before it is blurred.
