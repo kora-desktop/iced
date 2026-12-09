@@ -1,5 +1,6 @@
 //! Display rendering results on windows.
 pub mod compositor;
+mod drawable_gate;
 
 #[cfg(all(
     unix,

@@ -933,6 +933,16 @@ pub fn present(
     let health = std::sync::Arc::clone(renderer.health());
     lost(&health)?;
 
+    #[cfg(target_os = "ios")]
+    if super::drawable_gate::should_skip(|| {
+        // SAFETY: the surface is only read.
+        unsafe { surface.as_hal::<wgpu::hal::api::Metal>() }
+            .is_some_and(|surface| surface.drawable_would_wait())
+    }) {
+        crate::debug::trace::frame::mark("drawable skip");
+        return Err(compositor::SurfaceError::Timeout);
+    }
+
     // The frame in flight goes first: a GL surface has one texture, and our writes to the
     // queue would otherwise go out with it.
     let raster = std::sync::Arc::clone(&renderer.engine.raster);
