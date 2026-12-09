@@ -781,9 +781,9 @@ fn sample_smoothed(
     let Some(shown) = rectangle(path.bounds()).expand(1.0).intersection(&frame) else {
         return;
     };
-    // How far one pixel reaches in the picture, as a shader's fwidth.
-    let reach = (back.sx.abs() + back.kx.abs()).hypot(back.ky.abs() + back.sy.abs());
-    let range = 0.35355 * reach;
+    // How far one pixel reaches along each of the picture's axes, as a
+    // shader's fwidth.
+    let (reach_u, reach_v) = (back.sx.abs() + back.kx.abs(), back.ky.abs() + back.sy.abs());
     let texel = |picture: &tiny_skia::Pixmap, i: i32, j: i32| -> [f32; 4] {
         let (w, h) = (picture.width() as i32, picture.height() as i32);
         let c = picture.pixels()[(j.clamp(0, h - 1) * w + i.clamp(0, w - 1)) as usize];
@@ -802,21 +802,17 @@ fn sample_smoothed(
             let (cx, cy) = (px as f32 + 0.5, py as f32 + 0.5);
             let u = back.sx * cx + back.kx * cy + back.tx;
             let v = back.ky * cx + back.sy * cy + back.ty;
-            // The distance outside the box, negative inside, as WebRender's
-            // signed_distance_rect, smoothed as its distance_aa.
+            // The distance outside the box on each axis, negative inside, in
+            // pixels on the canvas, smoothed as WebRender's
+            // rectangle_aa_fragment does.
             let (dx, dy) = (
-                (local.x - u).max(u - local.x - local.width),
-                (local.y - v).max(v - local.y - local.height),
+                (local.x - u).max(u - local.x - local.width) / reach_u,
+                (local.y - v).max(v - local.y - local.height) / reach_v,
             );
-            let distance = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0);
-            let along = distance / range;
-            let edge = if along <= -0.5 + 1.0e-4 {
-                1.0
-            } else if along >= 0.5 - 1.0e-4 {
+            let edge = (0.5 - dx.max(dy)).clamp(0.0, 1.0);
+            if edge <= 0.0 {
                 continue;
-            } else {
-                0.5 + along * (0.843_102_7 * along * along - 1.144_536)
-            };
+            }
             // A pixel whose centre falls in a cached corner takes it from
             // that corner's own picture, its texels stretched over the box.
             let (bu, bv) = (u / detail, v / detail);
