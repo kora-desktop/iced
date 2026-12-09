@@ -1,4 +1,5 @@
 use crate::Buffer;
+use crate::core::Rectangle;
 use crate::graphics::{Shell, color};
 use crate::quad::{self, Quad};
 
@@ -288,6 +289,39 @@ impl Solid {
     /// Whether the quad has a shadow or a dashed border, which only the full shader draws.
     pub fn has_effects(&self) -> bool {
         self.quad.shadow_color.components()[3] > 0.0 || self.quad.border_dash[0] > 0.0
+    }
+
+    /// Whether the quad paints every pixel of `target` (physical pixels) with its opaque
+    /// fill: no border, rounding or effect, and its box holds the target. A snapped quad's
+    /// edges are on whole pixels, as the shader puts them; another's may be a thousandth of
+    /// a pixel short, which shades the pixel all the same: 1600 points at 1.2 are 1919.9999
+    /// pixels.
+    pub fn covers(&self, scale: f32, target: Rectangle) -> bool {
+        const SHORT: f32 = 0.001;
+        let snapped = self.quad.snap == 1;
+        let snap = |edge: f32| {
+            if snapped {
+                (edge + 0.001).round()
+            } else {
+                edge
+            }
+        };
+        let quad = &self.quad;
+        let [x, y] = quad.position.map(|v| v * scale);
+        let [width, height] = quad.size.map(|v| v * scale);
+        let bordered =
+            quad.border_widths.iter().any(|w| *w > 0.0) && quad.border_color.components()[3] > 0.0;
+
+        self.is_opaque()
+            && !self.has_effects()
+            && !bordered
+            && quad.border_only == 0
+            && quad.snap <= 1
+            && quad.border_radius == [0.0; 4]
+            && snap(x) <= target.x + SHORT
+            && snap(y) <= target.y + SHORT
+            && snap(x + width) >= target.x + target.width - SHORT
+            && snap(y + height) >= target.y + target.height - SHORT
     }
 
     fn is_opaque(&self) -> bool {
