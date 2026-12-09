@@ -674,7 +674,7 @@ fn prepare(
             let position = crate::graphics::text::snap_baseline(buffer, position, scale, browser);
 
             Some(cryoglyph::TextArea {
-                buffer,
+                text: buffer.layout_runs(),
                 left: position.x,
                 top: position.y,
                 scale,
