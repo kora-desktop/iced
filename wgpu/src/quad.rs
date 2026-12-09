@@ -80,6 +80,10 @@ impl Warp {
         match *self {}
     }
 
+    fn stretch(&self) -> f32 {
+        match *self {}
+    }
+
     fn quad(&self, _quad: Quad) -> Quad {
         match *self {}
     }
@@ -102,6 +106,11 @@ impl Warp {
         let m = &self.map.0;
         (self.map.is_flat() && m[1] == 0.0 && m[3] == 0.0 && m[0] != 0.0 && m[4] != 0.0)
             .then(|| [m[0], m[4], m[2], m[5]])
+    }
+
+    /// How much its layout stretches the layer's lengths.
+    fn stretch(&self) -> f32 {
+        self.layout.scale_factor()
     }
 
     /// From the layer's pixels to the target's.
@@ -871,9 +880,11 @@ fn color_target_state(format: wgpu::TextureFormat) -> [Option<wgpu::ColorTargetS
 struct Uniforms {
     transform: [f32; 16],
     scale: f32,
-    // `scale` is followed by 3 floats of padding so the `vec4`-aligned clip
-    // fields below land on a 16-byte boundary (matching `Globals` in the WGSL).
-    _padding: [f32; 3],
+    // How much a `Warp`'s layout stretches its lengths, one otherwise.
+    layout: f32,
+    // Padding so the `vec4`-aligned clip fields below land on a 16-byte
+    // boundary (matching `Globals` in the WGSL).
+    _padding: [f32; 2],
     // Rounded clip region (physical px): `[x, y, w, h]` and per-corner radii.
     clip_bounds: [f32; 4],
     clip_radius: [f32; 4],
@@ -921,7 +932,8 @@ impl Uniforms {
         Self {
             transform: *transformation.as_ref(),
             scale,
-            _padding: [0.0; 3],
+            layout: warp.map_or(1.0, Warp::stretch),
+            _padding: [0.0; 2],
             clip_bounds: clip.bounds,
             clip_radius: clip.radius,
             forward: columns(&forward),
@@ -938,7 +950,8 @@ impl Default for Uniforms {
         Self {
             transform: *Transformation::IDENTITY.as_ref(),
             scale: 1.0,
-            _padding: [0.0; 3],
+            layout: 1.0,
+            _padding: [0.0; 2],
             clip_bounds: Clip::NONE.bounds,
             clip_radius: Clip::NONE.radius,
             forward: columns(&IDENTITY),
