@@ -152,7 +152,10 @@ mod ios {
     }
 
     pub(super) fn end(id: u64) {
-        // SAFETY: ends the interval `begin` returned, or does nothing for 0.
+        if id == 0 {
+            return;
+        }
+        // SAFETY: ends the interval `begin` returned.
         unsafe { iced_signpost_end(id) }
     }
 
