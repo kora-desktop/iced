@@ -937,7 +937,7 @@ pub fn present(
     // queue would otherwise go out with it.
     let raster = std::sync::Arc::clone(&renderer.engine.raster);
     let wait_start = std::time::Instant::now();
-    raster.wait();
+    crate::debug::trace::frame::with_section("raster wait", || raster.wait());
     let waited = wait_start.elapsed();
 
     match raster.take_failure() {
@@ -959,7 +959,10 @@ pub fn present(
     // can trigger during rapid maximize/unmaximize transitions.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let acquire_start = std::time::Instant::now();
-        let acquired = surface.get_current_texture();
+        let acquired = {
+            let _acquire = crate::debug::trace::frame::section("acquire");
+            surface.get_current_texture()
+        };
         crate::graphics::frame_stats::set(0, waited + acquire_start.elapsed());
         match acquired {
             wgpu::CurrentSurfaceTexture::Success(frame)
@@ -970,8 +973,10 @@ pub fn present(
                 let record_start = std::time::Instant::now();
 
                 if raster.running() {
-                    let commands =
-                        renderer.encode(Some(background_color), view, &frame.texture, viewport);
+                    let commands = {
+                        let _encode = crate::debug::trace::frame::section("encode");
+                        renderer.encode(Some(background_color), view, &frame.texture, viewport)
+                    };
 
                     crate::graphics::frame_stats::set(1, record_start.elapsed());
 
@@ -1003,6 +1008,7 @@ pub fn present(
                 }
 
                 // Use present_with_texture to enable backdrop blur effects
+                let encode = crate::debug::trace::frame::section("encode and submit");
                 let _submission = renderer.present_with_texture(
                     Some(background_color),
                     frame.texture.format(),
@@ -1012,6 +1018,7 @@ pub fn present(
                 );
 
                 crate::graphics::frame_stats::set(1, record_start.elapsed());
+                drop(encode);
 
                 // Part of this frame failed to allocate. Dropping it unpresented
                 // keeps the last good frame on screen.
@@ -1022,7 +1029,9 @@ pub fn present(
                 // Present the frame
                 on_pre_present();
                 let swap_start = std::time::Instant::now();
+                let present = crate::debug::trace::frame::section("queue present");
                 renderer.engine.queue.present(frame);
+                drop(present);
                 crate::graphics::frame_stats::set(2, swap_start.elapsed());
                 renderer.open_image_uploads();
                 renderer.engine.presented();

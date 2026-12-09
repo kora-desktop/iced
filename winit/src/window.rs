@@ -234,9 +234,15 @@ where
         })
     }
 
-    /// Asks winit for a frame. With the automation door compiled in, also notes
-    /// when, so the door's `idle` knows a frame is still coming.
-    pub fn request_frame(&mut self) {
+    /// Asks winit for a frame; profiling builds name `reason` in the system trace.
+    pub fn request_frame(&mut self, reason: &'static str) {
+        crate::debug::trace::frame::mark_with(|| format!("ask {reason}"));
+        self.ask_frame();
+    }
+
+    /// With the automation door compiled in, also notes when, so the door's `idle` knows a
+    /// frame is still coming.
+    fn ask_frame(&mut self) {
         self.raw.request_redraw();
 
         #[cfg(all(feature = "automation", target_os = "linux"))]
@@ -247,10 +253,26 @@ where
         }
     }
 
-    pub fn request_redraw(&mut self, redraw_request: RedrawRequest) {
+    /// Asks for the frame `redraw_request` names; `reason` and the code that asked go to
+    /// profiling builds' system trace.
+    pub fn request_redraw(&mut self, redraw_request: RedrawRequest, reason: &'static str) {
+        let caller = crate::core::frame_trace::take_caller();
+        if redraw_request != RedrawRequest::Wait {
+            crate::debug::trace::frame::mark_with(|| {
+                let when = match redraw_request {
+                    RedrawRequest::At(at) => format!(
+                        " in {} ms",
+                        at.saturating_duration_since(Instant::now()).as_millis()
+                    ),
+                    _ => String::new(),
+                };
+                let from = caller.map(|at| format!(" from {}:{}", at.file(), at.line()));
+                format!("ask {reason}{when}{}", from.unwrap_or_default())
+            });
+        }
         match redraw_request {
             RedrawRequest::NextFrame => {
-                self.request_frame();
+                self.ask_frame();
                 self.redraw_at = None;
             }
             RedrawRequest::At(at) => {

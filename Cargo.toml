@@ -47,6 +47,8 @@ lazy = ["iced_widget/lazy"]
 debug = ["iced_winit/debug", "dep:iced_devtools"]
 # Enables time-travel debugging (very experimental!)
 time-travel = ["debug", "iced_devtools/time-travel"]
+# Per-frame sections in the system trace (Instruments on iOS, Perfetto on Android), for profiling builds
+frame-trace = ["iced_debug/frame-trace", "iced_winit/frame-trace"]
 # Enables hot reloading (very experimental!)
 hot = ["debug", "iced_debug/hot"]
 # Enables the tester developer tool for recording and playing tests (press F12)

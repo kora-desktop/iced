@@ -17,17 +17,17 @@ pub trait MaybeClone {}
 impl<T> MaybeClone for T {}
 
 /// A trait alias for [`Debug`](std::fmt::Debug), but only when the
-/// `debug` feature is enabled.
-#[cfg(feature = "debug")]
+/// `debug` or `frame-trace` feature is enabled.
+#[cfg(any(feature = "debug", feature = "frame-trace"))]
 pub trait MaybeDebug: std::fmt::Debug {}
 
-#[cfg(feature = "debug")]
+#[cfg(any(feature = "debug", feature = "frame-trace"))]
 impl<T> MaybeDebug for T where T: std::fmt::Debug {}
 
 /// A trait alias for [`Debug`](std::fmt::Debug), but only when the
 /// `debug` feature is enabled.
-#[cfg(not(feature = "debug"))]
+#[cfg(not(any(feature = "debug", feature = "frame-trace")))]
 pub trait MaybeDebug {}
 
-#[cfg(not(feature = "debug"))]
+#[cfg(not(any(feature = "debug", feature = "frame-trace")))]
 impl<T> MaybeDebug for T {}
