@@ -369,9 +369,19 @@ impl Engine {
             };
 
             // A stroke along that path follows the outline exactly when every
-            // corner is square or rounder than half the width.
+            // corner is square or rounder than half the width, and it is wider
+            // than the pixel tiny-skia draws a hairline across instead.
             let mut border_radius = fill_border_radius;
-            let mut strokes_exactly = all_equal && !elliptical;
+            let mut strokes_exactly = all_equal
+                && !elliptical
+                && !crate::curve::hairline(
+                    &border_paint,
+                    &tiny_skia::Stroke {
+                        width: border_width,
+                        ..tiny_skia::Stroke::default()
+                    },
+                    transform,
+                );
 
             for radius in &mut border_radius {
                 *radius = if *radius == 0.0 {
@@ -1058,13 +1068,17 @@ fn elliptical_ring(bounds: Rectangle, radii: [(f32, f32); 4], widths: [f32; 4]) 
 /// The padding box grown by one device `pixel` into each border side, with
 /// the outline's corners shrunk to match, as Firefox clips a background under
 /// an opaque border.
+///
+/// It stays half a pixel inside the outline, so a border a pixel wide or less
+/// still covers the outline's soft edge alone.
 fn almost_padding(
     bounds: Rectangle,
     radii: [(f32, f32); 4],
     widths: [f32; 4],
     pixel: f32,
 ) -> Option<tiny_skia::Path> {
-    let [top, right, bottom, left] = widths.map(|width| (width - pixel).max(0.0));
+    let [top, right, bottom, left] =
+        widths.map(|width| width - (width - pixel / 2.0).clamp(0.0, pixel));
     let [top_left, top_right, bottom_right, bottom_left] = radii;
     let inner = Rectangle {
         x: bounds.x + left,
@@ -1936,6 +1950,73 @@ mod tests {
         assert!(worst <= 2, "fill shows on the outline's edge: {worst}");
         // Inside the border, the fill is still there.
         assert_eq!(pixmap.pixel(40, 30).unwrap().green(), 255);
+    }
+
+    /// A border one pixel wide is filled as the ring it covers, not drawn as
+    /// a hairline, and the fill stays out of its soft outer edge, as wgpu
+    /// draws it: its rounded corner covers what the outline covers.
+    #[test]
+    fn a_one_pixel_border_covers_its_rounded_corner_exactly() {
+        let mut pixmap = tiny_skia::Pixmap::new(80, 60).unwrap();
+        let mut mask = tiny_skia::Mask::new(80, 60).unwrap();
+        Engine::new().draw_quad(
+            &Quad {
+                bounds: Rectangle {
+                    x: 2.0,
+                    y: 2.0,
+                    width: 60.0,
+                    height: 45.0,
+                },
+                border: Border::default()
+                    .width(1.0)
+                    .rounded(7.0)
+                    .color(Color::from_rgb(0.0, 0.0, 1.0)),
+                ..Quad::default()
+            },
+            &Background::Color(Color::from_rgb(0.0, 1.0, 0.0)),
+            Transformation::IDENTITY,
+            &mut pixmap.as_mut(),
+            &mut mask,
+            EVERYTHING,
+            false,
+            None,
+            crate::core::css::Only::default(),
+        );
+
+        // The part of a pixel inside the outline's top-left corner.
+        let outline = |x: u32, y: u32| {
+            const STEPS: u32 = 64;
+            let inside = (0..STEPS * STEPS)
+                .filter(|i| {
+                    let px = x as f32 + (i % STEPS) as f32 / STEPS as f32 + 0.5 / STEPS as f32;
+                    let py = y as f32 + (i / STEPS) as f32 / STEPS as f32 + 0.5 / STEPS as f32;
+                    let (dx, dy) = ((9.0 - px).max(0.0), (9.0 - py).max(0.0));
+                    px >= 2.0 && py >= 2.0 && dx * dx + dy * dy <= 49.0
+                })
+                .count();
+            inside as f32 / (STEPS * STEPS) as f32 * 255.0
+        };
+        for y in 0..10 {
+            for x in 0..10 {
+                let pixel = pixmap.pixel(x, y).unwrap();
+                let off = (f32::from(pixel.alpha()) - outline(x, y)).abs();
+                assert!(
+                    off <= 12.0,
+                    "({x}, {y}) covers {} of {}",
+                    pixel.alpha(),
+                    outline(x, y)
+                );
+                // The fill stops half a pixel inside the outline, so a sixteenth
+                // at most shows there (the old way left up to a third).
+                if outline(x, y) < 250.0 {
+                    assert!(
+                        pixel.green() <= 16,
+                        "fill shows on the outline's edge at ({x}, {y}): {}",
+                        pixel.green()
+                    );
+                }
+            }
+        }
     }
 
     /// A quad that asks to be snapped fills whole device pixels, as the wgpu
