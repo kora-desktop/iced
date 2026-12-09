@@ -79,6 +79,8 @@ mod tests {
                 // Only the definitions: the fragment shaders call `shadow_coverage` directly.
                 ("outset_shadow_alpha(", 1),
                 ("inset_shadow_band(", 1),
+                // The definition, the two WebGL wrappers, and the fragment shader's one call.
+                ("shadow_coverage(", 4),
             ] {
                 assert_eq!(shader.wgsl.matches(function).count(), uses, "{function}");
             }
