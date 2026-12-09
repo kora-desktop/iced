@@ -239,6 +239,10 @@ impl Pipeline {
             render_pass.set_pipeline(&self.edges);
             render_pass.draw(0..48, instances);
 
+            crate::gpu_stats::with(|s| {
+                s.split_runs += 1;
+                s.draws += 1;
+            });
             start = end;
         }
     }
@@ -290,13 +294,13 @@ impl Solid {
         self.quad.shadow_color.components()[3] > 0.0 || self.quad.border_dash[0] > 0.0
     }
 
-    fn is_opaque(&self) -> bool {
+    pub(crate) fn is_opaque(&self) -> bool {
         self.color.components()[3] >= 1.0
     }
 
     /// The outer bounds and the middle cell of `solid_vs_split`, in physical pixels, as
     /// `[x0, y0, x1, y1]`; within a pixel, since snapping is left out.
-    fn cells(&self, scale: f32) -> ([f32; 4], [f32; 4]) {
+    pub(crate) fn cells(&self, scale: f32) -> ([f32; 4], [f32; 4]) {
         let quad = &self.quad;
         let [x, y] = quad.position.map(|v| v * scale);
         let [width, height] = quad.size.map(|v| v * scale);

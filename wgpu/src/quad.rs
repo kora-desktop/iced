@@ -371,6 +371,77 @@ impl State {
         if let Some(layer) = self.layers.get(layer) {
             render_pass.set_scissor_rect(bounds.x, bounds.y, bounds.width, bounds.height);
 
+            crate::gpu_stats::with(|s| {
+                let clip = [
+                    bounds.x as f32,
+                    bounds.y as f32,
+                    (bounds.x + bounds.width) as f32,
+                    (bounds.y + bounds.height) as f32,
+                ];
+                let scale = layer.scale;
+                for solid in &quads.solids {
+                    s.solids += 1;
+                    let (outer, middle) = solid.cells(scale);
+                    let outer_px = crate::gpu_stats::area(outer, clip);
+                    if outer_px > 0.25 * s.viewport_px {
+                        s.big.push(format!(
+                            "{:.0}x{:.0} a={:.2} r={:.0} fx={} clipped={}",
+                            outer[2] - outer[0],
+                            outer[3] - outer[1],
+                            solid.color.components()[3],
+                            solid.quad.border_radius[0],
+                            solid.has_effects(),
+                            !layer.unclipped
+                        ));
+                    }
+                    if solid.has_effects() {
+                        let q = &solid.quad;
+                        let reach = (1.5 * q.shadow_blur_radius.max(0.0)
+                            + q.shadow_spread_radius.max(0.0))
+                            * scale;
+                        let grown = [
+                            outer[0] - reach + q.shadow_offset[0].min(0.0) * scale,
+                            outer[1] - reach + q.shadow_offset[1].min(0.0) * scale,
+                            outer[2] + reach + q.shadow_offset[0].max(0.0) * scale,
+                            outer[3] + reach + q.shadow_offset[1].max(0.0) * scale,
+                        ];
+                        s.full_effects_px += crate::gpu_stats::area(grown, clip);
+                    } else if layer.unclipped {
+                        let mid = crate::gpu_stats::area(middle, clip);
+                        if solid.is_opaque() {
+                            s.mid_opaque_px += mid;
+                        } else {
+                            s.mid_blend_px += mid;
+                        }
+                        s.edge_px += (outer_px - mid).max(0.0);
+                    } else {
+                        s.full_px += outer_px;
+                    }
+                }
+                for gradient in &quads.gradients {
+                    let q = &gradient.quad;
+                    let r = [
+                        q.position[0] * scale,
+                        q.position[1] * scale,
+                        (q.position[0] + q.size[0]) * scale,
+                        (q.position[1] + q.size[1]) * scale,
+                    ];
+                    s.gradient_px += crate::gpu_stats::area(r, clip);
+                }
+                for panel in quads.panels.get().into_iter().flatten() {
+                    let b = panel.bounds;
+                    let r = [
+                        b.x * scale,
+                        b.y * scale,
+                        (b.x + b.width) * scale,
+                        (b.y + b.height) * scale,
+                    ];
+                    s.panel_px += crate::gpu_stats::area(r, clip);
+                }
+                // Draw calls: one per kind run; split runs add their own below.
+                s.draws += quads.order.len() as u32;
+            });
+
             let mut solid_offset = 0;
             let mut gradient_offset = 0;
             let mut panel_offset = 0;
