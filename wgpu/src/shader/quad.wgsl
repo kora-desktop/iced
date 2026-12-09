@@ -292,16 +292,35 @@ fn upright_detail(size: vec2<f32>, scale: f32) -> f32 {
     return max(min(cached, 2048.0 / (max(size.x, size.y) * globals.laid)), 1.0);
 }
 
-// Whether a browser draws a box in a layer drawn through a rotation or skew
-// from a picture of it drawn upright in the pixels of its layout: a rounded
-// border without a shadow, which the caller checks. A map that stretches
-// has its corners cached finer than that, which is not drawn here.
-fn drawn_upright(size: vec2<f32>, radius: vec4<f32>, widths: vec4<f32>) -> bool {
+// Whether `at` falls in a corner piece of a box's rounded border, as wide and
+// tall as its radius or the side it meets, whichever is more.
+fn in_corner_piece(at: vec2<f32>, pos: vec2<f32>, size: vec2<f32>, radius: vec4<f32>, widths: vec4<f32>) -> bool {
+    let p = at - pos;
+    let right = p.x > size.x * 0.5;
+    let bottom = p.y > size.y * 0.5;
+    // Radii [top-left, top-right, bottom-right, bottom-left], widths [top, right, bottom, left].
+    let r = select(select(radius.x, radius.y, right), select(radius.w, radius.z, right), bottom);
+    let across = max(r, select(widths.w, widths.y, right));
+    let down = max(r, select(widths.x, widths.z, bottom));
+    let x = select(p.x, size.x - p.x, right);
+    let y = select(p.y, size.y - p.y, bottom);
+    return r > 0.0 && x < across && y < down;
+}
+
+// Whether a browser draws a box at `at` in a layer drawn through a map from a
+// picture of it drawn upright in the pixels of its layout: a rounded border
+// without a shadow, which the caller checks. Under a rotation, the whole box;
+// under perspective, only its corner pieces, which it does not smooth apart.
+// A map that stretches has its corners cached finer, which is not drawn here.
+fn drawn_upright(at: vec2<f32>, pos: vec2<f32>, size: vec2<f32>, radius: vec4<f32>, widths: vec4<f32>) -> bool {
+    if globals.clip_count == 0u || !any(radius > vec4(0.0)) || !any(widths > vec4(0.0)) {
+        return false;
+    }
+    if projective() {
+        return in_corner_piece(at, pos, size, radius, widths);
+    }
     let m = globals.forward;
-    return globals.clip_count > 0u && !projective()
-        && (m[0].y != 0.0 || m[1].x != 0.0)
-        && any(radius > vec4(0.0)) && any(widths > vec4(0.0))
-        && upright_detail(size, 1.0) <= 1.0;
+    return (m[0].y != 0.0 || m[1].x != 0.0) && upright_detail(size, 1.0) <= 1.0;
 }
 
 // The colour of a box drawn upright at `at`, smoothed over pixels of the
