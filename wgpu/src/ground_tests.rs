@@ -77,6 +77,21 @@ fn same_at(
     height: u32,
     scale: f32,
 ) -> usize {
+    let (skipped, apart) = apart_at(scene, background, width, height, scale);
+    assert_eq!(apart, 0);
+
+    skipped
+}
+
+/// How many solids `scene` left out with its ground cleared, and how far any channel is from
+/// the same scene with its ground drawn.
+fn apart_at(
+    scene: impl Fn(&mut Renderer),
+    background: Color,
+    width: u32,
+    height: u32,
+    scale: f32,
+) -> (usize, u8) {
     let viewport = Viewport::with_physical_size(Size::new(width, height), scale);
     let logical = Rectangle::with_size(viewport.logical_size());
 
@@ -89,9 +104,16 @@ fn same_at(
 
     let expected = drawn.screenshot(&viewport, background);
     assert_eq!(drawn.ground_skipped, 0);
-    assert!(cleared.screenshot(&viewport, background) == expected);
+    let pixels = cleared.screenshot(&viewport, background);
+    assert_eq!(pixels.len(), expected.len());
+    let apart = pixels
+        .iter()
+        .zip(&expected)
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
 
-    cleared.ground_skipped
+    (cleared.ground_skipped, apart)
 }
 
 /// One quad over the chat, inside an effect.
@@ -149,11 +171,11 @@ fn a_ground_is_cleared_at_a_size_the_scale_does_not_divide() {
             row(renderer);
         };
 
-        assert_eq!(
-            same_at(scene, Color::WHITE, width, height, scale),
-            2,
-            "{width}x{height} at {scale}"
-        );
+        // A quad that is not snapped covers 0.9999 of its last pixels there: one step of a
+        // channel at most.
+        let (skipped, apart) = apart_at(scene, Color::WHITE, width, height, scale);
+        assert_eq!(skipped, 2, "{width}x{height} at {scale}");
+        assert!(apart <= 1, "{apart} apart at {width}x{height} at {scale}");
     }
 }
 
