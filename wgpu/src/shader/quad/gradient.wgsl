@@ -423,13 +423,21 @@ fn gradient_fs_main(input: GradientVertexOutput) -> @location(0) vec4<f32> {
 
     let blur = input.shadow_blur_spread_dash.x;
     let spread = input.shadow_blur_spread_dash.y;
+    let quad_alpha = edge_coverage(dist);
+    let inset = bool(input.shadow_inset);
 
-    // An inset shadow goes over the background and under the border.
-    if input.shadow_color.a > 0.0 && bool(input.shadow_inset) {
-        let band = inset_shadow_band(
+    // An inset shadow goes over the background and under the border; an outset
+    // one is only painted outside the box.
+    var shadow = 0.0;
+    if input.shadow_color.a > 0.0 && (inset || quad_alpha < 1.0) {
+        shadow = shadow_coverage(
             local_pos,
+            inset,
             dist,
             padding_dist,
+            pos,
+            scale,
+            input.border_radius,
             pos + vec2(bw.w, bw.x),
             pos + scale - vec2(bw.y, bw.z),
             max(input.border_radius - vec4(bw.w, bw.y, bw.y, bw.w), vec4(0.0)),
@@ -438,7 +446,10 @@ fn gradient_fs_main(input: GradientVertexOutput) -> @location(0) vec4<f32> {
             blur,
             spread
         );
-        mixed_color = inset_shadow_over(mixed_color, input.shadow_color, band);
+    }
+
+    if input.shadow_color.a > 0.0 && inset {
+        mixed_color = inset_shadow_over(mixed_color, input.shadow_color, shadow);
     }
 
     if max_border_width > 0.0 {
@@ -447,22 +458,10 @@ fn gradient_fs_main(input: GradientVertexOutput) -> @location(0) vec4<f32> {
         mixed_color = border_over(mixed_color, input.border_color, border_fraction(dist, padding_dist) * dash);
     }
 
-    let quad_alpha = edge_coverage(dist);
     let quad_color = mixed_color * quad_alpha;
 
-    // An outset shadow is only painted outside the box.
-    if input.shadow_color.a > 0.0 && !bool(input.shadow_inset) && quad_alpha < 1.0 {
-        let shadow_alpha = outset_shadow_alpha(
-            local_pos,
-            pos,
-            scale,
-            input.border_radius,
-            input.shadow_offset,
-            blur,
-            spread
-        );
-
-        return mix(quad_color, input.shadow_color, (1.0 - quad_alpha) * shadow_alpha) * clip_a;
+    if input.shadow_color.a > 0.0 && !inset && quad_alpha < 1.0 {
+        return mix(quad_color, input.shadow_color, (1.0 - quad_alpha) * shadow) * clip_a;
     }
 
     return quad_color * clip_a;
