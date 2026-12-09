@@ -1,0 +1,13 @@
+# Clippy settings for the web lint step, which points CLIPPY_CONF_DIR here.
+# std's clock panics on wasm32-unknown-unknown. On native `core::time` re-exports it,
+# so this ban can only be checked when linting for the web.
+disallowed-methods = [
+    { path = "std::time::Instant::now", reason = "panics on the web: use `core::time::Instant`" },
+    { path = "std::time::Instant::elapsed", reason = "panics on the web: use `core::time::Instant`" },
+    { path = "std::time::SystemTime::now", reason = "panics on the web: use `core::time::SystemTime`" },
+    { path = "std::time::SystemTime::elapsed", reason = "panics on the web: use `core::time::SystemTime`" },
+]
+
+# The same as the root clippy.toml.
+too-many-arguments-threshold = 20
+enum-variant-name-threshold = 10
