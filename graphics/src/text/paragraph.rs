@@ -976,31 +976,37 @@ fn regions(
         let runs_on = end.line > run.line_i;
         let line_break = run.line_height / 2.0;
 
-        let (min, max) = match run.highlight(start, end) {
-            Some((x, width)) => {
-                let (mut min, mut max) = (x, x + width);
+        // A mixed-direction line can select several disjoint stretches.
+        let mut spans: Vec<(f32, f32)> = run
+            .highlight(start, end)
+            .map(|(x, width)| (x, x + width))
+            .collect();
 
-                if runs_on {
-                    if run.rtl {
-                        min = 0.0;
-                    } else {
-                        max = run.line_w + line_break;
-                    }
-                }
-
-                (min, max)
-            }
+        if spans.is_empty() {
             // An empty line inside the selection still shows a sliver.
-            None if run.glyphs.is_empty() && runs_on => (0.0, line_break),
-            None => continue,
-        };
+            if run.glyphs.is_empty() && runs_on {
+                spans.push((0.0, line_break));
+            } else {
+                continue;
+            }
+        } else if runs_on {
+            if run.rtl {
+                if let Some(span) = spans.iter_mut().min_by(|a, b| a.0.total_cmp(&b.0)) {
+                    span.0 = 0.0;
+                }
+            } else if let Some(span) = spans.iter_mut().max_by(|a, b| a.1.total_cmp(&b.1)) {
+                span.1 = run.line_w + line_break;
+            }
+        }
 
-        regions.push(Rectangle {
-            x: (min - scroll.horizontal) / hint_factor,
-            y: run.line_top / hint_factor,
-            width: (max - min).max(0.0) / hint_factor,
-            height: run.line_height / hint_factor,
-        });
+        for (min, max) in spans {
+            regions.push(Rectangle {
+                x: (min - scroll.horizontal) / hint_factor,
+                y: run.line_top / hint_factor,
+                width: (max - min).max(0.0) / hint_factor,
+                height: run.line_height / hint_factor,
+            });
+        }
     }
 
     regions
