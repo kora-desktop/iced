@@ -1300,6 +1300,10 @@ mod opacity_tests;
 #[path = "text_clip_tests.rs"]
 mod text_clip_tests;
 
+#[cfg(all(test, feature = "image"))]
+#[path = "image_rotation_tests.rs"]
+mod image_rotation_tests;
+
 #[cfg(all(test, feature = "svg"))]
 #[path = "svg_rotation_tests.rs"]
 mod svg_rotation_tests;

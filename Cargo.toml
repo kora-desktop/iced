@@ -217,7 +217,7 @@ bytemuck = { version = "1.0", features = ["derive"] }
 bytes = "1.6"
 cargo-hot = { version = "0.1", package = "cargo-hot-protocol" }
 cosmic-text = { git = "https://github.com/kora-desktop/cosmic-text.git", rev = "1930617fbcb145d88b87f683caec80b36fda9191", features = ["shape-run-cache", "kern-fast-path"] }
-cryoglyph = { git = "https://github.com/kora-desktop/cryoglyph.git", rev = "9f22aa80b98f200dd5c9846469519dc827461ba1" }
+cryoglyph = { git = "https://github.com/kora-desktop/cryoglyph.git", rev = "aa557be76ab309b6fcf5a63fb701bcf3e83adb79" }
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 glam = "0.25"
 guillotiere = "0.6"
@@ -228,7 +228,7 @@ kamadak-exif = "0.6"
 kurbo = "0.10"
 lilt = "0.8"
 log = "0.4"
-naga = { git = "https://github.com/kora-desktop/wgpu.git", rev = "f02d2f314814708d220428f4e6c33236be1090b9", features = ["serialize", "deserialize"] }
+naga = { git = "https://github.com/kora-desktop/wgpu.git", rev = "770860d1d5ef9080321086cde23d6e3a08c4741b", features = ["serialize", "deserialize"] }
 lyon = "1.0"
 lyon_path = "1.0"
 mundy = { version = "0.2", default-features = false }
@@ -263,7 +263,7 @@ wasm-bindgen-futures = "0.4"
 wasmtimer = "0.4.2"
 web-sys = "0.3.69"
 web-time = "1.1"
-wgpu = { git = "https://github.com/kora-desktop/wgpu.git", rev = "f02d2f314814708d220428f4e6c33236be1090b9", default-features = false, features = ["std", "wgsl"] }
+wgpu = { git = "https://github.com/kora-desktop/wgpu.git", rev = "770860d1d5ef9080321086cde23d6e3a08c4741b", default-features = false, features = ["std", "wgsl"] }
 #winit = { path = "../winit", default-features = false, features = ["rwh_06"] }
 winit = { git = "https://github.com/kora-desktop/winit.git", rev = "7695d7352f99342a94af35cca95fc19e22b6fdaf", default-features = false, features = ["rwh_06"] }
 wl-clipboard-rs = "0.9"

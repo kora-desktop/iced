@@ -80,6 +80,8 @@ mod image_edge_tests;
 #[cfg(all(test, feature = "image", feature = "svg"))]
 mod image_order_tests;
 #[cfg(all(test, feature = "image"))]
+mod image_rotation_tests;
+#[cfg(all(test, feature = "image"))]
 mod image_turn_tests;
 #[cfg(test)]
 mod mesh_tests;

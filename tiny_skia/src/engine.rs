@@ -237,6 +237,13 @@ impl Engine {
             Background::Color(_) => None,
         };
 
+        // A browser moves a CSS box's corner to a whole pixel but lays its
+        // gradient out on the box's own size.
+        let frame = if css {
+            Rectangle::new(quad.bounds.position(), placed.size())
+        } else {
+            quad.bounds
+        };
         let paint = tiny_skia::Paint {
             shader: match background {
                 Background::Gradient(_) if sampled.is_some() => sampled.as_ref().map_or(
@@ -245,7 +252,7 @@ impl Engine {
                 ),
                 Background::Color(color) => tiny_skia::Shader::SolidColor(into_color(*color)),
                 Background::Gradient(Gradient::Linear(linear)) => {
-                    let (start, end) = linear.angle.to_distance(&quad.bounds);
+                    let (start, end) = linear.angle.to_distance(&frame);
 
                     let stops: Vec<tiny_skia::GradientStop> = linear
                         .stops
@@ -283,12 +290,12 @@ impl Engine {
                 }
                 Background::Gradient(Gradient::Radial(radial)) => elliptical_gradient(
                     Point::new(
-                        quad.bounds.x + radial.center.x * quad.bounds.width,
-                        quad.bounds.y + radial.center.y * quad.bounds.height,
+                        frame.x + radial.center.x * frame.width,
+                        frame.y + radial.center.y * frame.height,
                     ),
                     Vector::new(
-                        radial.radius_x * quad.bounds.width,
-                        radial.radius_y * quad.bounds.height,
+                        radial.radius_x * frame.width,
+                        radial.radius_y * frame.height,
                     ),
                     radial
                         .stops
@@ -704,7 +711,9 @@ impl Engine {
                     );
                 }
 
-                let center = physical_bounds.center();
+                // Turned on its own centre, as wgpu turns it; the clip bounds
+                // can be a whole canvas or a card around it.
+                let center = drawn.center();
                 let radians = f32::from(image.rotation);
 
                 let transform = tiny_skia::Transform::identity().post_rotate_at(
