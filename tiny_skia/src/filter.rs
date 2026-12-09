@@ -1,9 +1,16 @@
 //! The filters of a group (see [`crate::graphics::filter`]).
-use crate::core::{Color, Size, Vector};
+use crate::core::{Color, Rectangle, Size, Vector};
 use crate::graphics::filter::{self, ColorMatrix, Step};
 
-/// Runs `steps` on the top left corner of a pixmap.
-pub fn apply(pixmap: &mut tiny_skia::Pixmap, size: Size<u32>, steps: &[Step], scale_factor: f32) {
+/// Runs `steps` on the top left corner of a pixmap, around whose `content`
+/// a sharp shadow is cut (see [`filter::shadow_box`]).
+pub fn apply(
+    pixmap: &mut tiny_skia::Pixmap,
+    size: Size<u32>,
+    steps: &[Step],
+    scale_factor: f32,
+    content: Option<Rectangle>,
+) {
     let width = size.width.min(pixmap.width()) as usize;
     let height = size.height.min(pixmap.height()) as usize;
     let stride = pixmap.width() as usize;
@@ -27,13 +34,19 @@ pub fn apply(pixmap: &mut tiny_skia::Pixmap, size: Size<u32>, steps: &[Step], sc
                 color,
                 offset,
                 sigma,
-            } => shadow(
-                &mut pixels,
-                width,
-                color,
-                filter::shadow_offset(offset * scale_factor, sigma),
-                sigma * scale_factor,
-            ),
+            } => {
+                let offset = offset * scale_factor;
+                match filter::shadow_box(offset, sigma, content) {
+                    Some(within) => sharp_shadow(&mut pixels, width, color, offset, within),
+                    None => shadow(
+                        &mut pixels,
+                        width,
+                        color,
+                        filter::shadow_offset(offset, sigma),
+                        sigma * scale_factor,
+                    ),
+                }
+            }
         }
     }
 
@@ -91,6 +104,63 @@ fn shadow(pixels: &mut [[f32; 4]], width: usize, color: Color, offset: Vector, s
             + (alpha(x, y - 1) * (1.0 - right) + alpha(x - 1, y - 1) * right) * bottom;
         let keep = 1.0 - pixel[3] / 255.0;
 
+        for (value, color) in pixel.iter_mut().zip(color) {
+            *value += under * color * keep;
+        }
+    }
+}
+
+/// Draws the sharp shadow of the pixels `within`, moved part of a pixel: on
+/// whole pixels, resampled inside (see [`filter::shadow_box`]).
+fn sharp_shadow(
+    pixels: &mut [[f32; 4]],
+    width: usize,
+    color: Color,
+    offset: Vector,
+    within: Rectangle,
+) {
+    let height = pixels.len() / width;
+    let whole = filter::shadow_offset(offset, 0.0);
+    let (left, top) = (within.x, within.y);
+    let (right, bottom) = (within.x + within.width, within.y + within.height);
+    let alpha = |x: f32, y: f32| {
+        let (x, y) = (
+            x.clamp(0.0, width as f32 - 1.0),
+            y.clamp(0.0, height as f32 - 1.0),
+        );
+        pixels[y as usize * width + x as usize][3]
+    };
+    // Bilinear between pixel centres, held at the edge pixels of the box.
+    let sample = |x: f32, y: f32| {
+        let x = x.clamp(left + 0.5, right - 0.5) - 0.5;
+        let y = y.clamp(top + 0.5, bottom - 0.5) - 0.5;
+        let (x0, y0) = (x.floor(), y.floor());
+        let (fx, fy) = (x - x0, y - y0);
+        let x1 = (x0 + 1.0).min(right - 1.0);
+        let y1 = (y0 + 1.0).min(bottom - 1.0);
+        (alpha(x0, y0) * (1.0 - fx) + alpha(x1, y0) * fx) * (1.0 - fy)
+            + (alpha(x0, y1) * (1.0 - fx) + alpha(x1, y1) * fx) * fy
+    };
+    let color = [
+        color.b * color.a,
+        color.g * color.a,
+        color.r * color.a,
+        color.a,
+    ];
+
+    let cast: Vec<f32> = (0..pixels.len())
+        .map(|index| {
+            let (x, y) = ((index % width) as f32, (index / width) as f32);
+            let (from_x, from_y) = (x - whole.x, y - whole.y);
+            if from_x < left || from_x >= right || from_y < top || from_y >= bottom {
+                return 0.0;
+            }
+            sample(x + 0.5 - offset.x, y + 0.5 - offset.y)
+        })
+        .collect();
+
+    for (pixel, under) in pixels.iter_mut().zip(cast) {
+        let keep = 1.0 - pixel[3] / 255.0;
         for (value, color) in pixel.iter_mut().zip(color) {
             *value += under * color * keep;
         }
