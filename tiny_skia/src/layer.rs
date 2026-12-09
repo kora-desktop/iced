@@ -26,8 +26,9 @@ pub struct Layer {
     /// kept so damage tracking sees a group change.
     pub pictures: core::css::Only<Vec<graphics::group::Picture>>,
     pub quads: Vec<(Quad, Background)>,
-    /// The panels, each with how many quads are drawn before it.
-    pub panels: core::css::Only<Vec<(usize, Panel)>>,
+    /// The panels, each with how many quads are drawn before it and whether
+    /// it lands on whole pixels.
+    pub panels: core::css::Only<Vec<(usize, Panel, bool)>>,
     /// Which quads are CSS boxes, in order.
     pub css_quads: core::css::Only<Vec<usize>>,
     pub primitives: Vec<Item<Primitive>>,
@@ -67,13 +68,13 @@ impl Layer {
     }
 
     #[cfg(feature = "css")]
-    pub fn draw_panel(&mut self, panel: Panel, transformation: Transformation) {
+    pub fn draw_panel(&mut self, panel: Panel, transformation: Transformation, snap: bool) {
         if let Some(panels) = self.panels.get_mut() {
-            panels.push((self.quads.len(), panel * transformation));
+            panels.push((self.quads.len(), panel * transformation, snap));
         }
     }
 
-    pub fn panels(&self) -> &[(usize, Panel)] {
+    pub fn panels(&self) -> &[(usize, Panel, bool)] {
         self.panels.get().map_or(&[], Vec::as_slice)
     }
 
@@ -279,7 +280,7 @@ impl Layer {
                 quad.bounds
             }
         });
-        let panels = self.panels().iter().map(|(_, panel)| panel.bounds);
+        let panels = self.panels().iter().map(|(_, panel, _)| panel.bounds);
         let text = self.text.iter().flat_map(|item| {
             let transformation = item.transformation();
             item.as_slice()
@@ -330,7 +331,7 @@ impl Layer {
         let panels = self
             .panels()
             .iter()
-            .map(|(_, panel)| panel.bounds.expand(1.0));
+            .map(|(_, panel, _)| panel.bounds.expand(1.0));
         #[cfg(not(feature = "css"))]
         let panels = std::iter::empty();
 
@@ -504,7 +505,7 @@ impl Layer {
         damage.extend(damage::list(
             previous.panels(),
             current.panels(),
-            |(_, panel)| {
+            |(_, panel, _)| {
                 panel
                     .bounds
                     .expand(1.0)
@@ -652,7 +653,11 @@ impl graphics::Layer for Layer {
             && let Some(added) = layer.panels.get_mut()
         {
             let below = self.quads.len();
-            panels.extend(added.drain(..).map(|(quads, panel)| (below + quads, panel)));
+            panels.extend(
+                added
+                    .drain(..)
+                    .map(|(quads, panel, snap)| (below + quads, panel, snap)),
+            );
         }
         if let Some(marks) = self.css_quads.get_mut()
             && let Some(added) = layer.css_quads.get_mut()
@@ -714,7 +719,7 @@ mod panel_tests {
             Transformation::IDENTITY,
         );
         let mut above = Layer::default();
-        above.draw_panel(Panel::default(), Transformation::IDENTITY);
+        above.draw_panel(Panel::default(), Transformation::IDENTITY, true);
         above.draw_quad(
             Quad::default(),
             Color::WHITE.into(),
