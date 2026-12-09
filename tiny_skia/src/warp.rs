@@ -437,6 +437,7 @@ pub fn draw_layer(
                         x,
                         y,
                         outline.as_ref(),
+                        &corner_pieces(quad, transformation),
                         pixels,
                         &mask,
                         bounds,
@@ -1014,6 +1015,7 @@ fn sample_through(
     x: f32,
     y: f32,
     outline: Option<&(Rectangle, Outline)>,
+    corners: &[Rectangle; 4],
     pixels: &mut tiny_skia::PixmapMut<'_>,
     mask: &tiny_skia::Mask,
     bounds: Rectangle,
@@ -1055,32 +1057,51 @@ fn sample_through(
             if cover <= 0.0 {
                 continue;
             }
-            let Some([u, v]) = warp.back.map([px as f32 + 0.5, py as f32 + 0.5]) else {
-                continue;
-            };
-            let (u, v) = match outline {
-                Some((outline, _)) => (
-                    inside(u, outline.x, outline.width, x),
-                    inside(v, outline.y, outline.height, y),
-                ),
-                None => (u, v),
-            };
-            let (u, v) = (u - x - 0.5, v - y - 0.5);
-            let (i, j) = (u.floor(), v.floor());
-            let (fu, fv) = (u - i, v - j);
-            let (i, j) = (i as i32, j as i32);
-            let [a, b, c, d] = [
-                texel(i, j),
-                texel(i + 1, j),
-                texel(i, j + 1),
-                texel(i + 1, j + 1),
-            ];
+            let centre = [px as f32 + 0.5, py as f32 + 0.5];
+            // A corner is a piece a browser draws apart and stretches.
+            let spread = warp.back.map(centre).is_some_and(|[u, v]| {
+                !corners
+                    .iter()
+                    .any(|corner| corner.contains(crate::core::Point::new(u, v)))
+            });
             let mut color = [0.0; 4];
-            for k in 0..4 {
-                color[k] = ((a[k] * (1.0 - fu) + b[k] * fu) * (1.0 - fv)
-                    + (c[k] * (1.0 - fu) + d[k] * fu) * fv)
-                    * cover;
+            let mut count = 0.0;
+            let samples: Vec<[f32; 2]> = if spread {
+                warp.back.samples(centre[0], centre[1]).collect()
+            } else {
+                vec![centre]
+            };
+            for at in samples {
+                let Some([u, v]) = warp.back.map(at) else {
+                    continue;
+                };
+                let (u, v) = match outline {
+                    Some((outline, _)) => (
+                        inside(u, outline.x, outline.width, x),
+                        inside(v, outline.y, outline.height, y),
+                    ),
+                    None => (u, v),
+                };
+                let (u, v) = (u - x - 0.5, v - y - 0.5);
+                let (i, j) = (u.floor(), v.floor());
+                let (fu, fv) = (u - i, v - j);
+                let (i, j) = (i as i32, j as i32);
+                let [a, b, c, d] = [
+                    texel(i, j),
+                    texel(i + 1, j),
+                    texel(i, j + 1),
+                    texel(i + 1, j + 1),
+                ];
+                for k in 0..4 {
+                    color[k] += (a[k] * (1.0 - fu) + b[k] * fu) * (1.0 - fv)
+                        + (c[k] * (1.0 - fu) + d[k] * fu) * fv;
+                }
+                count += 1.0;
             }
+            if count == 0.0 {
+                continue;
+            }
+            let color = color.map(|value| value / count * cover);
             if color[3] <= 0.0 {
                 continue;
             }
@@ -1099,6 +1120,33 @@ fn sample_through(
             }
         }
     }
+}
+
+/// The corners of a quad's rounded border, through `transformation`, as a
+/// browser cuts them: as wide as the radius or the side, whichever is more.
+fn corner_pieces(quad: &Quad, transformation: Transformation) -> [Rectangle; 4] {
+    let local = quad.bounds * transformation;
+    let scale = transformation.scale_factor();
+    let [top, right, bottom, left] = quad.border.widths().map(|width| width * scale);
+    let radii = <[f32; 4]>::from(quad.border.radius).map(|radius| radius * scale);
+    let rounded = radii.iter().any(|radius| *radius > 0.0);
+    let (x0, y0) = (local.x, local.y);
+    let (x1, y1) = (local.x + local.width, local.y + local.height);
+    let piece = |radius: f32, across: f32, down: f32, right: bool, bottom: bool| {
+        if !rounded {
+            return Rectangle::new(crate::core::Point::ORIGIN, Size::ZERO);
+        }
+        let size = Size::new(radius.max(across), radius.max(down));
+        let x = if right { x1 - size.width } else { x0 };
+        let y = if bottom { y1 - size.height } else { y0 };
+        Rectangle::new(crate::core::Point::new(x, y), size)
+    };
+    [
+        piece(radii[0], left, top, false, false),
+        piece(radii[1], right, top, true, false),
+        piece(radii[2], right, bottom, true, true),
+        piece(radii[3], left, bottom, false, true),
+    ]
 }
 
 /// Draws a quad of one color through a map with perspective.
