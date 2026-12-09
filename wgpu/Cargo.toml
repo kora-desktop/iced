@@ -71,6 +71,12 @@ bincode.workspace = true
 naga.workspace = true
 wgpu = { workspace = true, features = ["naga-ir"] }
 
+# Vulkan frames carry their present time on Android (see present_time.rs).
+[target.'cfg(target_os = "android")'.dependencies]
+ash = "0.38"
+libc = "0.2"
+wgpu = { workspace = true, features = ["vulkan"] }
+
 [build-dependencies]
 bincode.workspace = true
 naga = { workspace = true, features = ["wgsl-in"] }
