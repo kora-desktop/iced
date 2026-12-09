@@ -2115,6 +2115,9 @@ async fn run_instance<P>(
                             ..
                         } = state
                         {
+                            // An outdated tree asks for no frame; drop what its widgets noted.
+                            let _ = crate::core::frame_trace::take_caller();
+
                             // Merge accumulated requests from earlier iterations.
                             clipboard_requests.merge(&mut accumulated_clipboard);
                             if !clipboard_requests.dnd_requests.is_empty() {

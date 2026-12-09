@@ -364,7 +364,7 @@ mod internal {
         #[cfg(feature = "frame-trace")]
         {
             Span(crate::trace::frame::section_with(|| {
-                format!("update {}", crate::trace::frame::short(_message))
+                format!("update {}", crate::trace::frame::variant(_message))
             }))
         }
         #[cfg(not(feature = "frame-trace"))]
