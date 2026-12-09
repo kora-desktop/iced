@@ -158,6 +158,7 @@ pub fn run<P>(program: P) -> Result<(), Error>
 where
     P: Program + 'static,
     P::Theme: theme::Base,
+    P::Message: program::message::MaybeDebug,
 {
     use winit::event_loop::EventLoop;
 
@@ -1047,6 +1048,7 @@ async fn run_instance<P>(
 ) where
     P: Program + 'static,
     P::Theme: theme::Base,
+    P::Message: program::message::MaybeDebug,
 {
     #[cfg(feature = "hinting")]
     use crate::core::Renderer as _;
@@ -1456,7 +1458,7 @@ async fn run_instance<P>(
                     if let Some(popup) = popup_manager.get(popup_id) {
                         let root_window = popup.root_window;
                         if let Some(root) = window_manager.get_mut(root_window) {
-                            root.request_frame();
+                            root.request_frame("popup");
                         }
                     }
                 }
@@ -1535,7 +1537,7 @@ async fn run_instance<P>(
                     if let Some((_id, window)) =
                         window_manager.iter_mut().find(|(id, _)| *id == root_window)
                     {
-                        window.request_frame();
+                        window.request_frame("popup");
                     }
                 }
             }
@@ -1566,7 +1568,7 @@ async fn run_instance<P>(
                     }
 
                     if let Some(root) = window_manager.get_mut(root_window) {
-                        root.request_frame();
+                        root.request_frame("popup");
                     }
                 }
             }
@@ -1574,7 +1576,7 @@ async fn run_instance<P>(
                 match event {
                     event::Event::NewEvents(event::StartCause::Init) => {
                         for (_id, window) in window_manager.iter_mut() {
-                            window.request_frame();
+                            window.request_frame("init");
                         }
                     }
                     // iOS keeps the layer across suspend and only forbids drawing in
@@ -1600,7 +1602,7 @@ async fn run_instance<P>(
                                     size.height,
                                 ));
                                 window.surface_version = window.state.surface_version();
-                                window.request_frame();
+                                window.request_frame("surface resize");
                             }
                         }
                     }
@@ -1611,7 +1613,7 @@ async fn run_instance<P>(
                             if let Some(redraw_at) = window.redraw_at
                                 && redraw_at <= now
                             {
-                                window.request_frame();
+                                window.request_frame("timer");
                                 window.redraw_at = None;
                             }
                         }
@@ -1666,6 +1668,7 @@ async fn run_instance<P>(
                         event: event::WindowEvent::RedrawRequested,
                         ..
                     } => {
+                        let _frame = debug::trace::frame::section("frame");
                         // Android does not start an app that exits again, so the app draws on
                         // with a new device. Elsewhere the device's loss exits for the session
                         // to restart the app.
@@ -1779,7 +1782,7 @@ async fn run_instance<P>(
                                 log::error!(
                                     "Surface configure failed during resize: {msg}. Will retry next frame."
                                 );
-                                window.request_frame();
+                                window.request_frame("surface retry");
                                 continue;
                             }
 
@@ -1857,6 +1860,9 @@ async fn run_instance<P>(
                                 | user_interface::State::Outdated { clipboard: cb, .. } => cb,
                             };
                             accumulated_clipboard.merge(&mut intermediate_clipboard);
+
+                            // A pass that goes round again asks for no frame of its own.
+                            let _ = crate::core::frame_trace::take_caller();
 
                             if redraw_count >= 2 {
                                 log::trace!(
@@ -1946,7 +1952,7 @@ async fn run_instance<P>(
                                         continue;
                                     }
 
-                                    window.request_frame();
+                                    window.request_frame("other window");
                                 }
 
                                 let Some(next_compositor) = compositor.as_mut() else {
@@ -2055,7 +2061,7 @@ async fn run_instance<P>(
                                 );
                             }
 
-                            window.request_redraw(redraw_request);
+                            window.request_redraw(redraw_request, "draw");
                             window.request_input_method(input_method);
 
                             // Only update the parent window's cursor if no popup
@@ -2109,6 +2115,9 @@ async fn run_instance<P>(
                             ..
                         } = state
                         {
+                            // An outdated tree asks for no frame; drop what its widgets noted.
+                            let _ = crate::core::frame_trace::take_caller();
+
                             // Merge accumulated requests from earlier iterations.
                             clipboard_requests.merge(&mut accumulated_clipboard);
                             if !clipboard_requests.dnd_requests.is_empty() {
@@ -2222,7 +2231,7 @@ async fn run_instance<P>(
                                             popup.refitted = true;
                                             let _ = ui_caches
                                                 .insert(popup.iced_id, popup_ui.into_cache());
-                                            window.request_frame();
+                                            window.request_frame("popup refit");
                                             continue;
                                         }
                                         popup.refitted = false;
@@ -2250,6 +2259,9 @@ async fn run_instance<P>(
                                                 renderer,
                                                 &mut messages,
                                             );
+
+                                            // Nothing reads this update's redraw request.
+                                            let _ = crate::core::frame_trace::take_caller();
 
                                             // Draw the popup
                                             popup_ui.draw(
@@ -2300,21 +2312,24 @@ async fn run_instance<P>(
                                 {
                                     present_span.finish();
 
-                                    window.request_frame();
+                                    window.request_frame("surface lost");
                                 }
                                 compositor::SurfaceError::OutOfMemory => {
                                     present_span.finish();
 
                                     // The renderer dropped the frame and freed what it
                                     // could. Try again shortly rather than every frame.
-                                    window.request_redraw(crate::core::window::RedrawRequest::At(
-                                        Instant::now() + Duration::from_millis(100),
-                                    ));
+                                    window.request_redraw(
+                                        crate::core::window::RedrawRequest::At(
+                                            Instant::now() + Duration::from_millis(100),
+                                        ),
+                                        "out of memory",
+                                    );
                                 }
                                 compositor::SurfaceError::Timeout => {
                                     present_span.finish();
 
-                                    window.request_frame();
+                                    window.request_frame("surface timeout");
                                 }
                                 compositor::SurfaceError::Lost
                                 | compositor::SurfaceError::Outdated
@@ -2371,12 +2386,13 @@ async fn run_instance<P>(
                                             );
                                         }
 
-                                        window.request_frame();
+                                        window.request_frame("surface recover");
                                     } else if error == compositor::SurfaceError::Outdated {
                                         window.request_redraw(
                                             crate::core::window::RedrawRequest::At(
                                                 now + Duration::from_secs(1),
                                             ),
+                                            "surface outdated",
                                         );
                                     }
                                 }
@@ -2402,6 +2418,8 @@ async fn run_instance<P>(
                         let Some((id, window)) = window_manager.get_mut_alias(window_id) else {
                             continue;
                         };
+
+                        debug::trace::frame::mark_with(|| input_name(&window_event));
 
                         #[cfg(feature = "a11y")]
                         match &window_event {
@@ -2432,7 +2450,7 @@ async fn run_instance<P>(
 
                         match window_event {
                             winit::event::WindowEvent::Resized(_) => {
-                                window.request_frame();
+                                window.request_frame("resized");
 
                                 #[cfg(feature = "a11y")]
                                 {
@@ -2443,7 +2461,7 @@ async fn run_instance<P>(
                                 window.occluded = occluded;
 
                                 if !occluded {
-                                    window.request_frame();
+                                    window.request_frame("visible");
                                 }
                             }
                             winit::event::WindowEvent::ThemeChanged(theme) => {
@@ -2506,7 +2524,7 @@ async fn run_instance<P>(
                             let modifiers = window.state.modifiers();
 
                             if window.state.update(&program, &window.raw, &window_event) {
-                                window.request_frame();
+                                window.request_frame("window event");
                             }
 
                             // winit tells every other platform's widgets itself.
@@ -2802,7 +2820,8 @@ async fn run_instance<P>(
                                 );
 
                             #[cfg(feature = "unconditional-rendering")]
-                            window.request_redraw(window::RedrawRequest::NextFrame);
+                            window
+                                .request_redraw(window::RedrawRequest::NextFrame, "unconditional");
 
                             if ui_state.is_auto_focus_pending() {
                                 auto_focus_requested = true;
@@ -2831,7 +2850,7 @@ async fn run_instance<P>(
                                     window.update_mouse(mouse_interaction);
 
                                     #[cfg(not(feature = "unconditional-rendering"))]
-                                    window.request_redraw(_redraw_request);
+                                    window.request_redraw(_redraw_request, "events");
 
                                     if let Some(ref mut comp) = compositor {
                                         resolve_dnd_icon_elements::<P, _>(
@@ -2855,6 +2874,9 @@ async fn run_instance<P>(
                                     clipboard: mut clipboard_requests,
                                     ..
                                 } => {
+                                    // An outdated tree asks for no frame; drop what its widgets noted.
+                                    let _ = crate::core::frame_trace::take_caller();
+
                                     if let Some(ref mut comp) = compositor {
                                         resolve_dnd_icon_elements::<P, _>(
                                             &mut clipboard_requests,
@@ -2876,6 +2898,7 @@ async fn run_instance<P>(
                                 }
                             }
 
+                            let broadcast = debug::trace::frame::section("broadcast");
                             for (event, status) in window_events.into_iter().zip(statuses) {
                                 if status == crate::core::event::Status::Ignored
                                     && is_palette_shortcut(&event)
@@ -2888,6 +2911,7 @@ async fn run_instance<P>(
                                     status,
                                 });
                             }
+                            drop(broadcast);
 
                             interact_span.finish();
                         }
@@ -2947,6 +2971,9 @@ async fn run_instance<P>(
                                         &mut messages,
                                     );
 
+                                    // Nothing reads this update's redraw request.
+                                    let _ = crate::core::frame_trace::take_caller();
+
                                     // A keyboard popup's keys and focus reach subscriptions
                                     // under its own ID, as a window's do; pointer input stays
                                     // with its widgets.
@@ -2976,12 +3003,13 @@ async fn run_instance<P>(
                                         .iter_mut()
                                         .find(|(wid, _)| *wid == popup.root_window)
                                     {
-                                        root.request_frame();
+                                        root.request_frame("popup");
                                     }
                                 }
                             }
                         }
 
+                        let broadcast = debug::trace::frame::section("broadcast");
                         for (id, event) in events.drain(..) {
                             runtime.broadcast(subscription::Event::Interaction {
                                 window: id,
@@ -2989,6 +3017,7 @@ async fn run_instance<P>(
                                 status: core::event::Status::Ignored,
                             });
                         }
+                        drop(broadcast);
 
                         // If mouse click (or other event) changed focus state, broadcast FocusChanged
                         if take_focus_dirty() {
@@ -3045,6 +3074,7 @@ async fn run_instance<P>(
                                 }
                             }
 
+                            let actions_section = debug::trace::frame::section("actions");
                             for action in actions {
                                 run_action(
                                     action,
@@ -3072,9 +3102,10 @@ async fn run_instance<P>(
                                     &mut pending_announcements,
                                 );
                             }
+                            drop(actions_section);
 
                             for (_id, window) in window_manager.iter_mut() {
-                                window.request_frame();
+                                window.request_frame("messages");
                             }
                         }
 
@@ -3238,6 +3269,18 @@ where
     user_interface
 }
 
+/// The variant of a message for a trace; empty unless the `frame-trace` feature makes
+/// messages `Debug`.
+#[cfg(feature = "frame-trace")]
+fn message_name<M: program::message::MaybeDebug>(message: &M) -> String {
+    debug::trace::frame::variant(message)
+}
+
+#[cfg(not(feature = "frame-trace"))]
+fn message_name<M>(_message: &M) -> String {
+    String::new()
+}
+
 fn update<P: Program, E: Executor>(
     program: &mut program::Instance<P>,
     runtime: &mut Runtime<E, Proxy<P::Message>, Action<P::Message>>,
@@ -3245,6 +3288,7 @@ fn update<P: Program, E: Executor>(
 ) -> Vec<Action<P::Message>>
 where
     P::Theme: theme::Base,
+    P::Message: program::message::MaybeDebug,
 {
     use futures::futures;
 
@@ -3253,6 +3297,8 @@ where
 
     while !messages.is_empty() {
         for message in messages.drain(..) {
+            let _update =
+                debug::trace::frame::section_with(|| format!("update {}", message_name(&message)));
             let task = runtime.enter(|| program.update(message));
 
             if let Some(mut stream) = runtime::task::into_stream(task) {
@@ -3283,10 +3329,12 @@ where
         messages.append(&mut outputs);
     }
 
+    let subscription_section = debug::trace::frame::section("subscription");
     let subscription = runtime.enter(|| program.subscription());
     let recipes = subscription::into_recipes(subscription.map(Action::Output));
 
     runtime.track(recipes);
+    drop(subscription_section);
 
     actions
 }
@@ -3377,7 +3425,7 @@ where
         window.surface =
             Some(compositor.create_surface(window.raw.clone(), size.width, size.height));
         window.surface_version = window.state.surface_version();
-        window.request_frame();
+        window.request_frame("new surface");
     }
 
     Ok(compositor)
@@ -3978,7 +4026,7 @@ fn run_action<'a, P, C>(
             }
             window::Action::RedrawAll => {
                 for (_id, window) in window_manager.iter_mut() {
-                    window.request_frame();
+                    window.request_frame("redraw all");
                 }
             }
             window::Action::RelayoutAll => {
@@ -3990,7 +4038,7 @@ fn run_action<'a, P, C>(
                         );
                     }
 
-                    window.request_frame();
+                    window.request_frame("relayout");
                 }
             }
             window::Action::EmbedToplevelByPid(
@@ -4320,7 +4368,7 @@ fn run_action<'a, P, C>(
                         &window.raw,
                         &winit::event::WindowEvent::ThemeChanged(theme),
                     ) {
-                        window.request_frame();
+                        window.request_frame("theme");
                     }
                 }
             }
@@ -4357,7 +4405,7 @@ fn run_action<'a, P, C>(
 
             // Redraw all windows
             for (_, window) in window_manager.iter_mut() {
-                window.request_frame();
+                window.request_frame("theme");
             }
         }
         Action::Image(action) => match action {
@@ -4400,7 +4448,7 @@ fn run_action<'a, P, C>(
                     build_user_interface(program, cache, &mut window.renderer, size, id),
                 );
 
-                window.request_frame();
+                window.request_frame("rebuild");
             }
         }
         Action::Announce(text) => {
@@ -4617,7 +4665,7 @@ fn run_action<'a, P, C>(
                                     });
 
                                     if let Some(root) = window_manager.get_mut(root_window) {
-                                        root.request_frame();
+                                        root.request_frame("popup");
                                     }
                                 }
                             }
@@ -5111,6 +5159,20 @@ fn merge_control_flow(
 fn first_present() {
     static MARKED: std::sync::Once = std::sync::Once::new();
     MARKED.call_once(|| debug::trace::mark("first present"));
+}
+
+/// The system trace's name for a window event: its kind, and a touch's phase and finger.
+fn input_name(event: &winit::event::WindowEvent) -> String {
+    match event {
+        winit::event::WindowEvent::Touch(touch) => {
+            format!("input touch {:?} {}", touch.phase, touch.id)
+        }
+        _ => {
+            let text = debug::trace::frame::short(event);
+            let kind = text.split(['(', ' ', '{']).next().unwrap_or_default();
+            format!("input {kind}")
+        }
+    }
 }
 
 #[cfg(test)]

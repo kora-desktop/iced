@@ -13,6 +13,8 @@ keywords.workspace = true
 [features]
 enable = ["dep:iced_beacon"]
 hot = ["enable", "dep:cargo-hot"]
+# Per-frame sections and marks in the system trace, for profiling builds.
+frame-trace = ["iced_core/frame-trace"]
 
 [build-dependencies]
 cc = "1"
