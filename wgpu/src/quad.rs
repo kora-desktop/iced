@@ -1093,7 +1093,7 @@ mod tests {
                     solid(b, SCREEN, Color::BLACK, |q| {
                         q.border_widths = [1.0; 4];
                         q.border_color = color::pack(Color::WHITE);
-                    })
+                    });
                 }),
             ),
             (
@@ -1102,7 +1102,7 @@ mod tests {
                     solid(b, SCREEN, Color::BLACK, |q| {
                         q.shadow_color = color::pack(Color::BLACK);
                         q.shadow_blur_radius = 4.0;
-                    })
+                    });
                 }),
             ),
             (
@@ -1116,7 +1116,7 @@ mod tests {
                         },
                         Color::BLACK,
                         |_| {},
-                    )
+                    );
                 }),
             ),
             (
