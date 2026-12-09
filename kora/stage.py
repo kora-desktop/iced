@@ -174,6 +174,12 @@ def dep_tables(doc):
 def rewrite_manifest(path, fork, pins):
     version = FORKS[fork][0]
     doc = tomlkit.parse(path.read_text())
+    # A crate's dev-dependency on itself only turns on features for its tests, and
+    # cargo cannot resolve it before this version is on crates.io.
+    own = doc.get("package", {}).get("name")
+    dev = doc.get("dev-dependencies", {})
+    for key in [k for k, d in dev.items() if (d.get("package", k) if hasattr(d, "get") else k) == own]:
+        del dev[key]
     for table in dep_tables(doc):
         for key in list(table.keys()):
             rewrite_dep(table, key, fork, pins)
