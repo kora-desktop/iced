@@ -1130,6 +1130,32 @@ mod tests {
     }
 
     #[test]
+    fn a_snapped_edge_on_a_half_pixel_rounds_as_the_shader_does() {
+        // The shader snaps an edge to round(edge + 0.001), and WGSL rounds a half to even.
+        let landing_on = |half: f32| {
+            (-8..=8)
+                .map(|step| f32::from_bits((half - 0.001).to_bits().wrapping_add_signed(step)))
+                .find(|edge| edge + 0.001 == half)
+                .expect("an edge that lands on the half")
+        };
+        let cases = [
+            // 2.5 rounds to 2: the third column is left unpainted.
+            (2.5, 3.0, false),
+            // 3.5 rounds to 4: the fourth column is painted.
+            (3.5, 4.0, true),
+        ];
+
+        for (half, width, covers) in cases {
+            let mut batch = Batch::default();
+            let size = Rectangle::new([0.0, 0.0].into(), [landing_on(half), 4.0].into());
+            solid(&mut batch, size, Color::BLACK, |quad| quad.snap = 1);
+            let target = Rectangle::new([0.0, 0.0].into(), [width, 4.0].into());
+
+            assert_eq!(batch.ground(1.0, target).is_some(), covers, "{half}");
+        }
+    }
+
+    #[test]
     fn a_ground_after_other_kinds_is_drawn() {
         let mut batch = Batch::default();
         let gradient = crate::core::gradient::Linear::new(0.0)
