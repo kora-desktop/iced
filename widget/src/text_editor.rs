@@ -904,6 +904,8 @@ pub struct State<Highlighter: text::Highlighter> {
     /// Whether text will be selected once the app performs the actions of the keys pressed
     /// since the last view, all of which may come before it performs the first.
     has_selection: Option<bool>,
+    /// The text last published as the primary selection.
+    primary: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -979,6 +981,7 @@ where
             highlighter_settings: self.highlighter_settings.clone(),
             highlighter_format_address: self.highlighter_format as usize,
             has_selection: None,
+            primary: None,
         })
     }
 
@@ -1073,6 +1076,14 @@ where
         if self.content.take_pending_focus() && state.focus.is_none() {
             state.focus = Some(Focus::now());
             shell.request_redraw();
+        }
+
+        if crate::text_input::ends_selection(event) {
+            let selected = state.focus.as_ref().and_then(|_| self.content.selection());
+
+            if let Some(text) = crate::text_input::publish_primary(&mut state.primary, selected) {
+                shell.write_primary(text);
+            }
         }
 
         let is_redraw = matches!(event, Event::Window(window::Event::RedrawRequested(_now)),);
