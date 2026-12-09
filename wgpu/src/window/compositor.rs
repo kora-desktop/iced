@@ -922,6 +922,15 @@ fn lost(health: &crate::Health) -> Result<(), compositor::SurfaceError> {
     Ok(())
 }
 
+/// Whether asking `surface` for its next drawable would block now.
+#[cfg(target_os = "ios")]
+#[allow(unsafe_code)]
+fn drawable_would_wait(surface: &wgpu::Surface<'static>) -> bool {
+    // SAFETY: the surface is only read.
+    unsafe { surface.as_hal::<wgpu::hal::api::Metal>() }
+        .is_some_and(|surface| surface.drawable_would_wait())
+}
+
 /// Presents the given primitives with the given [`Compositor`].
 pub fn present(
     renderer: &mut Renderer,
@@ -934,11 +943,7 @@ pub fn present(
     lost(&health)?;
 
     #[cfg(target_os = "ios")]
-    if super::drawable_gate::should_skip(|| {
-        // SAFETY: the surface is only read.
-        unsafe { surface.as_hal::<wgpu::hal::api::Metal>() }
-            .is_some_and(|surface| surface.drawable_would_wait())
-    }) {
+    if super::drawable_gate::should_skip(|| drawable_would_wait(surface)) {
         crate::debug::trace::frame::mark("drawable skip");
         return Err(compositor::SurfaceError::Timeout);
     }
