@@ -2950,10 +2950,14 @@ impl core::Renderer for Renderer {
         self.blur_state.clear();
     }
 
-    fn start_opacity(&mut self, _bounds: Rectangle, opacity: f32) {
+    fn start_opacity(&mut self, bounds: Rectangle, opacity: f32) {
         match self.groups.start(opacity) {
             graphics::opacity::Start::Pass => {}
             graphics::opacity::Start::Composite => {
+                crate::gpu_stats::with(|s| {
+                    let b = bounds * self.layers.transformation();
+                    s.groups.push(format!("opacity={opacity:.2} at {:.0},{:.0} {:.0}x{:.0}", b.x, b.y, b.width, b.height));
+                });
                 self.groups.fill_picture();
                 self.layers.split();
                 self.groups.open(self.layers.active_count() - 1);
@@ -2997,6 +3001,9 @@ impl core::Renderer for Renderer {
         match self.groups.start_stretch(stretch) {
             graphics::opacity::Start::Pass => {}
             graphics::opacity::Start::Composite => {
+                crate::gpu_stats::with(|s| {
+                    s.groups.push(format!("stretch {intensity:?} at {:.0},{:.0} {:.0}x{:.0}", bounds.x, bounds.y, bounds.width, bounds.height));
+                });
                 self.groups.fill_picture();
                 self.layers.split();
                 self.groups.open(self.layers.active_count() - 1);

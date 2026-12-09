@@ -31,6 +31,7 @@ pub struct Stats {
     pub image_uploads: u32,
     pub image_upload_bytes: u64,
     pub big: Vec<String>,
+    pub groups: Vec<String>,
 }
 
 thread_local! {
@@ -129,7 +130,7 @@ pub fn finish() {
         let glyph_px = glyph_px as f64;
         let blended = shaded - s.mid_opaque_px + glyph_px;
         let line = format!(
-            "GPUSTATS passes={} mesh_layers={} meshes={} mesh={:.3} msaa={} prim_breaks={} glyphs={} glyph={:.3} blended={:.2} text_prepares={} text_up={}/{}B image_up={}/{}B draws={} solids={} runs={} mid_opaque={:.2} mid_blend={:.2} edge={:.2} full={:.2} full_fx={:.2} grad={:.2} panel={:.2} images={} image={:.2} text_layers={} text_items={} offscreen={} blur={} frame_offscreen={} shaded={:.2} big={:?} pass_sites={:?}",
+            "GPUSTATS passes={} mesh_layers={} meshes={} mesh={:.3} msaa={} prim_breaks={} glyphs={} glyph={:.3} blended={:.2} text_prepares={} text_up={}/{}B image_up={}/{}B draws={} solids={} runs={} mid_opaque={:.2} mid_blend={:.2} edge={:.2} full={:.2} full_fx={:.2} grad={:.2} panel={:.2} images={} image={:.2} text_layers={} text_items={} offscreen={} blur={} frame_offscreen={} shaded={:.2} big={:?} pass_sites={:?} groups={:?}",
             s.passes,
             s.mesh_layers,
             s.meshes,
@@ -164,6 +165,7 @@ pub fn finish() {
             (shaded + glyph_px) / v,
             s.big,
             s.pass_sites,
+            s.groups,
         );
         if cfg!(target_os = "android") {
             log::warn!("{line}");
