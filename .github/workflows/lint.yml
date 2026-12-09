@@ -22,3 +22,10 @@ jobs:
     # The WebGPU device is not `Send`: nothing in the renderer may need it to be.
     - name: Check the wgpu renderer for the web
       run: cargo check -p iced_wgpu --target wasm32-unknown-unknown --features geometry,image,svg
+    # std's clock panics in the browser; `.github/wasm/clippy.toml` bans it in web builds.
+    - name: Keep std's clock out of the web build
+      run: >
+        CLIPPY_CONF_DIR=.github/wasm cargo clippy -p iced --target wasm32-unknown-unknown
+        --no-default-features
+        --features wgpu-bare,webgl,tiny-skia,image,svg,canvas,lazy,markdown,web-colors,hinting,advanced-auto-shaping
+        -- -A clippy::all -D clippy::disallowed_methods
