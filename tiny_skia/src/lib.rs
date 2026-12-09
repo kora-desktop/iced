@@ -363,15 +363,6 @@ impl Renderer {
                         continue;
                     }
                     let below = open.last().map_or(damage_bounds, |group| group.damage);
-                    if let Some(picture) = group.region.picture() {
-                        let picture = &pictures[picture];
-                        filter::apply(
-                            &mut canvases.get_mut(open.len()).pixmap,
-                            group::physical_size(picture, scale_factor, size),
-                            &picture.filters,
-                            scale_factor,
-                        );
-                    }
                     let outline = group.region.picture().and_then(|_| {
                         outline(
                             layers,
@@ -381,6 +372,16 @@ impl Renderer {
                             &mut self.engine.text_cache(),
                         )
                     });
+                    if let Some(picture) = group.region.picture() {
+                        let picture = &pictures[picture];
+                        filter::apply(
+                            &mut canvases.get_mut(open.len()).pixmap,
+                            group::physical_size(picture, scale_factor, size),
+                            &picture.filters,
+                            scale_factor,
+                            outline.map(|outline| outline * scale_factor),
+                        );
+                    }
                     let (canvas, target) = canvases.pair(open.len());
                     let source = canvas.pixmap.as_ref();
                     let finish = |target: &mut tiny_skia::PixmapMut<'_>, mask: &mut _| match group

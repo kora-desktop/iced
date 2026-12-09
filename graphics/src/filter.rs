@@ -1,6 +1,6 @@
 //! The filters of a group, worked out the same way for every renderer.
 use crate::core::renderer::Filter;
-use crate::core::{Color, Vector};
+use crate::core::{Color, Rectangle, Vector};
 
 /// How many filters a group may have.
 pub const MAX_FILTERS: usize = 16;
@@ -43,13 +43,36 @@ impl Step {
 }
 
 /// Where a drop shadow blurred by `sigma` lands, `offset` pixels from what
-/// casts it: a browser moves a sharp one by whole pixels.
+/// casts it: a browser puts a sharp one's box on whole pixels, rounding half up.
 pub fn shadow_offset(offset: Vector, sigma: f32) -> Vector {
     if crate::core::css::ENABLED && sigma <= 0.0 {
-        Vector::new(offset.x.round(), offset.y.round())
+        Vector::new((offset.x + 0.5).floor(), (offset.y + 0.5).floor())
     } else {
         offset
     }
+}
+
+/// Which pixels a sharp shadow moved part of a pixel resamples, given
+/// `content`, around what the picture holds in its pixels. A browser fills
+/// the box [`shadow_offset`] moves them to, sampling `offset` back and taking
+/// the edge pixels of the box for any sample past them.
+pub fn shadow_box(offset: Vector, sigma: f32, content: Option<Rectangle>) -> Option<Rectangle> {
+    let content = content?;
+    if !crate::core::css::ENABLED || sigma > 0.0 || shadow_offset(offset, sigma) == offset {
+        return None;
+    }
+    let (left, top) = (content.x.round(), content.y.round());
+    let (right, bottom) = (
+        (content.x + content.width).round(),
+        (content.y + content.height).round(),
+    );
+
+    (right > left && bottom > top).then(|| {
+        Rectangle::new(
+            crate::core::Point::new(left, top),
+            crate::core::Size::new(right - left, bottom - top),
+        )
+    })
 }
 
 /// What to do for `filters`, with every length `scale` times as long.

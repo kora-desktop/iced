@@ -348,16 +348,22 @@ impl Pass {
                         wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                     ));
                 }
+                let outline = compositor.outlines.get(index).copied().flatten();
                 if !picture.filters.is_empty() {
-                    let size = physical_size(picture, compositor.viewport.scale_factor());
+                    let scale_factor = compositor.viewport.scale_factor();
+                    let size = physical_size(picture, scale_factor);
                     target = Filters {
                         pool,
                         compositor,
                         encoder,
                     }
-                    .run(target, size, &picture.filters);
+                    .run(
+                        target,
+                        size,
+                        &picture.filters,
+                        outline.map(|outline| outline * scale_factor),
+                    );
                 }
-                let outline = compositor.outlines.get(index).copied().flatten();
                 self.composite(picture, outline, &target, pool, compositor, encoder);
             } else {
                 if self

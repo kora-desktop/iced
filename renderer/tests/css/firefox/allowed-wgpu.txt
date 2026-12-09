@@ -132,7 +132,7 @@ gradients-more@1.5 0
 gradients-more@2 27
 filters-more@1 0
 filters-more@1.25 0
-filters-more@1.5 13
+filters-more@1.5 0
 filters-more@2 0
 moves@1 0
 moves@1.25 0

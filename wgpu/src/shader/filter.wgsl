@@ -15,6 +15,9 @@ struct Uniforms {
     // x: what to do. y: source pixels to a target pixel. z: the standard
     // deviation. w: whether the colors are linear.
     params: vec4<f32>,
+    // The box, left top right bottom, a sharp shadow moved part of a pixel is
+    // resampled in; empty for any other.
+    within: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -103,5 +106,19 @@ fn fs_main(@builtin(position) target_position: vec4<f32>) -> @location(0) vec4<f
         return blur(position);
     }
     let color = source(position);
-    return color + u.color * shadow(position - u.source.zw) * (1.0 - color.a);
+    return color + u.color * under(position) * (1.0 - color.a);
+}
+
+// The shadow under a pixel. A sharp one moved part of a pixel fills its box
+// moved by whole pixels, sampled back and held at the box's edge pixels.
+fn under(position: vec2<f32>) -> f32 {
+    let within = u.within;
+    if (within.z <= within.x) {
+        return shadow(position - u.source.zw);
+    }
+    let back = position - floor(u.source.zw + 0.5);
+    if (any(back < within.xy) || any(back > within.zw)) {
+        return 0.0;
+    }
+    return shadow(clamp(position - u.source.zw, within.xy + 0.5, within.zw - 0.5));
 }

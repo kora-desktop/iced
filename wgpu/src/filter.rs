@@ -1,5 +1,5 @@
 //! The filters of a group (see [`crate::graphics::filter`]).
-use crate::core::Size;
+use crate::core::{Rectangle, Size};
 use crate::graphics::filter::Step;
 use crate::graphics::{self, color};
 use crate::group::{Compositor, Pool, Target};
@@ -17,6 +17,7 @@ struct Uniforms {
     color: [f32; 4],
     source: [f32; 4],
     params: [f32; 4],
+    within: [f32; 4],
 }
 
 const COPY: f32 = 0.0;
@@ -125,9 +126,16 @@ pub struct Filters<'a, 'b> {
 }
 
 impl Filters<'_, '_> {
-    /// Runs `steps` on the top left corner of a target. Returns where the
-    /// result is.
-    pub fn run(&mut self, mut source: Target, size: Size<u32>, steps: &[Step]) -> Target {
+    /// Runs `steps` on the top left corner of a target, around whose
+    /// `content` a sharp shadow is cut (see [`graphics::filter::shadow_box`]).
+    /// Returns where the result is.
+    pub fn run(
+        &mut self,
+        mut source: Target,
+        size: Size<u32>,
+        steps: &[Step],
+        content: Option<Rectangle>,
+    ) -> Target {
         let scale = self.compositor.viewport.scale_factor();
 
         for step in steps {
@@ -156,11 +164,24 @@ impl Filters<'_, '_> {
                     let copy = self.pass(source.view(), source.view(), size, size, copy(1.0));
                     let cast = self.blur(copy, size, sigma * scale);
                     let [r, g, b, a] = color::pack(color).components();
-                    let offset = graphics::filter::shadow_offset(offset * scale, sigma);
+                    let offset = offset * scale;
+                    let within = graphics::filter::shadow_box(offset, sigma, content);
+                    let offset = match within {
+                        Some(_) => offset,
+                        None => graphics::filter::shadow_offset(offset, sigma),
+                    };
                     let uniforms = Uniforms {
                         color: [r * a, g * a, b * a, a],
                         source: [0.0, 0.0, offset.x, offset.y],
                         params: [SHADOW, 1.0, 0.0, 0.0],
+                        within: within.map_or([0.0; 4], |within| {
+                            [
+                                within.x,
+                                within.y,
+                                within.x + within.width,
+                                within.y + within.height,
+                            ]
+                        }),
                         ..Uniforms::default()
                     };
                     let out = self.pass(source.view(), cast.view(), size, size, uniforms);
