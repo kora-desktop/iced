@@ -936,7 +936,7 @@ pub fn present(
     // The frame in flight goes first: a GL surface has one texture, and our writes to the
     // queue would otherwise go out with it.
     let raster = std::sync::Arc::clone(&renderer.engine.raster);
-    let wait_start = std::time::Instant::now();
+    let wait_start = crate::core::time::Instant::now();
     crate::debug::trace::frame::with_section("raster wait", || raster.wait());
     let waited = wait_start.elapsed();
 
@@ -958,7 +958,7 @@ pub fn present(
     // broken pipe panics (EPIPE / os error 32) that surface operations
     // can trigger during rapid maximize/unmaximize transitions.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let acquire_start = std::time::Instant::now();
+        let acquire_start = crate::core::time::Instant::now();
         let acquired = {
             let _acquire = crate::debug::trace::frame::section("acquire");
             surface.get_current_texture()
@@ -970,7 +970,7 @@ pub fn present(
                 let view = &frame
                     .texture
                     .create_view(&wgpu::TextureViewDescriptor::default());
-                let record_start = std::time::Instant::now();
+                let record_start = crate::core::time::Instant::now();
 
                 if raster.running() {
                     let commands = {
@@ -1028,7 +1028,7 @@ pub fn present(
 
                 // Present the frame
                 on_pre_present();
-                let swap_start = std::time::Instant::now();
+                let swap_start = crate::core::time::Instant::now();
                 let present = crate::debug::trace::frame::section("queue present");
                 renderer.engine.queue.present(frame);
                 drop(present);
