@@ -14,6 +14,23 @@ pub fn with<T>(name: &str, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// Whether a system trace records the app right now.
+pub fn enabled() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        // SAFETY: a plain NDK call with no arguments.
+        unsafe { ffi::ATrace_isEnabled() }
+    }
+    #[cfg(target_os = "ios")]
+    {
+        ios::enabled()
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        false
+    }
+}
+
 /// Marks an instant called `name`, such as a window's first frame on screen.
 pub fn mark(name: &str) {
     #[cfg(target_os = "ios")]
@@ -32,6 +49,18 @@ pub struct Section {
     open: bool,
     #[cfg(target_os = "ios")]
     id: u64,
+}
+
+impl Section {
+    /// A section that records nothing.
+    pub fn idle() -> Self {
+        Self {
+            #[cfg(target_os = "android")]
+            open: false,
+            #[cfg(target_os = "ios")]
+            id: 0,
+        }
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -103,7 +132,7 @@ mod ios {
         fn iced_signpost_event(name: *const c_char);
     }
 
-    fn enabled() -> bool {
+    pub(super) fn enabled() -> bool {
         // SAFETY: a plain os_signpost check with no arguments.
         unsafe { iced_signpost_enabled() }
     }
@@ -123,7 +152,10 @@ mod ios {
     }
 
     pub(super) fn end(id: u64) {
-        // SAFETY: ends the interval `begin` returned, or does nothing for 0.
+        if id == 0 {
+            return;
+        }
+        // SAFETY: ends the interval `begin` returned.
         unsafe { iced_signpost_end(id) }
     }
 
@@ -134,5 +166,168 @@ mod ios {
         let name = c_name(name);
         // SAFETY: as in `begin`.
         unsafe { iced_signpost_event(name.as_ptr()) }
+    }
+}
+
+/// Per-frame sections and marks, for profiling builds.
+///
+/// They are compiled in only with the `frame-trace` feature. Without it every function here is
+/// empty and builds no name, so the calls in the frame loop cost nothing.
+pub mod frame {
+    use super::Section;
+
+    /// Starts a section called `name`.
+    #[cfg(feature = "frame-trace")]
+    pub fn section(name: &str) -> Section {
+        super::section(name)
+    }
+
+    /// Starts a section whose name is built only while a trace records the app.
+    #[cfg(feature = "frame-trace")]
+    pub fn section_with(name: impl FnOnce() -> String) -> Section {
+        if super::enabled() {
+            super::section(&name())
+        } else {
+            Section::idle()
+        }
+    }
+
+    /// Runs `f` inside a section called `name`.
+    #[cfg(feature = "frame-trace")]
+    pub fn with_section<T>(name: &str, f: impl FnOnce() -> T) -> T {
+        super::with(name, f)
+    }
+
+    /// Marks an instant called `name`.
+    #[cfg(feature = "frame-trace")]
+    pub fn mark(name: &str) {
+        super::mark(name);
+    }
+
+    /// Marks an instant whose name is built only while a trace records the app.
+    #[cfg(feature = "frame-trace")]
+    pub fn mark_with(name: impl FnOnce() -> String) {
+        if super::enabled() {
+            super::mark(&name());
+        }
+    }
+
+    /// Starts a section called `name`.
+    #[cfg(not(feature = "frame-trace"))]
+    #[inline(always)]
+    pub fn section(_name: &str) -> Section {
+        Section::idle()
+    }
+
+    /// Starts a section whose name is built only while a trace records the app.
+    #[cfg(not(feature = "frame-trace"))]
+    #[inline(always)]
+    pub fn section_with(_name: impl FnOnce() -> String) -> Section {
+        Section::idle()
+    }
+
+    /// Runs `f` inside a section called `name`.
+    #[cfg(not(feature = "frame-trace"))]
+    #[inline(always)]
+    pub fn with_section<T>(_name: &str, f: impl FnOnce() -> T) -> T {
+        f()
+    }
+
+    /// Marks an instant called `name`.
+    #[cfg(not(feature = "frame-trace"))]
+    #[inline(always)]
+    pub fn mark(_name: &str) {}
+
+    /// Marks an instant whose name is built only while a trace records the app.
+    #[cfg(not(feature = "frame-trace"))]
+    #[inline(always)]
+    pub fn mark_with(_name: impl FnOnce() -> String) {}
+
+    /// The start of `value`'s debug text, at most 80 bytes; formatting stops there, so a
+    /// large message costs no more than a small one.
+    pub fn short(value: &impl std::fmt::Debug) -> String {
+        use std::fmt::Write;
+
+        struct Capped(String);
+
+        impl Write for Capped {
+            fn write_str(&mut self, text: &str) -> std::fmt::Result {
+                let room = 80 - self.0.len();
+                if text.len() <= room {
+                    self.0.push_str(text);
+                    return Ok(());
+                }
+                let mut end = room;
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                self.0.push_str(&text[..end]);
+                Err(std::fmt::Error)
+            }
+        }
+
+        let mut capped = Capped(String::with_capacity(80));
+        let _ = write!(capped, "{value:?}");
+        capped.0
+    }
+
+    /// The variant name of `value`'s debug text and, for a variant that holds another, the
+    /// inner one (`Chat(Scroll`): never a field, so no user content reaches a trace.
+    pub fn variant(value: &impl std::fmt::Debug) -> String {
+        let text = short(value);
+        let mut name = String::new();
+        let mut rest = text.as_str();
+        for depth in 0..2 {
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
+                .unwrap_or(rest.len());
+            name.push_str(&rest[..end]);
+            rest = &rest[end..];
+            match rest.strip_prefix('(') {
+                Some(inner)
+                    if depth == 0 && inner.starts_with(|c: char| c.is_ascii_uppercase()) =>
+                {
+                    name.push('(');
+                    rest = inner;
+                }
+                _ => break,
+            }
+        }
+        name
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::frame::variant;
+
+    #[derive(Debug)]
+    #[allow(dead_code)]
+    enum Inner {
+        Scroll(f32),
+        Idle,
+    }
+
+    #[derive(Debug)]
+    #[allow(dead_code)]
+    enum Message {
+        Chat(Inner),
+        Typed(String),
+        Pick { name: String },
+        Tick,
+    }
+
+    #[test]
+    fn variant_names_hold_no_fields() {
+        assert_eq!(variant(&Message::Chat(Inner::Scroll(3.0))), "Chat(Scroll");
+        assert_eq!(variant(&Message::Chat(Inner::Idle)), "Chat(Idle");
+        assert_eq!(variant(&Message::Typed("secret".into())), "Typed");
+        assert_eq!(
+            variant(&Message::Pick {
+                name: "secret".into()
+            }),
+            "Pick"
+        );
+        assert_eq!(variant(&Message::Tick), "Tick");
     }
 }

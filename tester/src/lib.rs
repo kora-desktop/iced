@@ -144,6 +144,12 @@ enum Outcome {
 /// The message of a [`Tester`].
 pub struct Message<P: Program>(Tick<P>);
 
+impl<P: Program> std::fmt::Debug for Message<P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Message")
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Event {
     ViewportChanged(Size),

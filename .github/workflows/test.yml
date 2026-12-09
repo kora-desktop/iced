@@ -42,3 +42,16 @@ jobs:
         for renderer in tiny-skia wgpu; do
           diff -u renderer/tests/css/firefox/allowed-$renderer.txt target/tmp/firefox-$renderer.txt || true
         done
+  frame-trace:
+    runs-on: ubuntu-latest
+    name: frame-trace markers
+    steps:
+    - uses: hecrj/setup-rust-action@v2
+      with:
+        rust-version: 1.95.0
+    - uses: actions/checkout@master
+    - name: Test the frame-trace markers
+      run: >-
+        cargo test -p iced_core -p iced_debug --lib
+        --features iced_core/frame-trace,iced_debug/frame-trace
+        -- frame_trace trace::

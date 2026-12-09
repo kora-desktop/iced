@@ -17,6 +17,8 @@ workspace = true
 [features]
 a11y = ["iced_runtime/a11y"]
 debug = []
+# Names each message in a profiling trace, so the message type must be Debug.
+frame-trace = []
 time-travel = []
 
 [dependencies]

@@ -22,6 +22,7 @@ pub mod dnd;
 pub mod event;
 pub mod focus;
 pub mod font;
+pub mod frame_trace;
 pub mod gradient;
 pub mod image;
 pub mod input_method;
