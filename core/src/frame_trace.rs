@@ -24,7 +24,7 @@ thread_local! {
 /// last call.
 #[cfg(feature = "frame-trace")]
 pub fn take_caller() -> Option<&'static Location<'static>> {
-    ASKED.with(|asked| asked.take()).map(|(_, caller)| caller)
+    ASKED.with(std::cell::Cell::take).map(|(_, caller)| caller)
 }
 
 /// Returns and forgets the code whose request for the next frame was the earliest since the
