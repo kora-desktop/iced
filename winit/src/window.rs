@@ -23,6 +23,35 @@ use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::monitor::MonitorHandle;
 
 use std::collections::BTreeMap;
+
+/// Creates the surface of `window`. On Android it tells winit when each frame is queued, which
+/// paces redraws before API 33: the raster thread queues frames after their redraw ends.
+pub(crate) fn create_surface<C: Compositor>(
+    compositor: &mut C,
+    window: &Arc<winit::window::Window>,
+    width: u32,
+    height: u32,
+) -> C::Surface {
+    #[allow(unused_mut)]
+    let mut surface = compositor.create_surface(window.clone(), width, height);
+
+    #[cfg(target_os = "android")]
+    {
+        use winit::platform::android::WindowExtAndroid;
+
+        let window = Arc::downgrade(window);
+        compositor.on_frame_queued(
+            &mut surface,
+            Arc::new(move || {
+                if let Some(window) = window.upgrade() {
+                    window.frame_queued();
+                }
+            }),
+        );
+    }
+
+    surface
+}
 use std::sync::Arc;
 
 pub struct WindowManager<P, C>
@@ -60,8 +89,7 @@ where
         let state = State::new(program, id, &window, system_theme);
         let surface_size = state.physical_size();
         let surface_version = state.surface_version();
-        let surface =
-            compositor.create_surface(window.clone(), surface_size.width, surface_size.height);
+        let surface = create_surface(compositor, &window, surface_size.width, surface_size.height);
         let renderer = compositor.create_renderer();
 
         let _ = self.aliases.insert(window.id(), id);

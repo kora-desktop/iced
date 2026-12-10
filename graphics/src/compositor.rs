@@ -105,6 +105,12 @@ pub trait Compositor: Sized {
         on_pre_present: impl FnOnce(),
     ) -> Result<(), SurfaceError>;
 
+    /// Calls `queued` right after each frame of the [`Surface`] is queued for the display, on
+    /// the thread that queues it, which may not be the program's. Does nothing by default.
+    ///
+    /// [`Surface`]: Self::Surface
+    fn on_frame_queued(&mut self, _surface: &mut Self::Surface, _queued: FrameQueued) {}
+
     /// Screenshots the current [`Renderer`] primitives to an offscreen texture, and returns the bytes of
     /// the texture ordered as `RGBA` in the `sRGB` color space.
     ///
@@ -116,6 +122,9 @@ pub trait Compositor: Sized {
         background_color: Color,
     ) -> Vec<u8>;
 }
+
+/// What [`Compositor::on_frame_queued`] calls.
+pub type FrameQueued = std::sync::Arc<dyn Fn() + Send + Sync>;
 
 /// A window that can be used in a [`Compositor`].
 ///

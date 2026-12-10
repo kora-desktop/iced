@@ -15,6 +15,8 @@ pub(crate) struct Frame {
     pub commands: wgpu::CommandBuffer,
     pub texture: wgpu::SurfaceTexture,
     pub health: Arc<Health>,
+    /// Called once the frame is queued for the display.
+    pub queued: Option<crate::graphics::compositor::FrameQueued>,
 }
 
 /// Why the raster thread dropped a frame, for the next present to report.
@@ -183,6 +185,18 @@ impl Drop for Done<'_> {
     }
 }
 
+/// Queues a frame for the display with `present`, then calls `queued`, on the calling thread.
+pub(crate) fn queue_then_tell(
+    present: impl FnOnce(),
+    queued: Option<crate::graphics::compositor::FrameQueued>,
+) {
+    present();
+
+    if let Some(queued) = queued {
+        queued();
+    }
+}
+
 /// Submits and presents `frame` on the calling thread.
 pub(crate) fn present(frame: Frame) -> Option<Failure> {
     let Frame {
@@ -190,6 +204,7 @@ pub(crate) fn present(frame: Frame) -> Option<Failure> {
         commands,
         texture,
         health,
+        queued,
     } = frame;
 
     let out_of_memory = health.out_of_memory_count();
@@ -203,7 +218,10 @@ pub(crate) fn present(frame: Frame) -> Option<Failure> {
             return Some(Failure::OutOfMemory);
         }
 
-        crate::debug::trace::frame::with_section("queue present", || queue.present(texture));
+        queue_then_tell(
+            || crate::debug::trace::frame::with_section("queue present", || queue.present(texture)),
+            queued,
+        );
         None
     }));
 
@@ -266,4 +284,42 @@ fn property() -> Option<String> {
 #[cfg(not(target_os = "android"))]
 fn property() -> Option<String> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::queue_then_tell;
+
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn a_frame_is_told_queued_right_after_it_is_presented() {
+        let steps = Arc::new(Mutex::new(Vec::new()));
+        let told = Arc::clone(&steps);
+
+        queue_then_tell(
+            || steps.lock().unwrap().push("present"),
+            Some(Arc::new(move || told.lock().unwrap().push("queued"))),
+        );
+
+        assert_eq!(*steps.lock().unwrap(), ["present", "queued"]);
+    }
+
+    #[test]
+    fn a_frame_is_told_queued_on_the_thread_that_presents_it() {
+        let thread = Arc::new(Mutex::new(None));
+        let told = Arc::clone(&thread);
+        let queued: crate::graphics::compositor::FrameQueued = Arc::new(move || {
+            *told.lock().unwrap() = Some(std::thread::current().id());
+        });
+
+        let raster = std::thread::spawn(move || {
+            queue_then_tell(|| {}, Some(queued));
+            std::thread::current().id()
+        })
+        .join()
+        .unwrap();
+
+        assert_eq!(*thread.lock().unwrap(), Some(raster));
+    }
 }
