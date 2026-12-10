@@ -209,6 +209,19 @@ where
         delegate!(self, renderer, renderer.draw_backdrop_filter(filter));
     }
 
+    fn draw_backdrop_filters(
+        &mut self,
+        bounds: Rectangle,
+        border_radius: [f32; 4],
+        filters: &[core::renderer::Filter],
+    ) {
+        delegate!(
+            self,
+            renderer,
+            renderer.draw_backdrop_filters(bounds, border_radius, filters)
+        );
+    }
+
     fn has_post_blur_content(&self) -> bool {
         delegate!(self, renderer, renderer.has_post_blur_content())
     }
