@@ -200,6 +200,8 @@ pub struct Pass {
     sampled: bool,
     frame: Size<u32>,
     open: Vec<Open>,
+    /// The layer whose groups are open already.
+    opened: Option<usize>,
 }
 
 impl Pass {
@@ -217,6 +219,7 @@ impl Pass {
             sampled,
             frame: viewport.physical_size(),
             open: Vec::new(),
+            opened: None,
         }
     }
 
@@ -258,7 +261,56 @@ impl Pass {
 
     /// Whether a group starts at `layer`.
     pub fn opens_at(&self, layer: usize) -> bool {
-        self.walk.opening(layer).next().is_some()
+        self.opened != Some(layer) && self.walk.opening(layer).next().is_some()
+    }
+
+    /// Closes the innermost groups that end by `layer` and are drawn straight
+    /// onto the target below: they need no pass of their own.
+    pub fn close_direct(&mut self, layer: usize) {
+        while self
+            .open
+            .last()
+            .is_some_and(|open| open.region.end <= layer && open.target.is_none())
+        {
+            let _ = self.open.pop();
+        }
+    }
+
+    /// Opens the groups that start at `layer` when every one is drawn
+    /// straight onto the target below, so that the pass goes on. Returns
+    /// whether it did.
+    pub fn open_direct(&mut self, layer: usize, compositor: Compositor<'_>) -> bool {
+        let scissor = |region: &Region| {
+            region
+                .picture()
+                .and_then(|picture| compositor.direct.get(picture).copied().flatten())
+        };
+        if self.closes_at(layer)
+            || !self.opens_at(layer)
+            || !self
+                .walk
+                .opening(layer)
+                .all(|region| scissor(region).is_some())
+        {
+            return false;
+        }
+        self.opened = Some(layer);
+        for region in self.walk.opening(layer) {
+            self.open.push(Open {
+                region: *region,
+                target: None,
+                scissor: scissor(region).unwrap_or_default(),
+                fresh: false,
+            });
+        }
+        true
+    }
+
+    /// Closes and opens the groups at `layer` drawn straight onto the target
+    /// below, as far as no group with a texture of its own comes first.
+    pub fn step_direct(&mut self, layer: usize, compositor: Compositor<'_>) {
+        self.close_direct(layer);
+        let _ = self.open_direct(layer, compositor);
     }
 
     /// Whether a group ends by `layer`.
@@ -449,6 +501,10 @@ impl Pass {
 
     /// Opens the groups that start at `layer`, outermost first.
     pub fn open(&mut self, layer: usize, pool: &mut Pool, compositor: Compositor<'_>) {
+        if self.opened == Some(layer) {
+            return;
+        }
+        self.opened = Some(layer);
         for region in self.walk.opening(layer) {
             if let Some(scissor) = region
                 .picture()

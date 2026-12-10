@@ -324,6 +324,13 @@ fn gradient_conic(
 
 @fragment
 fn gradient_fs_main(input: GradientVertexOutput) -> @location(0) vec4<f32> {
+    // css:begin
+    return gradient_main(input) * globals.opacity;
+    // css:end
+    // css:off     return gradient_main(input);
+}
+
+fn gradient_main(input: GradientVertexOutput) -> vec4<f32> {
     let local_pos = to_local(input.position.xy);
     let colors = array<vec4<f32>, 4>(
         unpack_color(input.colors_1.xy),
