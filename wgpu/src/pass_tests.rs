@@ -392,3 +392,125 @@ fn turned_faded_boxes_stay_in_the_pass_of_the_frame() {
         assert!(apart <= 8, "{apart} apart at {scale}");
     }
 }
+
+mod meshes {
+    use super::*;
+    use crate::core::Transformation;
+    use crate::graphics::color;
+    use crate::graphics::mesh::{self, Indexed, Mesh, Renderer as _, SolidVertex2D};
+
+    /// A slanted triangle in `bounds`, so its edges are antialiased.
+    fn wedge(renderer: &mut Renderer, bounds: Rectangle, color: Color) {
+        let vertex = |x: f32, y: f32| SolidVertex2D {
+            position: [bounds.x + x * bounds.width, bounds.y + y * bounds.height],
+            color: color::pack(color),
+        };
+
+        renderer.draw_mesh(Mesh::Solid {
+            buffers: Indexed {
+                vertices: vec![vertex(0.1, 0.9), vertex(0.5, 0.05), vertex(0.95, 0.7)],
+                indices: vec![0, 1, 2],
+            },
+            transformation: Transformation::IDENTITY,
+            clip_bounds: Rectangle::INFINITE,
+        });
+    }
+
+    /// Cards with a chart each, one chart drawn over another, and quads above and below.
+    fn charts(renderer: &mut Renderer) {
+        quad(renderer, screen(), 0.0, Color::from_rgb(0.1, 0.1, 0.12));
+
+        for (index, y) in [2.0, 22.0, 42.0].into_iter().enumerate() {
+            let card = Rectangle::new([4.0, y].into(), Size::new(52.0, 18.0));
+            renderer.with_layer(card, |renderer| {
+                quad(renderer, card, 3.0, Color::from_rgb(0.2, 0.2, 0.25));
+                wedge(renderer, card, Color::from_rgba(0.3, 0.8, 0.5, 0.8));
+            });
+
+            // A label over the chart of the second card.
+            if index == 1 {
+                renderer.with_layer(card, |renderer| {
+                    quad(
+                        renderer,
+                        Rectangle::new([10.0, y + 4.0].into(), Size::new(20.0, 6.0)),
+                        2.0,
+                        Color::from_rgb(0.9, 0.9, 0.2),
+                    );
+                });
+            }
+        }
+
+        // A chart across the first two cards draws over them.
+        let across = Rectangle::new([20.0, 10.0].into(), Size::new(30.0, 30.0));
+        renderer.with_layer(across, |renderer| {
+            wedge(renderer, across, Color::from_rgba(0.9, 0.3, 0.4, 0.7));
+        });
+
+        // A cached chart.
+        let cache = mesh::Cache::new(std::sync::Arc::from(vec![Mesh::Solid {
+            buffers: Indexed {
+                vertices: vec![
+                    SolidVertex2D {
+                        position: [0.0, 0.0],
+                        color: color::pack(Color::from_rgb(0.4, 0.5, 1.0)),
+                    },
+                    SolidVertex2D {
+                        position: [16.0, 3.0],
+                        color: color::pack(Color::from_rgb(0.4, 0.5, 1.0)),
+                    },
+                    SolidVertex2D {
+                        position: [5.0, 12.0],
+                        color: color::pack(Color::from_rgb(0.4, 0.5, 1.0)),
+                    },
+                ],
+                indices: vec![0, 1, 2],
+            },
+            transformation: Transformation::IDENTITY,
+            clip_bounds: Rectangle::INFINITE,
+        }]));
+
+        let bounds = Rectangle::new([36.0, 62.0].into(), Size::new(20.0, 16.0));
+        renderer.with_layer(bounds, |renderer| {
+            renderer.with_translation(crate::core::Vector::new(36.0, 62.0), |renderer| {
+                renderer.draw_mesh_cache(cache);
+            });
+        });
+
+        quad(
+            renderer,
+            Rectangle::new([0.0, 58.0].into(), Size::new(60.0, 2.0)),
+            0.0,
+            Color::WHITE,
+        );
+    }
+
+    /// The MSAA passes of the frame, and its pixels.
+    fn pixels(behind: bool, scale: u32) -> (u32, Vec<u8>) {
+        let mut renderer = renderer(false);
+        renderer.triangle.behind = behind;
+        renderer.triangle.passes = 0;
+        charts(&mut renderer);
+        let (_, pixels) = frame(&mut renderer, scale);
+        (renderer.triangle.passes, pixels)
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn charts_drawn_ahead_match_a_pass_per_chart() {
+        for scale in [1, 2] {
+            let (_, ahead) = pixels(false, scale);
+            let (_, behind) = pixels(true, scale);
+
+            assert_eq!(ahead, behind, "scale {scale}");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn charts_apart_share_one_msaa_pass() {
+        // The cards and the cached chart are drawn ahead in one pass; the chart
+        // across two cards takes one of its own.
+        assert_eq!(pixels(false, 2).0, 2);
+        assert_eq!(pixels(true, 2).0, 5);
+    }
+}

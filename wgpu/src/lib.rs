@@ -1263,6 +1263,17 @@ impl Renderer {
 
         let layer_count = self.layers.as_slice().len();
 
+        self.triangle.prerender(
+            &self.engine.triangle_pipeline,
+            encoder,
+            self.layers.as_slice().iter().filter_map(|layer| {
+                (!layer.triangles.is_empty())
+                    .then_some(&layer.triangles)
+                    .zip(physical_bounds.intersection(&(layer.bounds * scale_factor)))
+            }),
+            scale,
+        );
+
         let effects = !(fade_regions.is_empty()
             && scale_regions.is_empty()
             && cached_draw_regions.is_empty()
@@ -1600,7 +1611,19 @@ impl Renderer {
                 quad_layer += 1;
             }
 
-            if !layer.triangles.is_empty() {
+            if !layer.triangles.is_empty()
+                && let Some(layers) = self.triangle.render_in_pass(
+                    &self.engine.triangle_pipeline,
+                    &mut render_pass,
+                    &current,
+                    mesh_layer,
+                    &layer.triangles,
+                    physical_bounds,
+                    scale,
+                )
+            {
+                mesh_layer += layers;
+            } else if !layer.triangles.is_empty() {
                 let _ = ManuallyDrop::into_inner(render_pass);
 
                 let render_span = debug::render(debug::Primitive::Triangle);
@@ -2382,7 +2405,19 @@ impl Renderer {
                 quad_layer += 1;
             }
 
-            if !layer.triangles.is_empty() {
+            if !layer.triangles.is_empty()
+                && let Some(layers) = self.triangle.render_in_pass(
+                    &self.engine.triangle_pipeline,
+                    &mut render_pass,
+                    &target,
+                    mesh_layer,
+                    &layer.triangles,
+                    physical_bounds,
+                    scale,
+                )
+            {
+                mesh_layer += layers;
+            } else if !layer.triangles.is_empty() {
                 let _ = std::mem::ManuallyDrop::into_inner(render_pass);
 
                 mesh_layer += self.triangle.render(
