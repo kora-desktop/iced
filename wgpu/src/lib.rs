@@ -987,7 +987,7 @@ impl Renderer {
             let quads = [&layer.quads, &layer.overlay_quads]
                 .into_iter()
                 .filter(|batch| !batch.is_empty())
-                .map(quad::Batch::bounds)
+                .map(quad::Batch::boxes)
                 .reduce(|all, bounds| Some(all?.union(&bounds?)))
                 .flatten();
 
