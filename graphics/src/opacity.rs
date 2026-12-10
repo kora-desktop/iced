@@ -38,6 +38,9 @@ pub struct Direct {
     pub layout: Transformation,
     /// How many pictures drawn directly hold it, itself included.
     pub depth: usize,
+    /// The opacity folded into what it draws, through every picture around
+    /// it that is drawn directly too.
+    pub opacity: f32,
 }
 
 /// Whether a matrix keeps lines that are apart parallel: no perspective.
@@ -423,11 +426,14 @@ impl Groups {
     /// range through a matrix, flat or with perspective.
     ///
     /// Only a picture that composites plainly qualifies (no opacity, filter,
-    /// blend, mask or tile), and only with every group inside it drawn
-    /// directly too.
+    /// blend, mask or tile), or one that only fades when `folds` says its
+    /// layers draw one thing, whose opacity then multiplies that draw as a
+    /// browser folds it; and only with every group inside it drawn directly
+    /// too.
     pub fn direct(
         &self,
         drawable: impl Fn(std::ops::Range<usize>, bool) -> bool,
+        folds: impl Fn(std::ops::Range<usize>) -> bool,
     ) -> Vec<Option<Direct>> {
         let pictures = self.pictures();
         let regions = &self.regions;
@@ -435,11 +441,15 @@ impl Groups {
             let (o, i) = (&regions[outer], &regions[inner]);
             outer != inner && i.start >= o.start && i.end <= o.end
         };
-        let plain = |region: &Region| {
-            region
-                .picture()
-                .is_some_and(|picture| pictures[picture].plain())
-        };
+        let eligible: Vec<bool> = regions
+            .iter()
+            .map(|region| {
+                region.picture().is_some_and(|picture| {
+                    let picture = &pictures[picture];
+                    picture.plain() || (picture.fades_only() && folds(region.start..region.end))
+                })
+            })
+            .collect();
         let mut banned = vec![false; regions.len()];
 
         loop {
@@ -447,10 +457,10 @@ impl Groups {
             let candidate: Vec<bool> = (0..regions.len())
                 .map(|index| {
                     !banned[index]
-                        && plain(&regions[index])
+                        && eligible[index]
                         && (0..regions.len())
                             .filter(|inner| inside(index, *inner))
-                            .all(|inner| !banned[inner] && plain(&regions[inner]))
+                            .all(|inner| !banned[inner] && eligible[inner])
                 })
                 .collect();
 
@@ -476,13 +486,15 @@ impl Groups {
                 // pixels of its picture.
                 let placed =
                     Matrix::translate(picture.to_grid.x, picture.to_grid.y) * picture.matrix;
-                let (outer, layout, depth) = match parent {
+                let own = picture.opacity.clamp(0.0, 1.0);
+                let (outer, layout, depth, opacity) = match parent {
                     Some(parent) => (
                         parent.matrix * Matrix::from(parent.layout) * placed,
                         parent.layout * picture.unscale,
                         parent.depth + 1,
+                        parent.opacity * own,
                     ),
-                    None => (placed, picture.unscale, 1),
+                    None => (placed, picture.unscale, 1, own),
                 };
                 let matrix = outer * Matrix::from(layout.inverse());
                 let region = &regions[index];
@@ -496,6 +508,7 @@ impl Groups {
                     matrix,
                     layout,
                     depth,
+                    opacity,
                 });
             }
 
@@ -699,5 +712,91 @@ mod tests {
         ]);
         let ends: Vec<usize> = walk.opening(2).map(|region| region.end).collect();
         assert_eq!(ends, [5, 3]);
+    }
+
+    /// The least a stack of layers needs to place groups.
+    #[cfg(feature = "css")]
+    #[derive(Debug)]
+    struct Plain(Rectangle);
+
+    #[cfg(feature = "css")]
+    impl Default for Plain {
+        fn default() -> Self {
+            Self(Rectangle::INFINITE)
+        }
+    }
+
+    #[cfg(feature = "css")]
+    impl layer::Layer for Plain {
+        fn with_bounds(bounds: Rectangle) -> Self {
+            Self(bounds)
+        }
+
+        fn bounds(&self) -> Rectangle {
+            self.0
+        }
+
+        fn flush(&mut self) {}
+
+        fn resize(&mut self, bounds: Rectangle) {
+            self.0 = bounds;
+        }
+
+        fn reset(&mut self) {}
+
+        fn start(&self) -> usize {
+            0
+        }
+
+        fn end(&self) -> usize {
+            0
+        }
+
+        fn merge(&mut self, _layer: &mut Self) {}
+    }
+
+    /// The groups of a box turned in a box, the inner one faded.
+    #[cfg(feature = "css")]
+    fn turned_and_faded(outer: f32, inner: f32) -> Groups {
+        use crate::core::{Radians, Size};
+
+        let frame = Rectangle::with_size(Size::new(200.0, 200.0));
+        let bounds = Rectangle::new([40.0, 40.0].into(), Size::new(40.0, 40.0));
+        let mut layers = layer::Stack::<Plain>::new();
+        layers.reset(frame);
+        let mut groups = Groups::new();
+        let group = |opacity| Group {
+            transform: Matrix::rotate(Radians(0.3)),
+            opacity,
+            ..Group::default()
+        };
+        groups.start_group(&mut layers, &group(outer), bounds, 1.0);
+        groups.start_group(&mut layers, &group(inner), bounds, 1.0);
+        let _ = groups.end_group(&mut layers);
+        let _ = groups.end_group(&mut layers);
+        groups
+    }
+
+    #[cfg(feature = "css")]
+    #[test]
+    fn a_faded_group_of_one_draw_is_drawn_through_its_matrix_faded() {
+        let groups = turned_and_faded(1.0, 0.5);
+        let direct = groups.direct(|_, _| true, |_| true);
+        let opacities: Vec<f32> = direct.iter().flatten().map(|d| d.opacity).collect();
+        assert_eq!(opacities, [0.5, 1.0]);
+
+        let groups = turned_and_faded(0.5, 0.4);
+        let direct = groups.direct(|_, _| true, |_| true);
+        let mut opacities: Vec<f32> = direct.iter().flatten().map(|d| d.opacity).collect();
+        opacities.sort_by(f32::total_cmp);
+        assert_eq!(opacities, [0.2, 0.5]);
+    }
+
+    #[cfg(feature = "css")]
+    #[test]
+    fn a_faded_group_of_more_draws_is_composited() {
+        let groups = turned_and_faded(1.0, 0.5);
+        let direct = groups.direct(|_, _| true, |_| false);
+        assert!(direct.iter().all(Option::is_none));
     }
 }

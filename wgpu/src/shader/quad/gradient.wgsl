@@ -529,5 +529,8 @@ fn gradient_fs_main(crossed: GradientVarying) -> @location(0) vec4<f32> {
     input.shadow_blur_spread_dash = crossed.shadow_blur_spread_dash;
     input.shadow_inset = crossed.ids.z;
     input.border_only = crossed.ids.w;
-    return gradient_fragment(input);
+    // css:begin
+    return gradient_fragment(input) * globals.opacity;
+    // css:end
+    // css:off     return gradient_fragment(input);
 }

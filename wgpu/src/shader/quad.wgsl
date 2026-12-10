@@ -5,6 +5,9 @@ struct Globals {
     // How much the layout of a layer drawn through a map stretches its
     // lengths: the map starts from lengths this much larger than its pixels.
     laid: f32,
+    // The opacity of the groups folded into a layer drawn through a map:
+    // every draw is multiplied by it. One otherwise.
+    opacity: f32,
     // css:end
     // Rounded clip applied to the whole layer (physical px). `clip_bounds` is
     // [x, y, w, h]; `clip_radius` is per-corner. Ordinary layers pass a huge

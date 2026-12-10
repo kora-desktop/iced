@@ -570,3 +570,51 @@ fn a_faded_turned_picture_keeps_its_corners() {
 
     assert!(apart <= 2, "{apart} apart");
 }
+
+/// Boxes turned and faded, as a CSS animation leaves them, each one quad.
+#[cfg(feature = "css")]
+fn turned(renderer: &mut Renderer) {
+    use crate::core::renderer::Group;
+    use crate::core::{Matrix, Radians};
+
+    list(renderer);
+    for (index, opacity) in [0.3, 0.6, 0.9].into_iter().enumerate() {
+        let bounds = Rectangle::new(
+            [6.0 + index as f32 * 18.0, 62.0].into(),
+            Size::new(14.0, 14.0),
+        );
+        let group = Group {
+            transform: Matrix::rotate(Radians(0.4 + index as f32)) * Matrix::scale(0.8, 0.8),
+            opacity,
+            ..Group::default()
+        };
+        renderer.with_group(bounds, &group, |renderer| {
+            renderer.fill_quad(
+                Quad {
+                    bounds,
+                    border: Border::default().rounded(3.0),
+                    ..Quad::default()
+                },
+                Background::Gradient(
+                    gradient::Linear::new(0.0)
+                        .add_stop(0.0, Color::from_rgb(0.3, 0.5, 1.0))
+                        .add_stop(1.0, Color::from_rgb(0.7, 0.4, 1.0))
+                        .into(),
+                ),
+            );
+        });
+    }
+}
+
+#[cfg(feature = "css")]
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn turned_faded_boxes_stay_in_the_pass_of_the_frame() {
+    for scale in [1, 2] {
+        let (passes, apart) = against_kept(turned, scale);
+
+        assert_eq!(passes, 1, "at {scale}");
+        // Faded in the draw, not resampled from a texture.
+        assert!(apart <= 8, "{apart} apart at {scale}");
+    }
+}
