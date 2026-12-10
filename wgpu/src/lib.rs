@@ -74,6 +74,8 @@ mod image;
 #[cfg(test)]
 mod blur_tests;
 #[cfg(test)]
+mod ground_tests;
+#[cfg(test)]
 mod health_tests;
 #[cfg(all(test, feature = "image"))]
 mod image_edge_tests;
@@ -126,6 +128,15 @@ pub struct Renderer {
     default_text_size: Pixels,
     layers: layer::Stack,
     scale_factor: Option<f32>,
+    /// The leading solids of the first layer that the next frame clears to instead of
+    /// drawing, and their color; see `quad::Batch::ground`.
+    ground: Option<(usize, graphics::color::Packed)>,
+    /// Draws the ground as quads, for tests that compare.
+    #[cfg(test)]
+    keep_ground: bool,
+    /// How many solids the last frame left out for its ground.
+    #[cfg(test)]
+    ground_skipped: usize,
     /// How many CSS scopes the quads drawn now are in.
     css: core::css::Only<usize>,
     groups: graphics::opacity::Groups,
@@ -283,6 +294,11 @@ impl Renderer {
                 buffer::MAX_WRITE_SIZE as u64,
             ),
             recall_belt: false,
+            ground: None,
+            #[cfg(test)]
+            keep_ground: false,
+            #[cfg(test)]
+            ground_skipped: 0,
 
             engine,
         }
@@ -686,6 +702,19 @@ impl Renderer {
         for (index, layer) in self.layers.iter().enumerate() {
             let clip_bounds = layer.bounds * scale_factor;
 
+            if index == 0 {
+                self.ground = (layer.bounds_radius.is_none()
+                    && !self.keeps_ground()
+                    && warps.first().is_none_or(Option::is_none)
+                    // The scissor the layer is drawn with is the whole frame.
+                    && physical_bounds
+                        .intersection(&clip_bounds)
+                        .and_then(Rectangle::snap)
+                        == physical_bounds.snap())
+                .then(|| layer.quads.ground(scale_factor, physical_bounds))
+                .flatten();
+            }
+
             if physical_bounds
                 .intersection(&clip_bounds)
                 .and_then(Rectangle::snap)
@@ -835,6 +864,13 @@ impl Renderer {
         }
     }
 
+    fn keeps_ground(&self) -> bool {
+        #[cfg(test)]
+        return self.keep_ground;
+        #[cfg(not(test))]
+        false
+    }
+
     fn render(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -843,37 +879,6 @@ impl Renderer {
         viewport: &Viewport,
     ) {
         use std::mem::ManuallyDrop;
-
-        let mut render_pass =
-            ManuallyDrop::new(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("iced_wgpu render pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: frame,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: match clear_color {
-                            Some(background_color) => wgpu::LoadOp::Clear({
-                                let [r, g, b, a] =
-                                    graphics::color::pack(background_color).components();
-
-                                wgpu::Color {
-                                    r: f64::from(r * a),
-                                    g: f64::from(g * a),
-                                    b: f64::from(b * a),
-                                    a: f64::from(a),
-                                }
-                            }),
-                            None => wgpu::LoadOp::Load,
-                        },
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            }));
 
         let mut quad_layer = 0;
         let mut overlay_quad_layer = 0;
@@ -914,6 +919,54 @@ impl Renderer {
             viewport,
         );
         let mut current = frame.clone();
+
+        // The first layer's ground becomes the clear color, unless an effect draws that layer
+        // somewhere other than the frame.
+        let ground = self.ground.take().filter(|_| {
+            fade_regions.iter().all(|region| region.start_layer > 0)
+                && scale_regions.iter().all(|region| region.start_layer > 0)
+                && cached_draw_regions
+                    .iter()
+                    .all(|region| region.start_layer > 0)
+                && !self.groups.blends_frame()
+                && !groups.opens_at(0)
+        });
+        let ground_solids = ground.map_or(0, |(solids, _)| solids);
+        let ground_color = ground.map(|(_, color)| color);
+        #[cfg(test)]
+        {
+            self.ground_skipped = ground_solids;
+        }
+
+        let mut render_pass =
+            ManuallyDrop::new(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("iced_wgpu render pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: frame,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: match ground_color.or(clear_color.map(graphics::color::pack)) {
+                            Some(background_color) => wgpu::LoadOp::Clear({
+                                let [r, g, b, a] = background_color.components();
+
+                                wgpu::Color {
+                                    r: f64::from(r * a),
+                                    g: f64::from(g * a),
+                                    b: f64::from(b * a),
+                                    a: f64::from(a),
+                                }
+                            }),
+                            None => wgpu::LoadOp::Load,
+                        },
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            }));
 
         // Use index-based loop so we can call &mut self methods for gradient
         // fade compositing between layers without borrow conflicts.
@@ -1119,6 +1172,7 @@ impl Renderer {
                     quad_layer,
                     scissor_rect,
                     &layer.quads,
+                    if layer_index == 0 { ground_solids } else { 0 },
                     &mut render_pass,
                 );
                 render_span.finish();
@@ -1290,6 +1344,7 @@ impl Renderer {
                     overlay_quad_layer,
                     scissor_rect,
                     &layer.overlay_quads,
+                    0,
                     &mut render_pass,
                 );
                 render_span.finish();
@@ -1886,6 +1941,7 @@ impl Renderer {
                     quad_layer,
                     scissor_rect,
                     &layer.quads,
+                    0,
                     &mut render_pass,
                 );
                 quad_layer += 1;
@@ -2057,6 +2113,7 @@ impl Renderer {
                     overlay_quad_layer,
                     scissor_rect,
                     &layer.overlay_quads,
+                    0,
                     &mut render_pass,
                 );
                 overlay_quad_layer += 1;
@@ -2263,6 +2320,7 @@ impl Renderer {
                         quad_layer,
                         scissor_rect,
                         &layer.quads,
+                        0,
                         &mut render_pass,
                     );
                     quad_layer += 1;
@@ -2474,6 +2532,7 @@ impl Renderer {
                         quad_layer,
                         scissor_rect,
                         &layer.quads,
+                        0,
                         &mut render_pass,
                     );
                     quad_layer += 1;
@@ -2705,6 +2764,7 @@ impl Renderer {
                         quad_layer,
                         scissor_rect,
                         &layer.quads,
+                        0,
                         &mut render_pass,
                     );
                     quad_layer += 1;
