@@ -290,7 +290,7 @@ pub fn draw_layer(
         };
         match flat {
             Some(flat) => {
-                let mut clip = mask.clone();
+                let clip = mask.clone();
                 // Drawn in the picture's own pixels, so that its background
                 // keeps to them, but placed in the lengths it was laid out in.
                 let quad = &match upright {
@@ -368,7 +368,7 @@ pub fn draw_layer(
                             background,
                             transformation,
                             pixels,
-                            &mut rest,
+                            &rest,
                             bounds,
                             true,
                             Some(flat),
@@ -418,7 +418,7 @@ pub fn draw_layer(
                     background,
                     Transformation::scale(scale_factor) * layout,
                     pixels,
-                    &mut clip,
+                    &clip,
                     bounds,
                     true,
                     Some(flat),
@@ -734,7 +734,7 @@ fn cached_corners(
             background,
             Transformation::translate(-x, -y) * transformation,
             &mut picture.as_mut(),
-            &mut mask,
+            &mask,
             Rectangle::with_size(Size::new(columns, rows)),
             false,
             None,
@@ -1007,7 +1007,7 @@ fn drawn_upright(
         background,
         Transformation::translate(-x, -y) * transformation,
         &mut picture.as_mut(),
-        &mut mask,
+        &mask,
         Rectangle::new(crate::core::Point::ORIGIN, Size::new(width, height)),
         false,
         None,
