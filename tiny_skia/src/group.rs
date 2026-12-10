@@ -1,8 +1,8 @@
 //! Groups drawn into a pixmap of their own (see [`crate::graphics::group`]).
 use crate::blend::blend;
+use crate::clip::{Clip, Held};
 use crate::core::renderer::Blend;
 use crate::core::{Point, Rectangle, Size, Transformation};
-use crate::engine;
 use crate::graphics::group::{Homography, Picture, inside};
 
 /// A pixmap a group draws into, and the mask that clips its layers.
@@ -10,6 +10,8 @@ use crate::graphics::group::{Homography, Picture, inside};
 pub struct Canvas {
     pub pixmap: tiny_skia::Pixmap,
     pub mask: tiny_skia::Mask,
+    /// What `mask` holds.
+    pub held: Held,
 }
 
 impl Canvas {
@@ -18,6 +20,7 @@ impl Canvas {
         Self {
             pixmap: tiny_skia::Pixmap::new(width, height).expect("Create group pixmap"),
             mask: tiny_skia::Mask::new(width, height).expect("Create group mask"),
+            held: Held::default(),
         }
     }
 
@@ -88,7 +91,7 @@ pub fn physical_size(picture: &Picture, scale_factor: f32, frame: Size<u32>) -> 
 #[allow(clippy::too_many_arguments)]
 pub fn composite(
     target: &mut tiny_skia::PixmapMut<'_>,
-    mask: &mut tiny_skia::Mask,
+    mask: &mut Clip<'_>,
     source: tiny_skia::PixmapRef<'_>,
     size: Size<u32>,
     picture: &Picture,
@@ -113,8 +116,7 @@ pub fn composite(
     let width = target.width() as usize;
 
     let mask = picture.clip_radius.map(|radius| {
-        engine::adjust_clip_mask_rounded(mask, clip, radius * scale_factor, damage);
-        mask.data()
+        mask.rounded(clip, radius * scale_factor, damage).data()
     });
 
     let aligned = picture

@@ -4,6 +4,7 @@ pub mod window;
 
 mod backdrop;
 mod blend;
+mod clip;
 mod curve;
 mod engine;
 mod filter;
@@ -45,6 +46,7 @@ use crate::core::renderer;
 use crate::core::{
     Background, Color, Font, Pixels, Point, Rectangle, Size, Transformation, Vector,
 };
+use crate::clip::Clip;
 use crate::engine::Engine;
 use crate::graphics::Viewport;
 use crate::graphics::compositor;
@@ -155,6 +157,8 @@ impl Renderer {
     ) {
         let scale_factor = viewport.scale_factor();
         self.layers.flush();
+        let mut held = clip::Held::default();
+        let mut clip_mask = Clip::new(clip_mask, &mut held);
 
         // A partial redraw can sample last frame's foreground through the blur,
         // and a stretch samples its content from elsewhere in its bounds.
@@ -305,7 +309,7 @@ impl Renderer {
                         &mut self.engine,
                         layer,
                         pixels,
-                        clip_mask,
+                        &mut clip_mask,
                         damage_bounds,
                         scale_factor,
                     ),
@@ -340,7 +344,7 @@ impl Renderer {
                                 &mut self.engine,
                                 layer,
                                 &mut canvas.pixmap.as_mut(),
-                                &mut canvas.mask,
+                                &mut Clip::new(&mut canvas.mask, &mut canvas.held),
                                 group.damage,
                                 scale_factor,
                             );
@@ -384,7 +388,7 @@ impl Renderer {
                     }
                     let (canvas, target) = canvases.pair(open.len());
                     let source = canvas.pixmap.as_ref();
-                    let finish = |target: &mut tiny_skia::PixmapMut<'_>, mask: &mut _| match group
+                    let finish = |target: &mut tiny_skia::PixmapMut<'_>, mask: &mut Clip<'_>| match group
                         .region
                         .picture()
                     {
@@ -401,8 +405,11 @@ impl Renderer {
                         None => composite_region(target, source, area, &group.region, scale_factor),
                     };
                     match target {
-                        Some(target) => finish(&mut target.pixmap.as_mut(), &mut target.mask),
-                        None => finish(pixels, clip_mask),
+                        Some(target) => finish(
+                            &mut target.pixmap.as_mut(),
+                            &mut Clip::new(&mut target.mask, &mut target.held),
+                        ),
+                        None => finish(pixels, &mut clip_mask),
                     }
                 }
             }
@@ -421,7 +428,7 @@ fn draw_layer(
     engine: &mut Engine,
     layer: &Layer,
     pixels: &mut tiny_skia::PixmapMut<'_>,
-    clip_mask: &mut tiny_skia::Mask,
+    clip: &mut Clip<'_>,
     damage_bounds: Rectangle,
     scale_factor: f32,
 ) {
@@ -437,14 +444,13 @@ fn draw_layer(
     // the damage would cover what the redraw leaves as it was.
     let rounded_clip = layer.bounds_radius;
     if let Some(radius) = rounded_clip {
-        engine::adjust_clip_mask_rounded(
-            clip_mask,
+        let _ = clip.rounded(
             physical_bounds,
             radius * scale_factor,
             damage_bounds,
         );
     } else {
-        engine::adjust_clip_mask(clip_mask, layer_bounds);
+        let _ = clip.rectangle(layer_bounds);
     }
 
     if let Some((filter, opacity)) = &layer.backdrop {
@@ -454,7 +460,7 @@ fn draw_layer(
             *opacity,
             scale_factor,
             layer_bounds,
-            clip_mask,
+            clip.mask(),
         );
     }
 
@@ -463,14 +469,14 @@ fn draw_layer(
         let mut panels = layer.panels().iter().peekable();
         for (index, (quad, background)) in layer.quads.iter().enumerate() {
             while let Some((_, panel, snap)) = panels.next_if(|(quads, ..)| *quads <= index) {
-                panel::draw(*panel, *snap, scale_factor, pixels, clip_mask, layer_bounds);
+                panel::draw(*panel, *snap, scale_factor, pixels, clip.mask(), layer_bounds);
             }
             engine.draw_quad(
                 quad,
                 background,
                 Transformation::scale(scale_factor),
                 pixels,
-                clip_mask,
+                clip.mask(),
                 layer_bounds,
                 rounded_clip.is_some(),
                 None,
@@ -478,7 +484,7 @@ fn draw_layer(
             );
         }
         for (_, panel, snap) in panels {
-            panel::draw(*panel, *snap, scale_factor, pixels, clip_mask, layer_bounds);
+            panel::draw(*panel, *snap, scale_factor, pixels, clip.mask(), layer_bounds);
         }
         render_span.finish();
     }
@@ -493,19 +499,19 @@ fn draw_layer(
                 continue;
             };
 
-            engine::adjust_clip_mask(clip_mask, group_bounds);
+            let _ = clip.rectangle(group_bounds);
 
             for primitive in group.as_slice() {
                 engine.draw_primitive(
                     primitive,
                     Transformation::scale(scale_factor) * group.transformation(),
                     pixels,
-                    clip_mask,
+                    clip.mask(),
                     group_bounds,
                 );
             }
 
-            engine::adjust_clip_mask(clip_mask, layer_bounds);
+            let _ = clip.rectangle(layer_bounds);
         }
 
         render_span.finish();
@@ -519,7 +525,7 @@ fn draw_layer(
                 image,
                 Transformation::scale(scale_factor),
                 pixels,
-                clip_mask,
+                clip,
                 layer_bounds,
             );
         }
@@ -536,7 +542,7 @@ fn draw_layer(
                     text,
                     Transformation::scale(scale_factor) * group.transformation(),
                     pixels,
-                    clip_mask,
+                    clip,
                     layer_bounds,
                 );
             }
