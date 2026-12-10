@@ -190,6 +190,8 @@ pub struct Renderer {
     /// The belt's chunks went out with a frame the raster thread submits, and are recalled
     /// once it has.
     recall_belt: bool,
+    /// What [`Renderer::render_offscreen`] draws into, kept while the size stays.
+    offscreen: Option<wgpu::Texture>,
 }
 
 /// How many textures a frame draws groups on ahead of itself: each is the size of the frame
@@ -313,6 +315,7 @@ impl Renderer {
                 buffer::MAX_WRITE_SIZE as u64,
             ),
             recall_belt: false,
+            offscreen: None,
             ground: None,
             #[cfg(test)]
             keep_ground: false,
@@ -514,6 +517,47 @@ impl Renderer {
     pub(crate) fn open_image_uploads(&self) {
         #[cfg(any(feature = "svg", feature = "image"))]
         self.image_cache.borrow().open_uploads();
+    }
+
+    /// Draws the current surface offscreen, as [`screenshot`](Self::screenshot) does, and waits
+    /// for the GPU to finish, without reading the pixels back: what drawing a frame costs.
+    pub fn render_offscreen(&mut self, viewport: &Viewport, background_color: Color) {
+        self.open_image_uploads();
+
+        let size = viewport.physical_size();
+        let extent = wgpu::Extent3d {
+            width: size.width,
+            height: size.height,
+            depth_or_array_layers: 1,
+        };
+        let texture = match self.offscreen.take() {
+            Some(texture) if texture.size() == extent => texture,
+            _ => self.engine.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("iced_wgpu.offscreen.render_texture"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.engine.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            }),
+        };
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let encoder = self.draw(Some(background_color), &view, Some(&texture), viewport);
+
+        self.staging_belt.finish();
+        let index = self.engine.queue.submit([encoder.finish()]);
+        self.staging_belt.recall();
+
+        let _ = self.engine.device.poll(wgpu::PollType::Wait {
+            submission_index: index,
+            timeout: None,
+        });
+        self.offscreen = Some(texture);
     }
 
     /// Renders the current surface to an offscreen buffer.
@@ -3985,6 +4029,13 @@ impl renderer::Headless for Renderer {
             &Viewport::with_physical_size(size, scale_factor),
             background_color,
         )
+    }
+
+    fn render(&mut self, size: Size<u32>, scale_factor: f32, background_color: Color) {
+        self.render_offscreen(
+            &Viewport::with_physical_size(size, scale_factor),
+            background_color,
+        );
     }
 }
 
