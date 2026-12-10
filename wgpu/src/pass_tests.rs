@@ -5,7 +5,7 @@
 use crate::Renderer;
 use crate::core::renderer::{Headless, Quad};
 use crate::core::{
-    Background, Border, Color, Font, Pixels, Rectangle, Renderer as _, Size, gradient,
+    Background, Border, Color, Font, Pixels, Point, Rectangle, Renderer as _, Size, gradient,
 };
 use crate::graphics::Viewport;
 
@@ -345,6 +345,232 @@ fn a_group_inside_a_group_is_composited_where_it_comes() {
     assert_eq!(apart, 0);
 }
 
+/// A line of white text, its top left at `at`.
+fn line(renderer: &mut Renderer, at: Point, size: f32, font: Font, content: &str) {
+    use crate::core::alignment;
+    use crate::core::text::{
+        Alignment, Ellipsis, LineHeight, Renderer as _, Shaping, Text, Wrapping,
+    };
+
+    renderer.fill_text(
+        Text {
+            content: content.to_owned(),
+            bounds: Size::new(200.0, size * 2.0),
+            size: Pixels(size),
+            line_height: LineHeight::default(),
+            font,
+            align_x: Alignment::Left,
+            align_y: alignment::Vertical::Top,
+            shaping: Shaping::Advanced,
+            wrapping: Wrapping::None,
+            ellipsis: Ellipsis::default(),
+            hint_factor: None,
+            letter_spacing: None,
+        },
+        at,
+        Color::WHITE,
+        screen(),
+    );
+}
+
+/// A line of text in a group faded to `opacity`, its top at `y`, drawn over a row.
+fn faded_line(renderer: &mut Renderer, y: f32, size: f32, font: Font, content: &str, opacity: f32) {
+    let row = Rectangle::new([4.0, y].into(), Size::new(44.0, size + 4.0));
+    renderer.with_opacity(row, opacity, |renderer| {
+        quad(renderer, row, 4.0, Color::from_rgb(0.2, 0.3, 0.25));
+        line(renderer, Point::new(6.0, y + 2.0), size, font, content);
+    });
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn faded_rows_of_text_share_a_texture() {
+    // Each row's text reaches only around its glyphs, not the whole clip of the list.
+    let scene = |renderer: &mut Renderer| {
+        list(renderer);
+        renderer.with_layer(
+            Rectangle::new([0.0, 4.0].into(), Size::new(60.0, 56.0)),
+            |renderer| {
+                for (row, opacity) in [0.3, 0.6, 0.8].into_iter().enumerate() {
+                    faded_line(
+                        renderer,
+                        6.0 + row as f32 * 20.0,
+                        8.0,
+                        Font::DEFAULT,
+                        "row",
+                        opacity,
+                    );
+                }
+            },
+        );
+        button(renderer, 8.0, 0.5);
+    };
+
+    let (passes, apart) = against_kept(scene, 1);
+
+    assert_eq!(passes, 2);
+    assert!(apart <= 2, "{apart} apart");
+}
+
+/// Whether the host has a font of `family`. A scene that needs one the host lacks says so and
+/// draws nothing, except on CI, which installs them.
+fn has_font(family: &str) -> bool {
+    let found = crate::graphics::text::font_system()
+        .write()
+        .expect("Write font system")
+        .raw()
+        .db()
+        .faces()
+        .any(|face| face.families.iter().any(|(name, _)| name == family));
+
+    assert!(
+        found || std::env::var_os("CI").is_none(),
+        "no {family} font: the test workflow installs fonts-noto-core"
+    );
+
+    if !found {
+        eprintln!("skipped: no {family} font on this host");
+    }
+
+    found
+}
+
+/// How far `scene` is at twice the scale from the same scene drawn in place, with a faded
+/// button beside it, so that its group is drawn on a texture of its own.
+fn apart_beside_a_button(scene: impl Fn(&mut Renderer)) -> u8 {
+    let (_, apart) = against_kept(
+        |renderer| {
+            list(renderer);
+            scene(renderer);
+            button(renderer, 36.0, 0.5);
+        },
+        2,
+    );
+
+    apart
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn faded_italic_text_keeps_what_leans_past_its_sides() {
+    let font = Font {
+        style: crate::core::font::Style::Italic,
+        ..Font::with_name("Noto Serif")
+    };
+    if !has_font("Noto Serif") {
+        return;
+    }
+
+    let apart = apart_beside_a_button(|renderer| {
+        faded_line(renderer, 4.0, 24.0, font, "fj", 0.5);
+        faded_line(renderer, 34.0, 24.0, font, "ƒʃ", 0.7);
+    });
+
+    assert!(apart <= 2, "{apart} apart");
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn faded_stacked_accents_keep_their_tops() {
+    // Its vowel signs stack furthest above the line.
+    if !has_font("Noto Serif Tibetan") {
+        return;
+    }
+
+    let apart = apart_beside_a_button(|renderer| {
+        faded_line(
+            renderer,
+            24.0,
+            30.0,
+            Font::with_name("Noto Serif Tibetan"),
+            "ཨོཾ ཧཱུྃ",
+            0.6,
+        );
+    });
+
+    assert!(apart <= 2, "{apart} apart");
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn faded_burmese_keeps_its_stacked_letters() {
+    // Its letters stack furthest below the line of any script.
+    if !has_font("Noto Serif Myanmar") {
+        return;
+    }
+
+    let apart = apart_beside_a_button(|renderer| {
+        faded_line(
+            renderer,
+            0.0,
+            30.0,
+            Font::with_name("Noto Serif Myanmar"),
+            "ကျွှဲ",
+            0.6,
+        );
+    });
+
+    assert!(apart <= 2, "{apart} apart");
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn a_faded_shadow_beside_text_is_drawn_whole() {
+    let apart = apart_beside_a_button(|renderer| {
+        let bounds = Rectangle::new([10.0, 14.0].into(), Size::new(24.0, 16.0));
+        renderer.with_opacity(bounds, 0.6, |renderer| {
+            renderer.fill_quad(
+                Quad {
+                    bounds,
+                    border: Border::default().rounded(4.0),
+                    shadow: crate::core::Shadow {
+                        color: Color::from_rgba(0.0, 0.0, 0.0, 0.8),
+                        offset: crate::core::Vector::new(4.0, 6.0),
+                        blur_radius: 8.0,
+                        ..crate::core::Shadow::default()
+                    },
+                    ..Quad::default()
+                },
+                Color::from_rgb(0.9, 0.4, 0.3),
+            );
+            line(renderer, Point::new(12.0, 16.0), 10.0, Font::DEFAULT, "hi");
+        });
+    });
+
+    assert!(apart <= 2, "{apart} apart");
+}
+
+#[cfg(feature = "image")]
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn a_faded_turned_picture_keeps_its_corners() {
+    use crate::core::image::{self, Renderer as _};
+
+    let pixels: Vec<u8> = (0..16 * 16)
+        .flat_map(|index| [(index * 16 % 256) as u8, 120, 200, 255])
+        .collect();
+    let handle = image::Handle::from_rgba(16, 16, pixels);
+    let apart = apart_beside_a_button(|renderer| {
+        let bounds = Rectangle::new([8.0, 20.0].into(), Size::new(40.0, 14.0));
+        renderer.with_opacity(bounds, 0.6, |renderer| {
+            renderer.draw_image(
+                image::Image::new(handle.clone()).rotation(crate::core::Radians(0.6)),
+                bounds,
+                screen(),
+            );
+            // A second thing to draw, so the group is drawn on a texture.
+            quad(
+                renderer,
+                Rectangle::new([24.0, 24.0].into(), Size::new(6.0, 6.0)),
+                0.0,
+                Color::WHITE,
+            );
+        });
+    });
+
+    assert!(apart <= 2, "{apart} apart");
+}
+
 /// Boxes turned and faded, as a CSS animation leaves them, each one quad.
 #[cfg(feature = "css")]
 fn turned(renderer: &mut Renderer) {
@@ -390,5 +616,127 @@ fn turned_faded_boxes_stay_in_the_pass_of_the_frame() {
         assert_eq!(passes, 1, "at {scale}");
         // Faded in the draw, not resampled from a texture.
         assert!(apart <= 8, "{apart} apart at {scale}");
+    }
+}
+
+mod meshes {
+    use super::*;
+    use crate::core::Transformation;
+    use crate::graphics::color;
+    use crate::graphics::mesh::{self, Indexed, Mesh, Renderer as _, SolidVertex2D};
+
+    /// A slanted triangle in `bounds`, so its edges are antialiased.
+    fn wedge(renderer: &mut Renderer, bounds: Rectangle, color: Color) {
+        let vertex = |x: f32, y: f32| SolidVertex2D {
+            position: [bounds.x + x * bounds.width, bounds.y + y * bounds.height],
+            color: color::pack(color),
+        };
+
+        renderer.draw_mesh(Mesh::Solid {
+            buffers: Indexed {
+                vertices: vec![vertex(0.1, 0.9), vertex(0.5, 0.05), vertex(0.95, 0.7)],
+                indices: vec![0, 1, 2],
+            },
+            transformation: Transformation::IDENTITY,
+            clip_bounds: Rectangle::INFINITE,
+        });
+    }
+
+    /// Cards with a chart each, one chart drawn over another, and quads above and below.
+    fn charts(renderer: &mut Renderer) {
+        quad(renderer, screen(), 0.0, Color::from_rgb(0.1, 0.1, 0.12));
+
+        for (index, y) in [2.0, 22.0, 42.0].into_iter().enumerate() {
+            let card = Rectangle::new([4.0, y].into(), Size::new(52.0, 18.0));
+            renderer.with_layer(card, |renderer| {
+                quad(renderer, card, 3.0, Color::from_rgb(0.2, 0.2, 0.25));
+                wedge(renderer, card, Color::from_rgba(0.3, 0.8, 0.5, 0.8));
+            });
+
+            // A label over the chart of the second card.
+            if index == 1 {
+                renderer.with_layer(card, |renderer| {
+                    quad(
+                        renderer,
+                        Rectangle::new([10.0, y + 4.0].into(), Size::new(20.0, 6.0)),
+                        2.0,
+                        Color::from_rgb(0.9, 0.9, 0.2),
+                    );
+                });
+            }
+        }
+
+        // A chart across the first two cards draws over them.
+        let across = Rectangle::new([20.0, 10.0].into(), Size::new(30.0, 30.0));
+        renderer.with_layer(across, |renderer| {
+            wedge(renderer, across, Color::from_rgba(0.9, 0.3, 0.4, 0.7));
+        });
+
+        // A cached chart.
+        let cache = mesh::Cache::new(std::sync::Arc::from(vec![Mesh::Solid {
+            buffers: Indexed {
+                vertices: vec![
+                    SolidVertex2D {
+                        position: [0.0, 0.0],
+                        color: color::pack(Color::from_rgb(0.4, 0.5, 1.0)),
+                    },
+                    SolidVertex2D {
+                        position: [16.0, 3.0],
+                        color: color::pack(Color::from_rgb(0.4, 0.5, 1.0)),
+                    },
+                    SolidVertex2D {
+                        position: [5.0, 12.0],
+                        color: color::pack(Color::from_rgb(0.4, 0.5, 1.0)),
+                    },
+                ],
+                indices: vec![0, 1, 2],
+            },
+            transformation: Transformation::IDENTITY,
+            clip_bounds: Rectangle::INFINITE,
+        }]));
+
+        let bounds = Rectangle::new([36.0, 62.0].into(), Size::new(20.0, 16.0));
+        renderer.with_layer(bounds, |renderer| {
+            renderer.with_translation(crate::core::Vector::new(36.0, 62.0), |renderer| {
+                renderer.draw_mesh_cache(cache);
+            });
+        });
+
+        quad(
+            renderer,
+            Rectangle::new([0.0, 58.0].into(), Size::new(60.0, 2.0)),
+            0.0,
+            Color::WHITE,
+        );
+    }
+
+    /// The MSAA passes of the frame, and its pixels.
+    fn pixels(behind: bool, scale: u32) -> (u32, Vec<u8>) {
+        let mut renderer = renderer(false);
+        renderer.triangle.behind = behind;
+        renderer.triangle.passes = 0;
+        charts(&mut renderer);
+        let (_, pixels) = frame(&mut renderer, scale);
+        (renderer.triangle.passes, pixels)
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn charts_drawn_ahead_match_a_pass_per_chart() {
+        for scale in [1, 2] {
+            let (_, ahead) = pixels(false, scale);
+            let (_, behind) = pixels(true, scale);
+
+            assert_eq!(ahead, behind, "scale {scale}");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn charts_apart_share_one_msaa_pass() {
+        // The cards and the cached chart are drawn ahead in one pass; the chart
+        // across two cards takes one of its own.
+        assert_eq!(pixels(false, 2).0, 2);
+        assert_eq!(pixels(true, 2).0, 5);
     }
 }
