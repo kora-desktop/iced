@@ -18,6 +18,8 @@ pub struct Shot {
     /// its upload lands or it is uploaded at another size, so they are not compared.
     images: Vec<Rectangle>,
     meshes: Vec<MeshShot>,
+    /// Around everything it draws, inside its bounds.
+    pub reach: Option<Rectangle>,
 }
 
 /// A text item and, for each of its texts, where it drew.
@@ -96,7 +98,26 @@ impl MeshShot {
 
 impl Shot {
     pub fn of(layer: &Layer) -> Self {
+        let mut shot = Self::content(layer);
+        shot.reach = shot
+            .quads
+            .areas()
+            .chain(shot.overlay_quads.areas())
+            .chain(
+                shot.text
+                    .iter()
+                    .flat_map(|text| text.areas.iter().flatten().copied()),
+            )
+            .chain(shot.images.iter().copied())
+            .chain(shot.meshes.iter().filter_map(MeshShot::area))
+            .reduce(|a, b| a.union(&b))
+            .and_then(|reach| reach.intersection(&layer.bounds));
+        shot
+    }
+
+    fn content(layer: &Layer) -> Self {
         Self {
+            reach: None,
             bounds: layer.bounds,
             radius: layer.bounds_radius,
             quads: layer.quads.clone(),
@@ -356,7 +377,7 @@ fn image_area(image: &image::Image) -> Option<Rectangle> {
 }
 
 /// The most parts a frame is drawn again in; past it, their union is.
-const MAX_PARTS: usize = 8;
+const MAX_PARTS: usize = 64;
 
 /// Where to draw a frame again, in physical pixels: rectangles out to whole pixels that do
 /// not overlap, so nothing is drawn twice; none when nothing changed. `None` when they

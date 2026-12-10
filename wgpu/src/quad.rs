@@ -847,6 +847,25 @@ impl Batch {
         Some((last + 1, self.solids[last].color))
     }
 
+    /// Puts a solid of `color` over `bounds` under all the quads: inside it, drawing the
+    /// batch then draws what clearing to an opaque `color` and drawing the batch would.
+    pub fn underlay(&mut self, color: Color, bounds: Rectangle) {
+        let mut quad = Quad::zeroed();
+        quad.position = [bounds.x, bounds.y];
+        quad.size = [bounds.width, bounds.height];
+        self.solids.insert(
+            0,
+            Solid {
+                color: color::pack(color),
+                quad,
+            },
+        );
+        match self.order.first_mut() {
+            Some((Kind::Solid, count)) => *count += 1,
+            _ => self.order.insert(0, (Kind::Solid, 1)),
+        }
+    }
+
     /// Adds where the quads that differ between `previous` and `current` draw, in the
     /// layer's lengths, to `damage`.
     pub fn damage(previous: &Self, current: &Self, damage: &mut Vec<Rectangle>) {
@@ -875,7 +894,7 @@ impl Batch {
     }
 
     /// Where each quad can draw, in the layer's lengths.
-    fn areas(&self) -> impl Iterator<Item = Rectangle> + '_ {
+    pub fn areas(&self) -> impl Iterator<Item = Rectangle> + '_ {
         self.solids
             .iter()
             .map(|solid| area(&solid.quad))

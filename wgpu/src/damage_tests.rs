@@ -231,3 +231,33 @@ fn a_frame_without_a_ground_is_drawn_whole() {
 
     assert_eq!(regions, vec![None; 3]);
 }
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn a_frame_on_an_opaque_background_is_drawn_again_in_part() {
+    let regions = kept_frames_match(
+        |renderer, step| {
+            quad(
+                renderer,
+                Rectangle::new(
+                    [10.0 + step as f32 * 5.0, 10.0].into(),
+                    Size::new(40.0, 40.0),
+                ),
+                8.0,
+                Color::from_rgba(0.2, 0.4, 0.8, 0.7),
+            );
+            text(
+                renderer,
+                &format!("{step}"),
+                Point::new(300.0, 200.0),
+                Alignment::Center,
+            );
+        },
+        [0, 1, 2, 2, 3],
+        1.0,
+        Color::from_rgb(0.9, 0.95, 1.0),
+    );
+
+    assert_eq!(regions[0], None);
+    assert!(regions[1..].iter().all(partial), "{regions:?}");
+}
