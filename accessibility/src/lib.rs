@@ -1308,6 +1308,7 @@ mod tests {
     struct Surface(raw_window_handle::RawWindowHandle);
 
     impl raw_window_handle::HasWindowHandle for Surface {
+        #[allow(unsafe_code)]
         fn window_handle(
             &self,
         ) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
