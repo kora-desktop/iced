@@ -21,7 +21,7 @@ const COLOR_MODE: cryoglyph::ColorMode = if color::GAMMA_CORRECTION {
 
 pub type Batch = Vec<Item>;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Item {
     Group {
         transformation: Transformation,
@@ -79,6 +79,15 @@ impl Cache {
             text: Arc::from(text),
             version: 0,
         })
+    }
+
+    /// Whether `other` is this cache with the same text.
+    pub fn same(&self, other: &Self) -> bool {
+        self.id == other.id && self.version == other.version
+    }
+
+    pub fn text(&self) -> &[Text] {
+        &self.text
     }
 
     pub fn update(&mut self, text: Vec<Text>) {
@@ -361,6 +370,7 @@ impl State {
         encoder: &mut wgpu::CommandEncoder,
         batch: &Batch,
         layer_bounds: Rectangle,
+        cull: Rectangle,
         layer_transformation: Transformation,
     ) -> Option<Rectangle> {
         let mut atlas = pipeline.atlas.write().expect("Write to text atlas");
@@ -391,7 +401,7 @@ impl State {
                         &mut atlas,
                         &mut self.cache,
                         text,
-                        layer_bounds * layer_transformation,
+                        cull * layer_transformation,
                         layer_transformation * *transformation,
                     );
 
