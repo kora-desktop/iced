@@ -635,10 +635,7 @@ impl Layer {
                     let gradients: Vec<Gradient> = quads
                         .gradients
                         .iter()
-                        .map(|gradient| Gradient {
-                            quad: warp.quad(gradient.quad),
-                            ..*gradient
-                        })
+                        .map(|gradient| Gradient::new(gradient.gradient, warp.quad(gradient.quad)))
                         .collect();
                     self.gradient.prepare(device, encoder, belt, &gradients);
                 }
@@ -828,7 +825,7 @@ impl Batch {
                 let mut gradient = graphics::gradient::pack(gradient, bounds);
                 gradient.repeats(copies);
                 let is_css = gradient.is_css();
-                self.gradients.push(Gradient { gradient, quad });
+                self.gradients.push(Gradient::new(gradient, quad));
 
                 if is_css {
                     Kind::CssGradient
