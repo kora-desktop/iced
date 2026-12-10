@@ -90,6 +90,8 @@ mod mesh_tests;
 #[cfg(test)]
 mod opacity_tests;
 #[cfg(test)]
+mod pass_tests;
+#[cfg(test)]
 mod text_clip_tests;
 
 use buffer::Buffer;
@@ -134,6 +136,9 @@ pub struct Renderer {
     /// Draws the ground as quads, for tests that compare.
     #[cfg(test)]
     keep_ground: bool,
+    /// Composites every group where its layers come, for tests that compare.
+    #[cfg(test)]
+    keep_groups: bool,
     /// How many solids the last frame left out for its ground.
     #[cfg(test)]
     ground_skipped: usize,
@@ -185,6 +190,20 @@ pub struct Renderer {
     /// The belt's chunks went out with a frame the raster thread submits, and are recalled
     /// once it has.
     recall_belt: bool,
+}
+
+/// How many textures a frame draws groups on ahead of itself: each is the size of the frame
+/// and lives until the frame is drawn. Groups that do not overlap on the frame share one.
+const MAX_LIFTED: usize = 4;
+
+/// A group drawn on a texture ahead of the frame.
+struct Lifted {
+    region: graphics::opacity::Region,
+    /// Where its layers draw on the frame, in physical pixels; the whole frame when it is
+    /// stretched.
+    extent: Rectangle<u32>,
+    /// The texture it is drawn on; None when it draws nothing on the frame.
+    target: Option<usize>,
 }
 
 /// What composites a group onto the target below it.
@@ -297,6 +316,8 @@ impl Renderer {
             ground: None,
             #[cfg(test)]
             keep_ground: false,
+            #[cfg(test)]
+            keep_groups: false,
             #[cfg(test)]
             ground_skipped: 0,
 
@@ -871,6 +892,294 @@ impl Renderer {
         false
     }
 
+    fn keeps_groups(&self) -> bool {
+        #[cfg(test)]
+        return self.keep_groups;
+        #[cfg(not(test))]
+        false
+    }
+
+    /// Whether the layers draw one thing at most, and [`Self::scale_group`] fades it: a
+    /// quad without a shadow or border, or an image. Such a group looks the same with its opacity in
+    /// its colour, and needs no texture.
+    fn draws_once(&self, start: usize, end: usize) -> bool {
+        // A replay adds no layer, and a capture would keep the fade.
+        if self.cached_draw_state.touches(start, end) {
+            return false;
+        }
+
+        let layers = self.layers.as_slice();
+        let end = end.min(layers.len());
+        let mut drawn = 0;
+
+        for layer in &layers[start.min(end)..end] {
+            // A coloured glyph ignores the colour of its text.
+            if !layer.text.is_empty()
+                || !layer.triangles.is_empty()
+                || !layer.primitives.is_empty()
+                || !layer.quads.fades()
+                || !layer.overlay_quads.fades()
+            {
+                return false;
+            }
+            drawn += layer.quads.len() + layer.overlay_quads.len() + layer.images.len();
+        }
+
+        // A group inside it is composited onto it.
+        drawn <= 1
+            && !self
+                .groups
+                .regions()
+                .iter()
+                .any(|region| region.start >= start)
+    }
+
+    /// Draws the groups that can be drawn ahead of the frame on textures of their own, and
+    /// returns them, their textures, and the groups left to the walk over the layers. A group
+    /// drawn where its layers come ends the frame's pass and begins another after it, and on a
+    /// tiled GPU every pass stores the whole frame and the next loads it again.
+    fn lift(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        viewport: &Viewport,
+    ) -> (
+        Vec<Lifted>,
+        Vec<group::Target>,
+        Vec<graphics::opacity::Region>,
+    ) {
+        let keeps = self.keeps_groups();
+        let regions = self.groups.regions();
+        // An effect, or a group that blends with the frame, reads what is under it.
+        if keeps || self.groups.blends_frame() || self.blur_state.has_regions() {
+            return (Vec::new(), Vec::new(), regions.to_vec());
+        }
+
+        let layers = self.layers.as_slice();
+        let alone = |region: &graphics::opacity::Region| {
+            regions
+                .iter()
+                .filter(|other| other.start < region.end && region.start < other.end)
+                .count()
+                == 1
+        };
+        // Meshes and custom primitives begin passes of their own.
+        let plain = |region: &graphics::opacity::Region| {
+            region.picture().is_none()
+                && region.start < region.end
+                && region.end <= layers.len()
+                && layers[region.start..region.end]
+                    .iter()
+                    .all(|layer| layer.triangles.is_empty() && layer.primitives.is_empty())
+        };
+
+        let scale_factor = viewport.scale_factor();
+        let frame = Rectangle::<f32>::from(Rectangle::with_size(viewport.physical_size()));
+        // A layer off the frame was not prepared, and has no place in the buffers.
+        let on_frame = |layer: &Layer| {
+            frame
+                .intersection(&(layer.bounds * scale_factor))
+                .and_then(Rectangle::snap)
+        };
+        // Where a layer draws on the frame: its quads' boxes when it holds only quads, with
+        // two pixels more each side for their snapped and smoothed edges.
+        let reach = |layer: &Layer| {
+            let only_quads = layer.text.is_empty() && layer.images.is_empty();
+            let quads = [&layer.quads, &layer.overlay_quads]
+                .into_iter()
+                .filter(|batch| !batch.is_empty())
+                .map(quad::Batch::boxes)
+                .reduce(|all, bounds| Some(all?.union(&bounds?)))
+                .flatten();
+
+            let clip = layer.bounds * scale_factor;
+            let drawn = match quads {
+                // A quad of no width still smooths the pixels by its edges.
+                Some(quads) if only_quads => {
+                    (quads * scale_factor).expand(2.0).intersection(&clip)?
+                }
+                _ => clip,
+            };
+            frame.intersection(&drawn)
+        };
+
+        let mut lifted = Vec::new();
+        let mut rest = Vec::new();
+        // What each texture holds so far: groups that do not overlap on the frame share one.
+        let mut held: Vec<Vec<Rectangle>> = Vec::new();
+
+        for region in regions.iter().copied() {
+            if !(alone(&region) && plain(&region)) {
+                rest.push(region);
+                continue;
+            }
+
+            let shown = region.opacity > 0.0 || region.stretch.is_some();
+            let extent = layers[region.start..region.end]
+                .iter()
+                .filter(|layer| {
+                    !(layer.quads.is_empty()
+                        && layer.overlay_quads.is_empty()
+                        && layer.text.is_empty()
+                        && layer.images.is_empty())
+                })
+                .filter(|layer| on_frame(layer).is_some())
+                .filter_map(reach)
+                .filter_map(Rectangle::snap)
+                .map(Rectangle::<f32>::from)
+                .reduce(|extent, layer| extent.union(&layer))
+                .filter(|_| shown);
+
+            let Some(extent) = extent else {
+                lifted.push(Lifted {
+                    region,
+                    extent: Rectangle::default(),
+                    target: None,
+                });
+                continue;
+            };
+            // A stretch moves its pixels on the frame.
+            let extent = if region.stretch.is_some() {
+                frame
+            } else {
+                extent
+            };
+
+            let target = match held
+                .iter()
+                .position(|held| held.iter().all(|other| !other.intersects(&extent)))
+            {
+                Some(target) => target,
+                None if held.len() < MAX_LIFTED => {
+                    held.push(Vec::new());
+                    held.len() - 1
+                }
+                None => {
+                    rest.push(region);
+                    continue;
+                }
+            };
+            held[target].push(extent);
+
+            lifted.push(Lifted {
+                region,
+                extent: extent.snap().unwrap_or_default(),
+                target: Some(target),
+            });
+        }
+
+        let mut targets = Vec::with_capacity(held.len());
+
+        for index in 0..held.len() {
+            let inside = |layer: usize| {
+                lifted.iter().any(|group| {
+                    group.target == Some(index)
+                        && group.region.start <= layer
+                        && layer < group.region.end
+                })
+            };
+            let end = lifted
+                .iter()
+                .filter(|group| group.target == Some(index))
+                .map(|group| group.region.end)
+                .max()
+                .unwrap_or(0);
+
+            let target = self.group_pool.acquire(
+                compositor(
+                    &self.engine,
+                    &self.groups,
+                    &self.direct,
+                    &self.outlines,
+                    viewport,
+                ),
+                viewport.physical_size(),
+                true,
+                false,
+            );
+            let mut pass = group::begin_pass(
+                encoder,
+                target.view(),
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            );
+
+            let mut quad_layer = 0;
+            let mut overlay_quad_layer = 0;
+            let mut text_layer = 0;
+            #[cfg(any(feature = "svg", feature = "image"))]
+            let mut image_layer = 0;
+
+            for (index, layer) in layers[..end].iter().enumerate() {
+                let Some(scissor) = on_frame(layer) else {
+                    continue;
+                };
+                let inside = inside(index);
+
+                if !layer.quads.is_empty() {
+                    if inside {
+                        self.quad.render(
+                            &self.engine.quad_pipeline,
+                            quad_layer,
+                            scissor,
+                            &layer.quads,
+                            0,
+                            &mut pass,
+                        );
+                    }
+                    quad_layer += 1;
+                }
+
+                #[cfg(any(feature = "svg", feature = "image"))]
+                if !layer.images.is_empty() {
+                    if inside {
+                        self.image.render(
+                            &self.engine.image_pipeline,
+                            image_layer,
+                            scissor,
+                            &mut pass,
+                        );
+                    }
+                    image_layer += 1;
+                }
+
+                if inside && !layer.text.is_empty() {
+                    text_layer += self.text.render(
+                        &self.engine.text_pipeline,
+                        &self.text_viewport,
+                        text_layer,
+                        &layer.text,
+                        scissor,
+                        &mut pass,
+                    );
+                } else {
+                    text_layer += layer
+                        .text
+                        .iter()
+                        .filter(|item| matches!(item, text::Item::Group { .. }))
+                        .count();
+                }
+
+                if !layer.overlay_quads.is_empty() {
+                    if inside {
+                        self.overlay_quad.render(
+                            &self.engine.quad_pipeline,
+                            overlay_quad_layer,
+                            scissor,
+                            &layer.overlay_quads,
+                            0,
+                            &mut pass,
+                        );
+                    }
+                    overlay_quad_layer += 1;
+                }
+            }
+            drop(pass);
+
+            targets.push(target);
+        }
+
+        (lifted, targets, rest)
+    }
+
     fn render(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -910,14 +1219,19 @@ impl Renderer {
 
         let layer_count = self.layers.as_slice().len();
 
+        let effects = !(fade_regions.is_empty()
+            && scale_regions.is_empty()
+            && cached_draw_regions.is_empty()
+            && cached_draw_composites.is_empty());
+        let (lifted, lifted_targets, regions) = if effects {
+            (Vec::new(), Vec::new(), self.groups.regions().to_vec())
+        } else {
+            self.lift(encoder, viewport)
+        };
+
         // Composited opacity groups: each draws into its own texture, which
         // is composited once onto the target below it when the group ends.
-        let mut groups = group::Pass::new(
-            self.groups.regions(),
-            frame,
-            self.groups.blends_frame(),
-            viewport,
-        );
+        let mut groups = group::Pass::new(&regions, frame, self.groups.blends_frame(), viewport);
         let mut current = frame.clone();
 
         // The first layer's ground becomes the clear color, unless an effect draws that layer
@@ -930,6 +1244,7 @@ impl Renderer {
                     .all(|region| region.start_layer > 0)
                 && !self.groups.blends_frame()
                 && !groups.opens_at(0)
+                && lifted.iter().all(|group| group.region.start > 0)
         });
         let ground_solids = ground.map_or(0, |(solids, _)| solids);
         let ground_color = ground.map(|(_, color)| color);
@@ -938,6 +1253,8 @@ impl Renderer {
             self.ground_skipped = ground_solids;
         }
 
+        #[cfg(test)]
+        pass_tests::began();
         let mut render_pass =
             ManuallyDrop::new(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("iced_wgpu render pass"),
@@ -1055,6 +1372,52 @@ impl Renderer {
                 );
                 current = groups.target().clone();
                 render_pass = ManuallyDrop::new(groups.begin(encoder));
+            }
+
+            // A group drawn ahead of the frame is composited where its first layer comes.
+            if let Some(group) = lifted
+                .iter()
+                .find(|group| group.region.start <= layer_index && layer_index < group.region.end)
+            {
+                if let Some(target) = group.target.filter(|_| layer_index == group.region.start) {
+                    // Its texture may hold other groups elsewhere on the frame.
+                    let extent = group.extent;
+                    render_pass.set_scissor_rect(extent.x, extent.y, extent.width, extent.height);
+                    self.engine.cached_draw_pipeline().draw_stretched(
+                        &self.engine.device,
+                        &mut render_pass,
+                        lifted_targets[target].view(),
+                        Rectangle::with_size(viewport.logical_size()),
+                        group.region.opacity,
+                        group.region.stretch,
+                        viewport,
+                    );
+                }
+
+                // Its layers were prepared, and keep their place in the buffers.
+                let layer = &self.layers.as_slice()[layer_index];
+                if physical_bounds
+                    .intersection(&(layer.bounds * scale_factor))
+                    .and_then(Rectangle::snap)
+                    .is_some()
+                {
+                    if !layer.quads.is_empty() {
+                        quad_layer += 1;
+                    }
+                    if !layer.overlay_quads.is_empty() {
+                        overlay_quad_layer += 1;
+                    }
+                    text_layer += layer
+                        .text
+                        .iter()
+                        .filter(|item| matches!(item, text::Item::Group { .. }))
+                        .count();
+                    #[cfg(any(feature = "svg", feature = "image"))]
+                    if !layer.images.is_empty() {
+                        image_layer += 1;
+                    }
+                }
+                continue;
             }
 
             let layer = &self.layers.as_slice()[layer_index];
@@ -1354,6 +1717,10 @@ impl Renderer {
         }
 
         let _ = ManuallyDrop::into_inner(render_pass);
+
+        for target in lifted_targets {
+            self.group_pool.release(target);
+        }
 
         groups.finish(
             &mut self.group_pool,
@@ -2931,7 +3298,18 @@ impl core::Renderer for Renderer {
             graphics::opacity::End::Pass => {}
             graphics::opacity::End::Close => {
                 self.layers.flush();
-                if let Some(scaled) = self.groups.close(self.layers.active_count()) {
+                let end = self.layers.active_count();
+                let once = !self.keeps_groups()
+                    && self
+                        .groups
+                        .fading()
+                        .is_some_and(|start| self.draws_once(start, end));
+                let scaled = if once {
+                    self.groups.close_scaled(end)
+                } else {
+                    self.groups.close(end)
+                };
+                if let Some(scaled) = scaled {
                     self.scale_group(scaled);
                 }
                 self.layers.split();
