@@ -174,11 +174,15 @@ impl Renderer {
         #[cfg(feature = "css")]
         let direct = {
             let layers = self.layers.as_slice();
-            let found = self.groups.direct(|range, flat| {
-                layers[range]
-                    .iter()
-                    .all(|layer| warp::drawable(layer, flat))
-            });
+            // A faded group is composited in memory here, which costs little.
+            let found = self.groups.direct(
+                |range, flat| {
+                    layers[range]
+                        .iter()
+                        .all(|layer| warp::drawable(layer, flat))
+                },
+                |_| false,
+            );
             let mut direct = vec![None; pictures.len()];
             for (region, found) in self.groups.regions().iter().zip(found) {
                 if let Some(picture) = region.picture() {

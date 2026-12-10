@@ -8,7 +8,7 @@ use crate::graphics::group::{Homography, Picture};
 use crate::graphics::opacity::Region;
 use crate::graphics::{self, Viewport};
 use crate::layer::Layer;
-use crate::quad::{Warp, WarpClip};
+use crate::quad::{Lone, Warp, WarpClip};
 
 /// Whether a layer holds only what can be drawn through a map, `flat` or
 /// with perspective: quads and panels, and under perspective no shadow.
@@ -19,6 +19,22 @@ fn drawable(layer: &Layer, flat: bool) -> bool {
         && layer.text.is_empty()
         && layer.overlay_quads.is_empty()
         && (flat || layer.quads.projectable())
+}
+
+/// Whether the layers draw one quad and nothing else, so that fading them as
+/// one picture is fading that quad: a browser folds such an opacity into the
+/// draw instead of compositing a layer. A border recorded in a faded picture
+/// is laid out for the picture's pixels, so a bordered quad is composited.
+fn folds(layers: &[Layer]) -> bool {
+    let mut quads = 0;
+    for layer in layers {
+        match layer.quads.lone() {
+            Lone::None => {}
+            Lone::Borderless if quads == 0 => quads = 1,
+            _ => return false,
+        }
+    }
+    quads == 1
 }
 
 const IDENTITY: Homography = Homography([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
@@ -115,11 +131,16 @@ impl Renderer {
             return warps;
         }
 
-        let found = self.groups.direct(|range, flat| {
-            layers
-                .get(range)
-                .is_some_and(|layers| layers.iter().all(|layer| drawable(layer, flat)))
-        });
+        // Tests that compare composite every group.
+        let keeps = self.keeps_groups();
+        let found = self.groups.direct(
+            |range, flat| {
+                layers
+                    .get(range)
+                    .is_some_and(|layers| layers.iter().all(|layer| drawable(layer, flat)))
+            },
+            |range| !keeps && layers.get(range).is_some_and(folds),
+        );
 
         let mut order: Vec<usize> = (0..regions.len())
             .filter(|index| found[*index].is_some())
@@ -191,6 +212,7 @@ impl Renderer {
                     clips: Vec::new(),
                     layout: found.layout,
                     scale_factor,
+                    opacity: found.opacity,
                 };
                 // The layer's own bounds first, in its pixels, or under
                 // perspective the outline of what it draws.

@@ -79,6 +79,17 @@ impl Picture {
             && !self.full
     }
 
+    /// Whether the picture is put down as it is but for its opacity, so that
+    /// a renderer may fold the opacity into what it draws when that is one
+    /// thing, as a browser does.
+    pub fn fades_only(&self) -> bool {
+        self.opacity < 1.0
+            && self.filters.is_empty()
+            && self.blend == Blend::Normal
+            && self.tile.is_none()
+            && !self.full
+    }
+
     /// Whether every pixel of the picture lands on one pixel below, at the
     /// given scale factor. Returns where its corner lands.
     pub fn aligned(&self, scale_factor: f32) -> Option<(i32, i32)> {
