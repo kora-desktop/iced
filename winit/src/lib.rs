@@ -1596,8 +1596,9 @@ async fn run_instance<P>(
                             if window.surface.is_none() {
                                 let size = window.state.physical_size();
 
-                                window.surface = Some(compositor.create_surface(
-                                    window.raw.clone(),
+                                window.surface = Some(window::create_surface(
+                                    compositor,
+                                    &window.raw,
                                     size.width,
                                     size.height,
                                 ));
@@ -2363,12 +2364,12 @@ async fn run_instance<P>(
                                                         );
                                                     }
                                                 } else {
-                                                    window.surface =
-                                                        Some(current_compositor.create_surface(
-                                                            window.raw.clone(),
-                                                            physical_size.width,
-                                                            physical_size.height,
-                                                        ));
+                                                    window.surface = Some(window::create_surface(
+                                                        current_compositor,
+                                                        &window.raw,
+                                                        physical_size.width,
+                                                        physical_size.height,
+                                                    ));
                                                 }
                                             }),
                                         );
@@ -3422,8 +3423,12 @@ where
         window.renderer = compositor.create_renderer();
         #[cfg(feature = "hinting")]
         window.renderer.hint(window.state.scale_factor());
-        window.surface =
-            Some(compositor.create_surface(window.raw.clone(), size.width, size.height));
+        window.surface = Some(window::create_surface(
+            &mut compositor,
+            &window.raw,
+            size.width,
+            size.height,
+        ));
         window.surface_version = window.state.surface_version();
         window.request_frame("new surface");
     }
