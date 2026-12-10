@@ -48,6 +48,8 @@ pub struct Surface {
     raster: std::sync::Arc<crate::raster::Raster>,
     /// The size it was last configured at, until a failed present asks for it again.
     configured: Option<(u32, u32)>,
+    /// Called once each frame is queued for the display.
+    queued: Option<compositor::FrameQueued>,
 }
 
 /// Whether a surface must be configured to be `wanted` when it was last set up as `configured`.
@@ -930,6 +932,25 @@ pub fn present(
     background_color: Color,
     on_pre_present: impl FnOnce(),
 ) -> Result<(), compositor::SurfaceError> {
+    present_and_tell(
+        renderer,
+        surface,
+        viewport,
+        background_color,
+        on_pre_present,
+        None,
+    )
+}
+
+/// Presents as [`present`] does, and calls `queued` once the frame is queued for the display.
+fn present_and_tell(
+    renderer: &mut Renderer,
+    surface: &mut wgpu::Surface<'static>,
+    viewport: &Viewport,
+    background_color: Color,
+    on_pre_present: impl FnOnce(),
+    queued: Option<compositor::FrameQueued>,
+) -> Result<(), compositor::SurfaceError> {
     let health = std::sync::Arc::clone(renderer.health());
     lost(&health)?;
 
@@ -991,6 +1012,7 @@ pub fn present(
                         commands,
                         texture: frame,
                         health: std::sync::Arc::clone(&health),
+                        queued,
                     };
 
                     return match raster.submit(frame) {
@@ -1029,9 +1051,13 @@ pub fn present(
                 // Present the frame
                 on_pre_present();
                 let swap_start = crate::core::time::Instant::now();
-                let present = crate::debug::trace::frame::section("queue present");
-                renderer.engine.queue.present(frame);
-                drop(present);
+                crate::raster::queue_then_tell(
+                    || {
+                        let _present = crate::debug::trace::frame::section("queue present");
+                        renderer.engine.queue.present(frame);
+                    },
+                    queued,
+                );
                 crate::graphics::frame_stats::set(2, swap_start.elapsed());
                 renderer.open_image_uploads();
                 renderer.engine.presented();
@@ -1187,6 +1213,7 @@ impl graphics::Compositor for Compositor {
             surface,
             raster: std::sync::Arc::clone(&self.engine.raster),
             configured,
+            queued: None,
         };
 
         if width > 0 && height > 0 {
@@ -1249,6 +1276,10 @@ impl graphics::Compositor for Compositor {
         self.engine.health().is_lost()
     }
 
+    fn on_frame_queued(&mut self, surface: &mut Self::Surface, queued: compositor::FrameQueued) {
+        surface.queued = Some(queued);
+    }
+
     fn present(
         &mut self,
         renderer: &mut Self::Renderer,
@@ -1257,12 +1288,14 @@ impl graphics::Compositor for Compositor {
         background_color: Color,
         on_pre_present: impl FnOnce(),
     ) -> Result<(), compositor::SurfaceError> {
-        let result = present(
+        let queued = surface.queued.clone();
+        let result = present_and_tell(
             renderer,
             surface,
             viewport,
             background_color,
             on_pre_present,
+            queued,
         );
 
         // An outdated or lost surface is configured again at the size it has.

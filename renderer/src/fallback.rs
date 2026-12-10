@@ -548,6 +548,18 @@ where
         delegate!(self, compositor, compositor.is_lost())
     }
 
+    fn on_frame_queued(&mut self, surface: &mut Self::Surface, queued: compositor::FrameQueued) {
+        match (self, surface) {
+            (Self::Primary(compositor), Surface::Primary(surface)) => {
+                compositor.on_frame_queued(surface, queued);
+            }
+            (Self::Secondary(compositor), Surface::Secondary(surface)) => {
+                compositor.on_frame_queued(surface, queued);
+            }
+            _ => {}
+        }
+    }
+
     fn present(
         &mut self,
         renderer: &mut Self::Renderer,
