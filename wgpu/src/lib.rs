@@ -214,6 +214,8 @@ pub struct Renderer {
     region: Option<Rectangle>,
     /// The parts of the frame drawn again inside `region`, which do not overlap.
     parts: Vec<Rectangle>,
+    /// For each layer, around what it draws, in physical pixels: the parts it is drawn in.
+    reach: Vec<Option<Rectangle>>,
 }
 
 /// How many textures a frame draws groups on ahead of itself: each is the size of the frame
@@ -345,6 +347,7 @@ impl Renderer {
             history: None,
             region: None,
             parts: Vec::new(),
+            reach: Vec::new(),
             ground: None,
             #[cfg(test)]
             keep_ground: false,
@@ -1142,6 +1145,7 @@ impl Renderer {
             background,
         };
         let scale_factor = viewport.scale_factor();
+        let mut underlay = None;
         let previous = self.history.take().filter(|history| history.key == key);
         let layers = self.layers.as_slice();
 
@@ -1159,16 +1163,19 @@ impl Renderer {
                 return Some(parts);
             }
 
-            // What is drawn again is cleared by the first layer's ground, drawn into it.
+            // What is drawn again is cleared by the first layer's ground, drawn into it, or
+            // by an opaque background drawn under it.
             let first = layers.first()?;
-            let grounded = first.bounds_radius.is_none()
+            let covers = first.bounds_radius.is_none()
                 && union
                     .intersection(&(first.bounds * scale_factor))
                     .and_then(Rectangle::snap)
-                    == union.snap()
-                && first.quads.ground(scale_factor, union).is_some();
-            if !grounded {
+                    == union.snap();
+            if !covers {
                 return None;
+            }
+            if first.quads.ground(scale_factor, union).is_none() {
+                underlay = Some(background.filter(|color| color.a >= 1.0)?);
             }
 
             // Meshes are drawn once per layer, through all the parts.
@@ -1190,6 +1197,23 @@ impl Renderer {
             key,
             layers: layers.iter().map(damage::Shot::of).collect(),
         });
+
+        self.reach = self
+            .history
+            .iter()
+            .flat_map(|history| &history.layers)
+            .map(|shot| shot.reach.map(|reach| reach * scale_factor))
+            .collect();
+        if let Some(color) = underlay.filter(|_| parts.is_some())
+            && let Some(first) = self.layers.as_mut_slice().first_mut()
+        {
+            first
+                .quads
+                .underlay(color, Rectangle::with_size(viewport.logical_size()));
+            if let Some(reach) = self.reach.first_mut() {
+                *reach = Some(Rectangle::with_size(viewport.logical_size()) * scale_factor);
+            }
+        }
 
         parts
     }
@@ -1892,9 +1916,11 @@ impl Renderer {
             let scissor_rect = groups.clip(scissor_rect);
             // Drawn again in parts, the layer is drawn into each part it reaches.
             let scissors: Vec<Rectangle<u32>> = if self.region.is_some() {
+                let reach = self.reach.get(layer_index).copied().flatten();
                 self.parts
                     .iter()
                     .filter_map(|part| part.intersection(&physical_bounds))
+                    .filter(|part| reach.is_some_and(|reach| reach.intersects(part)))
                     .filter_map(Rectangle::snap)
                     .map(|part| groups.clip(part))
                     .collect()
