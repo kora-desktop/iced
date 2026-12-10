@@ -1226,6 +1226,11 @@ pub fn ime_purpose(purpose: input_method::Purpose) -> winit::window::ImePurpose 
         input_method::Purpose::Normal => winit::window::ImePurpose::Normal,
         input_method::Purpose::Secure => winit::window::ImePurpose::Password,
         input_method::Purpose::Terminal => winit::window::ImePurpose::Terminal,
+        input_method::Purpose::Email => winit::window::ImePurpose::Email,
+        input_method::Purpose::Url => winit::window::ImePurpose::Url,
+        input_method::Purpose::Number => winit::window::ImePurpose::Number,
+        input_method::Purpose::Digits => winit::window::ImePurpose::Digits,
+        input_method::Purpose::Phone => winit::window::ImePurpose::Phone,
     }
 }
 
