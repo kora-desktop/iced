@@ -819,7 +819,7 @@ impl Batch {
 
     /// The box the quads draw in, in the coordinates of their positions, or None when a
     /// shadow or a panel may draw outside their boxes.
-    pub fn bounds(&self) -> Option<Rectangle> {
+    pub fn boxes(&self) -> Option<Rectangle> {
         let boxed = |quad: &Quad| {
             (quad.shadow_color.components()[3] <= 0.0)
                 .then(|| Rectangle::new(quad.position.into(), quad.size.into()))
