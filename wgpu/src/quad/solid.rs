@@ -300,8 +300,9 @@ impl Solid {
         const SHORT: f32 = 0.001;
         let snapped = self.quad.snap == 1;
         let snap = |edge: f32| {
+            // WGSL's round takes a half to the even side.
             if snapped {
-                (edge + 0.001).round()
+                (edge + 0.001).round_ties_even()
             } else {
                 edge
             }
