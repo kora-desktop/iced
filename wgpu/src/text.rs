@@ -739,7 +739,7 @@ fn prepare(
 /// above and below its baseline, as stacked accents, emoji and subjoined letters do.
 const OVERHANG: f32 = 0.35;
 const ASCENT: f32 = 1.25;
-const DESCENT: f32 = 0.5;
+const DESCENT: f32 = 0.6;
 
 /// Around the glyphs of `buffer` drawn from `position` at `scale`, in the same pixels: the
 /// glyphs' advances, and above and below each baseline, widened by what a glyph may draw
