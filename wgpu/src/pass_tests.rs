@@ -270,7 +270,7 @@ fn a_capture_in_a_faded_group_is_kept_unfaded() {
         list(renderer);
         if number == 0 {
             renderer.with_opacity(screen(), 0.45, |renderer| {
-                capture(renderer, 2, |renderer| mark(renderer));
+                capture(renderer, 2, mark);
             });
         } else {
             renderer.draw_cached(2, screen(), 1.0);
