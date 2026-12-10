@@ -701,7 +701,6 @@ impl Renderer {
 
     /// [`screenshot`](Self::screenshot), drawn into the texture kept between frames as
     /// [`render_offscreen`](Self::render_offscreen) does: only what changed is drawn again.
-    #[cfg(test)]
     fn screenshot_kept(&mut self, viewport: &Viewport, background_color: Color) -> Vec<u8> {
         self.keep = Some(damage::Target::Offscreen);
         self.screenshot(viewport, background_color)
@@ -4409,7 +4408,8 @@ impl renderer::Headless for Renderer {
         scale_factor: f32,
         background_color: Color,
     ) -> Vec<u8> {
-        self.screenshot(
+        // A headless renderer draws frame after frame, as a window does.
+        self.screenshot_kept(
             &Viewport::with_physical_size(size, scale_factor),
             background_color,
         )
