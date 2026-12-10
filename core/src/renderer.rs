@@ -650,4 +650,10 @@ pub trait Headless {
         scale_factor: f32,
         background_color: Color,
     ) -> Vec<u8>;
+
+    /// Draws offscreen as [`screenshot`](Self::screenshot) does and waits for it to finish,
+    /// without reading the pixels back: what drawing a frame costs.
+    fn render(&mut self, size: Size<u32>, scale_factor: f32, background_color: Color) {
+        let _ = self.screenshot(size, scale_factor, background_color);
+    }
 }
