@@ -21,6 +21,10 @@ from stage import FORKS, kora_name
 
 USER_AGENT = "kora-publish (https://github.com/playtron-os/iced)"
 
+# Crates that only build for Apple targets. cargo verifies a crate by building it
+# on the Linux runner, so these are published unverified, after the rest of their fork.
+UNVERIFIED = {kora_name("accesskit_ios")}
+
 
 def published(name, version):
     url = f"https://crates.io/api/v1/crates/{name}/{version}"
@@ -47,16 +51,27 @@ def retry_delay(output):
 
 
 def publish_fork(workspace, crates, version, dry_run):
+    verified = [c for c in crates if c not in UNVERIFIED]
+    if verified:
+        publish_crates(workspace, verified, version, dry_run, verify=True)
+    unverified = [c for c in crates if c in UNVERIFIED]
+    if unverified:
+        publish_crates(workspace, unverified, version, dry_run, verify=False)
+
+
+def publish_crates(workspace, crates, version, dry_run, verify):
     index_waits = 0
     while True:
         pending = [c for c in crates if not published(c, version)]
         if not pending:
-            print(f"{workspace.name}: all {len(crates)} crates are on crates.io", flush=True)
+            print(f"{workspace.name}: {' '.join(crates)} on crates.io", flush=True)
             return
         print(f"{workspace.name}: publishing {' '.join(pending)}", flush=True)
         command = ["cargo", "publish", "--allow-dirty"]
         if dry_run:
             command.append("--dry-run")
+        if not verify:
+            command.append("--no-verify")
         for crate in pending:
             command += ["-p", crate]
         result = subprocess.run(command, cwd=workspace, capture_output=True, text=True)
@@ -71,7 +86,7 @@ def publish_fork(workspace, crates, version, dry_run):
             time.sleep(30)
             continue
         # A fork published moments ago can be missing from the index cargo resolves against.
-        if "failed to select a version for the requirement `" in output and "-kora = " in output:
+        if re.search(r"failed to select a version for the requirement `[\w-]+-kora = |no matching package named `[\w-]+-kora`", output):
             index_waits += 1
             if index_waits > 10:
                 raise SystemExit(f"{workspace.name}: a -kora dependency never reached the index")
