@@ -103,9 +103,20 @@ fn solid_vs_main(input: SolidVertexInput) -> SolidVertexOutput {
 }
 
 @fragment
+// css:begin
 fn solid_fs_main(
     input: SolidVertexOutput
 ) -> @location(0) vec4<f32> {
+    return solid_main(input) * globals.opacity;
+}
+
+fn solid_main(
+    input: SolidVertexOutput
+) -> vec4<f32> {
+// css:end
+// css:off fn solid_fs_main(
+// css:off     input: SolidVertexOutput
+// css:off ) -> @location(0) vec4<f32> {
     // css:begin
     let exact_pos = to_local(input.position.xy);
     let local_pos = inside_layer(exact_pos);
@@ -210,9 +221,20 @@ fn solid_fs_main(
 // `solid_fs_main` for quads with no shadow and a solid border: the same pixels from a far
 // smaller shader, which a phone's GL driver compiles in a fraction of the time.
 @fragment
+// css:begin
 fn solid_fs_plain(
     input: SolidVertexOutput
 ) -> @location(0) vec4<f32> {
+    return solid_plain(input) * globals.opacity;
+}
+
+fn solid_plain(
+    input: SolidVertexOutput
+) -> vec4<f32> {
+// css:end
+// css:off fn solid_fs_plain(
+// css:off     input: SolidVertexOutput
+// css:off ) -> @location(0) vec4<f32> {
     // css:begin
     let exact_pos = to_local(input.position.xy);
     let local_pos = inside_layer(exact_pos);
@@ -323,5 +345,8 @@ fn solid_vs_split(input: SolidVertexInput) -> SolidVertexOutput {
 // The middle cell of `solid_vs_split`.
 @fragment
 fn solid_fs_fill(input: SolidVertexOutput) -> @location(0) vec4<f32> {
-    return input.color;
+    // css:begin
+    return input.color * globals.opacity;
+    // css:end
+    // css:off     return input.color;
 }

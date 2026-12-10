@@ -50,6 +50,8 @@ pub struct Warp {
     pub layout: Transformation,
     /// The scale factor.
     pub scale_factor: f32,
+    /// The opacity of the groups folded into what it draws.
+    pub opacity: f32,
 }
 
 /// A rounded rectangle clipping a [`Warp`], in the pixels `back` takes the
@@ -84,6 +86,10 @@ impl Warp {
         match *self {}
     }
 
+    fn opacity(&self) -> f32 {
+        match *self {}
+    }
+
     fn quad(&self, _quad: Quad) -> Quad {
         match *self {}
     }
@@ -111,6 +117,11 @@ impl Warp {
     /// How much its layout stretches the layer's lengths.
     fn stretch(&self) -> f32 {
         self.layout.scale_factor()
+    }
+
+    /// The opacity its draws are multiplied by.
+    fn opacity(&self) -> f32 {
+        self.opacity
     }
 
     /// From the layer's pixels to the target's.
@@ -681,6 +692,18 @@ impl Layer {
     }
 }
 
+/// What a [`Batch`] draws, for folding a group's opacity into it.
+#[cfg(feature = "css")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lone {
+    /// Nothing.
+    None,
+    /// One solid or gradient quad without a border.
+    Borderless,
+    /// More, or a quad with a border, or a panel.
+    Other,
+}
+
 /// A group of [`Quad`]s rendered together.
 #[derive(Default, Debug)]
 pub struct Batch {
@@ -734,6 +757,25 @@ impl Batch {
                 .gradients
                 .iter()
                 .all(|gradient| shadowless(&gradient.quad))
+    }
+
+    /// Whether the batch holds no quad, one solid or gradient quad without a
+    /// border, or anything else.
+    #[cfg(feature = "css")]
+    pub fn lone(&self) -> Lone {
+        let panels = self.panels.get().map_or(0, Vec::len);
+        let quad = match (self.solids.as_slice(), self.gradients.as_slice()) {
+            _ if panels > 0 => return Lone::Other,
+            ([], []) => return Lone::None,
+            ([solid], []) => &solid.quad,
+            ([], [gradient]) => &gradient.quad,
+            _ => return Lone::Other,
+        };
+        if quad.border_widths.iter().all(|width| *width == 0.0) {
+            Lone::Borderless
+        } else {
+            Lone::Other
+        }
     }
 
     /// Returns true if there are no quads of any type in [`Quads`].
@@ -953,9 +995,11 @@ struct Uniforms {
     scale: f32,
     // How much a `Warp`'s layout stretches its lengths, one otherwise.
     layout: f32,
+    // The opacity a `Warp` folds into every draw, one otherwise.
+    opacity: f32,
     // Padding so the `vec4`-aligned clip fields below land on a 16-byte
     // boundary (matching `Globals` in the WGSL).
-    _padding: [f32; 2],
+    _padding: f32,
     // Rounded clip region (physical px): `[x, y, w, h]` and per-corner radii.
     clip_bounds: [f32; 4],
     clip_radius: [f32; 4],
@@ -1004,7 +1048,8 @@ impl Uniforms {
             transform: *transformation.as_ref(),
             scale,
             layout: warp.map_or(1.0, Warp::stretch),
-            _padding: [0.0; 2],
+            opacity: warp.map_or(1.0, Warp::opacity),
+            _padding: 0.0,
             clip_bounds: clip.bounds,
             clip_radius: clip.radius,
             forward: columns(&forward),
@@ -1022,7 +1067,8 @@ impl Default for Uniforms {
             transform: *Transformation::IDENTITY.as_ref(),
             scale: 1.0,
             layout: 1.0,
-            _padding: [0.0; 2],
+            opacity: 1.0,
+            _padding: 0.0,
             clip_bounds: Clip::NONE.bounds,
             clip_radius: Clip::NONE.radius,
             forward: columns(&IDENTITY),
