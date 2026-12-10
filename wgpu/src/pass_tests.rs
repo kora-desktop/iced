@@ -344,3 +344,85 @@ fn a_group_inside_a_group_is_composited_where_it_comes() {
     assert!(passes > 2);
     assert_eq!(apart, 0);
 }
+
+/// A line of text in a group faded to `opacity`, its top at `y`, drawn over a row.
+fn faded_line(renderer: &mut Renderer, y: f32, size: f32, font: Font, content: &str, opacity: f32) {
+    use crate::core::alignment;
+    use crate::core::text::{
+        Alignment, Ellipsis, LineHeight, Renderer as _, Shaping, Text, Wrapping,
+    };
+
+    let row = Rectangle::new([4.0, y].into(), Size::new(44.0, size + 4.0));
+    renderer.with_opacity(row, opacity, |renderer| {
+        quad(renderer, row, 4.0, Color::from_rgb(0.2, 0.3, 0.25));
+        renderer.fill_text(
+            Text {
+                content: content.to_owned(),
+                bounds: Size::new(200.0, size * 2.0),
+                size: Pixels(size),
+                line_height: LineHeight::default(),
+                font,
+                align_x: Alignment::Left,
+                align_y: alignment::Vertical::Top,
+                shaping: Shaping::Advanced,
+                wrapping: Wrapping::None,
+                ellipsis: Ellipsis::default(),
+                hint_factor: None,
+                letter_spacing: None,
+            },
+            [6.0, y + 2.0].into(),
+            Color::WHITE,
+            screen(),
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn faded_rows_of_text_share_a_texture() {
+    // Each row's text reaches only around its glyphs, not the whole clip of the list.
+    let scene = |renderer: &mut Renderer| {
+        list(renderer);
+        renderer.with_layer(
+            Rectangle::new([0.0, 4.0].into(), Size::new(60.0, 56.0)),
+            |renderer| {
+                for (row, opacity) in [0.3, 0.6, 0.8].into_iter().enumerate() {
+                    faded_line(
+                        renderer,
+                        6.0 + row as f32 * 18.0,
+                        8.0,
+                        Font::DEFAULT,
+                        "row",
+                        opacity,
+                    );
+                }
+            },
+        );
+        button(renderer, 8.0, 0.5);
+    };
+
+    let (passes, apart) = against_kept(scene, 1);
+
+    assert_eq!(passes, 2);
+    assert!(apart <= 2, "{apart} apart");
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn faded_text_keeps_what_its_glyphs_draw_past_their_advance() {
+    let italic = Font {
+        style: crate::core::font::Style::Italic,
+        ..Font::DEFAULT
+    };
+    let scene = |renderer: &mut Renderer| {
+        list(renderer);
+        faded_line(renderer, 2.0, 20.0, italic, "fjý", 0.5);
+        faded_line(renderer, 30.0, 20.0, italic, "Ǻ😀", 0.7);
+        button(renderer, 32.0, 0.5);
+    };
+
+    for scale in [1, 2] {
+        let (_, apart) = against_kept(scene, scale);
+        assert!(apart <= 2, "{apart} apart at {scale}");
+    }
+}
