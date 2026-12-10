@@ -512,11 +512,14 @@ impl Pass {
     }
 }
 
-fn begin_pass<'a>(
+pub(crate) fn begin_pass<'a>(
     encoder: &'a mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
     load: wgpu::LoadOp<wgpu::Color>,
 ) -> wgpu::RenderPass<'a> {
+    #[cfg(test)]
+    crate::pass_tests::began();
+
     encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("iced_wgpu render pass"),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
