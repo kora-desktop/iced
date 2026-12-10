@@ -359,6 +359,36 @@ impl Compositor {
     }
 }
 
+/// Asks for frames drawn straight into the window on Android's GL, skipping the copy wgpu
+/// makes into it there. Other backends and platforms ignore it.
+#[cfg(target_os = "android")]
+#[allow(unsafe_code)]
+fn draw_into_window(surface: &wgpu::Surface<'_>) {
+    // SAFETY: only reads the surface to set a flag its next configure reads.
+    if let Some(surface) = unsafe { surface.as_hal::<wgpu::hal::api::Gles>() } {
+        surface.set_direct_present(true);
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn draw_into_window(_surface: &wgpu::Surface<'_>) {}
+
+/// Whether the last frame drawn straight into the window was shown without the compositor's
+/// flip, upside down. wgpu drops that status of a present, so it is asked for here; it stays
+/// true until the surface is configured again.
+#[cfg(target_os = "android")]
+#[allow(unsafe_code)]
+fn direct_present_lost(surface: &wgpu::Surface<'_>) -> bool {
+    // SAFETY: only reads the surface's state.
+    unsafe { surface.as_hal::<wgpu::hal::api::Gles>() }
+        .is_some_and(|surface| surface.direct_present_lost())
+}
+
+#[cfg(not(target_os = "android"))]
+fn direct_present_lost(_surface: &wgpu::Surface<'_>) -> bool {
+    false
+}
+
 /// An engine made before its window existed, for the format it guessed the window takes.
 #[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
 #[derive(Clone)]
@@ -868,6 +898,7 @@ mod early {
                     settings.present_mode,
                     (width, height),
                 );
+                super::draw_into_window(&surface);
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     surface.configure(&ready.engine.device, &config);
                 }))
@@ -1024,6 +1055,9 @@ fn present_and_tell(
                             Some(crate::raster::Failure::Panicked) => {
                                 Err(compositor::SurfaceError::Panicked)
                             }
+                            None if direct_present_lost(surface) => {
+                                Err(compositor::SurfaceError::Outdated)
+                            }
                             None => Ok(()),
                         },
                     };
@@ -1065,6 +1099,12 @@ fn present_and_tell(
                 // Started only now, so the first frame waits for no thread.
                 if crate::raster::enabled() {
                     raster.start();
+                }
+
+                // Configured again and redrawn at once, not at the next event. A frame the
+                // raster thread presents is caught by the next acquire.
+                if direct_present_lost(surface) {
+                    return Err(compositor::SurfaceError::Outdated);
                 }
 
                 Ok(())
@@ -1244,6 +1284,7 @@ impl graphics::Compositor for Compositor {
         // Wrap surface.configure in catch_unwind to handle Wayland broken pipe
         // errors (EPIPE / os error 32) that can occur during rapid window
         // resize or maximize/unmaximize transitions.
+        draw_into_window(surface);
         let device = &self.engine.device;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             surface.configure(device, &config);
