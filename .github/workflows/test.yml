@@ -20,7 +20,7 @@ jobs:
       run: |
         export DEBIAN_FRONTED=noninteractive
         sudo apt-get -qq update
-        sudo apt-get install -y libxkbcommon-dev libgtk-3-dev mesa-vulkan-drivers
+        sudo apt-get install -y libxkbcommon-dev libgtk-3-dev mesa-vulkan-drivers libegl1 libegl-mesa0
     - name: Fetch Firefox's pictures
       if: matrix.css
       run: sh renderer/tests/css/firefox/pull.sh
@@ -36,6 +36,13 @@ jobs:
         cargo test -p iced_wgpu --lib
         --features geometry,image,svg,web-colors${{ matrix.css && ',css' || '' }}
         -- --include-ignored --test-threads=2
+    - name: Test gradient quads on GL
+      env:
+        WGPU_BACKEND: gl
+      run: >-
+        cargo test -p iced_wgpu --lib
+        --features geometry,image,svg,web-colors${{ matrix.css && ',css' || '' }}
+        -- --include-ignored quad::gradient
     - name: Show how far each scene is from Firefox here
       if: matrix.css && always()
       run: |
