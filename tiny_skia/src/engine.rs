@@ -1618,7 +1618,7 @@ mod tests {
                             &background,
                             transformation,
                             &mut pixmap.as_mut(),
-                            &mut mask,
+                            &mask,
                             clip,
                             force_clip,
                             None,
@@ -1823,7 +1823,7 @@ mod tests {
 
         for border in [divider, tight, dashed] {
             let mut pixmap = tiny_skia::Pixmap::new(300, 200).unwrap();
-            let mut mask = tiny_skia::Mask::new(300, 200).unwrap();
+            let mask = tiny_skia::Mask::new(300, 200).unwrap();
             Engine::new().draw_quad(
                 &Quad {
                     bounds,
@@ -1833,7 +1833,7 @@ mod tests {
                 &Background::Color(Color::TRANSPARENT),
                 Transformation::scale(2.0),
                 &mut pixmap.as_mut(),
-                &mut mask,
+                &mask,
                 EVERYTHING,
                 false,
                 None,
@@ -1857,7 +1857,7 @@ mod tests {
     #[test]
     fn a_fill_does_not_show_through_an_opaque_borders_edge() {
         let mut pixmap = tiny_skia::Pixmap::new(80, 60).unwrap();
-        let mut mask = tiny_skia::Mask::new(80, 60).unwrap();
+        let mask = tiny_skia::Mask::new(80, 60).unwrap();
         Engine::new().draw_quad(
             &Quad {
                 bounds: Rectangle {
@@ -1875,7 +1875,7 @@ mod tests {
             &Background::Color(Color::from_rgb(0.0, 1.0, 0.0)),
             Transformation::IDENTITY,
             &mut pixmap.as_mut(),
-            &mut mask,
+            &mask,
             EVERYTHING,
             false,
             None,
@@ -1903,7 +1903,7 @@ mod tests {
     #[test]
     fn a_one_pixel_border_covers_its_rounded_corner_exactly() {
         let mut pixmap = tiny_skia::Pixmap::new(80, 60).unwrap();
-        let mut mask = tiny_skia::Mask::new(80, 60).unwrap();
+        let mask = tiny_skia::Mask::new(80, 60).unwrap();
         Engine::new().draw_quad(
             &Quad {
                 bounds: Rectangle {
@@ -1921,7 +1921,7 @@ mod tests {
             &Background::Color(Color::from_rgb(0.0, 1.0, 0.0)),
             Transformation::IDENTITY,
             &mut pixmap.as_mut(),
-            &mut mask,
+            &mask,
             EVERYTHING,
             false,
             None,
@@ -1976,7 +1976,7 @@ mod tests {
         };
         let coverage = |snap: bool| {
             let mut pixmap = tiny_skia::Pixmap::new(80, 60).unwrap();
-            let mut mask = tiny_skia::Mask::new(80, 60).unwrap();
+            let mask = tiny_skia::Mask::new(80, 60).unwrap();
             Engine::new().draw_quad(
                 &Quad {
                     bounds,
@@ -1986,7 +1986,7 @@ mod tests {
                 &Background::Color(Color::WHITE),
                 Transformation::scale(2.0),
                 &mut pixmap.as_mut(),
-                &mut mask,
+                &mask,
                 EVERYTHING,
                 false,
                 None,
@@ -2049,7 +2049,7 @@ mod tests {
             &Background::Color(Color::WHITE),
             Transformation::IDENTITY,
             &mut pixmap.as_mut(),
-            &mut mask,
+            &mask,
             strip,
             false,
             None,
