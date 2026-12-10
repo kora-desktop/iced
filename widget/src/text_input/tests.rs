@@ -274,7 +274,7 @@ fn a_secure_field_never_tells_its_text() {
 
 #[test]
 fn a_field_tells_the_input_method_what_it_takes() {
-    let purpose_of = |input: &mut TextInput<'_, ()>| {
+    let purpose_of = |input: &mut TextInput<'_, (), Theme, ()>| {
         let mut tree = focused(input, 0);
         match input_method(input, &mut tree) {
             InputMethod::Enabled { purpose, .. } => purpose,
