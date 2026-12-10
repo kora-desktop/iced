@@ -109,6 +109,7 @@ where
     pub(crate) placeholder: String,
     value: Value,
     is_secure: bool,
+    purpose: input_method::Purpose,
     font: Option<Renderer::Font>,
     width: Length,
     padding: Padding,
@@ -148,6 +149,7 @@ where
             placeholder: String::from(placeholder),
             value: Value::new(value),
             is_secure: false,
+            purpose: input_method::Purpose::Normal,
             font: None,
             width: Length::Fill,
             padding: DEFAULT_PADDING,
@@ -180,6 +182,14 @@ where
     /// Converts the [`TextInput`] into a secure password input.
     pub fn secure(mut self, is_secure: bool) -> Self {
         self.is_secure = is_secure;
+        self
+    }
+
+    /// Tells the input method what the [`TextInput`] takes, such as an email address or a
+    /// number, so an on-screen keyboard can show the keys for it. A secure input is always
+    /// [`Purpose::Secure`](input_method::Purpose::Secure).
+    pub fn purpose(mut self, purpose: input_method::Purpose) -> Self {
+        self.purpose = purpose;
         self
     }
 
@@ -521,7 +531,7 @@ where
             purpose: if self.is_secure {
                 input_method::Purpose::Secure
             } else {
-                input_method::Purpose::Normal
+                self.purpose
             },
             preedit: state.preedit.as_ref().map(input_method::Preedit::as_ref),
             surrounding: (!self.is_secure).then(|| input_method::Surrounding {

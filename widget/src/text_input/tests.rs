@@ -272,6 +272,27 @@ fn a_secure_field_never_tells_its_text() {
     }
 }
 
+#[test]
+fn a_field_tells_the_input_method_what_it_takes() {
+    let purpose_of = |input: &mut TextInput<'_, ()>| {
+        let mut tree = focused(input, 0);
+        match input_method(input, &mut tree) {
+            InputMethod::Enabled { purpose, .. } => purpose,
+            InputMethod::Disabled => panic!("a focused field enables the input method"),
+        }
+    };
+    let mut email = TextInput::new("", "")
+        .on_input(|_| ())
+        .purpose(input_method::Purpose::Email);
+    assert_eq!(purpose_of(&mut email), input_method::Purpose::Email);
+    // A password stays secret whatever else it is said to take.
+    let mut secret = TextInput::new("", "")
+        .on_input(|_| ())
+        .purpose(input_method::Purpose::Digits)
+        .secure(true);
+    assert_eq!(purpose_of(&mut secret), input_method::Purpose::Secure);
+}
+
 /// Ctrl+K belongs to the shell's command palette, so a focused field lets it
 /// through to the window rather than swallowing it.
 #[test]
