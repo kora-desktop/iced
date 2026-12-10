@@ -190,6 +190,8 @@ where
     render_badge: Option<Box<dyn Fn(&T, &mut Renderer, Rectangle, &Rectangle) + 'a>>,
     badge_size: Option<Size>,
     badge_gap: f32,
+    headers: &'a [(usize, String)],
+    header_font: Option<Renderer::Font>,
 }
 
 impl<'a, T, L, V, Message, Theme, Renderer> PickList<'a, T, L, V, Message, Theme, Renderer>
@@ -235,7 +237,22 @@ where
             render_badge: None,
             badge_size: None,
             badge_gap: 0.0,
+            headers: &[],
+            header_font: None,
         }
+    }
+
+    /// Shows a header row in the open menu before the option at each index, in order, as
+    /// `<optgroup>` labels a browser's list. A header cannot be hovered or chosen.
+    pub fn headers(mut self, headers: &'a [(usize, String)]) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    /// Sets the font of the menu's header rows, which is the options' font otherwise.
+    pub fn header_font(mut self, font: impl Into<Renderer::Font>) -> Self {
+        self.header_font = Some(font.into());
+        self
     }
 
     /// Sets the placeholder of the [`PickList`].
@@ -1073,7 +1090,12 @@ where
             .font(font)
             .ellipsis(self.ellipsis)
             .shaping(self.shaping)
-            .keyboard(true);
+            .keyboard(true)
+            .headers(self.headers);
+
+            if let Some(header_font) = self.header_font {
+                menu = menu.header_font(header_font);
+            }
 
             if let Some(render_icon) = self.render_icon.as_deref() {
                 menu = menu.render_icon(self.icon_size.unwrap_or(0.0), render_icon);
