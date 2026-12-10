@@ -3201,7 +3201,9 @@ async fn run_instance<P>(
                                     && adapter.is_active()
                                 {
                                     let mut builder = a11y::TreeBuilder::new(window.state.title())
-                                        .with_scale_factor(window.state.scale_factor());
+                                        .with_scale_factor(
+                                            adapter.tree_scale(window.state.scale_factor()),
+                                        );
                                     ui.operate(&window.renderer, &mut builder);
                                     let mut tree = builder.build();
                                     log::debug!(
