@@ -404,7 +404,7 @@ impl Renderer {
                                 below,
                             ),
                             None => {
-                                composite_region(target, source, area, &group.region, scale_factor)
+                                composite_region(target, source, area, &group.region, scale_factor);
                             }
                         };
                     match target {
