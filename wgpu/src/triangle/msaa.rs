@@ -13,6 +13,16 @@ pub struct Pipeline {
     texture_layout: wgpu::BindGroupLayout,
     sample_count: u32,
     targets: Arc<RwLock<Option<Targets>>>,
+    /// Targets for meshes drawn on their own while `targets` holds a frame's
+    /// meshes drawn ahead (see `State::prerender` in the parent module).
+    spare: Arc<RwLock<Option<Targets>>>,
+}
+
+/// Which pair of targets a pass draws into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Main,
+    Spare,
 }
 
 impl Pipeline {
@@ -109,6 +119,39 @@ impl Pipeline {
             texture_layout,
             sample_count: antialiasing.sample_count(),
             targets: Arc::new(RwLock::new(None)),
+            spare: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    fn page(&self, page: Page) -> &Arc<RwLock<Option<Targets>>> {
+        match page {
+            Page::Main => &self.targets,
+            Page::Spare => &self.spare,
+        }
+    }
+
+    /// Makes the spare targets the size of the main ones.
+    fn spare(&self, device: &wgpu::Device) {
+        let Some(size) = self
+            .targets
+            .read()
+            .expect("Read MSAA targets")
+            .as_ref()
+            .map(|targets| targets.size)
+        else {
+            return;
+        };
+
+        let mut spare = self.spare.write().expect("Write MSAA targets");
+
+        if spare.as_ref().is_none_or(|spare| spare.size != size) {
+            *spare = Some(Targets::new(
+                device,
+                self.format,
+                &self.texture_layout,
+                self.sample_count,
+                size,
+            ));
         }
     }
 
@@ -133,8 +176,13 @@ impl Pipeline {
         targets.as_ref().unwrap().clone()
     }
 
-    pub fn render_pass<'a>(&self, encoder: &'a mut wgpu::CommandEncoder) -> wgpu::RenderPass<'a> {
-        let targets = self.targets.read().expect("Read MSAA targets");
+    pub fn render_pass<'a>(
+        &self,
+        encoder: &'a mut wgpu::CommandEncoder,
+        page: Page,
+        store: wgpu::StoreOp,
+    ) -> wgpu::RenderPass<'a> {
+        let targets = self.page(page).read().expect("Read MSAA targets");
         let targets = targets.as_ref().unwrap();
 
         encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -145,7 +193,7 @@ impl Pipeline {
                 resolve_target: Some(&targets.resolve),
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
+                    store,
                 },
             })],
             depth_stencil_attachment: None,
@@ -235,6 +283,7 @@ struct Ratio {
 }
 
 pub struct State {
+    device: wgpu::Device,
     ratio: wgpu::Buffer,
     constants: wgpu::BindGroup,
     last_ratio: Option<Ratio>,
@@ -265,6 +314,7 @@ impl State {
         });
 
         Self {
+            device: device.clone(),
             ratio,
             constants,
             last_ratio: None,
@@ -302,11 +352,17 @@ impl State {
         Transformation::orthographic(targets.size.width, targets.size.height)
     }
 
+    /// Makes the spare targets ready for a pass.
+    pub fn spare(&self, pipeline: &Pipeline) {
+        pipeline.spare(&self.device);
+    }
+
     pub fn render(
         &self,
         pipeline: &Pipeline,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
+        page: Page,
     ) {
         let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("iced_wgpu::triangle::msaa render pass"),
@@ -325,12 +381,17 @@ impl State {
             multiview_mask: None,
         });
 
+        self.blit(pipeline, &mut render_pass, page);
+    }
+
+    /// Draws the resolved meshes of `page` over the whole viewport of `render_pass`.
+    pub fn blit(&self, pipeline: &Pipeline, render_pass: &mut wgpu::RenderPass<'_>, page: Page) {
         render_pass.set_pipeline(&pipeline.raw);
         render_pass.set_bind_group(0, &self.constants, &[]);
         render_pass.set_bind_group(
             1,
             &pipeline
-                .targets
+                .page(page)
                 .read()
                 .expect("Read MSAA targets")
                 .as_ref()

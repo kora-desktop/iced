@@ -133,6 +133,18 @@ pub struct State {
     layers: Vec<Layer>,
     prepare_layer: usize,
     storage: Storage,
+    /// The first prepared layer of each batch this frame, by the address of its items.
+    starts: FxHashMap<usize, usize>,
+    /// The pixels each batch drawn ahead covers on the main MSAA targets this frame.
+    drawn: FxHashMap<usize, Option<Rectangle<u32>>>,
+    /// Whether the main MSAA targets hold this frame's batches drawn ahead.
+    ahead: bool,
+    /// Turns drawing ahead off, to compare against the pass per batch.
+    #[cfg(test)]
+    pub(crate) behind: bool,
+    /// The MSAA passes drawn this frame.
+    #[cfg(test)]
+    pub(crate) passes: u32,
 }
 
 impl State {
@@ -145,6 +157,13 @@ impl State {
             layers: Vec::new(),
             prepare_layer: 0,
             storage: Storage::new(),
+            starts: FxHashMap::default(),
+            drawn: FxHashMap::default(),
+            ahead: false,
+            #[cfg(test)]
+            behind: false,
+            #[cfg(test)]
+            passes: 0,
         }
     }
 
@@ -164,6 +183,10 @@ impl State {
             } else {
                 Transformation::orthographic(target_size.width, target_size.height) * scale
             };
+
+        let _ = self
+            .starts
+            .insert(items.as_ptr() as usize, self.prepare_layer);
 
         for item in items {
             match item {
@@ -217,18 +240,192 @@ impl State {
         bounds: Rectangle,
         screen_transformation: Transformation,
     ) -> usize {
-        let mut layer_count = 0;
+        // The main targets keep the meshes drawn ahead until the frame ends.
+        let page = if self.ahead {
+            msaa::Page::Spare
+        } else {
+            msaa::Page::Main
+        };
 
-        let items = batch.iter().filter_map(|item| match item {
+        let msaa = self.msaa.as_ref().zip(pipeline.msaa.as_ref());
+
+        #[cfg(test)]
+        if msaa.is_some() {
+            self.passes += 1;
+        }
+
+        if let Some((state, pipeline)) = msaa
+            && page == msaa::Page::Spare
+        {
+            state.spare(pipeline);
+        }
+
+        render(
+            encoder,
+            target,
+            msaa.map(|(state, pipeline)| (state, pipeline, page)),
+            &pipeline.solid,
+            &pipeline.gradient,
+            bounds,
+            self.items(start, batch, screen_transformation),
+        );
+
+        groups(batch)
+    }
+
+    /// Draws, in one MSAA pass ahead of the frame, every batch that overlaps no
+    /// batch before it. `render_in_pass` then composites each one inside the
+    /// frame's pass, where `render` would end that pass for a full-target MSAA
+    /// pass and blit per batch.
+    pub fn prerender<'b>(
+        &mut self,
+        pipeline: &Pipeline,
+        encoder: &mut wgpu::CommandEncoder,
+        batches: impl IntoIterator<Item = (&'b Batch, Rectangle)>,
+        screen_transformation: Transformation,
+    ) {
+        self.drawn.clear();
+        self.ahead = false;
+
+        #[cfg(test)]
+        if self.behind {
+            return;
+        }
+
+        let Some(msaa) = pipeline.msaa.as_ref().filter(|_| self.msaa.is_some()) else {
+            return;
+        };
+
+        let mut plan = Vec::new();
+        let mut taken: Vec<Rectangle<u32>> = Vec::new();
+
+        for (batch, bounds) in batches {
+            let key = batch.as_ptr() as usize;
+
+            let Some(&start) = self.starts.get(&key) else {
+                continue;
+            };
+
+            if self.drawn.contains_key(&key) {
+                continue;
+            }
+
+            match self.extent(start, batch, bounds, screen_transformation) {
+                None => {
+                    let _ = self.drawn.insert(key, None);
+                }
+                Some(extent) if !taken.iter().any(|other| overlaps(other, &extent)) => {
+                    taken.push(extent);
+                    let _ = self.drawn.insert(key, Some(extent));
+                    plan.push((start, batch, bounds));
+                }
+                Some(_) => {}
+            }
+        }
+
+        if plan.is_empty() {
+            return;
+        }
+
+        #[cfg(test)]
+        {
+            self.passes += 1;
+        }
+
+        let mut render_pass = msaa.render_pass(encoder, msaa::Page::Main, wgpu::StoreOp::Discard);
+
+        for (start, batch, bounds) in plan {
+            for (layer, meshes, transformation) in self.items(start, batch, screen_transformation) {
+                layer.render(
+                    &pipeline.solid,
+                    &pipeline.gradient,
+                    meshes,
+                    bounds,
+                    transformation,
+                    &mut render_pass,
+                );
+            }
+        }
+
+        self.ahead = true;
+    }
+
+    /// Draws a batch inside `render_pass`, which draws on `target`, when it was
+    /// drawn ahead or needs no MSAA. Returns how many prepared layers it used, or
+    /// `None` when it needs `render`.
+    pub fn render_in_pass(
+        &self,
+        pipeline: &Pipeline,
+        render_pass: &mut wgpu::RenderPass<'_>,
+        target: &wgpu::TextureView,
+        start: usize,
+        batch: &Batch,
+        bounds: Rectangle,
+        screen_transformation: Transformation,
+    ) -> Option<usize> {
+        let size = target.texture().size();
+        let whole = Rectangle {
+            x: 0,
+            y: 0,
+            width: size.width,
+            height: size.height,
+        };
+
+        match self.msaa.as_ref().zip(pipeline.msaa.as_ref()) {
+            Some((state, msaa)) => {
+                let extent = *self.drawn.get(&(batch.as_ptr() as usize))?;
+
+                if let Some(extent) = extent.and_then(|extent| intersection(&extent, &whole)) {
+                    render_pass.set_scissor_rect(extent.x, extent.y, extent.width, extent.height);
+                    state.blit(msaa, render_pass, msaa::Page::Main);
+                }
+            }
+            None => {
+                let bounds = bounds.intersection(&Rectangle::with_size(Size::new(
+                    size.width as f32,
+                    size.height as f32,
+                )));
+
+                for (layer, meshes, transformation) in bounds
+                    .into_iter()
+                    .flat_map(|_| self.items(start, batch, screen_transformation))
+                {
+                    layer.render(
+                        &pipeline.solid,
+                        &pipeline.gradient,
+                        meshes,
+                        bounds.unwrap_or(Rectangle::INFINITE),
+                        transformation,
+                        render_pass,
+                    );
+                }
+            }
+        }
+
+        render_pass.set_scissor_rect(whole.x, whole.y, whole.width, whole.height);
+
+        Some(groups(batch))
+    }
+
+    /// The prepared layers and meshes of a batch.
+    fn items<'a>(
+        &'a self,
+        start: usize,
+        batch: &'a Batch,
+        screen_transformation: Transformation,
+    ) -> impl Iterator<Item = (&'a Layer, &'a [Mesh], Transformation)> + 'a {
+        let mut layer = start;
+
+        batch.iter().filter_map(move |item| match item {
             Item::Group {
                 transformation,
                 meshes,
             } => {
-                let layer = &self.layers[start + layer_count];
-                layer_count += 1;
+                let prepared = &self.layers[layer];
+                layer += 1;
 
                 Some((
-                    layer,
+                    prepared,
                     meshes.as_slice(),
                     screen_transformation * *transformation,
                 ))
@@ -245,25 +442,35 @@ impl State {
                     screen_transformation * *transformation,
                 ))
             }
-        });
+        })
+    }
 
-        render(
-            encoder,
-            target,
-            self.msaa.as_ref().zip(pipeline.msaa.as_ref()),
-            &pipeline.solid,
-            &pipeline.gradient,
-            bounds,
-            items,
-        );
-
-        layer_count
+    /// The pixels a batch draws on, as `Layer::render` clips its meshes.
+    fn extent(
+        &self,
+        start: usize,
+        batch: &Batch,
+        bounds: Rectangle,
+        screen_transformation: Transformation,
+    ) -> Option<Rectangle<u32>> {
+        self.items(start, batch, screen_transformation)
+            .flat_map(|(_, meshes, transformation)| {
+                meshes.iter().filter_map(move |mesh| {
+                    bounds
+                        .intersection(&(mesh.clip_bounds() * transformation))
+                        .and_then(Rectangle::snap)
+                })
+            })
+            .reduce(|a, b| union(&a, &b))
     }
 
     pub fn trim(&mut self) {
         self.storage.trim();
 
         self.prepare_layer = 0;
+        self.starts.clear();
+        self.drawn.clear();
+        self.ahead = false;
     }
 }
 
@@ -291,18 +498,56 @@ impl Pipeline {
     }
 }
 
+/// How many prepared layers a batch uses.
+fn groups(batch: &Batch) -> usize {
+    batch
+        .iter()
+        .filter(|item| matches!(item, Item::Group { .. }))
+        .count()
+}
+
+fn overlaps(a: &Rectangle<u32>, b: &Rectangle<u32>) -> bool {
+    intersection(a, b).is_some()
+}
+
+fn intersection(a: &Rectangle<u32>, b: &Rectangle<u32>) -> Option<Rectangle<u32>> {
+    let x = a.x.max(b.x);
+    let y = a.y.max(b.y);
+    let right = (a.x + a.width).min(b.x + b.width);
+    let bottom = (a.y + a.height).min(b.y + b.height);
+
+    (right > x && bottom > y).then(|| Rectangle {
+        x,
+        y,
+        width: right - x,
+        height: bottom - y,
+    })
+}
+
+fn union(a: &Rectangle<u32>, b: &Rectangle<u32>) -> Rectangle<u32> {
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+
+    Rectangle {
+        x,
+        y,
+        width: (a.x + a.width).max(b.x + b.width) - x,
+        height: (a.y + a.height).max(b.y + b.height) - y,
+    }
+}
+
 fn render<'a>(
     encoder: &mut wgpu::CommandEncoder,
     target: &wgpu::TextureView,
-    mut msaa: Option<(&msaa::State, &msaa::Pipeline)>,
+    msaa: Option<(&msaa::State, &msaa::Pipeline, msaa::Page)>,
     solid: &solid::Pipeline,
     gradient: &gradient::Pipeline,
     bounds: Rectangle,
     group: impl Iterator<Item = (&'a Layer, &'a [Mesh], Transformation)>,
 ) {
     {
-        let mut render_pass = if let Some((_state, pipeline)) = &mut msaa {
-            pipeline.render_pass(encoder)
+        let mut render_pass = if let Some((_state, pipeline, page)) = msaa {
+            pipeline.render_pass(encoder, page, wgpu::StoreOp::Store)
         } else {
             encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("iced_wgpu.triangle.render_pass"),
@@ -334,8 +579,8 @@ fn render<'a>(
         }
     }
 
-    if let Some((state, pipeline)) = msaa {
-        state.render(pipeline, encoder, target);
+    if let Some((state, pipeline, page)) = msaa {
+        state.render(pipeline, encoder, target, page);
     }
 }
 
@@ -458,14 +703,14 @@ impl Layer {
         }
     }
 
-    fn render<'a>(
-        &'a self,
-        solid: &'a solid::Pipeline,
-        gradient: &'a gradient::Pipeline,
+    fn render(
+        &self,
+        solid: &solid::Pipeline,
+        gradient: &gradient::Pipeline,
         meshes: &[Mesh],
         bounds: Rectangle,
         transformation: Transformation,
-        render_pass: &mut wgpu::RenderPass<'a>,
+        render_pass: &mut wgpu::RenderPass<'_>,
     ) {
         let mut num_solids = 0;
         let mut num_gradients = 0;
