@@ -42,6 +42,13 @@ impl Image {
             Image::Vector { svg, bounds, .. } => bounds.rotate(svg.rotation),
         }
     }
+
+    /// Returns the part of the [`Image`]'s bounds its clip bounds show, if any.
+    pub fn visible_bounds(&self) -> Option<Rectangle> {
+        let (Image::Raster { clip_bounds, .. } | Image::Vector { clip_bounds, .. }) = self;
+
+        self.bounds().intersection(clip_bounds)
+    }
 }
 
 /// An image buffer.
