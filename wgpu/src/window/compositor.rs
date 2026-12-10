@@ -1033,6 +1033,9 @@ pub fn present(
                             Some(crate::raster::Failure::Panicked) => {
                                 Err(compositor::SurfaceError::Panicked)
                             }
+                            None if direct_present_lost(surface) => {
+                                Err(compositor::SurfaceError::Outdated)
+                            }
                             None => Ok(()),
                         },
                     };
