@@ -161,6 +161,8 @@ pub struct Renderer {
     overlay_quad: quad::State,
     triangle: triangle::State,
     text: text::State,
+    /// For each layer, around the glyphs its text draws on the frame, as last prepared.
+    text_reach: Vec<Option<Rectangle>>,
     text_viewport: text::Viewport,
 
     #[cfg(any(feature = "svg", feature = "image"))]
@@ -288,6 +290,7 @@ impl Renderer {
             overlay_quad: quad::State::new(),
             triangle: triangle::State::new(&engine.device, &engine.triangle_pipeline),
             text: text::State::new(),
+            text_reach: Vec::new(),
             text_viewport: engine.text_pipeline.create_viewport(&engine.device),
 
             #[cfg(any(feature = "svg", feature = "image"))]
@@ -764,6 +767,9 @@ impl Renderer {
 
         let warps = self.warps(tracks_layers, viewport);
 
+        self.text_reach.clear();
+        self.text_reach.resize(self.layers.as_slice().len(), None);
+
         for (index, layer) in self.layers.iter().enumerate() {
             let clip_bounds = layer.bounds * scale_factor;
 
@@ -895,7 +901,7 @@ impl Renderer {
             if !layer.text.is_empty() {
                 let prepare_span = debug::prepare(debug::Primitive::Text);
 
-                self.text.prepare(
+                self.text_reach[index] = self.text.prepare(
                     &self.engine.text_pipeline,
                     &self.engine.device,
                     &self.engine.queue,
@@ -1024,24 +1030,40 @@ impl Renderer {
                 .intersection(&(layer.bounds * scale_factor))
                 .and_then(Rectangle::snap)
         };
-        // Where a layer draws on the frame: its quads' boxes when it holds only quads, with
-        // two pixels more each side for their snapped and smoothed edges.
-        let reach = |layer: &Layer| {
-            let only_quads = layer.text.is_empty() && layer.images.is_empty();
+        let text_reach = &self.text_reach;
+        // Where a layer draws on the frame: around its quads' boxes, its glyphs and its
+        // pictures, with two pixels more each side for their snapped and smoothed edges.
+        let reach = |(index, layer): (usize, &Layer)| {
+            let clip = layer.bounds * scale_factor;
+            // A quad with a shadow, or a panel, says no box.
             let quads = [&layer.quads, &layer.overlay_quads]
                 .into_iter()
                 .filter(|batch| !batch.is_empty())
-                .map(quad::Batch::boxes)
-                .reduce(|all, bounds| Some(all?.union(&bounds?)))
-                .flatten();
+                .map(|batch| batch.boxes().map(|bounds| bounds * scale_factor));
+            let images = layer
+                .images
+                .iter()
+                .filter_map(graphics::Image::visible_bounds)
+                .map(|bounds| Some(bounds * scale_factor));
+            // Prepared text knows where its glyphs land, if they land anywhere.
+            let text = match text_reach.get(index) {
+                _ if layer.text.is_empty() => None,
+                Some(glyphs) => glyphs.map(Some),
+                None => Some(None),
+            };
 
-            let clip = layer.bounds * scale_factor;
-            let drawn = match quads {
+            let drawn =
+                quads
+                    .chain(images)
+                    .chain(text)
+                    .try_fold(None, |all: Option<Rectangle>, bounds| {
+                        let bounds = bounds?;
+                        Some(Some(all.map_or(bounds, |all| all.union(&bounds))))
+                    });
+            let drawn = match drawn {
                 // A quad of no width still smooths the pixels by its edges.
-                Some(quads) if only_quads => {
-                    (quads * scale_factor).expand(2.0).intersection(&clip)?
-                }
-                _ => clip,
+                Some(drawn) => drawn?.expand(2.0).intersection(&clip)?,
+                None => clip,
             };
             frame.intersection(&drawn)
         };
@@ -1060,13 +1082,15 @@ impl Renderer {
             let shown = region.opacity > 0.0 || region.stretch.is_some();
             let extent = layers[region.start..region.end]
                 .iter()
-                .filter(|layer| {
+                .enumerate()
+                .map(|(index, layer)| (region.start + index, layer))
+                .filter(|(_, layer)| {
                     !(layer.quads.is_empty()
                         && layer.overlay_quads.is_empty()
                         && layer.text.is_empty()
                         && layer.images.is_empty())
                 })
-                .filter(|layer| on_frame(layer).is_some())
+                .filter(|(_, layer)| on_frame(layer).is_some())
                 .filter_map(reach)
                 .filter_map(Rectangle::snap)
                 .map(Rectangle::<f32>::from)
