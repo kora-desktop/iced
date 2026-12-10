@@ -1303,6 +1303,11 @@ fn surface_configuration(
         } else {
             log::debug!("Surface does not support COPY_SRC; backdrop blur is drawn offscreen");
         }
+        // Frames are then drawn apart and copied in, redrawing only what changed. Not on
+        // phones, whose tiled GPUs pay for every copy of the frame and draw small windows.
+        if !cfg!(target_os = "android") && caps.usages.contains(wgpu::TextureUsages::COPY_DST) {
+            usage |= wgpu::TextureUsages::COPY_DST;
+        }
     }
 
     #[cfg(target_arch = "wasm32")]
