@@ -71,6 +71,10 @@ bincode.workspace = true
 naga.workspace = true
 wgpu = { workspace = true, features = ["naga-ir"] }
 
+# The GL surface is told to skip its copy into the window (see `window::compositor`).
+[target.'cfg(target_os = "android")'.dependencies]
+wgpu = { workspace = true, features = ["gles"] }
+
 [build-dependencies]
 bincode.workspace = true
 naga = { workspace = true, features = ["wgsl-in"] }
