@@ -856,6 +856,24 @@ where
             }
         }
     }
+
+    fn submit(&mut self, size: Size<u32>, scale_factor: f32, background_color: Color) {
+        match self {
+            crate::fallback::Renderer::Primary(renderer) => {
+                renderer.submit(size, scale_factor, background_color);
+            }
+            crate::fallback::Renderer::Secondary(renderer) => {
+                renderer.submit(size, scale_factor, background_color);
+            }
+        }
+    }
+
+    fn finish(&mut self) {
+        match self {
+            crate::fallback::Renderer::Primary(renderer) => renderer.finish(),
+            crate::fallback::Renderer::Secondary(renderer) => renderer.finish(),
+        }
+    }
 }
 
 impl<A, B> compositor::Default for Renderer<A, B>
