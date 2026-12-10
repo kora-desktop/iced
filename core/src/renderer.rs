@@ -656,4 +656,13 @@ pub trait Headless {
     fn render(&mut self, size: Size<u32>, scale_factor: f32, background_color: Color) {
         let _ = self.screenshot(size, scale_factor, background_color);
     }
+
+    /// Draws offscreen as [`render`](Self::render) does, but returns once the frame is handed
+    /// to the GPU, where a window would present it. [`finish`](Self::finish) waits for it.
+    fn submit(&mut self, size: Size<u32>, scale_factor: f32, background_color: Color) {
+        self.render(size, scale_factor, background_color);
+    }
+
+    /// Waits until the GPU has drawn the frames [`submit`](Self::submit) handed it.
+    fn finish(&mut self) {}
 }
