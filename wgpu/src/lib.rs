@@ -194,6 +194,8 @@ pub struct Renderer {
     recall_belt: bool,
     /// What [`Renderer::render_offscreen`] draws into, kept while the size stays.
     offscreen: Option<wgpu::Texture>,
+    /// The frame [`Renderer::submit_offscreen`] last handed to the GPU, until it is waited for.
+    in_flight: Option<wgpu::SubmissionIndex>,
 }
 
 /// How many textures a frame draws groups on ahead of itself: each is the size of the frame
@@ -319,6 +321,7 @@ impl Renderer {
             ),
             recall_belt: false,
             offscreen: None,
+            in_flight: None,
             ground: None,
             #[cfg(test)]
             keep_ground: false,
@@ -525,6 +528,21 @@ impl Renderer {
     /// Draws the current surface offscreen, as [`screenshot`](Self::screenshot) does, and waits
     /// for the GPU to finish, without reading the pixels back: what drawing a frame costs.
     pub fn render_offscreen(&mut self, viewport: &Viewport, background_color: Color) {
+        self.submit_offscreen(viewport, background_color);
+        self.finish_offscreen();
+    }
+
+    /// Waits for the frame [`submit_offscreen`](Self::submit_offscreen) handed to the GPU.
+    pub fn finish_offscreen(&mut self) {
+        let _ = self.engine.device.poll(wgpu::PollType::Wait {
+            submission_index: self.in_flight.take(),
+            timeout: None,
+        });
+    }
+
+    /// Draws the current surface offscreen and hands it to the GPU without waiting for it, as
+    /// a window does when it presents.
+    pub fn submit_offscreen(&mut self, viewport: &Viewport, background_color: Color) {
         self.open_image_uploads();
 
         let size = viewport.physical_size();
@@ -556,10 +574,7 @@ impl Renderer {
         let index = self.engine.queue.submit([encoder.finish()]);
         self.staging_belt.recall();
 
-        let _ = self.engine.device.poll(wgpu::PollType::Wait {
-            submission_index: index,
-            timeout: None,
-        });
+        self.in_flight = index;
         self.offscreen = Some(texture);
     }
 
@@ -4095,6 +4110,17 @@ impl renderer::Headless for Renderer {
             &Viewport::with_physical_size(size, scale_factor),
             background_color,
         );
+    }
+
+    fn submit(&mut self, size: Size<u32>, scale_factor: f32, background_color: Color) {
+        self.submit_offscreen(
+            &Viewport::with_physical_size(size, scale_factor),
+            background_color,
+        );
+    }
+
+    fn finish(&mut self) {
+        self.finish_offscreen();
     }
 }
 
