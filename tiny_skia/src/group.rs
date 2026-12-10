@@ -115,9 +115,9 @@ pub fn composite(
     let rows = area.y.round() as usize..(area.y + area.height).round() as usize;
     let width = target.width() as usize;
 
-    let mask = picture.clip_radius.map(|radius| {
-        mask.rounded(clip, radius * scale_factor, damage).data()
-    });
+    let mask = picture
+        .clip_radius
+        .map(|radius| mask.rounded(clip, radius * scale_factor, damage).data());
 
     let aligned = picture
         .aligned(scale_factor)

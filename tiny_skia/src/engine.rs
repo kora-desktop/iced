@@ -1,11 +1,11 @@
 use crate::Primitive;
+use crate::clip::Clip;
 use crate::core::renderer::Quad;
 use crate::core::{Background, Color, Gradient, Point, Rectangle, Size, Transformation, Vector};
 use crate::gradient;
 use crate::graphics::group::whole_radius;
 use crate::graphics::{Image, Text};
 use crate::shadow;
-use crate::clip::Clip;
 use crate::text;
 
 #[derive(Debug)]
@@ -613,8 +613,7 @@ impl Engine {
                     return;
                 }
 
-                let clip_mask =
-                    (!physical_bounds.is_within(&clip_bounds)).then_some(clip.mask());
+                let clip_mask = (!physical_bounds.is_within(&clip_bounds)).then_some(clip.mask());
 
                 self.text_pipeline.draw_raw(
                     &buffer,
@@ -784,8 +783,7 @@ impl Engine {
                     height: physical_bounds.height + reach.y * 2.0,
                 };
 
-                let clip_mask =
-                    (!turned_bounds.is_within(&_clip_bounds)).then_some(_clip.mask());
+                let clip_mask = (!turned_bounds.is_within(&_clip_bounds)).then_some(_clip.mask());
 
                 self.vector_pipeline.draw(
                     &svg.handle,

@@ -42,11 +42,11 @@ pub use settings::Settings;
 #[cfg(feature = "geometry")]
 pub use geometry::Geometry;
 
+use crate::clip::Clip;
 use crate::core::renderer;
 use crate::core::{
     Background, Color, Font, Pixels, Point, Rectangle, Size, Transformation, Vector,
 };
-use crate::clip::Clip;
 use crate::engine::Engine;
 use crate::graphics::Viewport;
 use crate::graphics::compositor;
@@ -388,22 +388,25 @@ impl Renderer {
                     }
                     let (canvas, target) = canvases.pair(open.len());
                     let source = canvas.pixmap.as_ref();
-                    let finish = |target: &mut tiny_skia::PixmapMut<'_>, mask: &mut Clip<'_>| match group
-                        .region
-                        .picture()
-                    {
-                        Some(picture) => group::composite(
-                            target,
-                            mask,
-                            source,
-                            group::physical_size(&pictures[picture], scale_factor, size),
-                            &pictures[picture],
-                            outline,
-                            scale_factor,
-                            below,
-                        ),
-                        None => composite_region(target, source, area, &group.region, scale_factor),
-                    };
+                    let finish =
+                        |target: &mut tiny_skia::PixmapMut<'_>, mask: &mut Clip<'_>| match group
+                            .region
+                            .picture()
+                        {
+                            Some(picture) => group::composite(
+                                target,
+                                mask,
+                                source,
+                                group::physical_size(&pictures[picture], scale_factor, size),
+                                &pictures[picture],
+                                outline,
+                                scale_factor,
+                                below,
+                            ),
+                            None => {
+                                composite_region(target, source, area, &group.region, scale_factor)
+                            }
+                        };
                     match target {
                         Some(target) => finish(
                             &mut target.pixmap.as_mut(),
@@ -444,11 +447,7 @@ fn draw_layer(
     // the damage would cover what the redraw leaves as it was.
     let rounded_clip = layer.bounds_radius;
     if let Some(radius) = rounded_clip {
-        let _ = clip.rounded(
-            physical_bounds,
-            radius * scale_factor,
-            damage_bounds,
-        );
+        let _ = clip.rounded(physical_bounds, radius * scale_factor, damage_bounds);
     } else {
         let _ = clip.rectangle(layer_bounds);
     }
@@ -469,7 +468,14 @@ fn draw_layer(
         let mut panels = layer.panels().iter().peekable();
         for (index, (quad, background)) in layer.quads.iter().enumerate() {
             while let Some((_, panel, snap)) = panels.next_if(|(quads, ..)| *quads <= index) {
-                panel::draw(*panel, *snap, scale_factor, pixels, clip.mask(), layer_bounds);
+                panel::draw(
+                    *panel,
+                    *snap,
+                    scale_factor,
+                    pixels,
+                    clip.mask(),
+                    layer_bounds,
+                );
             }
             engine.draw_quad(
                 quad,
@@ -484,7 +490,14 @@ fn draw_layer(
             );
         }
         for (_, panel, snap) in panels {
-            panel::draw(*panel, *snap, scale_factor, pixels, clip.mask(), layer_bounds);
+            panel::draw(
+                *panel,
+                *snap,
+                scale_factor,
+                pixels,
+                clip.mask(),
+                layer_bounds,
+            );
         }
         render_span.finish();
     }
