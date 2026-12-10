@@ -158,7 +158,7 @@ mod tests {
             );
             let size = ((y.max(x) + 2.0 * radius) * scale).ceil() as u32 + 2;
             let mut pixmap = tiny_skia::Pixmap::new(size, size).unwrap();
-            let mut mask = tiny_skia::Mask::new(size, size).unwrap();
+            let mask = tiny_skia::Mask::new(size, size).unwrap();
             Engine::new().draw_quad(
                 &Quad {
                     bounds: Rectangle {
@@ -174,7 +174,7 @@ mod tests {
                 &Background::Color(Color::WHITE),
                 Transformation::scale(scale),
                 &mut pixmap.as_mut(),
-                &mut mask,
+                &mask,
                 Rectangle::new(
                     crate::core::Point::ORIGIN,
                     crate::core::Size::new(size as f32, size as f32),
