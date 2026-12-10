@@ -1378,6 +1378,8 @@ impl Renderer {
                 }
             }
 
+            // A group drawn straight onto the target below needs no pass.
+            groups.close_direct(layer_index);
             // An effect inside a group is applied above, onto the group, before
             // the group is composited.
             if groups.closes_at(layer_index) {
@@ -1524,7 +1526,18 @@ impl Renderer {
             }
 
             // Groups inside an effect open in the pass that draws the effect.
-            if groups.opens_at(layer_index) {
+            if groups.opens_at(layer_index)
+                && !groups.open_direct(
+                    layer_index,
+                    compositor(
+                        &self.engine,
+                        &self.groups,
+                        &self.direct,
+                        &self.outlines,
+                        viewport,
+                    ),
+                )
+            {
                 let _ = ManuallyDrop::into_inner(render_pass);
                 groups.open(
                     layer_index,
@@ -2276,6 +2289,17 @@ impl Renderer {
                 continue;
             }
 
+            groups.step_direct(
+                layer_index,
+                compositor(
+                    &self.engine,
+                    &self.groups,
+                    &self.direct,
+                    &self.outlines,
+                    viewport,
+                ),
+            );
+
             if groups.changes_at(layer_index) {
                 let _ = std::mem::ManuallyDrop::into_inner(render_pass);
                 groups.step(
@@ -2676,6 +2700,16 @@ impl Renderer {
                 .take(end_idx)
                 .skip(start_idx)
             {
+                groups.step_direct(
+                    layer_index,
+                    compositor(
+                        &self.engine,
+                        &self.groups,
+                        &self.direct,
+                        &self.outlines,
+                        viewport,
+                    ),
+                );
                 if groups.changes_at(layer_index) {
                     let _ = ManuallyDrop::into_inner(render_pass);
 
@@ -2888,6 +2922,16 @@ impl Renderer {
                 .take(end_idx)
                 .skip(start_idx)
             {
+                groups.step_direct(
+                    layer_index,
+                    compositor(
+                        &self.engine,
+                        &self.groups,
+                        &self.direct,
+                        &self.outlines,
+                        viewport,
+                    ),
+                );
                 if groups.changes_at(layer_index) {
                     let _ = ManuallyDrop::into_inner(render_pass);
 
@@ -3120,6 +3164,16 @@ impl Renderer {
             let mut groups = group::Pass::new(self.groups.regions(), view, true, viewport);
 
             for (layer_index, layer) in layers_slice.iter().enumerate().take(end).skip(start) {
+                groups.step_direct(
+                    layer_index,
+                    compositor(
+                        &self.engine,
+                        &self.groups,
+                        &self.direct,
+                        &self.outlines,
+                        viewport,
+                    ),
+                );
                 if groups.changes_at(layer_index) {
                     let _ = ManuallyDrop::into_inner(render_pass);
 
