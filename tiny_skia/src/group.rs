@@ -1,5 +1,5 @@
 //! Groups drawn into a pixmap of their own (see [`crate::graphics::group`]).
-use crate::blend::blend;
+use crate::blend::{blend, compose};
 use crate::clip::{Clip, Held};
 use crate::core::renderer::Blend;
 use crate::core::{Point, Rectangle, Size, Transformation};
@@ -188,6 +188,7 @@ pub fn composite(
                 let color = color.map(|c| c * opacity);
                 match picture.blend {
                     Blend::Normal => over(target, color),
+                    mode if mode.composes() => compose(target, color, mode),
                     mode => blend(target, color, mode),
                 }
             }
