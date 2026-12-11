@@ -707,7 +707,10 @@ where
                         self.open(state, shell);
                         shell.capture_event();
                     }
-                    Named::Escape | Named::Enter | Named::Space if state.is_open && !repeat => {
+                    // A phone's Back closes the menu as Escape does, before anything behind it.
+                    Named::Escape | Named::BrowserBack | Named::Enter | Named::Space
+                        if state.is_open && !repeat =>
+                    {
                         self.close(state, shell);
                         shell.capture_event();
                     }
@@ -1365,6 +1368,55 @@ mod tests {
         assert!(pick_list.render_badge.is_some());
         assert_eq!(pick_list.badge_size, Some(Size::new(40.0, 20.0)));
         assert_eq!(pick_list.badge_gap, 2.0);
+    }
+
+    fn press(named: keyboard::key::Named) -> Event {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(named),
+            modified_key: keyboard::Key::Named(named),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        })
+    }
+
+    /// Feeds one key to an open menu, returning whether it is still open and whether the
+    /// key was captured.
+    fn feed_open(named: keyboard::key::Named) -> (bool, bool) {
+        let options = options();
+        let mut pick_list: PickList<'_, String, &[String], &String, (), crate::Theme, ()> =
+            PickList::new(None, &options[..], Clone::clone).on_select(|_| ());
+        let mut tree = Tree::new(&pick_list as &dyn Widget<(), crate::Theme, ()>);
+        tree.state.downcast_mut::<State<()>>().is_open = true;
+        let node = layout::Node::new(Size::new(100.0, 30.0));
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+
+        pick_list.update(
+            &mut tree,
+            &press(named),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &(),
+            &mut shell,
+            &Rectangle::with_size(Size::new(100.0, 100.0)),
+        );
+
+        let captured = shell.is_event_captured();
+        (tree.state.downcast_ref::<State<()>>().is_open, captured)
+    }
+
+    #[test]
+    fn escape_and_back_close_the_open_menu_and_stop_there() {
+        use keyboard::key::Named;
+
+        assert_eq!(feed_open(Named::Escape), (false, true));
+        assert_eq!(feed_open(Named::BrowserBack), (false, true));
+        assert_eq!(feed_open(Named::ArrowLeft), (true, false));
     }
 
     #[test]
