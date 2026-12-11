@@ -437,10 +437,11 @@ impl Groups {
     ) -> Vec<Option<Direct>> {
         let pictures = self.pictures();
         let regions = &self.regions;
-        let inside = |outer: usize, inner: usize| {
-            let (o, i) = (&regions[outer], &regions[inner]);
-            outer != inner && i.start >= o.start && i.end <= o.end
-        };
+        let (order, containers) = nesting(regions);
+        let mut place = vec![0; regions.len()];
+        for (at, index) in order.iter().enumerate() {
+            place[*index] = at;
+        }
         let eligible: Vec<bool> = regions
             .iter()
             .map(|region| {
@@ -454,21 +455,15 @@ impl Groups {
 
         loop {
             // A region qualifies only with everything inside it qualifying.
+            let mut spoilt = vec![false; regions.len()];
+            for inner in (0..regions.len()).filter(|inner| banned[*inner] || !eligible[*inner]) {
+                for outer in &containers[inner] {
+                    spoilt[*outer] = true;
+                }
+            }
             let candidate: Vec<bool> = (0..regions.len())
-                .map(|index| {
-                    !banned[index]
-                        && eligible[index]
-                        && (0..regions.len())
-                            .filter(|inner| inside(index, *inner))
-                            .all(|inner| !banned[inner] && eligible[inner])
-                })
+                .map(|index| !banned[index] && eligible[index] && !spoilt[index])
                 .collect();
-
-            let mut order: Vec<usize> = (0..regions.len()).collect();
-            order.sort_by(|a, b| {
-                let (a, b) = (&regions[*a], &regions[*b]);
-                a.start.cmp(&b.start).then(b.end.cmp(&a.end))
-            });
 
             let mut direct: Vec<Option<Direct>> = vec![None; regions.len()];
             let mut changed = false;
@@ -477,11 +472,12 @@ impl Groups {
                     continue;
                 }
                 let picture = &pictures[regions[index].picture().unwrap_or_default()];
-                let parent = order
+                // The innermost group around it that is drawn directly.
+                let parent = containers[index]
                     .iter()
-                    .rev()
-                    .filter(|outer| inside(**outer, index))
-                    .find_map(|outer| direct[*outer]);
+                    .filter(|outer| direct[**outer].is_some())
+                    .max_by_key(|outer| place[**outer])
+                    .and_then(|outer| direct[*outer]);
                 // Drawn in the lengths it was laid out in rather than in the
                 // pixels of its picture.
                 let placed =
@@ -541,6 +537,42 @@ impl Groups {
             pictures.budget = group::Budget::default();
         }
     }
+}
+
+/// The regions in drawing order, outer before inner where they start together, and for each
+/// region the others that hold all of its layers. Groups nest, so each region is held by the
+/// few still open where it starts rather than by every region before it.
+fn nesting(regions: &[Region]) -> (Vec<usize>, Vec<Vec<usize>>) {
+    let mut order: Vec<usize> = (0..regions.len()).collect();
+    order.sort_by(|a, b| {
+        let (a, b) = (&regions[*a], &regions[*b]);
+        a.start.cmp(&b.start).then(b.end.cmp(&a.end))
+    });
+    let holds = |outer: usize, inner: usize| {
+        let (o, i) = (&regions[outer], &regions[inner]);
+        outer != inner && i.start >= o.start && i.end <= o.end
+    };
+    let mut containers = vec![Vec::new(); regions.len()];
+    let mut open: Vec<usize> = Vec::new();
+    let mut at = 0;
+    while at < order.len() {
+        let start = regions[order[at]].start;
+        let same = order[at..]
+            .iter()
+            .take_while(|index| regions[**index].start == start)
+            .count();
+        open.retain(|outer| regions[*outer].end >= start);
+        open.extend_from_slice(&order[at..at + same]);
+        for &inner in &order[at..at + same] {
+            containers[inner] = open
+                .iter()
+                .copied()
+                .filter(|outer| holds(*outer, inner))
+                .collect();
+        }
+        at += same;
+    }
+    (order, containers)
 }
 
 /// Pairs each composited region with the groups opening and closing at each
@@ -798,5 +830,49 @@ mod tests {
         let groups = turned_and_faded(1.0, 0.5);
         let direct = groups.direct(|_, _| true, |_| false);
         assert!(direct.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn nesting_finds_every_region_that_holds_another() {
+        // Nested, side by side, the same layers twice, and empty ones on an edge.
+        let spans = [
+            (0, 10),
+            (0, 10),
+            (0, 3),
+            (3, 5),
+            (3, 3),
+            (5, 5),
+            (5, 9),
+            (6, 7),
+            (6, 7),
+            (9, 10),
+            (10, 10),
+            (2, 2),
+        ];
+        let regions: Vec<Region> = spans
+            .iter()
+            .map(|(start, end)| Region {
+                start: *start,
+                end: *end,
+                opacity: 1.0,
+                stretch: None,
+                picture: css::Only::default(),
+            })
+            .collect();
+        let (order, containers) = nesting(&regions);
+        assert_eq!(order.len(), regions.len());
+        for (inner, found) in containers.iter().enumerate() {
+            let i = &regions[inner];
+            let mut want: Vec<usize> = (0..regions.len())
+                .filter(|outer| {
+                    let o = &regions[*outer];
+                    *outer != inner && i.start >= o.start && i.end <= o.end
+                })
+                .collect();
+            let mut found = found.clone();
+            want.sort_unstable();
+            found.sort_unstable();
+            assert_eq!(found, want, "the regions holding {:?}", spans[inner]);
+        }
     }
 }
