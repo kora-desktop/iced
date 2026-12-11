@@ -193,6 +193,10 @@ pub enum Action {
     /// Change the window [`Level`].
     SetLevel(Id, Level),
 
+    /// Lock the pointer to the window (`true`), or let it go, and answer whether it is
+    /// held.
+    LockPointer(Id, bool, oneshot::Sender<bool>),
+
     /// Show the system menu at cursor position.
     ///
     /// ## Platform-specific
@@ -843,6 +847,18 @@ pub fn set_keyboard_shortcuts_inhibit<T>(id: Id, inhibit: bool) -> Task<T> {
     task::effect(crate::Action::Window(Action::SetKeyboardShortcutsInhibit(
         id, inhibit,
     )))
+}
+
+/// Locks the pointer to the window, as a browser's `requestPointerLock`, or lets it go
+/// (`false`). While held, the cursor stays where it is and the window hears
+/// [`mouse::Event::Movement`](crate::core::mouse::Event::Movement) as the mouse moves;
+/// hide the cursor with [`mouse::Interaction::Hidden`](crate::core::mouse::Interaction).
+/// Answers whether the pointer is held: where a platform cannot lock it, the cursor is kept
+/// inside the window instead.
+///
+/// The lock also ends when the window loses focus; the windowing system takes it back.
+pub fn lock_pointer(id: Id, lock: bool) -> Task<bool> {
+    task::oneshot(move |channel| crate::Action::Window(Action::LockPointer(id, lock, channel)))
 }
 
 /// Changes the window [`Level`].
