@@ -163,7 +163,7 @@ impl Budget {
 
 /// Whether a group has to see what is below it.
 pub fn blends(blend: Blend) -> bool {
-    !matches!(blend, Blend::Normal | Blend::PlusLighter | Blend::Mask)
+    !matches!(blend, Blend::Normal | Blend::PlusLighter | Blend::Mask) && !blend.composes()
 }
 
 /// Where a group that is not drawn is recorded, off every frame.
@@ -222,7 +222,7 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
     }
 
     // A mask would clear the whole window.
-    if group.blend == Blend::Mask && !at.in_picture {
+    if group.blend.erases() && !at.in_picture {
         return Placement::Direct(nowhere());
     }
 
@@ -315,7 +315,7 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
         area * (1 + filters.len()) as f32,
         at.frame.area().max(1.0),
     ) {
-        return Placement::Direct(if group.blend == Blend::Mask {
+        return Placement::Direct(if group.blend.erases() {
             nowhere()
         } else {
             approximate(group, bounds)
