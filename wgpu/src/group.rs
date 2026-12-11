@@ -487,6 +487,10 @@ impl Pass {
             _ if picture.tile.is_some() => &pipeline.tiles,
             Blend::Mask => &pipeline.mask,
             Blend::PlusLighter => &pipeline.lighter,
+            Blend::DestinationOut => &pipeline.destination_out,
+            Blend::Xor => &pipeline.xor,
+            Blend::SourceAtop => &pipeline.source_atop,
+            Blend::DestinationOver => &pipeline.destination_over,
             _ if below.is_some() => &pipeline.blend,
             _ => &pipeline.over,
         });
@@ -636,6 +640,10 @@ pub struct Pipeline {
     over: wgpu::RenderPipeline,
     lighter: wgpu::RenderPipeline,
     mask: wgpu::RenderPipeline,
+    destination_out: wgpu::RenderPipeline,
+    xor: wgpu::RenderPipeline,
+    source_atop: wgpu::RenderPipeline,
+    destination_over: wgpu::RenderPipeline,
     tiles: wgpu::RenderPipeline,
     blend: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
@@ -737,7 +745,10 @@ impl Pipeline {
             color: component,
             alpha: component,
         };
-        use wgpu::BlendFactor::{One, SrcAlpha, Zero};
+        use wgpu::BlendFactor::{
+            DstAlpha, One, OneMinusDstAlpha, OneMinusSrcAlpha, SrcAlpha, Zero,
+        };
+        let compose = |src, dst| pipeline("vs_main", "fs_main", Some(both(component(src, dst))));
 
         Self {
             over: pipeline(
@@ -752,6 +763,10 @@ impl Pipeline {
                 Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             ),
             mask: pipeline("vs_mask", "fs_mask", Some(both(component(Zero, SrcAlpha)))),
+            destination_out: compose(Zero, OneMinusSrcAlpha),
+            xor: compose(OneMinusDstAlpha, OneMinusSrcAlpha),
+            source_atop: compose(DstAlpha, OneMinusSrcAlpha),
+            destination_over: compose(OneMinusDstAlpha, One),
             blend: pipeline("vs_main", "fs_blend", None),
             layout,
             sampler,
