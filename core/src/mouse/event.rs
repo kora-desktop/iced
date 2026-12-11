@@ -1,4 +1,4 @@
-use crate::Point;
+use crate::{Point, Vector};
 
 use super::Button;
 
@@ -20,6 +20,13 @@ pub enum Event {
     CursorMoved {
         /// The new position of the mouse cursor
         position: Point,
+    },
+
+    /// The mouse moved by `delta` while the window holds the pointer lock, which keeps the
+    /// cursor still: raw motion, in physical pixels, as a browser's `movementX` and `movementY`.
+    Movement {
+        /// How far the mouse moved.
+        delta: Vector,
     },
 
     /// A mouse button was pressed.

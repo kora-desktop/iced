@@ -445,6 +445,21 @@ where
             }
         }
 
+        fn device_event(
+            &mut self,
+            event_loop: &winit::event_loop::ActiveEventLoop,
+            device_id: winit::event::DeviceId,
+            event: winit::event::DeviceEvent,
+        ) {
+            // Only raw mouse motion, which a window holding the pointer lock hears.
+            if matches!(event, winit::event::DeviceEvent::MouseMotion { .. }) {
+                self.process_event(
+                    event_loop,
+                    Event::EventLoopAwakened(winit::event::Event::DeviceEvent { device_id, event }),
+                );
+            }
+        }
+
         fn user_event(
             &mut self,
             event_loop: &winit::event_loop::ActiveEventLoop,
@@ -2609,6 +2624,22 @@ async fn run_instance<P>(
                             }
                         }
                     }
+                    event::Event::DeviceEvent {
+                        event: winit::event::DeviceEvent::MouseMotion { delta: (x, y) },
+                        ..
+                    } => {
+                        #[allow(clippy::cast_possible_truncation)]
+                        let delta = core::Vector::new(x as f32, y as f32);
+                        for (id, window) in window_manager.iter_mut() {
+                            if window.pointer_locked {
+                                events.push((
+                                    id,
+                                    core::Event::Mouse(core::mouse::Event::Movement { delta }),
+                                ));
+                                window.request_frame("pointer movement");
+                            }
+                        }
+                    }
                     event::Event::AboutToWait => {
                         if actions > 0 {
                             proxy.free_slots(actions);
@@ -3966,6 +3997,24 @@ fn run_action<'a, P, C>(
                 if let Some(window) = window_manager.get_mut(id) {
                     window.raw.set_window_level(conversion::window_level(level));
                 }
+            }
+            window::Action::LockPointer(id, lock, channel) => {
+                let held = window_manager.get_mut(id).is_some_and(|window| {
+                    use winit::window::CursorGrabMode;
+                    let held = if lock {
+                        window
+                            .raw
+                            .set_cursor_grab(CursorGrabMode::Locked)
+                            .or_else(|_| window.raw.set_cursor_grab(CursorGrabMode::Confined))
+                            .is_ok()
+                    } else {
+                        let _ = window.raw.set_cursor_grab(CursorGrabMode::None);
+                        false
+                    };
+                    window.pointer_locked = held;
+                    held
+                });
+                let _ = channel.send(held);
             }
             window::Action::ShowSystemMenu(id) => {
                 if let Some(window) = window_manager.get_mut(id)
