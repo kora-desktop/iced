@@ -20,6 +20,9 @@ use crate::stretch::Stretch;
 /// what it holds in its own lengths, and a renderer keeps only so many clips.
 pub const MAX_DIRECT_DEPTH: usize = 3;
 
+/// Above this opacity a group changes no 8-bit channel by more than rounding.
+const SHOWN_OPAQUE: f32 = 1.0 - 0.5 / 255.0;
+
 /// Whether a matrix turns, slants or tilts what it draws.
 fn turned(matrix: Matrix) -> bool {
     let m = matrix.to_columns();
@@ -77,6 +80,9 @@ impl Region {
 pub enum Start {
     /// Fully opaque: nothing to do.
     Pass,
+    /// Too opaque to change a pixel, but apart from what is drawn around it:
+    /// start a fresh layer and draw in place.
+    Split,
     /// Start a fresh layer and report its index with [`Groups::open`].
     Composite,
 }
@@ -86,6 +92,8 @@ pub enum Start {
 pub enum End {
     /// Nothing to undo.
     Pass,
+    /// Start a fresh layer for what comes after the group.
+    Split,
     /// The group's layers end here; report the end with [`Groups::close`].
     Close,
 }
@@ -93,6 +101,7 @@ pub enum End {
 #[derive(Debug, Clone, Copy)]
 enum Open {
     Pass,
+    Split,
     Composite {
         start: usize,
         opacity: f32,
@@ -149,6 +158,13 @@ impl Groups {
             return Start::Pass;
         }
 
+        // Composited, it would show the same 8-bit pixels at a cost, and a
+        // page asks for it to keep a layer apart.
+        if opacity > SHOWN_OPAQUE {
+            self.open.push(Open::Split);
+            return Start::Split;
+        }
+
         self.open.push(Open::Composite {
             start: usize::MAX,
             opacity,
@@ -189,6 +205,10 @@ impl Groups {
             None | Some(Open::Pass | Open::Moved | Open::Picture { .. }) => {
                 let _ = self.open.pop();
                 End::Pass
+            }
+            Some(Open::Split) => {
+                let _ = self.open.pop();
+                End::Split
             }
             Some(Open::Composite { .. }) => End::Close,
         }
@@ -326,7 +346,7 @@ impl Groups {
                 layers.pop_transformation();
                 None
             }
-            Open::Pass | Open::Composite { .. } => None,
+            Open::Pass | Open::Split | Open::Composite { .. } => None,
         }
     }
 
@@ -616,6 +636,20 @@ mod tests {
         assert_eq!(groups.end(), End::Pass);
         assert!(groups.regions().is_empty());
         assert!(!groups.tracks_layers());
+    }
+
+    #[test]
+    fn a_group_too_opaque_to_show_draws_in_place() {
+        let mut groups = Groups::new();
+        assert_eq!(groups.start(1.0 - f32::EPSILON / 2.0), Start::Split);
+        assert_eq!(groups.start(0.5), Start::Composite);
+        groups.open(1);
+        assert_eq!(groups.end(), End::Close);
+        assert_eq!(groups.close(2), None);
+        assert_eq!(groups.end(), End::Split);
+        assert_eq!(groups.regions().len(), 1);
+        assert!(groups.end() == End::Pass && groups.regions()[0].opacity == 0.5);
+        assert_eq!(groups.start(254.0 / 255.0), Start::Composite);
     }
 
     #[test]

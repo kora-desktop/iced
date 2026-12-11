@@ -1006,6 +1006,7 @@ impl core::Renderer for Renderer {
     fn start_opacity(&mut self, _bounds: Rectangle, opacity: f32) {
         match self.groups.start(opacity) {
             graphics::opacity::Start::Pass => {}
+            graphics::opacity::Start::Split => self.layers.split(),
             graphics::opacity::Start::Composite => {
                 self.layers.split();
                 self.groups.open(self.layers.active_count() - 1);
@@ -1016,6 +1017,7 @@ impl core::Renderer for Renderer {
     fn end_opacity(&mut self) {
         match self.groups.end() {
             graphics::opacity::End::Pass => {}
+            graphics::opacity::End::Split => self.layers.split(),
             graphics::opacity::End::Close => {
                 self.layers.flush();
                 let composited = self.groups.regions().len();
@@ -1066,6 +1068,7 @@ impl core::Renderer for Renderer {
         };
         match self.groups.start_stretch(stretch) {
             graphics::opacity::Start::Pass => {}
+            graphics::opacity::Start::Split => self.layers.split(),
             graphics::opacity::Start::Composite => {
                 self.layers.split();
                 self.groups.open(self.layers.active_count() - 1);
