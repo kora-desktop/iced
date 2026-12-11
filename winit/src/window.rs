@@ -113,6 +113,7 @@ where
                 preedit: None,
                 ime_state: None,
                 ime_surrounding: None,
+                pointer_locked: false,
                 activation_tokens: Vec::new(),
                 #[cfg(feature = "a11y")]
                 adapter: None,
@@ -217,6 +218,8 @@ where
     preedit: Option<Preedit<P::Renderer>>,
     ime_state: Option<(Rectangle, input_method::Purpose)>,
     ime_surrounding: Option<input_method::Surrounding>,
+    /// Whether the window holds the pointer lock, so hears the mouse's raw motion.
+    pub pointer_locked: bool,
     /// Activation tokens asked of the windowing system and not yet delivered.
     pub activation_tokens: Vec<(
         winit::event_loop::AsyncRequestSerial,
