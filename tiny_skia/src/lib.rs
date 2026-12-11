@@ -450,7 +450,23 @@ fn draw_layer(
     // right place, cut to the area this redraw cleared: a quad reaching past
     // the damage would cover what the redraw leaves as it was.
     let rounded_clip = layer.bounds_radius;
-    if let Some(radius) = rounded_clip {
+    // A layer that draws nothing, or only boxes well inside a plain clip, never reads the
+    // mask. Each of a page's many small layers refilled a mask as large as the clip.
+    let unread = layer.backdrop.is_none()
+        && layer.primitives.is_empty()
+        && layer.images.is_empty()
+        && layer.text.is_empty()
+        && layer.panels().is_empty()
+        && (layer.quads.is_empty()
+            || rounded_clip.is_none()
+                && layer.quads.iter().all(|(quad, _)| {
+                    quad.shadow.color.a <= 0.0
+                        && (quad.bounds * scale_factor)
+                            .expand(1.0)
+                            .is_within(&layer_bounds)
+                }));
+    if unread {
+    } else if let Some(radius) = rounded_clip {
         let _ = clip.rounded(physical_bounds, radius * scale_factor, damage_bounds);
     } else {
         let _ = clip.rectangle(layer_bounds);
