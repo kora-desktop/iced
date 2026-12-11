@@ -34,6 +34,24 @@ pub fn blend(target: &mut [u8], source: [f32; 4], mode: Blend) {
     }
 }
 
+/// Puts a premultiplied color onto a pixel by a Porter-Duff operation.
+pub fn compose(target: &mut [u8], source: [f32; 4], mode: Blend) {
+    let below = f32::from(target[3]) / 255.0;
+    let above = source[3] / 255.0;
+    let (keep_source, keep_below) = match mode {
+        Blend::DestinationOut => (0.0, 1.0 - above),
+        Blend::Xor => (1.0 - below, 1.0 - above),
+        Blend::SourceAtop => (below, 1.0 - above),
+        Blend::DestinationOver => (1.0 - below, 1.0),
+        _ => (1.0, 1.0 - above),
+    };
+    for (out, value) in target.iter_mut().zip(source) {
+        *out = (value * keep_source + f32::from(*out) * keep_below)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+    }
+}
+
 fn mix(below: [f32; 3], above: [f32; 3], mode: Blend) -> [f32; 3] {
     match mode {
         Blend::Hue => with_luminosity(with_saturation(above, saturation(below)), luminosity(below)),
@@ -115,4 +133,46 @@ fn with_saturation(color: [f32; 3], wanted: f32) -> [f32; 3] {
         return [0.0; 3];
     }
     color.map(|c| (c - least) * wanted / range)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RED: [u8; 4] = [0, 0, 255, 255];
+    const HALF_BLUE: [f32; 4] = [128.0, 0.0, 0.0, 128.0];
+
+    fn put(below: [u8; 4], above: [f32; 4], mode: Blend) -> [u8; 4] {
+        let mut pixel = below;
+        compose(&mut pixel, above, mode);
+        pixel
+    }
+
+    #[test]
+    fn destination_out_clears_as_far_as_the_source_is_opaque() {
+        assert_eq!(
+            put(RED, [0.0, 0.0, 0.0, 255.0], Blend::DestinationOut),
+            [0; 4]
+        );
+        assert_eq!(put(RED, HALF_BLUE, Blend::DestinationOut), [0, 0, 127, 127]);
+        assert_eq!(put(RED, [0.0; 4], Blend::DestinationOut), RED);
+    }
+
+    #[test]
+    fn xor_keeps_each_where_the_other_is_clear() {
+        assert_eq!(put(RED, [255.0, 0.0, 0.0, 255.0], Blend::Xor), [0; 4]);
+        assert_eq!(put([0; 4], HALF_BLUE, Blend::Xor), [128, 0, 0, 128]);
+        assert_eq!(put(RED, HALF_BLUE, Blend::Xor), [0, 0, 127, 127]);
+    }
+
+    #[test]
+    fn source_atop_and_destination_over_keep_the_coverage_below() {
+        assert_eq!(put([0; 4], HALF_BLUE, Blend::SourceAtop), [0; 4]);
+        assert_eq!(put(RED, HALF_BLUE, Blend::SourceAtop), [128, 0, 127, 255]);
+        assert_eq!(put(RED, HALF_BLUE, Blend::DestinationOver), RED);
+        assert_eq!(
+            put([0; 4], HALF_BLUE, Blend::DestinationOver),
+            [128, 0, 0, 128]
+        );
+    }
 }
