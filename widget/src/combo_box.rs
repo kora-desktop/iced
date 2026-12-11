@@ -601,6 +601,11 @@ where
         // since `Shell` does not expose such functionality.
         let mut published_message_to_shell = false;
 
+        // The menu is open while the input is focused, and Escape unfocuses it; a phone's Back
+        // closes it the same way.
+        let escape = started_focused.then(|| back_as_escape(event)).flatten();
+        let event = escape.as_ref().unwrap_or(event);
+
         // Create a new list of local messages
         let mut local_messages = Vec::new();
         let mut local_shell = Shell::new(&mut local_messages);
@@ -991,4 +996,62 @@ where
     let mut matcher = option.to_string();
     matcher.retain(|c| c.is_ascii_alphanumeric());
     matcher.to_lowercase()
+}
+
+/// A Back press as the Escape press the text input closes on, or `None` for any other event.
+fn back_as_escape(event: &Event) -> Option<Event> {
+    let Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Named(key::Named::BrowserBack),
+        location,
+        modifiers,
+        repeat,
+        ..
+    }) = event
+    else {
+        return None;
+    };
+
+    Some(Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Named(key::Named::Escape),
+        modified_key: keyboard::Key::Named(key::Named::Escape),
+        physical_key: key::Physical::Code(key::Code::Escape),
+        location: *location,
+        modifiers: *modifiers,
+        text: None,
+        repeat: *repeat,
+    }))
+}
+
+#[cfg(test)]
+mod back_tests {
+    use super::*;
+
+    fn press(named: key::Named) -> Event {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(named),
+            modified_key: keyboard::Key::Named(named),
+            physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        })
+    }
+
+    #[test]
+    fn back_reads_as_escape() {
+        let Some(Event::Keyboard(keyboard::Event::KeyPressed { key, repeat, .. })) =
+            back_as_escape(&press(key::Named::BrowserBack))
+        else {
+            panic!("Back should read as a key press");
+        };
+        assert_eq!(key, keyboard::Key::Named(key::Named::Escape));
+        assert!(!repeat);
+    }
+
+    #[test]
+    fn other_keys_pass_unchanged() {
+        assert!(back_as_escape(&press(key::Named::Escape)).is_none());
+        assert!(back_as_escape(&press(key::Named::Enter)).is_none());
+    }
 }
