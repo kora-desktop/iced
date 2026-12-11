@@ -341,6 +341,43 @@ pub trait Renderer {
         );
     }
 
+    /// Draws what is behind `bounds` through `filters`, in order, as CSS `backdrop-filter`
+    /// does, cut to the rounded rectangle of `border_radius`.
+    ///
+    /// Renderers that cannot run every filter draw its first blur and its saturation.
+    fn draw_backdrop_filters(
+        &mut self,
+        bounds: Rectangle,
+        border_radius: [f32; 4],
+        filters: &[Filter],
+    ) {
+        let radius = filters
+            .iter()
+            .find_map(|filter| match filter {
+                Filter::Blur(radius) => Some(*radius),
+                _ => None,
+            })
+            .unwrap_or(0.0);
+        let saturation = filters
+            .iter()
+            .filter_map(|filter| match filter {
+                Filter::Saturate(amount) => Some(amount.max(0.0)),
+                _ => None,
+            })
+            .product();
+        self.draw_backdrop_filter(BackdropFilter {
+            bounds,
+            radius,
+            border_radius,
+            fade_direction: 0,
+            fade_start: 1.0,
+            fade_end: 1.0,
+            saturation,
+            software: true,
+            snap: true,
+        });
+    }
+
     /// Begins recording content that should be rendered AFTER backdrop blur effects.
     ///
     /// Content drawn between `start_post_blur_layer` and `end_post_blur_layer` will be

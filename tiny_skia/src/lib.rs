@@ -460,6 +460,7 @@ fn draw_layer(
         backdrop::draw(
             pixels,
             filter,
+            &layer.backdrop_steps,
             *opacity,
             scale_factor,
             layer_bounds,
@@ -890,6 +891,41 @@ impl core::Renderer for Renderer {
         filter.border_radius = filter.border_radius.map(|radius| radius * scale);
         self.split_layer();
         self.layers.current_mut().0.backdrop = Some((filter, 1.0));
+        self.split_layer();
+        self.pending_backdrop = true;
+    }
+
+    fn draw_backdrop_filters(
+        &mut self,
+        bounds: Rectangle,
+        border_radius: [f32; 4],
+        filters: &[renderer::Filter],
+    ) {
+        if self.groups.in_picture() {
+            return;
+        }
+        self.groups.mark_backdrop();
+        let transformation = self.layers.transformation();
+        let scale = transformation.scale_factor();
+        let steps = graphics::filter::steps(filters, scale);
+        if steps.is_empty() {
+            return;
+        }
+        let filter = renderer::BackdropFilter {
+            bounds: graphics::snap_to_pixels(bounds * transformation),
+            radius: 0.0,
+            border_radius: border_radius.map(|radius| radius * scale),
+            fade_direction: 0,
+            fade_start: 1.0,
+            fade_end: 1.0,
+            saturation: 1.0,
+            software: true,
+            snap: true,
+        };
+        self.split_layer();
+        let layer = &mut self.layers.current_mut().0;
+        layer.backdrop = Some((filter, 1.0));
+        layer.backdrop_steps = steps;
         self.split_layer();
         self.pending_backdrop = true;
     }
