@@ -261,10 +261,14 @@ where
             viewport,
         );
 
-        // Escape puts the tooltip away without moving the focus. The key goes on to the app.
+        // Escape or a phone's Back puts the tooltip away without moving the focus. The key goes
+        // on to the app.
         if shown
             && let Event::Keyboard(keyboard::Event::KeyPressed {
-                key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                key:
+                    keyboard::Key::Named(
+                        keyboard::key::Named::Escape | keyboard::key::Named::BrowserBack,
+                    ),
                 ..
             }) = event
         {
