@@ -242,7 +242,7 @@ pub(crate) fn enabled() -> bool {
     *ENABLED.get_or_init(|| {
         let setting = std::env::var("ICED_RASTER_THREAD")
             .ok()
-            .or_else(property)
+            .or_else(|| property(c"debug.iced.raster"))
             .filter(|setting| !setting.trim().is_empty());
 
         let enabled = match setting.as_deref().map(str::trim) {
@@ -255,9 +255,10 @@ pub(crate) fn enabled() -> bool {
     })
 }
 
+/// The Android system property `name`, when set.
 #[cfg(target_os = "android")]
 #[allow(unsafe_code)]
-fn property() -> Option<String> {
+pub(crate) fn property(name: &std::ffi::CStr) -> Option<String> {
     use std::ffi::{CStr, c_char, c_int};
 
     unsafe extern "C" {
@@ -268,8 +269,7 @@ fn property() -> Option<String> {
     let mut value = [0 as c_char; 92];
 
     // SAFETY: the name is NUL-terminated and the buffer holds PROP_VALUE_MAX bytes.
-    let length =
-        unsafe { __system_property_get(c"debug.iced.raster".as_ptr(), value.as_mut_ptr()) };
+    let length = unsafe { __system_property_get(name.as_ptr(), value.as_mut_ptr()) };
 
     if length <= 0 {
         return None;
@@ -282,7 +282,7 @@ fn property() -> Option<String> {
 }
 
 #[cfg(not(target_os = "android"))]
-fn property() -> Option<String> {
+pub(crate) fn property(_name: &std::ffi::CStr) -> Option<String> {
     None
 }
 

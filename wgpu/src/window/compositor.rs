@@ -360,14 +360,26 @@ impl Compositor {
 }
 
 /// Asks for frames drawn straight into the window on Android's GL, skipping the copy wgpu
-/// makes into it there. Other backends and platforms ignore it.
+/// makes into it there, when `debug.wgpu.gles_direct_present` is `1`. Other backends and
+/// platforms ignore it.
 #[cfg(target_os = "android")]
 #[allow(unsafe_code)]
 fn draw_into_window(surface: &wgpu::Surface<'_>) {
+    let setting = crate::raster::property(c"debug.wgpu.gles_direct_present");
+    if !direct_present_wanted(setting.as_deref()) {
+        return;
+    }
     // SAFETY: only reads the surface to set a flag its next configure reads.
     if let Some(surface) = unsafe { surface.as_hal::<wgpu::hal::api::Gles>() } {
         surface.set_direct_present(true);
     }
+}
+
+/// Direct present is opt-in: the window keeps a vertical flip, which some display engines
+/// apply in an extra pass over every frame, slower than wgpu's copy.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+fn direct_present_wanted(setting: Option<&str>) -> bool {
+    setting.map(str::trim) == Some("1")
 }
 
 #[cfg(not(target_os = "android"))]
@@ -1487,7 +1499,16 @@ fn pick_format(
 
 #[cfg(test)]
 mod tests {
-    use super::{device_limits, needs_configure};
+    use super::{device_limits, direct_present_wanted, needs_configure};
+
+    #[test]
+    fn frames_are_copied_into_the_window_unless_direct_present_is_asked_for() {
+        assert!(!direct_present_wanted(None));
+        assert!(!direct_present_wanted(Some("")));
+        assert!(!direct_present_wanted(Some("0")));
+        assert!(direct_present_wanted(Some("1")));
+        assert!(direct_present_wanted(Some(" 1\n")));
+    }
 
     #[test]
     fn a_surface_is_configured_once_for_a_size() {
