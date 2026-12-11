@@ -56,7 +56,9 @@ fn load_font() {
 static DRAWING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn paint<R: Target + Headless>(name: &str, scale: f32, scene: impl FnOnce(&mut R)) -> Vec<u8> {
-    let _drawing = DRAWING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _drawing = DRAWING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     load_font();
     scenes::SCALE.set(scale);
     let mut renderer = futures::executor::block_on(<R as Headless>::new(
