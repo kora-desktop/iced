@@ -1020,12 +1020,16 @@ impl Renderer {
         }
 
         let layers = self.layers.as_slice();
+        // A region shares no layer with another: every other one ends before it starts or
+        // starts after it ends. Counted on sorted edges, as a page can hold thousands.
+        let mut starts: Vec<usize> = regions.iter().map(|region| region.start).collect();
+        let mut ends: Vec<usize> = regions.iter().map(|region| region.end).collect();
+        starts.sort_unstable();
+        ends.sort_unstable();
         let alone = |region: &graphics::opacity::Region| {
-            regions
-                .iter()
-                .filter(|other| other.start < region.end && region.start < other.end)
-                .count()
-                == 1
+            let before = ends.partition_point(|end| *end <= region.start);
+            let after = starts.len() - starts.partition_point(|start| *start < region.end);
+            region.start < region.end && regions.len() - before - after == 1
         };
         // Meshes and custom primitives begin passes of their own.
         let plain = |region: &graphics::opacity::Region| {
@@ -1089,7 +1093,7 @@ impl Renderer {
         let mut held: Vec<Vec<Rectangle>> = Vec::new();
 
         for region in regions.iter().copied() {
-            if !(alone(&region) && plain(&region)) {
+            if !(plain(&region) && alone(&region)) {
                 rest.push(region);
                 continue;
             }
