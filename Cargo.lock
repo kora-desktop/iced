@@ -1627,7 +1627,7 @@ dependencies = [
 [[package]]
 name = "dpi"
 version = "0.1.1"
-source = "git+https://github.com/playtron-os/winit.git?rev=5c040faa5cb13b9d855d592d3d7dba300cc08526#5c040faa5cb13b9d855d592d3d7dba300cc08526"
+source = "git+https://github.com/playtron-os/winit.git?rev=904cde33647c9465460f49fd62c1bd09ed2396f0#904cde33647c9465460f49fd62c1bd09ed2396f0"
 
 [[package]]
 name = "dtor"
@@ -8407,7 +8407,7 @@ checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
 [[package]]
 name = "winit"
 version = "0.30.13"
-source = "git+https://github.com/playtron-os/winit.git?rev=5c040faa5cb13b9d855d592d3d7dba300cc08526#5c040faa5cb13b9d855d592d3d7dba300cc08526"
+source = "git+https://github.com/playtron-os/winit.git?rev=904cde33647c9465460f49fd62c1bd09ed2396f0#904cde33647c9465460f49fd62c1bd09ed2396f0"
 dependencies = [
  "ahash",
  "android-activity",
