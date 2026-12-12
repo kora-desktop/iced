@@ -227,35 +227,80 @@ pub fn present(
     presented
 }
 
+/// A screenshot kept for the next: its pixels, and what drew them.
+pub(crate) struct Shot {
+    size: Size<u32>,
+    scale_factor: f32,
+    background: Color,
+    layers: Vec<Layer>,
+    pixels: Vec<u32>,
+    clip_mask: tiny_skia::Mask,
+}
+
+impl std::fmt::Debug for Shot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Shot")
+            .field("size", &self.size)
+            .field("layers", &self.layers.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The frame's pixels as RGBA. Only what changed since the renderer's last screenshot of
+/// the same size and background is drawn again, as a window's frame does.
 pub fn screenshot(
     renderer: &mut Renderer,
     viewport: &Viewport,
     background_color: Color,
 ) -> Vec<u8> {
     let size = viewport.physical_size();
+    let full = Rectangle::with_size(viewport.logical_size());
 
-    let mut offscreen_buffer: Vec<u32> = vec![0; size.width as usize * size.height as usize];
+    let last = renderer.shot.take().filter(|shot| {
+        shot.size == size
+            && shot.scale_factor == viewport.scale_factor()
+            && shot.background == background_color
+    });
+    let damage = match &last {
+        Some(last) => damage::diff(
+            &last.layers,
+            renderer.layers(),
+            |layer| vec![layer.drawn_area()],
+            Layer::damage,
+        ),
+        None => vec![full],
+    };
+    let mut shot = match last {
+        Some(last) => last,
+        None => Shot {
+            size,
+            scale_factor: viewport.scale_factor(),
+            background: background_color,
+            layers: Vec::new(),
+            pixels: vec![0; size.width as usize * size.height as usize],
+            clip_mask: tiny_skia::Mask::new(size.width, size.height).expect("Create clip mask"),
+        },
+    };
 
-    let mut clip_mask = tiny_skia::Mask::new(size.width, size.height).expect("Create clip mask");
+    if !damage.is_empty() {
+        shot.layers = renderer.layers().to_vec();
+        let damage = damage::group(damage, full);
+        renderer.draw(
+            &mut tiny_skia::PixmapMut::from_bytes(
+                bytemuck::cast_slice_mut(&mut shot.pixels),
+                size.width,
+                size.height,
+            )
+            .expect("Create offscreen pixel map"),
+            &mut shot.clip_mask,
+            viewport,
+            &damage,
+            background_color,
+        );
+    }
 
-    renderer.draw(
-        &mut tiny_skia::PixmapMut::from_bytes(
-            bytemuck::cast_slice_mut(&mut offscreen_buffer),
-            size.width,
-            size.height,
-        )
-        .expect("Create offscreen pixel map"),
-        &mut clip_mask,
-        viewport,
-        &[Rectangle::with_size(Size::new(
-            size.width as f32,
-            size.height as f32,
-        ))],
-        background_color,
-    );
-
-    offscreen_buffer.iter().fold(
-        Vec::with_capacity(offscreen_buffer.len() * 4),
+    let rgba = shot.pixels.iter().fold(
+        Vec::with_capacity(shot.pixels.len() * 4),
         |mut acc, pixel| {
             const A_MASK: u32 = 0xFF_00_00_00;
             const R_MASK: u32 = 0x00_FF_00_00;
@@ -270,7 +315,9 @@ pub fn screenshot(
             acc.extend([r, g, b, a]);
             acc
         },
-    )
+    );
+    renderer.shot = Some(shot);
+    rgba
 }
 
 #[cfg(test)]
