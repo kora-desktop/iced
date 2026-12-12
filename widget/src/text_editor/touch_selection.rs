@@ -23,6 +23,7 @@ use crate::core::text::editor::Selection;
 use crate::core::text::{self, LineHeight, Text, Wrapping};
 use crate::core::time::{Duration, Instant};
 use crate::core::touch::{self, Finger};
+use crate::core::window::RedrawRequest;
 use crate::core::{Color, Event, Pixels, Point, Rectangle, Shadow, Shell, Size, Vector};
 
 /// Whether the platform selects text itself, with its own handles, magnifier and edit
@@ -44,9 +45,6 @@ pub const CARET_IDLE: Duration = Duration::from_secs(4);
 
 /// How long the caret's handle takes to fade out.
 pub const CARET_FADE: Duration = Duration::from_millis(200);
-
-/// The time between two frames of the fade.
-const FRAME: Duration = Duration::from_millis(16);
 
 /// How far from a handle's round part a finger still takes it.
 const HANDLE_REACH: f32 = 24.0;
@@ -199,14 +197,15 @@ impl Touch {
     }
 
     /// When the caret's handle next needs a redraw, to fade out or to go: the
-    /// time it has been idle for [`CARET_IDLE`], or the next frame of the fade.
-    pub fn wake(&self, now: Instant) -> Option<Instant> {
+    /// time it has been idle for [`CARET_IDLE`], then each frame of the fade.
+    /// Nothing once the handle is hidden or while it is not due to fade.
+    pub fn wake(&self, now: Instant) -> Option<RedrawRequest> {
         let since = self.idle_since()?;
         let deadline = since + CARET_IDLE;
         Some(if now < deadline {
-            deadline
+            RedrawRequest::At(deadline)
         } else {
-            now + FRAME
+            RedrawRequest::NextFrame
         })
     }
 
@@ -1028,7 +1027,7 @@ mod tests {
         let now = Instant::now();
         let mut touch = tapped(now);
         assert!(touch.has_handles());
-        assert_eq!(touch.wake(now), Some(now + CARET_IDLE));
+        assert_eq!(touch.wake(now), Some(RedrawRequest::At(now + CARET_IDLE)));
 
         let _ = touch.tick(now + CARET_IDLE - Duration::from_millis(1));
         assert!(touch.has_handles());
@@ -1043,7 +1042,10 @@ mod tests {
         let _ = touch.tick(now + CARET_IDLE + CARET_FADE / 2);
         assert!(touch.has_handles());
         assert!((touch.caret_alpha() - 0.5).abs() < 0.01);
-        assert!(touch.wake(now + CARET_IDLE + CARET_FADE / 2).is_some());
+        assert_eq!(
+            touch.wake(now + CARET_IDLE + CARET_FADE / 2),
+            Some(RedrawRequest::NextFrame)
+        );
 
         let _ = touch.tick(now + CARET_IDLE + CARET_FADE);
         assert!(!touch.has_handles());
