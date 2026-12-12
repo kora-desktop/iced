@@ -801,10 +801,15 @@ where
                 let held = state.touch.tick(Instant::now());
                 self.apply_touch(tree, held, shell);
                 let touch = &mut self::state::<Renderer>(tree).touch;
-                let outcome = touch.lifted(id);
+                let now = Instant::now();
+                let outcome = touch.lifted(id, now);
                 // Lifting after a long press opens the menu, which no other event draws.
                 if touch.has_menu() {
                     shell.request_redraw();
+                }
+                // The caret's handle fades out when no finger touches it.
+                if let Some(at) = touch.wake(now) {
+                    shell.request_redraw_at(at);
                 }
                 outcome
             }
@@ -2083,6 +2088,10 @@ where
                 if state.is_focused.is_some() {
                     let held = state.touch.tick(*now);
                     self.apply_touch(tree, held, shell);
+
+                    if let Some(at) = self::state::<Renderer>(tree).touch.wake(*now) {
+                        shell.request_redraw_at(at);
+                    }
                 }
                 let state = self::state::<Renderer>(tree);
 
