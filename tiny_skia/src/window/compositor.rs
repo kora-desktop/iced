@@ -237,12 +237,28 @@ pub(crate) struct Shot {
     clip_mask: tiny_skia::Mask,
 }
 
-/// Each damage rectangle walks every layer again, so many of them, or ones covering much of
-/// the frame, are drawn as the one rectangle around them all.
-fn one_when_scattered(damage: Vec<Rectangle>, full: Rectangle) -> Vec<Rectangle> {
-    const MOST: usize = 4;
-    let area: f32 = damage.iter().map(Rectangle::area).sum();
-    if damage.len() > MOST || (damage.len() > 1 && area > full.area() / 2.0) {
+/// What to draw for `damage`: itself, the one rectangle around it, or the whole frame,
+/// whichever costs least. Drawing a rectangle costs about its share of a full redraw, plus a
+/// walk over every layer, so one rectangle always pays (90% of a page took 85% of the time).
+/// Several do not once they cover most of the frame: from about 80% they took as long as a
+/// full redraw, at 70% 80-90% of it. Many are drawn as the one rectangle around them.
+fn drawn_as(damage: Vec<Rectangle>, full: Rectangle) -> Vec<Rectangle> {
+    const MANY: usize = 4;
+    const MOST: f32 = 0.7;
+
+    if damage.len() < 2 {
+        return damage;
+    }
+
+    let area: f32 = damage
+        .iter()
+        .filter_map(|rectangle| rectangle.intersection(&full))
+        .map(|rectangle| rectangle.area())
+        .sum();
+
+    if area >= full.area() * MOST {
+        vec![full]
+    } else if damage.len() > MANY {
         damage
             .into_iter()
             .reduce(|all, rectangle| all.union(&rectangle))
@@ -300,7 +316,7 @@ pub fn screenshot(
 
     if !damage.is_empty() {
         shot.layers = renderer.layers().to_vec();
-        let damage = one_when_scattered(damage::group(damage, full), full);
+        let damage = drawn_as(damage::group(damage, full), full);
         renderer.draw(
             &mut tiny_skia::PixmapMut::from_bytes(
                 bytemuck::cast_slice_mut(&mut shot.pixels),
@@ -342,6 +358,40 @@ mod tests {
     use crate::core::renderer::Quad;
     use crate::core::{Color, Font, Pixels, Rectangle, Renderer as _, Size, border};
     use crate::graphics::Viewport;
+
+    fn rectangle(x: f32, y: f32, width: f32, height: f32) -> Rectangle {
+        Rectangle::new([x, y].into(), Size::new(width, height))
+    }
+
+    #[test]
+    fn damage_is_drawn_as_whatever_costs_least() {
+        let full = rectangle(0.0, 0.0, 100.0, 100.0);
+
+        // One rectangle is cheaper than the frame however much of it it covers.
+        let most = vec![rectangle(0.0, 0.0, 95.0, 95.0)];
+        assert_eq!(super::drawn_as(most.clone(), full), most);
+
+        // Several covering most of the frame cost more than drawing all of it.
+        let halves = vec![
+            rectangle(0.0, 0.0, 100.0, 40.0),
+            rectangle(0.0, 55.0, 100.0, 40.0),
+        ];
+        assert_eq!(super::drawn_as(halves, full), vec![full]);
+
+        // Several small ones stay apart; many are drawn as the one around them.
+        let two = vec![
+            rectangle(0.0, 0.0, 10.0, 10.0),
+            rectangle(80.0, 80.0, 10.0, 10.0),
+        ];
+        assert_eq!(super::drawn_as(two.clone(), full), two);
+        let many = (0..6)
+            .map(|i| rectangle(i as f32 * 10.0, 0.0, 5.0, 5.0))
+            .collect();
+        assert_eq!(
+            super::drawn_as(many, full),
+            vec![rectangle(0.0, 0.0, 55.0, 5.0)]
+        );
+    }
 
     /// `present` hands Wayland these words as ARGB8888, which it reads as premultiplied.
     #[test]
