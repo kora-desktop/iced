@@ -704,8 +704,26 @@ pub enum Lone {
     Other,
 }
 
+/// Where a quad can draw: its bounds, its shadow, and a pixel around them that
+/// antialiasing and snapping can reach.
+fn area(quad: &Quad) -> Rectangle {
+    let at = Rectangle::new(quad.position.into(), quad.size.into());
+    let at = if quad.shadow_color.components()[3] > 0.0 && quad.shadow_inset == 0 {
+        let reach = 1.5 * quad.shadow_blur_radius.max(0.0) + quad.shadow_spread_radius.max(0.0);
+        at.union(&Rectangle {
+            x: at.x + quad.shadow_offset[0] - reach,
+            y: at.y + quad.shadow_offset[1] - reach,
+            width: at.width + 2.0 * reach,
+            height: at.height + 2.0 * reach,
+        })
+    } else {
+        at
+    };
+    at.expand(1.0)
+}
+
 /// A group of [`Quad`]s rendered together.
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub struct Batch {
     /// The solid quads of the [`Layer`].
     solids: Vec<Solid>,
@@ -827,6 +845,67 @@ impl Batch {
             .rposition(|solid| solid.covers(scale, target))?;
 
         Some((last + 1, self.solids[last].color))
+    }
+
+    /// Puts a solid of `color` over `bounds` under all the quads: inside it, drawing the
+    /// batch then draws what clearing to an opaque `color` and drawing the batch would.
+    pub fn underlay(&mut self, color: Color, bounds: Rectangle) {
+        let mut quad = Quad::zeroed();
+        quad.position = [bounds.x, bounds.y];
+        quad.size = [bounds.width, bounds.height];
+        self.solids.insert(
+            0,
+            Solid {
+                color: color::pack(color),
+                quad,
+            },
+        );
+        match self.order.first_mut() {
+            Some((Kind::Solid, count)) => *count += 1,
+            _ => self.order.insert(0, (Kind::Solid, 1)),
+        }
+    }
+
+    /// Adds where the quads that differ between `previous` and `current` draw, in the
+    /// layer's lengths, to `damage`.
+    pub fn damage(previous: &Self, current: &Self, damage: &mut Vec<Rectangle>) {
+        if previous.order != current.order {
+            damage.extend(previous.areas().chain(current.areas()));
+            return;
+        }
+
+        for (a, b) in previous.solids.iter().zip(&current.solids) {
+            if bytemuck::bytes_of(a) != bytemuck::bytes_of(b) {
+                damage.extend([area(&a.quad), area(&b.quad)]);
+            }
+        }
+        for (a, b) in previous.gradients.iter().zip(&current.gradients) {
+            if a.gradient != b.gradient
+                || bytemuck::bytes_of(&a.quad) != bytemuck::bytes_of(&b.quad)
+            {
+                damage.extend([area(&a.quad), area(&b.quad)]);
+            }
+        }
+        if let (Some(a), Some(b)) = (previous.panels.get(), current.panels.get()) {
+            for ((a, _), (b, _)) in a.iter().zip(b).filter(|(a, b)| a != b) {
+                damage.extend([a.bounds.expand(1.0), b.bounds.expand(1.0)]);
+            }
+        }
+    }
+
+    /// Where each quad can draw, in the layer's lengths.
+    pub fn areas(&self) -> impl Iterator<Item = Rectangle> + '_ {
+        self.solids
+            .iter()
+            .map(|solid| area(&solid.quad))
+            .chain(self.gradients.iter().map(|gradient| area(&gradient.quad)))
+            .chain(
+                self.panels
+                    .get()
+                    .into_iter()
+                    .flatten()
+                    .map(|(panel, _)| panel.bounds.expand(1.0)),
+            )
     }
 
     pub fn is_empty(&self) -> bool {
