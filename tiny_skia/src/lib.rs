@@ -74,6 +74,8 @@ pub struct Renderer {
     css: core::css::Only<usize>,
     /// Lays out only: images are not decoded to measure them.
     layout_only: bool,
+    /// The last screenshot's pixels and layers, so the next redraws only what changed.
+    shot: Option<window::compositor::Shot>,
 }
 
 impl Renderer {
@@ -91,6 +93,7 @@ impl Renderer {
             #[cfg(feature = "css")]
             css: core::css::Only::default(),
             layout_only: false,
+            shot: None,
         }
     }
 
@@ -199,7 +202,18 @@ impl Renderer {
         let size = Size::new(pixels.width(), pixels.height());
 
         for &damage_bounds in damage {
+            // Whole pixels: the background below is cleared without anti-aliasing, so a
+            // pixel the damage only partly covers would keep last frame's colour under the
+            // new drawing.
             let damage_bounds = damage_bounds * scale_factor;
+            let (left, top) = (damage_bounds.x.floor(), damage_bounds.y.floor());
+            let damage_bounds = Rectangle::new(
+                Point::new(left, top),
+                Size::new(
+                    (damage_bounds.x + damage_bounds.width).ceil() - left,
+                    (damage_bounds.y + damage_bounds.height).ceil() - top,
+                ),
+            );
 
             let path = tiny_skia::PathBuilder::from_rect(
                 tiny_skia::Rect::from_xywh(
@@ -1377,6 +1391,10 @@ mod rounded_damage_tests;
 #[cfg(test)]
 #[path = "opacity_tests.rs"]
 mod opacity_tests;
+
+#[cfg(test)]
+#[path = "headless_damage_tests.rs"]
+mod headless_damage_tests;
 
 #[cfg(test)]
 #[path = "text_clip_tests.rs"]
