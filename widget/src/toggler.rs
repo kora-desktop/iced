@@ -31,6 +31,7 @@
 //! }
 //! ```
 use crate::core::alignment;
+use crate::core::animation::transition::{self, Eased, Motion};
 use crate::core::border;
 use crate::core::layout;
 use crate::core::mouse;
@@ -98,6 +99,7 @@ where
     font: Option<Renderer::Font>,
     class: Theme::Class<'a>,
     last_status: Option<Status>,
+    motion: Motion,
 }
 
 impl<'a, Message, Theme, Renderer> Toggler<'a, Message, Theme, Renderer>
@@ -133,6 +135,7 @@ where
             font: None,
             class: Theme::default(),
             last_status: None,
+            motion: Motion::default(),
         }
     }
 
@@ -222,6 +225,17 @@ where
         self
     }
 
+    /// Sets how the [`Toggler`] goes from one look to the next when its style changes: hovered,
+    /// focused, restyled by the app.
+    ///
+    /// By default it eases over the [process-wide transition](transition::set_default);
+    /// [`Motion::Snap`] steps, for a look that must never lag behind what it shows.
+    #[must_use]
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = motion;
+        self
+    }
+
     /// Sets the style of the [`Toggler`].
     #[must_use]
     pub fn style(mut self, style: impl Fn(&Theme, Status) -> Style + 'a) -> Self
@@ -248,11 +262,11 @@ where
     Renderer: text::Renderer,
 {
     fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<widget::text::State<Renderer::Paragraph>>()
+        tree::Tag::of::<State<Renderer::Paragraph>>()
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(widget::text::State::<Renderer::Paragraph>::default())
+        tree::State::new(State::<Renderer::Paragraph>::default())
     }
 
     fn size(&self) -> Size<Length> {
@@ -290,12 +304,10 @@ where
             },
             |limits| {
                 if let Some(label) = self.label.as_deref() {
-                    let state = tree
-                        .state
-                        .downcast_mut::<widget::text::State<Renderer::Paragraph>>();
+                    let state = tree.state.downcast_mut::<State<Renderer::Paragraph>>();
 
                     widget::text::layout(
-                        state,
+                        &mut state.label,
                         renderer,
                         limits,
                         label,
@@ -428,22 +440,29 @@ where
         let mut children = layout.children();
         let toggler_layout = children.next().unwrap();
 
-        let style = theme.style(
-            &self.class,
-            self.last_status.unwrap_or(Status::Disabled {
-                is_toggled: self.is_toggled,
-            }),
-        );
+        let status = self.last_status.unwrap_or(Status::Disabled {
+            is_toggled: self.is_toggled,
+        });
+        let style = tree
+            .state
+            .downcast_ref::<State<Renderer::Paragraph>>()
+            .eased
+            .look(
+                theme.style(&self.class, status),
+                status,
+                layout.position(),
+                self.motion,
+            );
 
         if self.label.is_some() {
             let label_layout = children.next().unwrap();
-            let state: &widget::text::State<Renderer::Paragraph> = tree.state.downcast_ref();
+            let state: &State<Renderer::Paragraph> = tree.state.downcast_ref();
 
             crate::text::draw(
                 renderer,
                 defaults,
                 label_layout.bounds(),
-                state.raw(),
+                state.label.raw(),
                 crate::text::Style {
                     color: style.text_color,
                 },
@@ -522,6 +541,43 @@ where
         toggler: Toggler<'a, Message, Theme, Renderer>,
     ) -> Element<'a, Message, Theme, Renderer> {
         Element::new(toggler)
+    }
+}
+
+struct State<P: text::Paragraph> {
+    label: widget::text::State<P>,
+    eased: Eased<Style>,
+}
+
+impl<P: text::Paragraph> Default for State<P> {
+    fn default() -> Self {
+        Self {
+            label: widget::text::State::default(),
+            eased: Eased::default(),
+        }
+    }
+}
+
+impl transition::Look for Style {
+    type Status = Status;
+
+    fn between(from: &Self, to: &Self, amount: f32, fill: f32) -> Self {
+        Self {
+            background: from.background.lerp(to.background, fill),
+            background_border_width: from.background_border_width
+                + (to.background_border_width - from.background_border_width) * amount,
+            background_border_color: from
+                .background_border_color
+                .lerp(to.background_border_color, amount),
+            foreground: from.foreground.lerp(to.foreground, fill),
+            foreground_border_width: from.foreground_border_width
+                + (to.foreground_border_width - from.foreground_border_width) * amount,
+            foreground_border_color: from
+                .foreground_border_color
+                .lerp(to.foreground_border_color, amount),
+            text_color: Color::lerp_maybe(from.text_color, to.text_color, fill),
+            ..*to
+        }
     }
 }
 

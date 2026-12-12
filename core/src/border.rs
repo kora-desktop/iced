@@ -529,4 +529,25 @@ impl Outline {
     pub fn gap(self, gap: f32) -> Self {
         Self { gap, ..self }
     }
+
+    /// Linearly interpolates between two optional outlines by the given amount, reading `None`
+    /// as one that is there but transparent.
+    #[must_use]
+    pub fn lerp_maybe(from: Option<Self>, to: Option<Self>, amount: f32) -> Option<Self> {
+        let faded = |outline: Self| Self {
+            border: outline.border.color(outline.border.color.scale_alpha(0.0)),
+            ..outline
+        };
+        let (from, to) = match (from, to) {
+            (Some(from), Some(to)) => (from, to),
+            (Some(from), None) => (from, faded(from)),
+            (None, Some(to)) => (faded(to), to),
+            (None, None) => return None,
+        };
+
+        Some(Self {
+            border: from.border.lerp(to.border, amount),
+            gap: from.gap + (to.gap - from.gap) * amount,
+        })
+    }
 }

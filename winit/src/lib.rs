@@ -1070,6 +1070,9 @@ async fn run_instance<P>(
     use winit::event;
     use winit::event_loop::ControlFlow;
 
+    // Every draw below is followed by `take_frame_request`.
+    core::animation::transition::enable(true);
+
     let is_daemon = first_window.is_none();
     let mut window_manager = WindowManager::new();
     let mut is_window_opening = !is_daemon;
@@ -2057,6 +2060,9 @@ async fn run_instance<P>(
                             cursor,
                         );
                         draw_span.finish();
+                        if core::animation::transition::take_frame_request() {
+                            window.request_frame("transition");
+                        }
                         let frame_drawn = frame_start.elapsed();
 
                         if let user_interface::State::Updated {
@@ -2288,6 +2294,9 @@ async fn run_instance<P>(
                                                 },
                                                 popup_cursor,
                                             );
+                                            if crate::core::animation::transition::take_frame_request() {
+                                                window.request_frame("popup transition");
+                                            }
 
                                             // Update cursor icon on parent window based on popup interaction
                                             if let user_interface::State::Updated {

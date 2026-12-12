@@ -21,6 +21,7 @@
 //! }
 //! ```
 use crate::alignment;
+use crate::animation::transition::{Eased, Look, Motion};
 use crate::layout;
 use crate::mouse;
 use crate::renderer;
@@ -224,6 +225,22 @@ where
     }
 }
 
+/// What a [`Text`] keeps in the tree: its paragraph and the color on its way to the next.
+struct Tracked<P: Paragraph> {
+    plain: State<P>,
+    eased: Eased<Style>,
+}
+
+impl Look for Style {
+    type Status = ();
+
+    fn between(from: &Self, to: &Self, _amount: f32, fill: f32) -> Self {
+        Self {
+            color: Color::lerp_maybe(from.color, to.color, fill),
+        }
+    }
+}
+
 /// The internal state of a [`Text`] widget.
 pub type State<P> = paragraph::Plain<P>;
 
@@ -233,11 +250,14 @@ where
     Renderer: text::Renderer,
 {
     fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<State<Renderer::Paragraph>>()
+        tree::Tag::of::<Tracked<Renderer::Paragraph>>()
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(paragraph::Plain::<Renderer::Paragraph>::default())
+        tree::State::new(Tracked::<Renderer::Paragraph> {
+            plain: State::default(),
+            eased: Eased::default(),
+        })
     }
 
     fn size(&self) -> Size<Length> {
@@ -254,7 +274,10 @@ where
         limits: &layout::Limits,
     ) -> layout::Node {
         layout(
-            tree.state.downcast_mut::<State<Renderer::Paragraph>>(),
+            &mut tree
+                .state
+                .downcast_mut::<Tracked<Renderer::Paragraph>>()
+                .plain,
             renderer,
             limits,
             &self.fragment,
@@ -272,14 +295,19 @@ where
         _cursor_position: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        let state = tree.state.downcast_ref::<State<Renderer::Paragraph>>();
-        let style = theme.style(&self.class);
+        let state = tree.state.downcast_ref::<Tracked<Renderer::Paragraph>>();
+        let style = state.eased.look(
+            theme.style(&self.class),
+            (),
+            layout.position(),
+            Motion::Default,
+        );
 
         draw(
             renderer,
             defaults,
             layout.bounds(),
-            state.raw(),
+            state.plain.raw(),
             style,
             viewport,
         );

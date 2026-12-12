@@ -45,6 +45,7 @@ use editor::Editor;
 
 use crate::core::alignment;
 use crate::core::animation::Easing;
+use crate::core::animation::transition::{self, Eased, Motion, Transition};
 use crate::core::clipboard;
 use crate::core::input_method;
 use crate::core::keyboard;
@@ -128,7 +129,7 @@ where
     icon: Option<Icon<Renderer::Font>>,
     class: Theme::Class<'a>,
     last_status: Option<Status>,
-    border_transition: Option<(Duration, Easing)>,
+    motion: Motion,
     caret: Option<Color>,
 }
 
@@ -168,7 +169,7 @@ where
             icon: None,
             class: Theme::default(),
             last_status: None,
-            border_transition: None,
+            motion: Motion::default(),
             caret: None,
         }
     }
@@ -361,6 +362,17 @@ where
         self
     }
 
+    /// Sets how the [`TextInput`] goes from one look to the next when its style changes: hovered,
+    /// focused, restyled by the app.
+    ///
+    /// By default it eases over the [process-wide transition](transition::set_default);
+    /// [`Motion::Snap`] steps, for a look that must never lag behind what it shows.
+    #[must_use]
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = motion;
+        self
+    }
+
     /// Sets the style of the [`TextInput`].
     #[must_use]
     pub fn style(mut self, style: impl Fn(&Theme, Status) -> Style + 'a) -> Self
@@ -378,20 +390,17 @@ where
         self
     }
 
-    /// Sets the border color transition duration.
-    ///
-    /// When set, the border color will smoothly animate between states
-    /// (active, hovered, focused) over the given duration.
+    /// Eases between the looks of the [`TextInput`] (active, hovered, focused) over the given
+    /// duration instead of the default one.
     ///
     /// Uses [`Easing::EaseOutExpo`] by default.
-    pub fn border_transition(mut self, duration: Duration) -> Self {
-        self.border_transition = Some((duration, Easing::EaseOutExpo));
-        self
+    pub fn border_transition(self, duration: Duration) -> Self {
+        self.border_transition_with_easing(duration, Easing::EaseOutExpo)
     }
 
-    /// Sets the border color transition with a custom [`Easing`].
+    /// Eases between the looks of the [`TextInput`] over the given duration and [`Easing`].
     pub fn border_transition_with_easing(mut self, duration: Duration, easing: Easing) -> Self {
-        self.border_transition = Some((duration, easing));
+        self.motion = Motion::Custom(Transition::new(duration, easing));
         self
     }
 
@@ -568,24 +577,13 @@ where
         let mut children_layout = layout.children();
         let text_bounds = children_layout.next().unwrap().bounds();
 
-        let style = theme.style(&self.class, self.last_status.unwrap_or(Status::Disabled));
-
-        // Determine the effective border color, interpolating if animating
-        let effective_border_color = if let Some((duration, easing)) = self.border_transition {
-            match (state.border_transition_start, state.previous_status) {
-                (Some(start), Some(prev_status)) if start.elapsed() < duration => {
-                    let progress =
-                        (start.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.0);
-                    let eased = easing.value(progress);
-
-                    let prev_style = theme.style(&self.class, prev_status);
-                    lerp_color(prev_style.border.color, style.border.color, eased)
-                }
-                _ => style.border.color,
-            }
-        } else {
-            style.border.color
-        };
+        let status = self.last_status.unwrap_or(Status::Disabled);
+        let style = state.eased.look(
+            theme.style(&self.class, status),
+            status,
+            bounds.position(),
+            self.motion,
+        );
 
         if let Some(outline) = style.outline {
             renderer.draw_outline(bounds, outline);
@@ -594,10 +592,7 @@ where
         renderer.fill_quad(
             renderer::Quad {
                 bounds,
-                border: Border {
-                    color: effective_border_color,
-                    ..style.border
-                },
+                border: style.border,
                 ..renderer::Quad::default()
             },
             style.background,
@@ -2157,11 +2152,7 @@ where
         };
 
         if let Event::Window(window::Event::RedrawRequested(_now)) = event {
-            // If animating border, check if transition is still in progress
-            if let Some((duration, _)) = self.border_transition
-                && let Some(start) = state.border_transition_start
-                && start.elapsed() < duration
-            {
+            if state.eased.is_running() {
                 shell.request_redraw();
             }
 
@@ -2170,12 +2161,7 @@ where
             .last_status
             .is_some_and(|last_status| status != last_status)
         {
-            // Status changed — record transition for border animation
-            if self.border_transition.is_some() {
-                state.previous_status = self.last_status;
-                state.border_transition_start = Some(Instant::now());
-            }
-
+            state.eased.note_change();
             shell.request_redraw();
         }
     }
@@ -2329,10 +2315,7 @@ pub struct State<P: text::Paragraph> {
     touch_word: (usize, usize),
     /// The text last published as the primary selection.
     primary: Option<String>,
-    /// The previous status before the last border color transition (for animation).
-    previous_status: Option<Status>,
-    /// When the last border status transition started.
-    border_transition_start: Option<Instant>,
+    eased: Eased<Style>,
     // TODO: Add stateful horizontal scrolling offset
 }
 
@@ -2357,16 +2340,6 @@ struct Focus {
     updated_at: Instant,
     now: Instant,
     is_window_focused: bool,
-}
-
-/// Linearly interpolates between two colors.
-fn lerp_color(a: Color, b: Color, t: f32) -> Color {
-    Color {
-        r: a.r + (b.r - a.r) * t,
-        g: a.g + (b.g - a.g) * t,
-        b: a.b + (b.b - a.b) * t,
-        a: a.a + (b.a - a.a) * t,
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -2705,6 +2678,22 @@ fn replace_paragraph<Renderer>(
 }
 
 const CURSOR_BLINK_INTERVAL_MILLIS: u128 = 500;
+
+impl transition::Look for Style {
+    type Status = Status;
+
+    fn between(from: &Self, to: &Self, amount: f32, fill: f32) -> Self {
+        Self {
+            background: from.background.lerp(to.background, fill),
+            border: from.border.lerp(to.border, amount),
+            outline: Outline::lerp_maybe(from.outline, to.outline, amount),
+            icon: from.icon.lerp(to.icon, fill),
+            placeholder: from.placeholder.lerp(to.placeholder, fill),
+            value: from.value.lerp(to.value, fill),
+            selection: from.selection.lerp(to.selection, fill),
+        }
+    }
+}
 
 /// The possible status of a [`TextInput`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

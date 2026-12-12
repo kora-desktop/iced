@@ -15,13 +15,14 @@
 //!     svg("tiger.svg").into()
 //! }
 //! ```
+use crate::core::animation::transition::{self, Eased, Motion};
 use crate::core::layout;
 use crate::core::mouse;
 use crate::core::renderer;
 use crate::core::svg;
 use crate::core::widget;
-use crate::core::widget::Tree;
 use crate::core::widget::operation::accessible::{Accessible, Role};
+use crate::core::widget::tree::{self, Tree};
 use crate::core::window;
 use crate::core::{
     Color, ContentFit, Element, Event, Layout, Length, Point, Rectangle, Rotation, Shell, Size,
@@ -66,6 +67,7 @@ where
     rotation: Rotation,
     opacity: f32,
     status: Option<Status>,
+    motion: Motion,
     rasterize_size: Option<Size>,
 }
 
@@ -84,6 +86,7 @@ where
             rotation: Rotation::default(),
             opacity: 1.0,
             status: None,
+            motion: Motion::default(),
             rasterize_size: None,
         }
     }
@@ -118,6 +121,17 @@ where
             content_fit,
             ..self
         }
+    }
+
+    /// Sets how the [`Svg`] goes from one look to the next when its style changes: hovered,
+    /// focused, restyled by the app.
+    ///
+    /// By default it eases over the [process-wide transition](transition::set_default);
+    /// [`Motion::Snap`] steps, for a look that must never lag behind what it shows.
+    #[must_use]
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = motion;
+        self
     }
 
     /// Sets the style of the [`Svg`].
@@ -172,6 +186,14 @@ where
     Renderer: svg::Renderer,
     Theme: Catalog,
 {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<Eased<Style>>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(Eased::<Style>::default())
+    }
+
     fn size(&self) -> Size<Length> {
         Size {
             width: self.width,
@@ -238,7 +260,7 @@ where
 
     fn draw(
         &self,
-        _state: &Tree,
+        tree: &Tree,
         renderer: &mut Renderer,
         theme: &Theme,
         style: &renderer::Style,
@@ -272,7 +294,13 @@ where
 
         let drawing_bounds = Rectangle::new(position, final_size);
 
-        let svg_style = theme.style(&self.class, self.status.unwrap_or(Status::Idle));
+        let status = self.status.unwrap_or(Status::Idle);
+        let svg_style = tree.state.downcast_ref::<Eased<Style>>().look(
+            theme.style(&self.class, status),
+            status,
+            bounds.position(),
+            self.motion,
+        );
 
         // Determine the color filter to apply:
         // - If explicitly set in style, use that color
@@ -322,6 +350,20 @@ where
 {
     fn from(icon: Svg<'a, Theme>) -> Element<'a, Message, Theme, Renderer> {
         Element::new(icon)
+    }
+}
+
+impl transition::Look for Style {
+    type Status = Status;
+
+    fn between(from: &Self, to: &Self, _amount: f32, fill: f32) -> Self {
+        // A transparent color means "the artwork's own colors", which have no in-between.
+        match (from.color, to.color) {
+            (Some(from), Some(to)) if from.a > 0.0 && to.a > 0.0 => Self {
+                color: Some(from.lerp(to, fill)),
+            },
+            _ => *to,
+        }
     }
 }
 
