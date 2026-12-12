@@ -12,7 +12,11 @@
 #![cfg(all(
     feature = "wayland",
     unix,
-    not(any(target_os = "macos", target_os = "android", target_os = "emscripten"))
+    not(any(
+        target_vendor = "apple",
+        target_os = "android",
+        target_os = "emscripten"
+    ))
 ))]
 
 use iced_winit::Clipboard;
