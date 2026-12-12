@@ -366,11 +366,14 @@ impl<S: Look> Eased<S> {
 
             track.running = transition.map(|transition| {
                 let interrupted = track.running.as_deref();
+                // Where the old blend had got to is read at the change, which can be well
+                // before this draw.
+                let start = noted.unwrap_or(now);
 
                 let share = interrupted
                     .filter(|running| running.left == target)
                     .and_then(|running| {
-                        let eased = running.eased(now)?;
+                        let eased = running.eased(start)?;
 
                         Some((eased * running.share + 1.0 - running.share).clamp(0.0, 1.0))
                     })
@@ -378,10 +381,10 @@ impl<S: Look> Eased<S> {
 
                 Box::new(Running {
                     from: interrupted
-                        .and_then(|running| running.look(&track.target, now))
+                        .and_then(|running| running.look(&track.target, start))
                         .unwrap_or(track.target),
                     left: track.target,
-                    start: noted.unwrap_or(now),
+                    start,
                     transition,
                     share,
                 })
