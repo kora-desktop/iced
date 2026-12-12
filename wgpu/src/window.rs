@@ -4,7 +4,7 @@ pub mod compositor;
 #[cfg(all(
     unix,
     feature = "wayland",
-    not(target_os = "macos"),
+    not(target_vendor = "apple"),
     not(target_os = "redox"),
     not(target_os = "android")
 ))]
@@ -13,7 +13,7 @@ mod wayland;
 #[cfg(all(
     unix,
     feature = "x11",
-    not(target_os = "macos"),
+    not(target_vendor = "apple"),
     not(target_os = "redox"),
     not(target_os = "android")
 ))]
@@ -26,7 +26,7 @@ pub use wgpu::Surface;
 #[cfg(all(
     unix,
     any(feature = "wayland", feature = "x11"),
-    not(target_os = "macos"),
+    not(target_vendor = "apple"),
     not(target_os = "redox"),
     not(target_os = "android")
 ))]
@@ -50,7 +50,7 @@ pub(crate) fn scanout_device_ids<W: crate::graphics::compositor::Window>(
 #[cfg(all(
     unix,
     any(feature = "wayland", feature = "x11"),
-    not(target_os = "macos"),
+    not(target_vendor = "apple"),
     not(target_os = "redox"),
     not(target_os = "android")
 ))]
