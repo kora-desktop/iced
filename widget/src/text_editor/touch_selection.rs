@@ -5,7 +5,9 @@
 //! selection word by word. A selection made this way shows a handle at each
 //! end that drags that end, and a floating menu to cut, copy, paste and
 //! select all. A tap places the caret with a handle under it; a tap on that
-//! handle opens the menu with paste.
+//! handle opens the menu with paste. As on Android, the caret's handle fades
+//! out after [`CARET_IDLE`] without a touch on it, and a new tap brings it back;
+//! the handles of a selection stay.
 //!
 //! [`Touch`] is the state of these gestures, apart from any widget. Points are
 //! in the text's own space, as [`Action::Click`] takes them.
@@ -36,6 +38,15 @@ pub const SLOP: f32 = 8.0;
 
 /// The radius of a handle's round part.
 pub const HANDLE_RADIUS: f32 = 10.0;
+
+/// How long the caret's handle stays up with no touch on it, before it fades.
+pub const CARET_IDLE: Duration = Duration::from_secs(4);
+
+/// How long the caret's handle takes to fade out.
+pub const CARET_FADE: Duration = Duration::from_millis(200);
+
+/// The time between two frames of the fade.
+const FRAME: Duration = Duration::from_millis(16);
 
 /// How far from a handle's round part a finger still takes it.
 const HANDLE_REACH: f32 = 24.0;
@@ -142,6 +153,12 @@ pub struct Touch {
     phase: Phase,
     handles: bool,
     menu: bool,
+    /// The handle shown is the caret's, not a selection's: it fades when idle.
+    caret_only: bool,
+    /// When the caret's handle was last touched.
+    touched_at: Option<Instant>,
+    /// How far the caret's handle has faded, from 0 (shown) to 1 (gone).
+    faded: f32,
 }
 
 impl Touch {
@@ -164,6 +181,58 @@ impl Touch {
     pub fn hide(&mut self) {
         self.handles = false;
         self.menu = false;
+        self.caret_only = false;
+        self.touched_at = None;
+        self.faded = 0.0;
+    }
+
+    /// The opacity of the caret's handle, from 1 (shown) to 0 (gone).
+    pub fn caret_alpha(&self) -> f32 {
+        1.0 - self.faded
+    }
+
+    /// A selection of the text was made apart from the finger, as by select
+    /// all: its handles stay up.
+    pub fn selected(&mut self) {
+        self.caret_only = false;
+        self.faded = 0.0;
+    }
+
+    /// When the caret's handle next needs a redraw, to fade out or to go: the
+    /// time it has been idle for [`CARET_IDLE`], or the next frame of the fade.
+    pub fn wake(&self, now: Instant) -> Option<Instant> {
+        let since = self.idle_since()?;
+        let deadline = since + CARET_IDLE;
+        Some(if now < deadline {
+            deadline
+        } else {
+            now + FRAME
+        })
+    }
+
+    /// When the caret's handle was last touched, if it is up with no finger on it.
+    fn idle_since(&self) -> Option<Instant> {
+        match (self.handles, self.caret_only, self.phase) {
+            (true, true, Phase::Idle) => self.touched_at,
+            _ => None,
+        }
+    }
+
+    /// Fades the caret's handle once it has been idle long enough, then hides it.
+    fn fade_caret(&mut self, now: Instant) {
+        let Some(since) = self.idle_since() else {
+            return;
+        };
+        let Some(fading) = now.saturating_duration_since(since).checked_sub(CARET_IDLE) else {
+            return;
+        };
+        let fade = fading.as_secs_f32() / CARET_FADE.as_secs_f32();
+
+        if fade >= 1.0 {
+            self.hide();
+        } else {
+            self.faded = fade;
+        }
     }
 
     /// Closes the menu and keeps the handles.
@@ -188,6 +257,8 @@ impl Touch {
 
     /// A finger went down on `handle`, which points at `target` in the text.
     pub fn press_handle(&mut self, finger: Finger, handle: Handle, at: Point, target: Point) {
+        self.caret_only = handle == Handle::Caret;
+        self.faded = 0.0;
         self.phase = Phase::Dragging {
             finger,
             handle,
@@ -199,6 +270,8 @@ impl Touch {
 
     /// Time passed; a finger held still long enough selects its word.
     pub fn tick(&mut self, now: Instant) -> Outcome {
+        self.fade_caret(now);
+
         match self.phase {
             Phase::Pressed {
                 finger,
@@ -212,6 +285,8 @@ impl Touch {
                 };
                 self.handles = true;
                 self.menu = false;
+                self.caret_only = false;
+                self.faded = 0.0;
                 Outcome::SelectWord(from)
             }
             _ => Outcome::None,
@@ -273,8 +348,8 @@ impl Touch {
         }
     }
 
-    /// A finger went up.
-    pub fn lifted(&mut self, finger: Finger) -> Outcome {
+    /// A finger went up, at `now`.
+    pub fn lifted(&mut self, finger: Finger, now: Instant) -> Outcome {
         let outcome = match self.phase {
             Phase::Pressed {
                 finger: f, from, ..
@@ -282,6 +357,9 @@ impl Touch {
                 // A tap: the caret goes there, with its handle.
                 self.handles = !SYSTEM;
                 self.menu = false;
+                self.caret_only = true;
+                self.touched_at = Some(now);
+                self.faded = 0.0;
                 Outcome::Click(from)
             }
             Phase::Selecting { finger: f, .. } if f == finger => {
@@ -299,6 +377,7 @@ impl Touch {
                     Handle::Caret => !moved && !self.menu,
                     Handle::Start | Handle::End => true,
                 };
+                self.touched_at = Some(now);
                 Outcome::None
             }
             Phase::Scrolling { finger: f, .. } if f == finger => Outcome::None,
@@ -546,7 +625,9 @@ where
         };
         self.target.request(request, shell);
 
-        if item != Item::SelectAll {
+        if item == Item::SelectAll {
+            self.target.touch_mut().selected();
+        } else {
             self.target.touch_mut().hide();
         }
     }
@@ -590,8 +671,17 @@ where
         let (accent, text_color) = (self.colors)(theme);
         let accent = Color { a: 1.0, ..accent };
 
+        let caret_alpha = self.target.touch().caret_alpha();
+
         for (handle, at) in self.handles() {
-            draw_handle(renderer, handle, at, self.line_height, accent);
+            let color = match handle {
+                Handle::Caret => Color {
+                    a: accent.a * caret_alpha,
+                    ..accent
+                },
+                Handle::Start | Handle::End => accent,
+            };
+            draw_handle(renderer, handle, at, self.line_height, color);
         }
 
         let entries = self.menu(renderer, layout.bounds());
@@ -710,7 +800,13 @@ where
                 }
             }
             touch::Event::FingerLifted { id, .. } if self.target.touch().is_dragging(id) => {
-                let _ = self.target.touch_mut().lifted(id);
+                let now = Instant::now();
+                let touch = self.target.touch_mut();
+                let _ = touch.lifted(id, now);
+
+                if let Some(at) = touch.wake(now) {
+                    shell.request_redraw_at(at);
+                }
             }
             touch::Event::FingerLost { id, .. } if self.target.touch().is_dragging(id) => {
                 self.target.touch_mut().lost(id);
@@ -796,7 +892,10 @@ mod tests {
     #[test]
     fn a_tap_places_the_caret_with_its_handle() {
         let (mut touch, _) = pressed(Point::new(10.0, 5.0));
-        assert_eq!(touch.lifted(F), Outcome::Click(Point::new(10.0, 5.0)));
+        assert_eq!(
+            touch.lifted(F, Instant::now()),
+            Outcome::Click(Point::new(10.0, 5.0))
+        );
         assert!(touch.has_handles());
         assert!(!touch.has_menu());
     }
@@ -815,7 +914,7 @@ mod tests {
             Outcome::Drag(Point::new(40.0, 5.0))
         );
         assert!(!touch.has_menu());
-        assert_eq!(touch.lifted(F), Outcome::None);
+        assert_eq!(touch.lifted(F, Instant::now()), Outcome::None);
         assert!(touch.has_menu());
     }
 
@@ -850,7 +949,7 @@ mod tests {
         );
         // Holding after the drag selects nothing.
         assert_eq!(touch.tick(now + LONG_PRESS * 2), Outcome::None);
-        assert_eq!(touch.lifted(F), Outcome::None);
+        assert_eq!(touch.lifted(F, Instant::now()), Outcome::None);
         assert!(!touch.has_handles());
     }
 
@@ -858,10 +957,10 @@ mod tests {
     fn a_tap_outside_unfocuses_and_a_scroll_outside_does_not() {
         let mut touch = Touch::default();
         touch.press_outside(F, Point::new(0.0, -300.0));
-        assert_eq!(touch.lifted(F), Outcome::Unfocus);
+        assert_eq!(touch.lifted(F, Instant::now()), Outcome::Unfocus);
         touch.press_outside(F, Point::new(0.0, -300.0));
         assert_eq!(touch.moved(F, Point::new(0.0, -200.0)), Outcome::None);
-        assert_eq!(touch.lifted(F), Outcome::None);
+        assert_eq!(touch.lifted(F, Instant::now()), Outcome::None);
     }
 
     #[test]
@@ -875,7 +974,7 @@ mod tests {
             touch.moved(F, Point::new(78.0, 30.0)),
             Outcome::Drag(Point::new(70.0, 10.0))
         );
-        assert_eq!(touch.lifted(F), Outcome::None);
+        assert_eq!(touch.lifted(F, Instant::now()), Outcome::None);
         assert!(touch.has_menu());
     }
 
@@ -885,7 +984,7 @@ mod tests {
         let target = Point::new(5.0, 20.0);
         for open in [true, false] {
             touch.press_handle(F, Handle::Caret, Point::new(5.0, 34.0), target);
-            let _ = touch.lifted(F);
+            let _ = touch.lifted(F, Instant::now());
             assert_eq!(touch.has_menu(), open);
         }
     }
@@ -914,5 +1013,109 @@ mod tests {
         assert_eq!(menu.x, 400.0 - 200.0 - 8.0);
         let low = Rectangle::new(Point::new(100.0, 500.0), crate::core::Size::new(10.0, 20.0));
         assert_eq!(menu_bounds(low, size, screen, 8.0).y, 500.0 - 8.0 - 40.0);
+    }
+
+    /// A tap at `now`, with the caret's handle up.
+    fn tapped(now: Instant) -> Touch {
+        let mut touch = Touch::default();
+        let _ = touch.press(F, Point::new(10.0, 5.0), now);
+        let _ = touch.lifted(F, now);
+        touch
+    }
+
+    #[test]
+    fn the_caret_handle_shows_on_a_tap_and_stays_while_touched_recently() {
+        let now = Instant::now();
+        let mut touch = tapped(now);
+        assert!(touch.has_handles());
+        assert_eq!(touch.wake(now), Some(now + CARET_IDLE));
+
+        let _ = touch.tick(now + CARET_IDLE - Duration::from_millis(1));
+        assert!(touch.has_handles());
+        assert_eq!(touch.caret_alpha(), 1.0);
+    }
+
+    #[test]
+    fn the_caret_handle_fades_then_hides_after_the_idle_time() {
+        let now = Instant::now();
+        let mut touch = tapped(now);
+
+        let _ = touch.tick(now + CARET_IDLE + CARET_FADE / 2);
+        assert!(touch.has_handles());
+        assert!((touch.caret_alpha() - 0.5).abs() < 0.01);
+        assert!(touch.wake(now + CARET_IDLE + CARET_FADE / 2).is_some());
+
+        let _ = touch.tick(now + CARET_IDLE + CARET_FADE);
+        assert!(!touch.has_handles());
+        assert!(!touch.has_menu());
+        assert_eq!(touch.wake(now + CARET_IDLE + CARET_FADE), None);
+    }
+
+    #[test]
+    fn typing_hides_the_caret_handle_at_once() {
+        let now = Instant::now();
+        let mut touch = tapped(now);
+        touch.hide();
+        assert!(!touch.has_handles());
+        assert_eq!(touch.wake(now), None);
+    }
+
+    #[test]
+    fn the_next_tap_shows_the_caret_handle_again() {
+        let now = Instant::now();
+        let mut touch = tapped(now);
+        let _ = touch.tick(now + CARET_IDLE + CARET_FADE);
+        assert!(!touch.has_handles());
+
+        let later = now + Duration::from_secs(30);
+        let _ = touch.press(F, Point::new(20.0, 5.0), later);
+        let _ = touch.lifted(F, later);
+        assert!(touch.has_handles());
+        assert_eq!(touch.caret_alpha(), 1.0);
+
+        let _ = touch.tick(later + Duration::from_secs(1));
+        assert!(touch.has_handles());
+        let _ = touch.tick(later + CARET_IDLE + CARET_FADE);
+        assert!(!touch.has_handles());
+    }
+
+    #[test]
+    fn a_touch_on_the_caret_handle_restarts_the_idle_time() {
+        let now = Instant::now();
+        let mut touch = tapped(now);
+
+        // Held for longer than the idle time: it stays up under the finger.
+        let at = now + Duration::from_secs(3);
+        touch.press_handle(
+            F,
+            Handle::Caret,
+            Point::new(10.0, 20.0),
+            Point::new(10.0, 5.0),
+        );
+        let _ = touch.tick(at + CARET_IDLE * 2);
+        assert!(touch.has_handles());
+
+        let _ = touch.lifted(F, at + CARET_IDLE * 2);
+        let _ = touch.tick(at + CARET_IDLE * 2 + Duration::from_secs(1));
+        assert!(touch.has_handles());
+        assert_eq!(touch.caret_alpha(), 1.0);
+    }
+
+    #[test]
+    fn the_handles_of_a_selection_stay() {
+        let now = Instant::now();
+        let mut touch = tapped(now);
+        let _ = touch.press(F, Point::new(30.0, 5.0), now);
+        let _ = touch.tick(now + LONG_PRESS);
+        let _ = touch.lifted(F, now + LONG_PRESS);
+        let _ = touch.tick(now + Duration::from_secs(60));
+        assert!(touch.has_handles());
+        assert_eq!(touch.wake(now + Duration::from_secs(60)), None);
+
+        // So do those made by select all from a caret's menu.
+        let mut touch = tapped(now);
+        touch.selected();
+        let _ = touch.tick(now + Duration::from_secs(60));
+        assert!(touch.has_handles());
     }
 }
