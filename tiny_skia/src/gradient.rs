@@ -137,13 +137,22 @@ pub fn sample(
         (x < size.width && y < size.height).then_some(Point::new(corner.x + x, corner.y + y))
     };
     let wheel = matches!(gradient, Gradient::Conic(_)) && !clockwise && !special;
+    // Neighbouring pixels often sit at the same place along the gradient, as along a
+    // row of a vertical one: they take the color worked out last.
+    let last = std::cell::Cell::new((f32::NAN, [0.0; 4]));
     let color = |point: Point| {
         let at = place(point);
-        if wheel {
+        let (was, color) = last.get();
+        if at.to_bits() == was.to_bits() {
+            return color;
+        }
+        let color = if wheel {
             on_wheel(&stops, at)
         } else {
             color_at(&stops, at, repeat, mix)
-        }
+        };
+        last.set((at, color));
+        color
     };
     // Browsers draw such a tile once, into whole pixels, and stretch that.
     let texels = tile
@@ -181,7 +190,6 @@ pub fn sample(
                 })
             }
         };
-        let byte = |value: f32| (value * 255.0).round().clamp(0.0, 255.0) as u8;
         let a = byte(a);
 
         // The pixels have blue first.
@@ -200,6 +208,21 @@ pub fn sample(
         transform: tiny_skia::Transform::from_translate(left, top).post_concat(to_quad),
         on_canvas: through.is_some(),
     })
+}
+
+/// A channel from 0 to 1 as a byte, rounded half away from zero as `f32::round` does,
+/// without the call to `roundf` that costs most of a pixel where the processor has no
+/// rounding instruction.
+fn byte(value: f32) -> u8 {
+    let scaled = value * 255.0;
+    // `as` cuts toward zero, and saturates; NaN becomes 0 as `round` then `as` makes it.
+    let whole = scaled as i32;
+    let rounded = if scaled - whole as f32 >= 0.5 {
+        whole.saturating_add(1)
+    } else {
+        whole
+    };
+    rounded.clamp(0, 255) as u8
 }
 
 /// The first tile that shows on a quad that moved from `placed` to `bounds`: it
@@ -435,6 +458,26 @@ mod tests {
         let back = from_oklab(oklab(color), 1.0);
         assert!((back.r - 0.2).abs() < 1.0e-3 && (back.g - 0.5).abs() < 1.0e-3);
         assert!((back.b - 0.9).abs() < 1.0e-3);
+    }
+
+    #[test]
+    fn a_byte_rounds_as_round_does() {
+        let slow = |value: f32| (value * 255.0).round().clamp(0.0, 255.0) as u8;
+        for step in 0..=200_000 {
+            let value = -0.01 + 1.02 * (step as f32 / 200_000.0);
+            assert_eq!(byte(value), slow(value), "{value}");
+        }
+        // Around each half way between two bytes, where rounding turns.
+        for half in 0..=255 {
+            let at = (half as f32 + 0.5) / 255.0;
+            for nudge in -8..=8_i32 {
+                let value = f32::from_bits(at.to_bits().wrapping_add_signed(nudge));
+                assert_eq!(byte(value), slow(value), "{value}");
+            }
+        }
+        for value in [f32::NAN, f32::INFINITY, -f32::INFINITY, 9.0, -9.0] {
+            assert_eq!(byte(value), slow(value), "{value}");
+        }
     }
 
     #[test]
