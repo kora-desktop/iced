@@ -227,35 +227,112 @@ pub fn present(
     presented
 }
 
+/// A screenshot kept for the next: its pixels, and what drew them.
+pub(crate) struct Shot {
+    size: Size<u32>,
+    scale_factor: f32,
+    background: Color,
+    layers: Vec<Layer>,
+    pixels: Vec<u32>,
+    clip_mask: tiny_skia::Mask,
+}
+
+/// What to draw for `damage`: itself, the one rectangle around it, or the whole frame,
+/// whichever costs least. Drawing a rectangle costs about its share of a full redraw, plus a
+/// walk over every layer, so one rectangle always pays (90% of a page took 85% of the time).
+/// Several do not once they cover most of the frame: from about 80% they took as long as a
+/// full redraw, at 70% 80-90% of it. Many are drawn as the one rectangle around them.
+fn drawn_as(damage: Vec<Rectangle>, full: Rectangle) -> Vec<Rectangle> {
+    const MANY: usize = 4;
+    const MOST: f32 = 0.7;
+
+    if damage.len() < 2 {
+        return damage;
+    }
+
+    let area: f32 = damage
+        .iter()
+        .filter_map(|rectangle| rectangle.intersection(&full))
+        .map(|rectangle| rectangle.area())
+        .sum();
+
+    if area >= full.area() * MOST {
+        vec![full]
+    } else if damage.len() > MANY {
+        damage
+            .into_iter()
+            .reduce(|all, rectangle| all.union(&rectangle))
+            .into_iter()
+            .collect()
+    } else {
+        damage
+    }
+}
+
+impl std::fmt::Debug for Shot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Shot")
+            .field("size", &self.size)
+            .field("layers", &self.layers.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The frame's pixels as RGBA. Only what changed since the renderer's last screenshot of
+/// the same size and background is drawn again, as a window's frame does.
 pub fn screenshot(
     renderer: &mut Renderer,
     viewport: &Viewport,
     background_color: Color,
 ) -> Vec<u8> {
     let size = viewport.physical_size();
+    let full = Rectangle::with_size(viewport.logical_size());
 
-    let mut offscreen_buffer: Vec<u32> = vec![0; size.width as usize * size.height as usize];
+    let last = renderer.shot.take().filter(|shot| {
+        shot.size == size
+            && shot.scale_factor == viewport.scale_factor()
+            && shot.background == background_color
+    });
+    let damage = match &last {
+        Some(last) => damage::diff(
+            &last.layers,
+            renderer.layers(),
+            |layer| vec![layer.drawn_area()],
+            Layer::damage,
+        ),
+        None => vec![full],
+    };
+    let mut shot = match last {
+        Some(last) => last,
+        None => Shot {
+            size,
+            scale_factor: viewport.scale_factor(),
+            background: background_color,
+            layers: Vec::new(),
+            pixels: vec![0; size.width as usize * size.height as usize],
+            clip_mask: tiny_skia::Mask::new(size.width, size.height).expect("Create clip mask"),
+        },
+    };
 
-    let mut clip_mask = tiny_skia::Mask::new(size.width, size.height).expect("Create clip mask");
+    if !damage.is_empty() {
+        shot.layers = renderer.layers().to_vec();
+        let damage = drawn_as(damage::group(damage, full), full);
+        renderer.draw(
+            &mut tiny_skia::PixmapMut::from_bytes(
+                bytemuck::cast_slice_mut(&mut shot.pixels),
+                size.width,
+                size.height,
+            )
+            .expect("Create offscreen pixel map"),
+            &mut shot.clip_mask,
+            viewport,
+            &damage,
+            background_color,
+        );
+    }
 
-    renderer.draw(
-        &mut tiny_skia::PixmapMut::from_bytes(
-            bytemuck::cast_slice_mut(&mut offscreen_buffer),
-            size.width,
-            size.height,
-        )
-        .expect("Create offscreen pixel map"),
-        &mut clip_mask,
-        viewport,
-        &[Rectangle::with_size(Size::new(
-            size.width as f32,
-            size.height as f32,
-        ))],
-        background_color,
-    );
-
-    offscreen_buffer.iter().fold(
-        Vec::with_capacity(offscreen_buffer.len() * 4),
+    let rgba = shot.pixels.iter().fold(
+        Vec::with_capacity(shot.pixels.len() * 4),
         |mut acc, pixel| {
             const A_MASK: u32 = 0xFF_00_00_00;
             const R_MASK: u32 = 0x00_FF_00_00;
@@ -270,7 +347,9 @@ pub fn screenshot(
             acc.extend([r, g, b, a]);
             acc
         },
-    )
+    );
+    renderer.shot = Some(shot);
+    rgba
 }
 
 #[cfg(test)]
@@ -279,6 +358,40 @@ mod tests {
     use crate::core::renderer::Quad;
     use crate::core::{Color, Font, Pixels, Rectangle, Renderer as _, Size, border};
     use crate::graphics::Viewport;
+
+    fn rectangle(x: f32, y: f32, width: f32, height: f32) -> Rectangle {
+        Rectangle::new([x, y].into(), Size::new(width, height))
+    }
+
+    #[test]
+    fn damage_is_drawn_as_whatever_costs_least() {
+        let full = rectangle(0.0, 0.0, 100.0, 100.0);
+
+        // One rectangle is cheaper than the frame however much of it it covers.
+        let most = vec![rectangle(0.0, 0.0, 95.0, 95.0)];
+        assert_eq!(super::drawn_as(most.clone(), full), most);
+
+        // Several covering most of the frame cost more than drawing all of it.
+        let halves = vec![
+            rectangle(0.0, 0.0, 100.0, 40.0),
+            rectangle(0.0, 55.0, 100.0, 40.0),
+        ];
+        assert_eq!(super::drawn_as(halves, full), vec![full]);
+
+        // Several small ones stay apart; many are drawn as the one around them.
+        let two = vec![
+            rectangle(0.0, 0.0, 10.0, 10.0),
+            rectangle(80.0, 80.0, 10.0, 10.0),
+        ];
+        assert_eq!(super::drawn_as(two.clone(), full), two);
+        let many = (0..6)
+            .map(|i| rectangle(i as f32 * 10.0, 0.0, 5.0, 5.0))
+            .collect();
+        assert_eq!(
+            super::drawn_as(many, full),
+            vec![rectangle(0.0, 0.0, 55.0, 5.0)]
+        );
+    }
 
     /// `present` hands Wayland these words as ARGB8888, which it reads as premultiplied.
     #[test]
