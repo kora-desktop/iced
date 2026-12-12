@@ -246,7 +246,11 @@ mod platform {
         #[cfg(all(
             feature = "wayland",
             unix,
-            not(any(target_os = "macos", target_os = "android", target_os = "emscripten"))
+            not(any(
+                target_vendor = "apple",
+                target_os = "android",
+                target_os = "emscripten"
+            ))
         ))]
         if let Some(result) = super::data_control::write(formats) {
             return result;
@@ -282,7 +286,11 @@ mod platform {
         #[cfg(all(
             feature = "wayland",
             unix,
-            not(any(target_os = "macos", target_os = "android", target_os = "emscripten"))
+            not(any(
+                target_vendor = "apple",
+                target_os = "android",
+                target_os = "emscripten"
+            ))
         ))]
         if let Some(result) = super::data_control::read(mime) {
             return result.map(|data| Content::Formats(vec![Format::new(mime, data)]));
@@ -407,7 +415,11 @@ fn encode_png(width: usize, height: usize, rgba: Vec<u8>) -> Result<crate::core:
 #[cfg(all(
     feature = "wayland",
     unix,
-    not(any(target_os = "macos", target_os = "android", target_os = "emscripten"))
+    not(any(
+        target_vendor = "apple",
+        target_os = "android",
+        target_os = "emscripten"
+    ))
 ))]
 mod data_control {
     use super::{Error, Format};
@@ -568,7 +580,11 @@ mod tests {
     #[cfg(all(
         feature = "wayland",
         unix,
-        not(any(target_os = "macos", target_os = "android", target_os = "emscripten"))
+        not(any(
+            target_vendor = "apple",
+            target_os = "android",
+            target_os = "emscripten"
+        ))
     ))]
     #[test]
     fn data_control_offers_each_type_once_and_text_under_every_text_type() {

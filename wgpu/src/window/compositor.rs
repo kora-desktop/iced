@@ -124,7 +124,7 @@ impl Compositor {
         #[cfg(all(
             unix,
             any(feature = "wayland", feature = "x11"),
-            not(target_os = "macos"),
+            not(target_vendor = "apple"),
             not(target_os = "redox"),
             not(target_os = "android")
         ))]
@@ -135,7 +135,7 @@ impl Compositor {
         #[cfg(not(all(
             unix,
             any(feature = "wayland", feature = "x11"),
-            not(target_os = "macos"),
+            not(target_vendor = "apple"),
             not(target_os = "redox"),
             not(target_os = "android")
         )))]
@@ -236,7 +236,7 @@ impl Compositor {
         #[cfg(all(
             unix,
             any(feature = "wayland", feature = "x11"),
-            not(target_os = "macos"),
+            not(target_vendor = "apple"),
             not(target_os = "redox"),
             not(target_os = "android")
         ))]
@@ -261,7 +261,7 @@ impl Compositor {
         #[cfg(not(all(
             unix,
             any(feature = "wayland", feature = "x11"),
-            not(target_os = "macos"),
+            not(target_vendor = "apple"),
             not(target_os = "redox"),
             not(target_os = "android")
         )))]
