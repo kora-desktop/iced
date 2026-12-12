@@ -371,7 +371,14 @@ where
             touch::Event::FingerLifted { id, .. } => {
                 let held = state.touch.tick(Instant::now());
                 self.apply_touch(state, held, renderer, shell);
-                state.touch.lifted(id)
+                let now = Instant::now();
+                let outcome = state.touch.lifted(id, now);
+
+                // The caret's handle fades out when no finger touches it.
+                if let Some(at) = state.touch.wake(now) {
+                    shell.request_redraw_at(at);
+                }
+                outcome
             }
             touch::Event::FingerLost { id, .. } => {
                 state.touch.lost(id);
@@ -1119,6 +1126,10 @@ where
 
                 let outcome = state.touch.tick(*now);
                 self.apply_touch(state, outcome, renderer, shell);
+
+                if let Some(at) = state.touch.wake(*now) {
+                    shell.request_redraw_at(at);
+                }
             }
             // Typing hides the handles and the menu.
             Event::Keyboard(keyboard::Event::KeyPressed { .. })
