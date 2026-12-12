@@ -242,7 +242,10 @@ pub fn font_system() -> &'static RwLock<FontSystem> {
             let mut raw = cosmic_text::FontSystem::new_with_fonts(built_in);
 
             #[cfg(target_os = "android")]
-            android::name_generic_families(raw.db_mut());
+            {
+                android::name_generic_families(raw.db_mut());
+                android::warm_up(raw.db());
+            }
 
             // fontdb looks in no folder on iOS, and its default families are
             // not installed there.
@@ -319,6 +322,32 @@ fn bundled_only(mut database: cosmic_text::fontdb::Database) -> cosmic_text::Fon
     cosmic_text::FontSystem::new_with_locale_and_db(String::from("en-US"), database)
 }
 
+/// Reads every file in `files` to its end and drops what it read, so the system keeps the
+/// pages. Returns how many bytes were read; a file that cannot be read is skipped.
+#[cfg(any(target_os = "android", test))]
+fn read_through(files: impl IntoIterator<Item = std::path::PathBuf>) -> u64 {
+    use std::io::Read as _;
+
+    let mut buffer = vec![0; 256 * 1024];
+    let mut total = 0;
+
+    for path in files {
+        let Ok(mut file) = std::fs::File::open(&path) else {
+            continue;
+        };
+
+        while let Ok(read) = file.read(&mut buffer) {
+            if read == 0 {
+                break;
+            }
+
+            total += read as u64;
+        }
+    }
+
+    total
+}
+
 /// fontdb finds no system fonts on Android, and the generic families it names by default
 /// are not there.
 #[cfg(target_os = "android")]
@@ -336,6 +365,27 @@ mod android {
         "NotoSansSymbols",
         "NotoColorEmoji",
     ];
+
+    /// Reads the loaded system font files once on a thread of their own. They are memory
+    /// mapped and only their names are read at load, so the first line shaped with a face
+    /// faulted its layout tables in from storage on the thread drawing the frame.
+    pub fn warm_up(database: &Database) {
+        let files = database
+            .faces()
+            .filter_map(|face| match &face.source {
+                Source::File(path) => Some(path.clone()),
+                _ => None,
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+
+        let spawned = std::thread::Builder::new()
+            .name("font-warm-up".into())
+            .spawn(move || super::read_through(files));
+
+        if let Err(error) = spawned {
+            log::warn!("Cannot warm the system fonts: {error}");
+        }
+    }
 
     pub fn system_fonts() -> impl Iterator<Item = Source> {
         ["/system/fonts", "/product/fonts"]
@@ -816,6 +866,21 @@ pub trait Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warming_reads_every_file_to_its_end_and_skips_a_missing_one() {
+        let folder = std::env::temp_dir().join(format!("iced-font-warm-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("make folder");
+
+        let (big, small) = (folder.join("big.ttf"), folder.join("small.ttf"));
+        std::fs::write(&big, vec![1; 600 * 1024]).expect("write big");
+        std::fs::write(&small, [2; 10]).expect("write small");
+
+        let read = read_through([big, folder.join("missing.ttf"), small]);
+        let _ = std::fs::remove_dir_all(&folder);
+
+        assert_eq!(read, 600 * 1024 + 10);
+    }
 
     // Run with and without `iced_core/advanced-auto-shaping`.
     #[test]
