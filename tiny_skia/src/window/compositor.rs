@@ -237,6 +237,22 @@ pub(crate) struct Shot {
     clip_mask: tiny_skia::Mask,
 }
 
+/// Each damage rectangle walks every layer again, so many of them, or ones covering much of
+/// the frame, are drawn as the one rectangle around them all.
+fn one_when_scattered(damage: Vec<Rectangle>, full: Rectangle) -> Vec<Rectangle> {
+    const MOST: usize = 4;
+    let area: f32 = damage.iter().map(Rectangle::area).sum();
+    if damage.len() > MOST || (damage.len() > 1 && area > full.area() / 2.0) {
+        damage
+            .into_iter()
+            .reduce(|all, rectangle| all.union(&rectangle))
+            .into_iter()
+            .collect()
+    } else {
+        damage
+    }
+}
+
 impl std::fmt::Debug for Shot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Shot")
@@ -284,7 +300,7 @@ pub fn screenshot(
 
     if !damage.is_empty() {
         shot.layers = renderer.layers().to_vec();
-        let damage = damage::group(damage, full);
+        let damage = one_when_scattered(damage::group(damage, full), full);
         renderer.draw(
             &mut tiny_skia::PixmapMut::from_bytes(
                 bytemuck::cast_slice_mut(&mut shot.pixels),
