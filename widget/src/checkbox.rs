@@ -32,6 +32,7 @@
 //! ```
 //! ![Checkbox drawn by `iced_wgpu`](https://github.com/iced-rs/iced/blob/7760618fb112074bc40b148944521f312152012a/docs/images/checkbox.png?raw=true)
 use crate::core::alignment;
+use crate::core::animation::transition::{self, Eased, Motion};
 use crate::core::layout;
 use crate::core::mouse;
 use crate::core::renderer;
@@ -100,6 +101,7 @@ where
     icon: Icon<Renderer::Font>,
     class: Theme::Class<'a>,
     last_status: Option<Status>,
+    motion: Motion,
 }
 
 impl<'a, Message, Theme, Renderer> Checkbox<'a, Message, Theme, Renderer>
@@ -137,6 +139,7 @@ where
             },
             class: Theme::default(),
             last_status: None,
+            motion: Motion::default(),
         }
     }
 
@@ -233,6 +236,17 @@ where
         self
     }
 
+    /// Sets how the [`Checkbox`] goes from one look to the next when its style changes: hovered,
+    /// focused, restyled by the app.
+    ///
+    /// By default it eases over the [process-wide transition](transition::set_default);
+    /// [`Motion::Snap`] steps, for a look that must never lag behind what it shows.
+    #[must_use]
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = motion;
+        self
+    }
+
     /// Sets the style of the [`Checkbox`].
     #[must_use]
     pub fn style(mut self, style: impl Fn(&Theme, Status) -> Style + 'a) -> Self
@@ -259,11 +273,11 @@ where
     Theme: Catalog,
 {
     fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<widget::text::State<Renderer::Paragraph>>()
+        tree::Tag::of::<State<Renderer::Paragraph>>()
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(widget::text::State::<Renderer::Paragraph>::default())
+        tree::State::new(State::<Renderer::Paragraph>::default())
     }
 
     fn size(&self) -> Size<Length> {
@@ -289,12 +303,10 @@ where
             |_| layout::Node::new(Size::new(self.size, self.size)),
             |limits| {
                 if let Some(label) = self.label.as_deref() {
-                    let state = tree
-                        .state
-                        .downcast_mut::<widget::text::State<Renderer::Paragraph>>();
+                    let state = tree.state.downcast_mut::<State<Renderer::Paragraph>>();
 
                     widget::text::layout(
-                        state,
+                        &mut state.label,
                         renderer,
                         limits,
                         label,
@@ -394,12 +406,19 @@ where
     ) {
         let mut children = layout.children();
 
-        let style = theme.style(
-            &self.class,
-            self.last_status.unwrap_or(Status::Disabled {
-                is_checked: self.is_checked,
-            }),
-        );
+        let status = self.last_status.unwrap_or(Status::Disabled {
+            is_checked: self.is_checked,
+        });
+        let style = tree
+            .state
+            .downcast_ref::<State<Renderer::Paragraph>>()
+            .eased
+            .look(
+                theme.style(&self.class, status),
+                status,
+                layout.position(),
+                self.motion,
+            );
 
         {
             let layout = children.next().unwrap();
@@ -452,13 +471,13 @@ where
 
         {
             let label_layout = children.next().unwrap();
-            let state: &widget::text::State<Renderer::Paragraph> = tree.state.downcast_ref();
+            let state: &State<Renderer::Paragraph> = tree.state.downcast_ref();
 
             crate::text::draw(
                 renderer,
                 defaults,
                 label_layout.bounds(),
-                state.raw(),
+                state.label.raw(),
                 crate::text::Style {
                     color: style.text_color,
                 },
@@ -518,6 +537,33 @@ pub struct Icon<Font> {
     pub line_height: text::LineHeight,
     /// The shaping strategy of the icon.
     pub shaping: text::Shaping,
+}
+
+struct State<P: text::Paragraph> {
+    label: widget::text::State<P>,
+    eased: Eased<Style>,
+}
+
+impl<P: text::Paragraph> Default for State<P> {
+    fn default() -> Self {
+        Self {
+            label: widget::text::State::default(),
+            eased: Eased::default(),
+        }
+    }
+}
+
+impl transition::Look for Style {
+    type Status = Status;
+
+    fn between(from: &Self, to: &Self, amount: f32, fill: f32) -> Self {
+        Self {
+            background: from.background.lerp(to.background, fill),
+            icon_color: from.icon_color.lerp(to.icon_color, fill),
+            border: from.border.lerp(to.border, amount),
+            text_color: Color::lerp_maybe(from.text_color, to.text_color, fill),
+        }
+    }
 }
 
 /// The possible status of a [`Checkbox`].

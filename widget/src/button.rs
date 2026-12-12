@@ -17,6 +17,7 @@
 //! }
 //! ```
 use crate::core::animation::Easing;
+use crate::core::animation::transition::{self, Eased, Motion, Transition};
 use crate::core::border::{self, Border};
 use crate::core::keyboard;
 use crate::core::keyboard::key;
@@ -25,7 +26,7 @@ use crate::core::mouse;
 use crate::core::overlay;
 use crate::core::renderer;
 use crate::core::theme::palette;
-use crate::core::time::{Duration, Instant};
+use crate::core::time::Duration;
 use crate::core::touch;
 use crate::core::widget::Id;
 use crate::core::widget::operation::accessible::{Accessible, Role};
@@ -38,7 +39,6 @@ use crate::core::{
 };
 
 use std::any::Any;
-use std::cell::Cell;
 
 /// Distance (in logical pixels) a finger may travel after pressing a button
 /// before the touch is treated as a scroll/drag rather than a tap. Kept in sync
@@ -96,7 +96,7 @@ where
     clip: bool,
     class: Theme::Class<'a>,
     status: Option<Status>,
-    animate_background: Option<(Duration, Easing)>,
+    motion: Motion,
     snap_fill: bool,
 }
 
@@ -133,7 +133,7 @@ where
             clip: false,
             class: Theme::default(),
             status: None,
-            animate_background: None,
+            motion: Motion::default(),
             snap_fill: false,
         }
     }
@@ -211,35 +211,53 @@ where
         self
     }
 
-    /// Enables smooth background color animation over the given duration.
+    /// Sets how the [`Button`] goes from one look to the next when its style changes: hovered,
+    /// focused, restyled by the app.
     ///
-    /// When enabled, background color changes (e.g. on hover/press) will
-    /// smoothly interpolate instead of snapping instantly.
+    /// By default it eases over the [process-wide transition](transition::set_default);
+    /// [`Motion::Snap`] steps, for a look that must never lag behind what it shows.
+    #[must_use]
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = motion;
+        self
+    }
+
+    /// Eases between the looks of the [`Button`] over the given duration instead of the
+    /// default one, wherever it is drawn.
     ///
     /// Uses [`Easing::EaseOutCubic`] by default.
     #[must_use]
-    pub fn animate_background(mut self, duration: Duration) -> Self {
-        self.animate_background = Some((duration, Easing::EaseOutCubic));
-        self
+    pub fn animate_background(self, duration: Duration) -> Self {
+        self.animate_background_with_easing(duration, Easing::EaseOutCubic)
     }
 
-    /// Enables smooth background color animation with a custom [`Easing`].
+    /// Eases between the looks of the [`Button`] over the given duration and [`Easing`].
     #[must_use]
     pub fn animate_background_with_easing(mut self, duration: Duration, easing: Easing) -> Self {
-        self.animate_background = Some((duration, easing));
+        self.motion = Motion::Custom(Transition::new(duration, easing));
         self
     }
 
-    /// Takes the background straight on a status change, leaving only the
-    /// border and shadow to tween — Material animates its shape, not its fill.
+    /// With a transition of its own, takes the fill and the text straight on a status change,
+    /// leaving only the border and shadow to tween — Material animates its shape, not its fill.
     #[must_use]
     pub fn snap_fill(mut self, snap: bool) -> Self {
         self.snap_fill = snap;
         self
     }
+
+    fn resolved_motion(&self) -> Motion {
+        match self.motion {
+            Motion::Custom(transition) => Motion::Custom(Transition {
+                snap_fill: self.snap_fill,
+                ..transition
+            }),
+            motion => motion,
+        }
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, Default)]
 struct State {
     is_pressed: bool,
     /// The finger that pressed the button, or `None` for the mouse. Only this
@@ -259,59 +277,7 @@ struct State {
     /// The status last seen by `update`, kept here rather than on the widget so
     /// it survives the tree rebuild that follows every message.
     last_status: Option<Status>,
-    /// The last status transition, while [`Button::animate_background`] is on.
-    transition: Option<Transition>,
-    /// What the last draw painted, so a transition cut short goes on from there.
-    painted: Cell<Option<Style>>,
-}
-
-/// A change of status on its way from one look to the next.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Transition {
-    start: Instant,
-    /// The status it left.
-    from: Status,
-    /// What was painted when it left it, which is between two looks when it cut
-    /// another transition short.
-    painted: Option<Style>,
-    /// How much of the full duration it takes: less than 1 when it turns back.
-    share: f32,
-}
-
-impl Transition {
-    /// Leaves `from` for `to` while `running` may still be on its way. Turning back
-    /// takes only the time it took to get here, as a CSS transition does.
-    fn new(
-        running: Option<Self>,
-        from: Status,
-        to: Status,
-        painted: Option<Style>,
-        (duration, easing): (Duration, Easing),
-    ) -> Self {
-        let share = running
-            .filter(|running| running.from == to)
-            .and_then(|running| {
-                let eased = easing.value(running.progress(duration)?);
-
-                Some((eased * running.share + 1.0 - running.share).clamp(0.0, 1.0))
-            })
-            .unwrap_or(1.0);
-
-        Self {
-            start: Instant::now(),
-            from,
-            painted,
-            share,
-        }
-    }
-
-    /// How far through it is, from 0 to 1, or `None` once it is over.
-    fn progress(&self, duration: Duration) -> Option<f32> {
-        let duration = duration.mul_f32(self.share);
-        let elapsed = self.start.elapsed();
-
-        (elapsed < duration).then(|| elapsed.as_secs_f32() / duration.as_secs_f32())
-    }
+    eased: Eased<Style>,
 }
 
 impl operation::Focusable for State {
@@ -559,27 +525,17 @@ where
         // Recorded on any status change, redraws included: focus arrives through an
         // operation, so the first update to see it is usually the next redraw.
         if status_changed {
-            if let (Some(animation), Some(last_status)) =
-                (self.animate_background, state.last_status)
-            {
-                state.transition = Some(Transition::new(
-                    state.transition,
-                    last_status,
-                    current_status,
-                    state.painted.get(),
-                    animation,
-                ));
+            if state.last_status.is_some() {
+                state.eased.note_change();
             }
 
             state.last_status = Some(current_status);
         }
 
         if let Event::Window(window::Event::RedrawRequested(_now)) = event {
-            // Keep the frames coming while a transition is in flight.
-            if let Some((duration, _)) = self.animate_background
-                && let Some(transition) = state.transition
-                && transition.progress(duration).is_some()
-            {
+            // Keep the frames coming while a transition is in flight. One that starts in the
+            // next draw needs a frame after it too.
+            if state.eased.is_running() || (status_changed && self.motion.is_active()) {
                 shell.request_redraw();
             }
 
@@ -604,30 +560,14 @@ where
         let current_status = self.status.unwrap_or(Status::Disabled);
         let mut style = theme.style(&self.class, current_status);
 
-        // Border and shadow always tween; the background joins them unless
-        // `snap_fill` takes it straight, as Material animates shape, not fill.
-        if let Some((duration, easing)) = self.animate_background {
-            let state = tree.state.downcast_ref::<State>();
-
-            if let Some(transition) = state.transition
-                && let Some(progress) = transition.progress(duration)
-            {
-                let eased = easing.value(progress);
-
-                let prev_style = transition
-                    .painted
-                    .unwrap_or_else(|| theme.style(&self.class, transition.from));
-
-                if !self.snap_fill {
-                    style.background =
-                        Background::lerp_maybe(prev_style.background, style.background, eased);
-                }
-
-                style.border = prev_style.border.lerp(style.border, eased);
-                style.shadow = prev_style.shadow.lerp(style.shadow, eased);
-            }
-
-            state.painted.set(Some(style));
+        // Until an update has placed the cursor there is no status to ease from.
+        if self.status.is_some() {
+            style = tree.state.downcast_ref::<State>().eased.look(
+                style,
+                current_status,
+                bounds.position(),
+                self.resolved_motion(),
+            );
         }
 
         if style.background.is_some() || style.border.width > 0.0 || style.shadow.color.a > 0.0 {
@@ -745,6 +685,24 @@ pub const DEFAULT_PADDING: Padding = Padding {
     right: 10.0,
     left: 10.0,
 };
+
+impl transition::Look for Style {
+    type Status = Status;
+
+    fn is_pressed(status: Status) -> bool {
+        status == Status::Pressed
+    }
+
+    fn between(from: &Self, to: &Self, amount: f32, fill: f32) -> Self {
+        Self {
+            background: Background::lerp_maybe(from.background, to.background, fill),
+            text_color: from.text_color.lerp(to.text_color, fill),
+            border: from.border.lerp(to.border, amount),
+            shadow: from.shadow.lerp(to.shadow, amount),
+            snap: to.snap,
+        }
+    }
+}
 
 /// The possible status of a [`Button`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1031,6 +989,8 @@ fn disabled(style: Style) -> Style {
 mod tests {
     use super::*;
 
+    use crate::core::time::Instant;
+
     use crate::Space;
     use crate::core::image;
     use crate::core::widget::operation;
@@ -1082,6 +1042,8 @@ mod tests {
     /// A button whose focused style is the only one with a border and the only
     /// white fill, so a stepped border or fill is told apart from a tweened one.
     fn button() -> TestButton<'static> {
+        hold_clock();
+
         Button::new(Space::new())
             .on_press(Pressed)
             .animate_background(Duration::from_millis(200))
@@ -1158,17 +1120,23 @@ mod tests {
         )
     }
 
-    /// Backdates a running transition, so a frame is read from the middle of the
-    /// tween instead of the hair's width the clock has actually moved.
-    fn wind_back(tree: &mut Tree, elapsed: Duration) {
-        let state = tree.state.downcast_mut::<State>();
+    thread_local! {
+        static NOW: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    }
 
-        if let Some(transition) = &mut state.transition {
-            transition.start = transition
-                .start
-                .checked_sub(elapsed)
-                .expect("the clock goes back that far");
-        }
+    fn held() -> Instant {
+        NOW.get().unwrap_or_else(Instant::now)
+    }
+
+    /// Moves this thread's clock on, so a frame is read from the middle of the tween.
+    fn advance(elapsed: Duration) {
+        NOW.set(Some(held() + elapsed));
+    }
+
+    /// Holds this thread's clock, and leaves the default transitions off as in any test.
+    fn hold_clock() {
+        transition::set_clock(held);
+        NOW.set(Some(Instant::now()));
     }
 
     fn style_focus_button(button: &mut TestButton<'_>, tree: &mut Tree, node: &layout::Node) {
@@ -1311,16 +1279,13 @@ mod tests {
         let node = node(&mut button, &mut tree);
 
         redraw(&mut button, &mut tree, &node);
-        assert_eq!(tree.state.downcast_ref::<State>().transition, None);
+        let _ = paint(&button, &tree, &node);
+        assert!(!tree.state.downcast_ref::<State>().eased.is_running());
 
         style_focus_button(&mut button, &mut tree, &node);
         redraw(&mut button, &mut tree, &node);
-
-        let state = tree.state.downcast_ref::<State>();
-        assert_eq!(
-            state.transition.map(|transition| transition.from),
-            Some(Status::Active)
-        );
+        let _ = paint(&button, &tree, &node);
+        assert!(tree.state.downcast_ref::<State>().eased.is_running());
     }
 
     #[test]
@@ -1330,9 +1295,11 @@ mod tests {
         let node = node(&mut button, &mut tree);
 
         redraw(&mut button, &mut tree, &node);
+        let _ = paint(&button, &tree, &node);
         style_focus_button(&mut button, &mut tree, &node);
         redraw(&mut button, &mut tree, &node);
 
+        advance(Duration::from_millis(5));
         let (_background, border) = paint(&button, &tree, &node);
 
         // Barely into a 200ms transition, so the focused border is still growing
@@ -1348,9 +1315,10 @@ mod tests {
         let node = node(&mut button, &mut tree);
 
         redraw(&mut button, &mut tree, &node);
+        let _ = paint(&button, &tree, &node);
         style_focus_button(&mut button, &mut tree, &node);
         redraw(&mut button, &mut tree, &node);
-        wind_back(&mut tree, Duration::from_millis(100));
+        advance(Duration::from_millis(100));
 
         let (background, border) = paint(&button, &tree, &node);
 
@@ -1398,7 +1366,7 @@ mod tests {
 
         // Black on its way to white, cut short early on.
         style_focus_to(&mut button, &mut tree, &node, true);
-        wind_back(&mut tree, Duration::from_millis(20));
+        advance(Duration::from_millis(20));
         let reached = red(&button, &tree, &node);
         assert!(reached > 0.1 && reached < 0.5, "mid-tween: {reached}");
 
@@ -1410,7 +1378,7 @@ mod tests {
         );
 
         // Back again before it gets to black.
-        wind_back(&mut tree, Duration::from_millis(10));
+        advance(Duration::from_millis(10));
         let fallen = red(&button, &tree, &node);
         assert!(fallen > 0.0 && fallen < turned, "on its way back: {fallen}");
 
@@ -1433,14 +1401,14 @@ mod tests {
         let _ = paint(&button, &tree, &node);
 
         style_focus_to(&mut button, &mut tree, &node, true);
-        wind_back(&mut tree, Duration::from_secs(4));
+        advance(Duration::from_secs(4));
         let _ = paint(&button, &tree, &node);
         style_focus_to(&mut button, &mut tree, &node, false);
 
-        wind_back(&mut tree, Duration::from_secs(3));
+        advance(Duration::from_secs(3));
         assert!(red(&button, &tree, &node) > 0.0, "still on its way back");
 
-        wind_back(&mut tree, Duration::from_millis(1500));
+        advance(Duration::from_millis(1500));
         assert_eq!(red(&button, &tree, &node), 0.0, "back within 4 seconds");
     }
 
@@ -1451,15 +1419,178 @@ mod tests {
         let node = node(&mut button, &mut tree);
 
         redraw(&mut button, &mut tree, &node);
+        let _ = paint(&button, &tree, &node);
         style_focus_button(&mut button, &mut tree, &node);
         redraw(&mut button, &mut tree, &node);
-        wind_back(&mut tree, Duration::from_millis(100));
+        advance(Duration::from_millis(100));
 
         let (background, border) = paint(&button, &tree, &node);
 
         // The focused fill lands whole while the focused border is still growing.
         assert_eq!(background, Background::Color(Color::WHITE));
         assert!(border.width > 0.0 && border.width < 4.0, "mid-tween");
+    }
+
+    /// What a plain button, styled by the app alone, paints `elapsed` after the pointer arrives.
+    fn hovered_after(button: &mut TestButton<'_>, elapsed: Duration) -> f32 {
+        let mut tree = tree(button);
+        let node = node(button, &mut tree);
+
+        redraw(button, &mut tree, &node);
+        let _ = paint(button, &tree, &node);
+        style_focus_to(button, &mut tree, &node, true);
+        let _ = paint(button, &tree, &node);
+        advance(elapsed);
+        redraw(button, &mut tree, &node);
+
+        red(button, &tree, &node)
+    }
+
+    fn plain() -> TestButton<'static> {
+        button().motion(Motion::default())
+    }
+
+    #[test]
+    fn a_plain_button_eases_once_an_event_loop_draws_it() {
+        transition::enable(true);
+        let halfway = hovered_after(&mut plain(), Duration::from_millis(40));
+        let there = hovered_after(&mut plain(), Duration::from_millis(400));
+        let snapped = hovered_after(&mut plain().motion(Motion::Snap), Duration::ZERO);
+        transition::enable(false);
+
+        assert!(halfway > 0.0 && halfway < 1.0, "mid-tween: {halfway}");
+        assert_eq!(there, 1.0);
+        assert_eq!(snapped, 1.0);
+    }
+
+    #[test]
+    fn a_plain_button_steps_without_an_event_loop() {
+        assert_eq!(hovered_after(&mut plain(), Duration::ZERO), 1.0);
+    }
+
+    #[test]
+    fn a_settled_button_asks_for_no_frames() {
+        transition::enable(true);
+        let mut button = plain();
+        let mut tree = tree(&button);
+        let node = node(&mut button, &mut tree);
+
+        redraw(&mut button, &mut tree, &node);
+        let _ = paint(&button, &tree, &node);
+        let _ = transition::take_frame_request();
+        let mut frames = 0;
+
+        style_focus_to(&mut button, &mut tree, &node, true);
+        loop {
+            let _ = paint(&button, &tree, &node);
+            if !transition::take_frame_request() {
+                break;
+            }
+            frames += 1;
+            advance(Duration::from_millis(16));
+            redraw(&mut button, &mut tree, &node);
+        }
+        transition::enable(false);
+
+        assert_eq!(frames, 8, "120 ms at 60 frames a second");
+        assert_eq!(red(&button, &tree, &node), 1.0);
+    }
+
+    /// A pointer crossing a list of 200 rows redraws the rows it has just touched and no other.
+    #[test]
+    fn a_hover_across_a_list_changes_only_the_rows_it_crossed() {
+        const ROWS: usize = 200;
+        const HEIGHT: f32 = 20.0;
+
+        hold_clock();
+        transition::enable(true);
+
+        let mut list =
+            crate::Column::<Pressed, Theme, Recorder>::with_children((0..ROWS).map(|_| {
+                Button::new(Space::new())
+                    .on_press(Pressed)
+                    .width(200)
+                    .height(HEIGHT)
+                    .style(|_theme, status| {
+                        Style::default().with_background(if status == Status::Hovered {
+                            Color::WHITE
+                        } else {
+                            Color::BLACK
+                        })
+                    })
+                    .into()
+            }));
+        let mut tree = Tree::new(&list as &dyn Widget<Pressed, Theme, Recorder>);
+        let size = Size::new(200.0, ROWS as f32 * HEIGHT);
+        let node = list.layout(
+            &mut tree,
+            &Recorder::default(),
+            &layout::Limits::new(Size::ZERO, size),
+        );
+        let viewport = Rectangle::with_size(size);
+
+        let mut frame = |row: Option<f32>| {
+            let cursor = row.map_or(mouse::Cursor::Unavailable, |row| {
+                mouse::Cursor::Available(Point::new(10.0, (row + 0.5) * HEIGHT))
+            });
+            let mut messages = Vec::new();
+
+            list.update(
+                &mut tree,
+                &Event::Window(window::Event::RedrawRequested(Instant::now())),
+                Layout::new(&node),
+                cursor,
+                &Recorder::default(),
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+
+            let mut renderer = Recorder::default();
+            list.draw(
+                &tree,
+                &mut renderer,
+                &Theme::Dark,
+                &renderer::Style::default(),
+                Layout::new(&node),
+                cursor,
+                &viewport,
+            );
+            advance(Duration::from_millis(16));
+
+            (renderer.backgrounds, transition::take_frame_request())
+        };
+
+        let (mut last, asked) = frame(None);
+        assert!(!asked, "a list at rest asks for nothing");
+
+        // A row a frame, then the pointer stays on the last one.
+        let mut changed_rows = 0;
+        let mut frames = 0;
+        for step in 0..120_usize {
+            let pointer = step.min(100);
+            let (backgrounds, asked) = frame(Some(pointer as f32));
+
+            for (row, _) in backgrounds
+                .iter()
+                .zip(&last)
+                .enumerate()
+                .filter(|(_, (now, before))| now != before)
+            {
+                // 120 ms is at most 8 frames, and as many rows behind the pointer.
+                assert!(
+                    row <= pointer && row + 9 >= pointer,
+                    "row {row} changed with the pointer on {pointer}"
+                );
+                changed_rows += 1;
+            }
+            frames += usize::from(asked);
+            last = backgrounds;
+        }
+        transition::enable(false);
+
+        assert!(changed_rows > 0, "the rows ease");
+        assert!(frames < 115, "the list came to rest: {frames} frames");
+        assert_eq!(last[100], Background::Color(Color::WHITE));
     }
 
     fn touch(
