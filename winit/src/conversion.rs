@@ -152,6 +152,10 @@ pub fn window_attributes(
             if settings.platform_specific.wayland_modal {
                 attributes = attributes.with_wayland_modal(true);
             }
+
+            if settings.platform_specific.picture_in_picture {
+                attributes = attributes.with_picture_in_picture(true);
+            }
         }
     }
 
