@@ -39,7 +39,7 @@ jobs:
       run: cargo test -p iced_accessibility -p iced_selector --lib
     - name: Test the wgpu renderer
       run: >-
-        cargo test -p iced_wgpu --lib
+        cargo test -p iced_wgpu --lib --test fonts
         --features geometry,image,svg,web-colors${{ matrix.css && ',css' || '' }}
         -- --include-ignored --test-threads=2
     - name: Test gradient quads on GL
