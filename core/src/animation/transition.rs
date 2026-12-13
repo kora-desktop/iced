@@ -1,24 +1,34 @@
 //! Ease a widget from one look to the next, by default.
 //!
-//! A widget resolves its style every time it draws. [`Eased`] remembers the last one, and when
-//! it changes (the pointer arrives, the button is pressed, the app selects the row) it paints
-//! the looks in between instead of stepping to the new one. A change that cuts another short
-//! goes on from what is on screen, and one that turns back takes only the time it took to get
-//! there, as a CSS transition does.
+//! A widget resolves its style every time it draws. [`Eased`] remembers the last one, and paints
+//! the looks in between when the widget's own status changes: the pointer arrives, the button is
+//! pressed, the box is checked. A change that cuts another short goes on from what is on screen,
+//! and one that turns back takes only the time it took to get there, as a CSS transition does.
 //!
-//! An event loop that can draw another frame on request calls [`enable`] once on its thread and
-//! [`take_frame_request`] after every draw. Where nothing does, as in a test or a screenshot,
-//! looks change at once and a picture shows the settled state.
+//! A change the app makes, such as a row it now styles as selected, steps: the widget cannot
+//! tell it from a list whose next row took this one's place, and an old look must never show on
+//! the wrong row. An app that can tell says what the widget stands for, with `.eased(key)`, and
+//! then every change eases for as long as the [`Key`] stays the same, the item's texts and icons
+//! included.
 //!
-//! How long a change takes comes from [`set_default`]; a toolkit with a theme sets it once for
-//! every widget of the process.
+//! An event loop that can draw another frame on request calls [`enable`] once on its thread,
+//! and for each window [`Frames::begin`] before a draw and [`take_frame_request`] after it.
+//! Where nothing does, as in a test or a screenshot, looks change at once and a picture shows
+//! the settled state.
+//!
+//! How long a change takes comes from [`set_default`]. A toolkit with a theme calls it once for
+//! every widget of the process; until somebody does, looks step. [`set_reduced_motion`] shortens
+//! every transition, those a widget names itself included.
 use crate::Point;
 use crate::animation::Easing;
+use crate::theme::{self, Mode};
 use crate::time::{Duration, Instant};
 
 use std::cell::{Cell, RefCell};
 use std::fmt;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// How a widget travels from one look to the next.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -103,7 +113,7 @@ pub enum Change {
 /// Whether and how a widget eases.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum Motion {
-    /// The process-wide default, see [`set_default`].
+    /// The process-wide default, see [`set_default`]: none until a toolkit has set it.
     #[default]
     Default,
     /// The process-wide default, with or without an event loop that asked for it. The change
@@ -165,18 +175,105 @@ impl<S: Look> Look for Marked<S> {
     }
 }
 
+/// What a widget stands for, such as the id of the row it shows.
+///
+/// Anything that tells two items apart will do. An index will not: after a deletion the next
+/// item has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Key(u64);
+
+impl Key {
+    /// The [`Key`] of an item.
+    pub fn new(item: impl Hash) -> Self {
+        let mut hasher = DefaultHasher::new();
+        item.hash(&mut hasher);
+
+        Self(hasher.finish())
+    }
+}
+
+/// Draws the content of the item `key`, so that its texts and icons ease with it: a label whose
+/// color says that its row is selected. Without a key it just draws.
+///
+/// Each of them is told apart by what it shows, so a label that reads something else, in
+/// another color, changes at once.
+pub fn draw_item<T>(key: Option<Key>, draw: impl FnOnce() -> T) -> T {
+    if key.is_none() {
+        return draw();
+    }
+
+    let outer = ITEM.replace(key);
+    let drawn = draw();
+    ITEM.set(outer);
+
+    drawn
+}
+
+/// The [`Key`] of a text or an icon that shows `content` within the item being drawn, if any.
+pub fn key_in_item(content: impl Hash) -> Option<Key> {
+    ITEM.get().map(|Key(item)| Key::new((item, content)))
+}
+
+/// Which item a widget shows when it draws, and where.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Subject {
+    origin: Point,
+    key: Option<Key>,
+    label: Option<Key>,
+}
+
+impl Subject {
+    /// Whatever the widget at `origin` shows. One that moved since it last drew now stands for
+    /// something else, such as another row of a list that recycles them, and takes its new look
+    /// straight.
+    pub fn at(origin: Point) -> Self {
+        Self {
+            origin,
+            key: None,
+            label: None,
+        }
+    }
+
+    /// The item with this `key`, when the app gave one. Its changes ease wherever they come
+    /// from and wherever it moves, and another item's look is taken straight.
+    #[must_use]
+    pub fn keyed(self, key: Option<Key>) -> Self {
+        Self { key, ..self }
+    }
+
+    /// The item with this text beside it. Without a key, another text is another item.
+    #[must_use]
+    pub fn labelled(self, label: Option<&str>) -> Self {
+        Self {
+            label: label.map(Key::new),
+            ..self
+        }
+    }
+
+    fn is_same_as(self, other: Self) -> bool {
+        self.key == other.key && (self.key.is_some() || self == other)
+    }
+}
+
 /// Where the default [`Transition`] of each [`Change`] comes from; `None` steps.
 pub type Source = fn(Change) -> Option<Transition>;
 
-static SOURCE: RwLock<Source> = RwLock::new(built_in);
+static SOURCE: RwLock<Option<Source>> = RwLock::new(None);
+static REDUCED_MOTION: RwLock<Option<fn() -> bool>> = RwLock::new(None);
+static RESTYLED: AtomicU32 = AtomicU32::new(0);
 
 thread_local! {
     static CLOCK: Cell<fn() -> Instant> = const { Cell::new(Instant::now) };
     static ENABLED: Cell<bool> = const { Cell::new(false) };
     static FRAME_REQUESTED: Cell<bool> = const { Cell::new(false) };
+    static PREVIOUS_FRAME: Cell<Option<Instant>> = const { Cell::new(None) };
+    static ITEM: Cell<Option<Key>> = const { Cell::new(None) };
 }
 
-/// What a change takes until [`set_default`] says otherwise.
+/// The longest any transition takes for a person who asked for less motion: a short fade.
+pub const REDUCED: Duration = Duration::from_millis(80);
+
+/// Timings for a program without a theme library to bring its own: `set_default(built_in)`.
 pub fn built_in(change: Change) -> Option<Transition> {
     let milliseconds = match change {
         Change::State => 120,
@@ -191,11 +288,28 @@ pub fn built_in(change: Change) -> Option<Transition> {
 }
 
 /// Sets how long every widget without a [`Motion`] of its own takes. `source` is asked when a
-/// change starts, so it can follow a theme or a person's wish for less motion.
+/// change starts, so it can follow a theme.
 pub fn set_default(source: Source) {
     if let Ok(mut current) = SOURCE.write() {
-        *current = source;
+        *current = Some(source);
     }
+}
+
+/// Sets who knows whether the person asked for less motion. While `is_reduced` answers yes, no
+/// transition takes longer than [`REDUCED`], not even one a widget names itself.
+pub fn set_reduced_motion(is_reduced: fn() -> bool) {
+    if let Ok(mut current) = REDUCED_MOTION.write() {
+        *current = Some(is_reduced);
+    }
+}
+
+/// Makes every widget take its next look straight, for a change of theme: easing would show the
+/// old colors of one widget on the new ones of another.
+///
+/// [`Frames::begin`] does it when the theme it is given has changed. Only a toolkit whose colors
+/// change under the same theme has to call it.
+pub fn restyle() {
+    let _ = RESTYLED.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Sets the clock transitions run on, on this thread, so a test can hold it.
@@ -226,14 +340,48 @@ pub fn request_frame() {
     FRAME_REQUESTED.set(true);
 }
 
-/// Whether a widget asked for another frame while drawing, since the last call.
+/// Whether a widget asked for another frame while drawing, since the last call. Ends the frame
+/// that [`Frames::begin`] began.
 pub fn take_frame_request() -> bool {
+    PREVIOUS_FRAME.set(None);
     FRAME_REQUESTED.take()
+}
+
+/// The frames of one window or popup, kept by the event loop that draws them.
+#[derive(Debug, Clone, Default)]
+pub struct Frames {
+    last: Option<Instant>,
+    theme: Option<(String, Mode, theme::Style, Option<theme::Palette>)>,
+}
+
+impl Frames {
+    /// Called right before the window draws with `theme`.
+    ///
+    /// A widget that missed the window's last frame was off screen, and shows its new look
+    /// straight when it returns. A `theme` other than the last one [restyles](restyle)
+    /// everything.
+    pub fn begin(&mut self, theme: &impl theme::Base) {
+        PREVIOUS_FRAME.set(self.last.replace(now()));
+
+        let (mode, base, palette) = (theme.mode(), theme.base(), theme.palette());
+        let is_same = self.theme.as_ref().is_some_and(|last| {
+            last.0 == theme.name() && last.1 == mode && last.2 == base && last.3 == palette
+        });
+
+        if !is_same
+            && self
+                .theme
+                .replace((theme.name().to_owned(), mode, base, palette))
+                .is_some()
+        {
+            restyle();
+        }
+    }
 }
 
 impl Motion {
     /// Whether a change of status would ease right now.
-    pub fn is_active(self) -> bool {
+    fn is_active(self) -> bool {
         match self {
             Self::Default => is_enabled(),
             Self::Always | Self::Custom(_) => true,
@@ -246,15 +394,23 @@ impl Motion {
             return None;
         }
 
-        match self {
-            Self::Custom(transition) => Some(transition),
-            _ => {
-                let source = SOURCE.read().map_or(built_in as Source, |source| *source);
+        let source = || SOURCE.read().ok().and_then(|source| *source);
 
-                source(change)
-            }
+        let mut transition = match self {
+            Self::Custom(transition) => transition,
+            Self::Always => source().unwrap_or(built_in)(change)?,
+            Self::Default | Self::Snap => source()?(change)?,
+        };
+
+        // Asked last, and only when it matters: the answer may be in a file.
+        if transition.duration > REDUCED
+            && let Some(is_reduced) = REDUCED_MOTION.read().ok().and_then(|reduced| *reduced)
+            && is_reduced()
+        {
+            transition.duration = REDUCED;
         }
-        .filter(|transition| !transition.duration.is_zero())
+
+        (!transition.duration.is_zero()).then_some(transition)
     }
 }
 
@@ -265,19 +421,21 @@ const APP_ANIMATION: Duration = Duration::from_millis(50);
 /// The look of a widget on its way to the one its style asks for. Part of the widget's state.
 #[derive(Debug, Clone)]
 pub struct Eased<S: Look> {
-    track: RefCell<Option<Track<S>>>,
-    /// When the widget saw its status change, if that was before it drew it.
-    noted: Cell<Option<Instant>>,
+    track: RefCell<Option<Box<Track<S>>>>,
 }
 
 #[derive(Debug, Clone)]
 struct Track<S: Look> {
     target: S,
     status: S::Status,
-    origin: Point,
+    subject: Subject,
+    drawn: Instant,
+    restyled: u32,
+    /// The status an update found after the last draw, and when.
+    noted: Option<(S::Status, Instant)>,
     /// When the app last changed the look without a change of status.
     app_change: Option<Instant>,
-    running: Option<Box<Running<S>>>,
+    running: Option<Running<S>>,
 }
 
 #[derive(Debug, Clone)]
@@ -293,6 +451,34 @@ struct Running<S> {
 }
 
 impl<S: Look> Running<S> {
+    fn new(from: S, start: Instant, transition: Transition) -> Self {
+        Self {
+            from,
+            left: from,
+            start,
+            transition,
+            share: 1.0,
+        }
+    }
+
+    /// Leaves this one for `to` at `start`, from what is on screen then.
+    fn turn(&self, left: S, to: &S, start: Instant, transition: Transition) -> Self {
+        let share = (self.left == *to)
+            .then(|| self.eased(start))
+            .flatten()
+            .map_or(1.0, |eased| {
+                (eased * self.share + 1.0 - self.share).clamp(0.0, 1.0)
+            });
+
+        Self {
+            from: self.look(&left, start).unwrap_or(left),
+            left,
+            start,
+            transition,
+            share,
+        }
+    }
+
     fn progress(&self, now: Instant) -> Option<f32> {
         // Not `Duration::mul_f32`: before Rust 1.97 it rounds through `f32`, and 100 ms times 1
         // is a nanosecond more than 100 ms.
@@ -327,58 +513,98 @@ impl<S: Look> Default for Eased<S> {
     fn default() -> Self {
         Self {
             track: RefCell::new(None),
-            noted: Cell::new(None),
         }
     }
 }
 
 impl<S: Look> Eased<S> {
-    /// Notes that the status has just changed, so the transition counts from now rather than
-    /// from the next draw.
-    pub fn note_change(&self) {
-        self.noted.set(Some(now()));
-    }
-
-    /// Whether the widget needs another frame.
-    pub fn is_running(&self) -> bool {
-        self.track
-            .borrow()
-            .as_ref()
-            .and_then(|track| track.running.as_ref())
-            .is_some_and(|running| running.progress(now()).is_some())
-    }
-
-    /// The look to paint now for a widget at `origin` whose style resolved to `target`.
-    ///
-    /// A widget that moved since it last drew now stands for something else, such as another
-    /// row of a list that recycles them, so its new look is taken straight.
-    pub fn look(&self, target: S, status: S::Status, origin: Point, motion: Motion) -> S {
-        let noted = self.noted.take();
+    /// Takes the status the widget's `update` finds, so that a change counts from now rather
+    /// than from the next draw. Answers whether the widget needs another frame after this one.
+    pub fn observe(&self, status: S::Status, motion: Motion) -> bool {
         let mut slot = self.track.borrow_mut();
 
         let Some(track) = slot.as_mut() else {
-            *slot = Some(Track {
+            return false;
+        };
+
+        let now = now();
+
+        if track.status == status {
+            track.noted = None;
+        } else {
+            if track.noted.is_none_or(|(noted, _)| noted != status) {
+                track.noted = Some((status, now));
+            }
+
+            // The draw has yet to start this one. One that is not drawn at all, off screen, is
+            // over by the time it would have ended.
+            if let Some((_, start)) = track.noted
+                && let Some(transition) = motion.transition(change::<S>(track.status, status))
+                && now.saturating_duration_since(start) < transition.duration
+            {
+                return true;
+            }
+        }
+
+        track
+            .running
+            .as_ref()
+            .is_some_and(|running| running.progress(now).is_some())
+    }
+
+    /// The look to paint now for a widget with this `status`, whose style is what `resolve`
+    /// makes of it.
+    pub fn look(
+        &self,
+        status: S::Status,
+        resolve: impl Fn(S::Status) -> S,
+        subject: Subject,
+        motion: Motion,
+    ) -> S {
+        let target = resolve(status);
+        let now = now();
+        let restyled = RESTYLED.load(Ordering::Relaxed);
+        let mut slot = self.track.borrow_mut();
+
+        let Some(track) = slot.as_mut() else {
+            *slot = Some(Box::new(Track {
                 target,
                 status,
-                origin,
+                subject,
+                drawn: now,
+                restyled,
+                noted: None,
                 app_change: None,
                 running: None,
-            });
+            }));
 
             return target;
         };
 
-        let moved = std::mem::replace(&mut track.origin, origin) != origin;
-        let previous_status = std::mem::replace(&mut track.status, status);
+        let noted = track.noted.take();
+        let drawn = std::mem::replace(&mut track.drawn, now);
+        let is_continuous = track.subject.is_same_as(subject)
+            && track.restyled == restyled
+            && PREVIOUS_FRAME.get().is_none_or(|frame| drawn >= frame);
 
-        if track.target == target && track.running.is_none() {
+        track.subject = subject;
+        track.restyled = restyled;
+
+        let previous_status = std::mem::replace(&mut track.status, status);
+        let previous_target = std::mem::replace(&mut track.target, target);
+
+        if !is_continuous {
+            track.app_change = None;
+            track.running = None;
+
             return target;
         }
 
-        let now = now();
-
-        if track.target != target {
-            let by_app = previous_status == status;
+        if previous_target != target {
+            let has_new_status = previous_status != status;
+            // The app's part in it: the look the widget just left is no longer what its style
+            // makes of the old status.
+            let by_app = !has_new_status || resolve(previous_status) != previous_target;
             let animated_by_app = by_app
                 && track
                     .app_change
@@ -386,41 +612,29 @@ impl<S: Look> Eased<S> {
 
             track.app_change = by_app.then_some(now);
 
-            // Nobody draws the next frame of a change that was first seen here.
-            let stuck = by_app && !is_enabled();
+            // A change first seen here needs an event loop to draw the next frame.
+            let is_driven = is_enabled() || noted.is_some();
 
-            let transition = if moved || animated_by_app || stuck {
+            let transition = if animated_by_app || !is_driven {
                 None
-            } else {
+            } else if has_new_status || subject.key.is_some() {
                 motion.transition(change::<S>(previous_status, status))
+            } else {
+                None
             };
 
+            let start = noted.map_or(now, |(_, at)| at);
+
             track.running = transition.map(|transition| {
-                let interrupted = track.running.as_deref();
-                // Where the old blend had got to is read at the change, which can be well
-                // before this draw.
-                let start = noted.unwrap_or(now);
-
-                let share = interrupted
-                    .filter(|running| running.left == target)
-                    .and_then(|running| {
-                        let eased = running.eased(start)?;
-
-                        Some((eased * running.share + 1.0 - running.share).clamp(0.0, 1.0))
-                    })
-                    .unwrap_or(1.0);
-
-                Box::new(Running {
-                    from: interrupted
-                        .and_then(|running| running.look(&track.target, start))
-                        .unwrap_or(track.target),
-                    left: track.target,
-                    start,
-                    transition,
-                    share,
-                })
+                if by_app && subject.key.is_none() {
+                    // What is on screen may be another item's, so it starts from this one's.
+                    Running::new(resolve(previous_status), start, transition)
+                } else if let Some(running) = &track.running {
+                    running.turn(previous_target, &target, start, transition)
+                } else {
+                    Running::new(previous_target, start, transition)
+                }
             });
-            track.target = target;
         }
 
         let Some(look) = track
@@ -497,13 +711,73 @@ mod tests {
         let _ = take_frame_request();
 
         let eased = Eased::default();
-        assert_eq!(paint(&eased, 0.0, Status::Rest), 0.0);
+        assert_eq!(paint(&eased, Status::Rest), 0.0);
         assert!(!take_frame_request(), "a widget at rest asks for nothing");
         eased
     }
 
-    fn paint(eased: &Eased<Fill>, target: f32, status: Status) -> f32 {
-        eased.look(Fill(target), status, Point::ORIGIN, linear()).0
+    fn here() -> Subject {
+        Subject::at(Point::ORIGIN)
+    }
+
+    fn at(y: f32) -> Subject {
+        Subject::at(Point::new(0.0, y))
+    }
+
+    fn row(id: u32) -> Subject {
+        here().keyed(Some(Key::new(id)))
+    }
+
+    /// The style of a plain button: 1 when hovered, 2 when pressed.
+    fn plain(status: Status) -> Fill {
+        Fill(match status {
+            Status::Rest => 0.0,
+            Status::Hovered => 1.0,
+            Status::Pressed => 2.0,
+        })
+    }
+
+    /// The style of the same button in a row the app selected: 10 brighter.
+    fn selected(status: Status) -> Fill {
+        Fill(plain(status).0 + 10.0)
+    }
+
+    fn paint(eased: &Eased<Fill>, status: Status) -> f32 {
+        eased.look(status, plain, here(), linear()).0
+    }
+
+    /// What the app makes of an item without a change of status.
+    fn restyle_to(eased: &Eased<Fill>, target: f32, subject: Subject) -> f32 {
+        eased
+            .look(Status::Rest, |_| Fill(target), subject, linear())
+            .0
+    }
+
+    struct Themed(&'static str);
+
+    impl theme::Base for Themed {
+        fn default(_preference: Mode) -> Self {
+            Self("light")
+        }
+
+        fn mode(&self) -> Mode {
+            Mode::Light
+        }
+
+        fn base(&self) -> theme::Style {
+            theme::Style {
+                background_color: crate::Color::WHITE,
+                text_color: crate::Color::BLACK,
+            }
+        }
+
+        fn palette(&self) -> Option<theme::Palette> {
+            None
+        }
+
+        fn name(&self) -> &str {
+            self.0
+        }
     }
 
     fn close(left: f32, right: f32) {
@@ -514,29 +788,27 @@ mod tests {
     fn a_change_of_status_eases_and_then_rests() {
         let eased = start();
 
-        close(paint(&eased, 1.0, Status::Hovered), 0.0);
+        close(paint(&eased, Status::Hovered), 0.0);
         assert!(take_frame_request());
         advance(25);
-        close(paint(&eased, 1.0, Status::Hovered), 0.25);
+        close(paint(&eased, Status::Hovered), 0.25);
         assert!(take_frame_request());
-        assert!(eased.is_running());
+        assert!(eased.observe(Status::Hovered, linear()));
         advance(75);
-        close(paint(&eased, 1.0, Status::Hovered), 1.0);
+        close(paint(&eased, Status::Hovered), 1.0);
         assert!(!take_frame_request(), "a settled widget asks for nothing");
-        assert!(!eased.is_running());
+        assert!(!eased.observe(Status::Hovered, linear()));
     }
 
     #[test]
     fn every_duration_ends_when_it_is_over() {
         for milliseconds in 1..=1000 {
             let start = Instant::now();
-            let running = Running {
-                from: Fill(0.0),
-                left: Fill(0.0),
+            let running = Running::new(
+                Fill(0.0),
                 start,
-                transition: Transition::new(Duration::from_millis(milliseconds), Easing::Linear),
-                share: 1.0,
-            };
+                Transition::new(Duration::from_millis(milliseconds), Easing::Linear),
+            );
             let end = start + Duration::from_millis(milliseconds);
 
             assert!(running.progress(end - Duration::from_micros(1)).is_some());
@@ -548,60 +820,196 @@ mod tests {
     fn a_change_cut_short_turns_back_from_where_it_is() {
         let eased = start();
 
-        let _ = paint(&eased, 1.0, Status::Hovered);
+        let _ = paint(&eased, Status::Hovered);
         advance(40);
-        close(paint(&eased, 1.0, Status::Hovered), 0.4);
-        close(paint(&eased, 0.0, Status::Rest), 0.4);
+        close(paint(&eased, Status::Hovered), 0.4);
+        close(paint(&eased, Status::Rest), 0.4);
         advance(20);
-        close(paint(&eased, 0.0, Status::Rest), 0.2);
+        close(paint(&eased, Status::Rest), 0.2);
         advance(20);
-        close(paint(&eased, 0.0, Status::Rest), 0.0);
-        assert!(!eased.is_running(), "back in the time it took to get there");
+        close(paint(&eased, Status::Rest), 0.0);
+        assert!(
+            !eased.observe(Status::Rest, linear()),
+            "back in the time it took to get there"
+        );
     }
 
     #[test]
     fn a_press_goes_on_from_a_hover_that_is_not_there_yet() {
         let eased = start();
 
-        let _ = paint(&eased, 1.0, Status::Hovered);
+        let _ = paint(&eased, Status::Hovered);
         advance(50);
-        close(paint(&eased, 2.0, Status::Pressed), 0.5);
+        close(paint(&eased, Status::Pressed), 0.5);
         advance(50);
-        close(paint(&eased, 2.0, Status::Pressed), 1.25);
+        close(paint(&eased, Status::Pressed), 1.25);
     }
 
     #[test]
-    fn a_change_the_app_made_eases_too() {
+    fn a_change_the_app_made_steps_without_a_key() {
         let eased = start();
 
-        close(paint(&eased, 1.0, Status::Rest), 0.0);
+        close(restyle_to(&eased, 1.0, here()), 1.0);
+        assert!(!take_frame_request());
+    }
+
+    #[test]
+    fn a_change_the_app_made_to_a_keyed_item_eases() {
+        let _ = start();
+        let eased = Eased::default();
+
+        close(restyle_to(&eased, 0.0, row(1)), 0.0);
+        advance(1000);
+        close(restyle_to(&eased, 1.0, row(1)), 0.0);
         assert!(
             take_frame_request(),
             "drawing is what asks for the next frame"
         );
         advance(50);
-        close(paint(&eased, 1.0, Status::Rest), 0.5);
+        close(restyle_to(&eased, 1.0, row(1)), 0.5);
+        let moved = at(40.0).keyed(Some(Key::new(1)));
+        close(restyle_to(&eased, 1.0, moved), 0.5);
+    }
+
+    /// Deleting the row above the selected one: this widget showed the deleted row, unselected,
+    /// and now shows the selected one, or the other way around.
+    #[test]
+    fn a_row_that_takes_the_place_of_another_shows_its_own_look_at_once() {
+        for (first, second) in [(here(), here()), (row(1), row(2))] {
+            let _ = start();
+            let eased = Eased::default();
+
+            close(restyle_to(&eased, 1.0, first), 1.0);
+            advance(1000);
+            close(restyle_to(&eased, 0.0, second), 0.0);
+            assert!(!take_frame_request());
+        }
+    }
+
+    /// The same deletion from a button in the row, so the widget's status changes in that frame.
+    #[test]
+    fn a_status_that_changes_with_the_item_never_shows_the_old_one() {
+        let _ = start();
+        let eased = Eased::default();
+        let look =
+            |status, resolve: fn(Status) -> Fill| eased.look(status, resolve, here(), linear()).0;
+
+        close(look(Status::Pressed, selected), 12.0);
+        advance(1000);
+        // The selected row is gone. The next one goes from its own pressed look to its own
+        // hovered one.
+        close(look(Status::Hovered, plain), 2.0);
+        advance(50);
+        close(look(Status::Hovered, plain), 1.5);
     }
 
     #[test]
-    fn an_animation_of_the_app_is_followed_as_it_is() {
+    fn a_change_of_the_app_ends_a_blend_on_its_way() {
         let eased = start();
 
-        let _ = paint(&eased, 0.1, Status::Rest);
-        for step in 2..10 {
-            advance(16);
-            let target = step as f32 / 10.0;
-            close(paint(&eased, target, Status::Rest), target);
+        let _ = paint(&eased, Status::Hovered);
+        for _ in 0..2 {
+            advance(30);
+            close(
+                eased.look(Status::Hovered, selected, here(), linear()).0,
+                11.0,
+            );
         }
     }
 
     #[test]
-    fn a_widget_that_moved_takes_its_new_look_straight() {
-        let eased = start();
+    fn a_box_whose_label_changed_is_another_box() {
+        let _ = start();
+        let eased = Eased::default();
+        let labelled = |text| here().labelled(Some(text));
 
-        let look = eased.look(Fill(1.0), Status::Rest, Point::new(0.0, 40.0), linear());
+        let _ = eased.look(Status::Rest, plain, labelled("Milk"), linear());
+        let look = eased.look(Status::Hovered, plain, labelled("Bread"), linear());
 
         close(look.0, 1.0);
+    }
+
+    #[test]
+    fn an_animation_of_the_app_is_followed_as_it_is() {
+        let _ = start();
+        let eased = Eased::default();
+
+        let _ = restyle_to(&eased, 0.0, row(1));
+        let _ = restyle_to(&eased, 0.1, row(1));
+        for step in 2..10 {
+            advance(16);
+            let target = step as f32 / 10.0;
+            close(restyle_to(&eased, target, row(1)), target);
+        }
+    }
+
+    #[test]
+    fn a_widget_that_moved_drops_the_blend_it_was_in() {
+        let eased = start();
+
+        let _ = paint(&eased, Status::Hovered);
+        advance(65);
+        // Moved with the same target, as a recycled row that is hovered too.
+        for _ in 0..2 {
+            close(
+                eased.look(Status::Hovered, plain, at(40.0), linear()).0,
+                1.0,
+            );
+        }
+        close(eased.look(Status::Rest, plain, at(0.0), linear()).0, 0.0);
+    }
+
+    #[test]
+    fn a_widget_back_from_off_screen_shows_its_look_at_once() {
+        let theme = Themed("light");
+        let mut frames = Frames::default();
+        let (other, scrolled) = (start(), Eased::default());
+
+        frames.begin(&theme);
+        let _ = restyle_to(&scrolled, 1.0, row(1));
+        let _ = paint(&other, Status::Rest);
+        let _ = take_frame_request();
+
+        // Scrolled away while the app deselects it. The other widget keeps drawing.
+        for _ in 0..3 {
+            advance(5000);
+            frames.begin(&theme);
+            let _ = paint(&other, Status::Rest);
+            let _ = take_frame_request();
+        }
+
+        advance(5000);
+        frames.begin(&theme);
+        close(restyle_to(&scrolled, 0.0, row(1)), 0.0);
+        let _ = paint(&other, Status::Rest);
+        assert!(!take_frame_request());
+
+        // One that was there all along eases after a pause of any length.
+        advance(60_000);
+        frames.begin(&theme);
+        close(paint(&other, Status::Hovered), 0.0);
+        assert!(take_frame_request());
+    }
+
+    #[test]
+    fn a_change_of_theme_steps_everything() {
+        let mut frames = Frames::default();
+        let (hovered, keyed) = (start(), Eased::default());
+
+        frames.begin(&Themed("light"));
+        let _ = restyle_to(&keyed, 0.0, row(1));
+        let _ = paint(&hovered, Status::Hovered);
+        let _ = take_frame_request();
+        advance(50);
+        frames.begin(&Themed("light"));
+        close(paint(&hovered, Status::Hovered), 0.5);
+        let _ = restyle_to(&keyed, 0.0, row(1));
+        let _ = take_frame_request();
+
+        advance(16);
+        frames.begin(&Themed("dark"));
+        close(restyle_to(&keyed, 1.0, row(1)), 1.0);
+        close(paint(&hovered, Status::Hovered), 1.0);
         assert!(!take_frame_request());
     }
 
@@ -610,20 +1018,93 @@ mod tests {
         let eased = start();
         enable(false);
 
-        let look = eased.look(Fill(1.0), Status::Hovered, Point::ORIGIN, Motion::Default);
+        assert!(!eased.observe(Status::Hovered, Motion::Default));
+        close(
+            eased
+                .look(Status::Hovered, plain, here(), Motion::Default)
+                .0,
+            1.0,
+        );
+    }
 
-        close(look.0, 1.0);
-        assert!(!eased.is_running());
+    /// A transition the widget names runs on the frames its update asks for.
+    #[test]
+    fn without_an_event_loop_an_update_drives_the_blend_to_its_end() {
+        let eased = start();
+        enable(false);
+
+        assert!(eased.observe(Status::Hovered, linear()), "by the pointer");
+        assert!(eased.observe(Status::Hovered, linear()), "by the redraw");
+        close(paint(&eased, Status::Hovered), 0.0);
+
+        let mut frames = 0;
+        while eased.observe(Status::Hovered, linear()) {
+            let _ = paint(&eased, Status::Hovered);
+            advance(10);
+            frames += 1;
+            assert!(frames < 20, "it ends");
+        }
+        close(paint(&eased, Status::Hovered), 1.0);
+        assert!(frames >= 10, "{frames}");
+
+        // A change nobody noted has nobody to finish it.
+        close(paint(&eased, Status::Rest), 0.0);
+    }
+
+    #[test]
+    fn a_widget_that_is_never_drawn_stops_asking_for_frames() {
+        let eased = start();
+
+        assert!(eased.observe(Status::Hovered, linear()));
+        advance(100);
+        assert!(!eased.observe(Status::Hovered, linear()));
+        close(paint(&eased, Status::Hovered), 1.0);
     }
 
     #[test]
     fn a_widget_can_opt_out() {
         let eased = start();
 
-        let look = eased.look(Fill(1.0), Status::Hovered, Point::ORIGIN, Motion::Snap);
-
-        close(look.0, 1.0);
+        close(
+            eased.look(Status::Hovered, plain, here(), Motion::Snap).0,
+            1.0,
+        );
         assert!(!take_frame_request());
+    }
+
+    /// These share the process-wide settings, so they are one test.
+    #[test]
+    fn looks_step_until_a_toolkit_sets_the_timings_and_less_motion_caps_them_all() {
+        let hover = || {
+            let eased = start();
+
+            let _ = eased.look(Status::Hovered, plain, here(), Motion::Default);
+            advance(60);
+            eased
+                .look(Status::Hovered, plain, here(), Motion::Default)
+                .0
+        };
+        let lasts = |motion: Motion| {
+            enable(true);
+            motion
+                .transition(Change::State)
+                .map(|transition| transition.duration.as_millis())
+        };
+        let long = Motion::Custom(Transition::new(Duration::from_secs(1), Easing::Linear));
+
+        close(hover(), 1.0);
+        set_default(built_in);
+        assert!(hover() < 1.0);
+        assert_eq!(lasts(long), Some(1000));
+        assert_eq!(lasts(Motion::Default), Some(120));
+
+        thread_local!(static REDUCES: Cell<bool> = const { Cell::new(false) });
+        set_reduced_motion(|| REDUCES.get());
+        assert_eq!(lasts(long), Some(1000));
+        REDUCES.set(true);
+        assert_eq!(lasts(long), Some(80));
+        assert_eq!(lasts(Motion::Default), Some(80));
+        assert_eq!(lasts(linear()), Some(80));
     }
 
     #[test]
@@ -660,12 +1141,32 @@ mod tests {
             Duration::from_millis(100),
             Easing::EaseOutBack,
         ));
-        let look = |target, status| eased.look(Fill(target), status, Point::ORIGIN, bouncy).0;
+        let look = |status| eased.look(status, plain, here(), bouncy).0;
 
-        let _ = look(1.0, Status::Hovered);
+        let _ = look(Status::Hovered);
         for _ in 0..10 {
             advance(10);
-            assert!((0.0..=1.0).contains(&look(1.0, Status::Hovered)));
+            assert!((0.0..=1.0).contains(&look(Status::Hovered)));
         }
+    }
+
+    #[test]
+    fn a_label_stands_for_its_item_and_what_it_reads() {
+        let row = Some(Key::new("row"));
+        let label = |text: &str| draw_item(row, || key_in_item(text));
+
+        assert_eq!(key_in_item("Saved"), None);
+        assert_eq!(label("Saved"), label("Saved"));
+        assert_ne!(label("Saved"), label("Failed"));
+        assert_ne!(
+            label("Saved"),
+            draw_item(Some(Key::new("other")), || key_in_item("Saved"))
+        );
+        // A plain button in the row is part of it, and the row ends with its draw.
+        assert_eq!(
+            label("Saved"),
+            draw_item(row, || draw_item(None, || key_in_item("Saved")))
+        );
+        assert_eq!(key_in_item("Saved"), None);
     }
 }

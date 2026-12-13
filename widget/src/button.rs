@@ -17,7 +17,7 @@
 //! }
 //! ```
 use crate::core::animation::Easing;
-use crate::core::animation::transition::{self, Eased, Motion, Transition};
+use crate::core::animation::transition::{self, Eased, Key, Motion, Subject, Transition};
 use crate::core::border::{self, Border};
 use crate::core::keyboard;
 use crate::core::keyboard::key;
@@ -97,6 +97,7 @@ where
     class: Theme::Class<'a>,
     status: Option<Status>,
     motion: Motion,
+    key: Option<Key>,
     snap_fill: bool,
 }
 
@@ -134,6 +135,7 @@ where
             class: Theme::default(),
             status: None,
             motion: Motion::default(),
+            key: None,
             snap_fill: false,
         }
     }
@@ -211,14 +213,31 @@ where
         self
     }
 
-    /// Sets how the [`Button`] goes from one look to the next when its style changes: hovered,
-    /// focused, restyled by the app.
+    /// Sets how the [`Button`] goes from one look to the next when its own status changes:
+    /// hovered, pressed, focused or disabled.
     ///
     /// By default it eases over the [process-wide transition](transition::set_default);
     /// [`Motion::Snap`] steps, for a look that must never lag behind what it shows.
     #[must_use]
     pub fn motion(mut self, motion: Motion) -> Self {
         self.motion = motion;
+        self
+    }
+
+    /// Eases the changes the app makes to the look too, such as a selection.
+    ///
+    /// `key` says what the [`Button`] stands for, like the id of a row: with another key it
+    /// shows its look at once. An index will not do, see [`Key`](transition::Key).
+    #[must_use]
+    pub fn eased(mut self, key: impl std::hash::Hash) -> Self {
+        self.key = Some(Key::new(key));
+        self
+    }
+
+    /// Like [`eased`](Self::eased) when there is a `key`.
+    #[must_use]
+    pub fn eased_maybe(mut self, key: Option<impl std::hash::Hash>) -> Self {
+        self.key = key.map(Key::new);
         self
     }
 
@@ -525,17 +544,14 @@ where
         // Recorded on any status change, redraws included: focus arrives through an
         // operation, so the first update to see it is usually the next redraw.
         if status_changed {
-            if state.last_status.is_some() {
-                state.eased.note_change();
-            }
-
             state.last_status = Some(current_status);
         }
 
+        let is_easing = state.eased.observe(current_status, self.motion);
+
         if let Event::Window(window::Event::RedrawRequested(_now)) = event {
-            // Keep the frames coming while a transition is in flight. One that starts in the
-            // next draw needs a frame after it too.
-            if state.eased.is_running() || (status_changed && self.motion.is_active()) {
+            // Keep the frames coming while a transition is in flight.
+            if is_easing {
                 shell.request_redraw();
             }
 
@@ -558,17 +574,19 @@ where
         let bounds = layout.bounds();
         let content_layout = layout.children().next().unwrap();
         let current_status = self.status.unwrap_or(Status::Disabled);
-        let mut style = theme.style(&self.class, current_status);
+        let resolve = |status| theme.style(&self.class, status);
 
         // Until an update has placed the cursor there is no status to ease from.
-        if self.status.is_some() {
-            style = tree.state.downcast_ref::<State>().eased.look(
-                style,
+        let style = if self.status.is_some() {
+            tree.state.downcast_ref::<State>().eased.look(
                 current_status,
-                bounds.position(),
+                resolve,
+                Subject::at(bounds.position()).keyed(self.key),
                 self.resolved_motion(),
-            );
-        }
+            )
+        } else {
+            resolve(current_status)
+        };
 
         if style.background.is_some() || style.border.width > 0.0 || style.shadow.color.a > 0.0 {
             renderer.fill_quad(
@@ -591,17 +609,19 @@ where
             *viewport
         };
 
-        self.content.as_widget().draw(
-            &tree.children[0],
-            renderer,
-            theme,
-            &renderer::Style {
-                text_color: style.text_color,
-            },
-            content_layout,
-            cursor,
-            &viewport,
-        );
+        transition::draw_item(self.key, || {
+            self.content.as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                &renderer::Style {
+                    text_color: style.text_color,
+                },
+                content_layout,
+                cursor,
+                &viewport,
+            )
+        });
     }
 
     fn mouse_interaction(
@@ -696,7 +716,7 @@ impl transition::Look for Style {
     fn between(from: &Self, to: &Self, amount: f32, fill: f32) -> Self {
         Self {
             background: Background::lerp_maybe(from.background, to.background, fill),
-            text_color: from.text_color.lerp(to.text_color, fill),
+            text_color: from.text_color.lerp_premultiplied(to.text_color, fill),
             border: from.border.lerp(to.border, amount),
             shadow: from.shadow.lerp(to.shadow, amount),
             snap: to.snap,
@@ -1272,6 +1292,65 @@ mod tests {
         }
     }
 
+    fn is_easing(button: &TestButton<'_>, tree: &Tree) -> bool {
+        let state = tree.state.downcast_ref::<State>();
+
+        state
+            .last_status
+            .is_some_and(|status| state.eased.observe(status, button.motion))
+    }
+
+    /// The pointer's own event is what sees the change, and nobody called `transition::enable`:
+    /// the frames come from the button alone, and the last one shows the hovered look.
+    #[test]
+    fn a_hover_on_an_animated_button_ends_without_an_event_loop() {
+        let mut button = button().style(|_theme, status| {
+            Style::default().with_background(if status == Status::Hovered {
+                Color::WHITE
+            } else {
+                Color::BLACK
+            })
+        });
+        let mut tree = tree(&button);
+        let node = node(&mut button, &mut tree);
+        redraw(&mut button, &mut tree, &node);
+        let _ = paint(&button, &tree, &node);
+
+        let mut asks = |button: &mut TestButton<'_>, tree: &mut Tree, event: &Event| {
+            let mut messages = Vec::new();
+            let mut shell = Shell::new(&mut messages);
+            button.update(
+                tree,
+                event,
+                Layout::new(&node),
+                mouse::Cursor::Available(Point::new(5.0, 5.0)),
+                &Recorder::default(),
+                &mut shell,
+                &Rectangle::with_size(Size::new(200.0, 50.0)),
+            );
+            shell.redraw_request() == window::RedrawRequest::NextFrame
+        };
+        let moved = Event::Mouse(mouse::Event::CursorMoved {
+            position: Point::new(5.0, 5.0),
+        });
+        assert!(asks(&mut button, &mut tree, &moved));
+
+        let mut looks = Vec::new();
+        loop {
+            let frame = Event::Window(window::Event::RedrawRequested(held()));
+            let more = asks(&mut button, &mut tree, &frame);
+            looks.push(red(&button, &tree, &node));
+            if !more {
+                break;
+            }
+            assert!(looks.len() < 40, "it comes to rest");
+            advance(Duration::from_millis(16));
+        }
+
+        assert!(looks.len() > 10, "{looks:?}");
+        assert!(looks[0] < 1.0 && looks.last() == Some(&1.0), "{looks:?}");
+    }
+
     #[test]
     fn a_status_change_first_seen_on_a_redraw_starts_a_transition() {
         let mut button = button();
@@ -1280,12 +1359,12 @@ mod tests {
 
         redraw(&mut button, &mut tree, &node);
         let _ = paint(&button, &tree, &node);
-        assert!(!tree.state.downcast_ref::<State>().eased.is_running());
+        assert!(!is_easing(&button, &tree));
 
         style_focus_button(&mut button, &mut tree, &node);
         redraw(&mut button, &mut tree, &node);
         let _ = paint(&button, &tree, &node);
-        assert!(tree.state.downcast_ref::<State>().eased.is_running());
+        assert!(is_easing(&button, &tree));
     }
 
     #[test]
@@ -1447,6 +1526,7 @@ mod tests {
     }
 
     fn plain() -> TestButton<'static> {
+        transition::set_default(transition::built_in);
         button().motion(Motion::default())
     }
 
@@ -1503,6 +1583,7 @@ mod tests {
         const HEIGHT: f32 = 20.0;
 
         hold_clock();
+        transition::set_default(transition::built_in);
         transition::enable(true);
 
         let mut list =

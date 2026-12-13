@@ -62,7 +62,7 @@
 //! }
 //! ```
 use crate::core::alignment;
-use crate::core::animation::transition::{self, Eased, Motion};
+use crate::core::animation::transition::{self, Eased, Key, Motion, Subject};
 use crate::core::keyboard;
 use crate::core::layout;
 use crate::core::mouse;
@@ -182,6 +182,7 @@ where
     menu_class: <Theme as menu::Catalog>::Class<'a>,
     last_status: Option<Status>,
     motion: Motion,
+    key: Option<Key>,
     menu_height: Length,
     render_icon: Option<Box<dyn Fn(&T, &mut Renderer, Rectangle, &Rectangle) + 'a>>,
     icon_size: Option<f32>,
@@ -231,6 +232,7 @@ where
             menu_class: <Theme as Catalog>::default_menu(),
             last_status: None,
             motion: Motion::default(),
+            key: None,
             menu_height: Length::Shrink,
             render_icon: None,
             icon_size: None,
@@ -415,14 +417,24 @@ where
         self
     }
 
-    /// Sets how the [`PickList`] goes from one look to the next when its style changes: hovered,
-    /// focused, restyled by the app.
+    /// Sets how the [`PickList`] goes from one look to the next when its own status changes:
+    /// hovered or opened.
     ///
     /// By default it eases over the [process-wide transition](transition::set_default);
     /// [`Motion::Snap`] steps, for a look that must never lag behind what it shows.
     #[must_use]
     pub fn motion(mut self, motion: Motion) -> Self {
         self.motion = motion;
+        self
+    }
+
+    /// Eases the changes the app makes to the look too, such as a selection.
+    ///
+    /// `key` says what the [`PickList`] stands for, like the id of a row: with another key it
+    /// shows its look at once. An index will not do, see [`Key`](transition::Key).
+    #[must_use]
+    pub fn eased(mut self, key: impl std::hash::Hash) -> Self {
+        self.key = Some(Key::new(key));
         self
     }
 
@@ -825,7 +837,17 @@ where
             }
         };
 
+        let is_easing = tree
+            .state
+            .downcast_ref::<State<Renderer::Paragraph>>()
+            .eased
+            .observe(status, self.motion);
+
         if let Event::Window(window::Event::RedrawRequested(_now)) = event {
+            if is_easing {
+                shell.request_redraw();
+            }
+
             self.last_status = Some(status);
         } else if self
             .last_status
@@ -875,9 +897,9 @@ where
 
         let status = self.last_status.unwrap_or(Status::Active);
         let style = state.eased.look(
-            Catalog::style(theme, &self.class, status),
             status,
-            bounds.position(),
+            |status| Catalog::style(theme, &self.class, status),
+            Subject::at(bounds.position()).keyed(self.key),
             self.motion,
         );
 
@@ -1247,9 +1269,11 @@ impl transition::Look for Style {
 
     fn between(from: &Self, to: &Self, amount: f32, fill: f32) -> Self {
         Self {
-            text_color: from.text_color.lerp(to.text_color, fill),
-            placeholder_color: from.placeholder_color.lerp(to.placeholder_color, fill),
-            handle_color: from.handle_color.lerp(to.handle_color, fill),
+            text_color: from.text_color.lerp_premultiplied(to.text_color, fill),
+            placeholder_color: from
+                .placeholder_color
+                .lerp_premultiplied(to.placeholder_color, fill),
+            handle_color: from.handle_color.lerp_premultiplied(to.handle_color, fill),
             background: from.background.lerp(to.background, fill),
             border: from.border.lerp(to.border, amount),
             outline: Outline::lerp_maybe(from.outline, to.outline, amount),

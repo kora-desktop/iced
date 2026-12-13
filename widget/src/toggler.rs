@@ -31,7 +31,7 @@
 //! }
 //! ```
 use crate::core::alignment;
-use crate::core::animation::transition::{self, Eased, Marked, Motion};
+use crate::core::animation::transition::{self, Eased, Key, Marked, Motion, Subject};
 use crate::core::border;
 use crate::core::layout;
 use crate::core::mouse;
@@ -100,6 +100,7 @@ where
     class: Theme::Class<'a>,
     last_status: Option<Status>,
     motion: Motion,
+    key: Option<Key>,
 }
 
 impl<'a, Message, Theme, Renderer> Toggler<'a, Message, Theme, Renderer>
@@ -136,6 +137,7 @@ where
             class: Theme::default(),
             last_status: None,
             motion: Motion::default(),
+            key: None,
         }
     }
 
@@ -225,14 +227,24 @@ where
         self
     }
 
-    /// Sets how the [`Toggler`] goes from one look to the next when its style changes: hovered,
-    /// focused, restyled by the app.
+    /// Sets how the [`Toggler`] goes from one look to the next when its own status changes:
+    /// hovered, toggled or disabled.
     ///
     /// By default it eases over the [process-wide transition](transition::set_default);
     /// [`Motion::Snap`] steps, for a look that must never lag behind what it shows.
     #[must_use]
     pub fn motion(mut self, motion: Motion) -> Self {
         self.motion = motion;
+        self
+    }
+
+    /// Eases the changes the app makes to the look too, such as a selection.
+    ///
+    /// `key` says what the [`Toggler`] stands for, like the id of a row: with another key it
+    /// shows its look at once. An index will not do, see [`Key`](transition::Key).
+    #[must_use]
+    pub fn eased(mut self, key: impl std::hash::Hash) -> Self {
+        self.key = Some(Key::new(key));
         self
     }
 
@@ -246,9 +258,11 @@ where
             .downcast_ref::<State<Renderer::Paragraph>>()
             .eased
             .look(
-                Marked::new(theme.style(&self.class, status), self.is_toggled),
                 status,
-                origin,
+                |status| Marked::new(theme.style(&self.class, status), status.is_toggled()),
+                Subject::at(origin)
+                    .keyed(self.key)
+                    .labelled(self.label.as_deref()),
                 self.motion,
             )
     }
@@ -376,7 +390,7 @@ where
 
     fn update(
         &mut self,
-        _tree: &mut Tree,
+        tree: &mut Tree,
         event: &Event,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
@@ -415,7 +429,17 @@ where
             }
         };
 
+        let is_easing = tree
+            .state
+            .downcast_ref::<State<Renderer::Paragraph>>()
+            .eased
+            .observe(current_status, self.motion);
+
         if let Event::Window(window::Event::RedrawRequested(_now)) = event {
+            if is_easing {
+                shell.request_redraw();
+            }
+
             self.last_status = Some(current_status);
         } else if self
             .last_status
@@ -568,13 +592,13 @@ impl transition::Look for Style {
                 + (to.background_border_width - from.background_border_width) * amount,
             background_border_color: from
                 .background_border_color
-                .lerp(to.background_border_color, amount),
+                .lerp_premultiplied(to.background_border_color, amount),
             foreground: from.foreground.lerp(to.foreground, fill),
             foreground_border_width: from.foreground_border_width
                 + (to.foreground_border_width - from.foreground_border_width) * amount,
             foreground_border_color: from
                 .foreground_border_color
-                .lerp(to.foreground_border_color, amount),
+                .lerp_premultiplied(to.foreground_border_color, amount),
             text_color: Color::lerp_maybe(from.text_color, to.text_color, fill),
             ..*to
         }
@@ -599,6 +623,16 @@ pub enum Status {
         /// Indicates whether the [`Toggler`] is toggled.
         is_toggled: bool,
     },
+}
+
+impl Status {
+    fn is_toggled(self) -> bool {
+        match self {
+            Self::Active { is_toggled }
+            | Self::Hovered { is_toggled }
+            | Self::Disabled { is_toggled } => is_toggled,
+        }
+    }
 }
 
 /// The appearance of a toggler.

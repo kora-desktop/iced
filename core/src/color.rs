@@ -183,11 +183,29 @@ impl Color {
         }
     }
 
-    /// Linearly interpolates between two optional colors. `None` is a color only the caller
+    /// Interpolates between `self` and `other` by factor `t` (0.0–1.0), weighing each color by
+    /// its alpha, as CSS does.
+    ///
+    /// [`Self::lerp`] also mixes in the hue of a transparent color: a white that fades in over
+    /// [`Self::TRANSPARENT`], which is black, dips to gray on its way.
+    pub const fn lerp_premultiplied(self, other: Self, t: f32) -> Self {
+        let a = self.a + (other.a - self.a) * t;
+
+        if a <= 0.0 {
+            return Self { a: 0.0, ..other };
+        }
+
+        Self {
+            a,
+            ..self.lerp(other, other.a * t / a)
+        }
+    }
+
+    /// Interpolates between two optional colors like [`Self::lerp_premultiplied`]. `None` is a color only the caller
     /// knows, so a change from or to it steps.
     pub const fn lerp_maybe(from: Option<Self>, to: Option<Self>, t: f32) -> Option<Self> {
         match (from, to) {
-            (Some(from), Some(to)) => Some(from.lerp(to, t)),
+            (Some(from), Some(to)) => Some(from.lerp_premultiplied(to, t)),
             _ => to,
         }
     }

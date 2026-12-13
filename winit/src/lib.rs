@@ -1070,7 +1070,7 @@ async fn run_instance<P>(
     use winit::event;
     use winit::event_loop::ControlFlow;
 
-    // Every draw below is followed by `take_frame_request`.
+    // Every draw of a window or popup is between `Frames::begin` and `take_frame_request`.
     core::animation::transition::enable(true);
 
     let is_daemon = first_window.is_none();
@@ -2051,6 +2051,7 @@ async fn run_instance<P>(
 
                         let frame_events = frame_start.elapsed();
                         let draw_span = debug::draw(id);
+                        window.frames.begin(window.state.theme());
                         interface.draw(
                             &mut window.renderer,
                             window.state.theme(),
@@ -2286,6 +2287,7 @@ async fn run_instance<P>(
                                             let _ = crate::core::frame_trace::take_caller();
 
                                             // Draw the popup
+                                            popup.frames.begin(window.state.theme());
                                             popup_ui.draw(
                                                 renderer,
                                                 window.state.theme(),

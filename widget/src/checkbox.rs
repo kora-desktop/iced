@@ -32,7 +32,7 @@
 //! ```
 //! ![Checkbox drawn by `iced_wgpu`](https://github.com/iced-rs/iced/blob/7760618fb112074bc40b148944521f312152012a/docs/images/checkbox.png?raw=true)
 use crate::core::alignment;
-use crate::core::animation::transition::{self, Eased, Marked, Motion};
+use crate::core::animation::transition::{self, Eased, Key, Marked, Motion, Subject};
 use crate::core::layout;
 use crate::core::mouse;
 use crate::core::renderer;
@@ -102,6 +102,7 @@ where
     class: Theme::Class<'a>,
     last_status: Option<Status>,
     motion: Motion,
+    key: Option<Key>,
 }
 
 impl<'a, Message, Theme, Renderer> Checkbox<'a, Message, Theme, Renderer>
@@ -140,6 +141,7 @@ where
             class: Theme::default(),
             last_status: None,
             motion: Motion::default(),
+            key: None,
         }
     }
 
@@ -236,14 +238,24 @@ where
         self
     }
 
-    /// Sets how the [`Checkbox`] goes from one look to the next when its style changes: hovered,
-    /// focused, restyled by the app.
+    /// Sets how the [`Checkbox`] goes from one look to the next when its own status changes:
+    /// hovered, checked or disabled.
     ///
     /// By default it eases over the [process-wide transition](transition::set_default);
     /// [`Motion::Snap`] steps, for a look that must never lag behind what it shows.
     #[must_use]
     pub fn motion(mut self, motion: Motion) -> Self {
         self.motion = motion;
+        self
+    }
+
+    /// Eases the changes the app makes to the look too, such as a selection.
+    ///
+    /// `key` says what the [`Checkbox`] stands for, like the id of a row: with another key it
+    /// shows its look at once. An index will not do, see [`Key`](transition::Key).
+    #[must_use]
+    pub fn eased(mut self, key: impl std::hash::Hash) -> Self {
+        self.key = Some(Key::new(key));
         self
     }
 
@@ -257,9 +269,11 @@ where
             .downcast_ref::<State<Renderer::Paragraph>>()
             .eased
             .look(
-                Marked::new(theme.style(&self.class, status), self.is_checked),
                 status,
-                origin,
+                |status| Marked::new(theme.style(&self.class, status), status.is_checked()),
+                Subject::at(origin)
+                    .keyed(self.key)
+                    .labelled(self.label.as_deref()),
                 self.motion,
             )
     }
@@ -351,7 +365,7 @@ where
 
     fn update(
         &mut self,
-        _tree: &mut Tree,
+        tree: &mut Tree,
         event: &Event,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
@@ -386,7 +400,17 @@ where
             }
         };
 
+        let is_easing = tree
+            .state
+            .downcast_ref::<State<Renderer::Paragraph>>()
+            .eased
+            .observe(current_status, self.motion);
+
         if let Event::Window(window::Event::RedrawRequested(_now)) = event {
+            if is_easing {
+                shell.request_redraw();
+            }
+
             self.last_status = Some(current_status);
         } else if self
             .last_status
@@ -564,7 +588,7 @@ impl transition::Look for Style {
     fn between(from: &Self, to: &Self, amount: f32, fill: f32) -> Self {
         Self {
             background: from.background.lerp(to.background, fill),
-            icon_color: from.icon_color.lerp(to.icon_color, fill),
+            icon_color: from.icon_color.lerp_premultiplied(to.icon_color, fill),
             border: from.border.lerp(to.border, amount),
             text_color: Color::lerp_maybe(from.text_color, to.text_color, fill),
         }
@@ -589,6 +613,16 @@ pub enum Status {
         /// Indicates if the [`Checkbox`] is currently checked.
         is_checked: bool,
     },
+}
+
+impl Status {
+    fn is_checked(self) -> bool {
+        match self {
+            Self::Active { is_checked }
+            | Self::Hovered { is_checked }
+            | Self::Disabled { is_checked } => is_checked,
+        }
+    }
 }
 
 /// The style of a checkbox.
