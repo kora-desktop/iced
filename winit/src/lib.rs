@@ -1578,16 +1578,13 @@ async fn run_instance<P>(
                         a11y_focus.popup_keyboard(root_window, *focused);
                     }
 
-                    let [before, after] = scroll_tracker.around(&event);
-                    let event =
-                        conversion::window_event(event, popup.scale_factor, popup.modifiers);
+                    let with_scroll = scroll_tracker.around(iced_id, &event);
 
-                    events.extend(
-                        [before, event, after]
-                            .into_iter()
-                            .flatten()
-                            .map(|event| (iced_id, event)),
-                    );
+                    events.extend(with_scroll(conversion::window_event(
+                        event,
+                        popup.scale_factor,
+                        popup.modifiers,
+                    )));
 
                     if let Some(root) = window_manager.get_mut(root_window) {
                         root.request_frame("popup");
@@ -2621,7 +2618,7 @@ async fn run_instance<P>(
                                 );
                             }
 
-                            let [before, after] = scroll_tracker.around(&window_event);
+                            let with_scroll = scroll_tracker.around(id, &window_event);
                             let event = conversion::window_event(
                                 window_event,
                                 window.state.scale_factor(),
@@ -2629,12 +2626,7 @@ async fn run_instance<P>(
                             )
                             .filter(|_| !resized_to_same_size);
 
-                            events.extend(
-                                [before, event, after]
-                                    .into_iter()
-                                    .flatten()
-                                    .map(|event| (id, event)),
-                            );
+                            events.extend(with_scroll(event));
                         }
                     }
                     event::Event::DeviceEvent {

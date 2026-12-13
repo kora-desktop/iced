@@ -1,4 +1,5 @@
 //! Keep one scroll with the widget it began to move.
+use crate::keyboard;
 use crate::mouse;
 use crate::time::{Duration, Instant};
 use crate::{Event, Point, Rectangle, Vector};
@@ -9,8 +10,9 @@ use crate::{Event, Point, Rectangle, Vector};
 /// and whatever slides under the pointer. The next scroll goes to what can move then.
 ///
 /// A touchpad's scroll lasts from [`mouse::Event::ScrollStarted`] to
-/// [`mouse::Event::ScrollEnded`], its momentum included. Any other goes on while its
-/// events come less than [`ScrollLatch::PAUSE`] apart and the pointer stays.
+/// [`mouse::Event::ScrollEnded`], its momentum included and however long the fingers
+/// rest. Any other goes on while its events come less than [`ScrollLatch::PAUSE`]
+/// apart and neither the pointer nor the keyboard's modifiers change.
 ///
 /// A widget keeps one in its state and, for each [`Event`]:
 /// 1. calls [`ScrollLatch::hear`];
@@ -39,12 +41,9 @@ enum Owner {
 }
 
 impl ScrollLatch {
-    /// How long a wheel rests before it begins another scroll.
-    pub const PAUSE: Duration = Duration::from_millis(200);
-
-    /// How long fingers rest on a touchpad before the scroll counts as over: a
-    /// compositor need not tell that a pointing stick's scroll ended.
-    const LOST: Duration = Duration::from_secs(1);
+    /// How long a wheel rests before it begins another scroll, as in Chromium: a hand
+    /// takes a new grip on it in less.
+    pub const PAUSE: Duration = Duration::from_millis(500);
 
     /// How far the pointer may stray during a wheel's scroll, as in Chromium.
     const STRAY: f32 = 10.0;
@@ -60,6 +59,14 @@ impl ScrollLatch {
                 };
             }
             Event::Mouse(mouse::Event::ScrollEnded) => *self = Self::default(),
+            // A wheel: a widget that was closed or disabled did not hear the end.
+            Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Lines { .. },
+            }) if self.is_tracked => *self = Self::default(),
+            // What is under the pointer may zoom with the next turn.
+            Event::Keyboard(keyboard::Event::ModifiersChanged(_)) if !self.is_tracked => {
+                self.owner = Owner::Nobody;
+            }
             Event::Mouse(
                 mouse::Event::ButtonPressed(_)
                 | mouse::Event::ButtonReleased(_)
@@ -75,15 +82,11 @@ impl ScrollLatch {
     /// momentum does; a wheel's does not.
     pub fn holds(&mut self, cursor: mouse::Cursor, bounds: Rectangle, now: Instant) -> bool {
         let is_over = cursor.is_over(bounds);
-        let pause = if self.is_tracked {
-            Self::LOST
-        } else {
-            Self::PAUSE
-        };
 
-        if self
-            .last
-            .is_some_and(|last| now.saturating_duration_since(last) >= pause)
+        if !self.is_tracked
+            && self
+                .last
+                .is_some_and(|last| now.saturating_duration_since(last) >= Self::PAUSE)
         {
             self.owner = Owner::Nobody;
         }
@@ -181,27 +184,51 @@ mod tests {
     fn a_wheel_is_held_until_it_rests() {
         let mut latch = taken(ScrollLatch::default());
 
-        // Nine seconds of a free-spinning wheel.
+        // Half a minute of a wheel with a new grip between its turns.
         for turn in 1..=60 {
-            assert!(holds(&mut latch, 50.0, turn * 150));
+            assert!(holds(&mut latch, 50.0, turn * 450));
         }
-        assert!(!holds(&mut latch, 50.0, 60 * 150 + 200));
+        assert!(!holds(&mut latch, 50.0, 60 * 450 + 500));
     }
 
     #[test]
     fn a_touchpad_is_held_until_its_scroll_ends() {
         let mut latch = taken(started());
 
-        assert!(holds(&mut latch, 50.0, 900), "fingers that rest");
+        assert!(holds(&mut latch, 50.0, 60_000), "fingers that rest");
         latch.hear(&Event::Mouse(mouse::Event::ScrollEnded));
-        assert!(!holds(&mut latch, 50.0, 910));
+        assert!(!holds(&mut latch, 50.0, 60_010));
 
         let mut latch = taken(started());
         latch.hear(&Event::Mouse(mouse::Event::ScrollStarted));
         assert!(!holds(&mut latch, 50.0, 10), "the next swipe");
+    }
 
+    #[test]
+    fn a_wheel_is_no_touchpad_whose_end_was_not_heard() {
+        let turned = Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
+        });
         let mut latch = taken(started());
-        assert!(!holds(&mut latch, 50.0, 1000), "an end that never came");
+
+        latch.hear(&turned);
+        assert!(!holds(&mut latch, 50.0, 10));
+        latch.take();
+        latch.hear(&turned);
+        assert!(holds(&mut latch, 50.0, 20));
+        latch.hear(&turned);
+        assert!(!holds(&mut latch, 150.0, 30), "the pointer left");
+    }
+
+    #[test]
+    fn a_modifier_takes_a_wheel_but_not_a_touchpads_scroll() {
+        let pressed = Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::CTRL));
+
+        for (latch, is_held) in [(ScrollLatch::default(), false), (started(), true)] {
+            let mut latch = taken(latch);
+            latch.hear(&pressed);
+            assert_eq!(holds(&mut latch, 50.0, 10), is_held);
+        }
     }
 
     #[test]
