@@ -730,6 +730,51 @@ fn the_same_words_keep_their_own_layout() {
     assert!(bad.is_empty(), "{bad:?}");
 }
 
+/// Text the atlas had no room for shows up once there is, though nothing about it changed.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn text_left_out_of_a_full_atlas_comes_back() {
+    let glyphs: String = ('!'..='~').collect();
+    let regions = super::kept_windows_match(
+        |r, step| {
+            fill(r, all(), Color::WHITE);
+            if step == 0 {
+                for size in 0..8 {
+                    r.fill_text(
+                        content(
+                            glyphs.clone(),
+                            Size::new(f32::INFINITY, 2000.0),
+                            1000.0 + size as f32 * 50.0,
+                            1.0,
+                            Alignment::Left,
+                        ),
+                        Point::new(300.0, 0.0),
+                        Color::BLACK,
+                        rect(300.0, 0.0, 300.0, 480.0),
+                    );
+                }
+            }
+            r.fill_text(
+                content(
+                    "Left out".to_owned(),
+                    Size::new(200.0, 60.0),
+                    30.0,
+                    1.2,
+                    Alignment::Left,
+                ),
+                Point::new(20.0, 100.0),
+                Color::BLACK,
+                all(),
+            );
+        },
+        0..3,
+        at(1.0),
+    );
+
+    assert_eq!(regions[1], None, "the atlas was full");
+    assert!(regions[2].is_some(), "and is not any more");
+}
+
 /// The text atlas grows and drops glyphs while most of the page is not drawn again.
 #[test]
 #[ignore = "needs a GPU adapter"]

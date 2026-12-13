@@ -584,6 +584,10 @@ impl Renderer {
         self.overlay_quad.trim();
         self.triangle.trim();
         self.text.trim();
+        // What was left out is drawn once there is room, though it did not change.
+        if self.text.take_overflowed() {
+            self.forget_frame();
+        }
 
         // TODO: Provide window id (?)
         self.engine.trim();
@@ -902,6 +906,15 @@ impl Renderer {
         background: Option<Color>,
     ) {
         let scale_factor = viewport.scale_factor();
+
+        // The same text can draw other glyphs now.
+        if self.text.follow_fonts() {
+            self.forget_frame();
+            #[cfg(feature = "css")]
+            {
+                self.outline_text = graphics::text::Cache::new();
+            }
+        }
 
         self.text_viewport
             .update(&self.engine.queue, viewport.physical_size());
