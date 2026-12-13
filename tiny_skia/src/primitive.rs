@@ -23,12 +23,26 @@ pub enum Primitive {
 }
 
 impl Primitive {
-    /// Returns the visible bounds of the [`Primitive`].
+    /// Returns the visible bounds of the [`Primitive`]. A stroke reaches past its path by half
+    /// its width, and further where it ends square or turns a mitred corner.
     pub fn visible_bounds(&self) -> Rectangle {
-        let bounds = match self {
-            Primitive::Fill { path, .. } => path.bounds(),
-            Primitive::Stroke { path, .. } => path.bounds(),
+        let (path, reach) = match self {
+            Primitive::Fill { path, .. } => (path, 0.0),
+            Primitive::Stroke { path, stroke, .. } => {
+                let corner = match stroke.line_join {
+                    tiny_skia::LineJoin::Miter | tiny_skia::LineJoin::MiterClip => {
+                        stroke.miter_limit.max(1.0)
+                    }
+                    tiny_skia::LineJoin::Round | tiny_skia::LineJoin::Bevel => 1.0,
+                };
+                let end = match stroke.line_cap {
+                    tiny_skia::LineCap::Square => std::f32::consts::SQRT_2,
+                    tiny_skia::LineCap::Butt | tiny_skia::LineCap::Round => 1.0,
+                };
+                (path, stroke.width / 2.0 * corner.max(end))
+            }
         };
+        let bounds = path.bounds();
 
         Rectangle {
             x: bounds.x(),
@@ -36,5 +50,6 @@ impl Primitive {
             width: bounds.width(),
             height: bounds.height(),
         }
+        .expand(reach)
     }
 }
