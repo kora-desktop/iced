@@ -3004,6 +3004,7 @@ dependencies = [
  "iced_highlighter",
  "iced_renderer",
  "iced_test",
+ "iced_tiny_skia",
  "iced_widget",
  "log",
  "num-traits",

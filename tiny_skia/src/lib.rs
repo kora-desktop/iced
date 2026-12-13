@@ -490,6 +490,7 @@ fn draw_layer(
     damage_bounds: Rectangle,
     scale_factor: f32,
 ) {
+    let frame = Rectangle::with_size(Size::new(pixels.width() as f32, pixels.height() as f32));
     let physical_bounds = layer.bounds * scale_factor;
     let Some(layer_bounds) = damage_bounds.intersection(&physical_bounds) else {
         return;
@@ -595,6 +596,13 @@ fn draw_layer(
                 continue;
             };
 
+            // The same, had the whole frame been drawn.
+            let whole_bounds = (group.clip_bounds() * scale_factor)
+                .intersection(&physical_bounds)
+                .and_then(|bounds| bounds.intersection(&frame))
+                .filter(|whole| !whole.is_within(&damage_bounds))
+                .unwrap_or(group_bounds);
+
             let _ = clip.rectangle(group_bounds);
 
             for primitive in group.as_slice() {
@@ -604,6 +612,7 @@ fn draw_layer(
                     pixels,
                     clip.mask(),
                     group_bounds,
+                    whole_bounds,
                 );
             }
 
