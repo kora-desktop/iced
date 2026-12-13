@@ -205,6 +205,7 @@ where
     ///
     /// `key` says what the [`Text`] stands for, like the id of the row it names: with another
     /// key it shows its color at once. An index will not do, see [`Key`].
+    #[must_use]
     pub fn eased(mut self, key: impl std::hash::Hash) -> Self {
         self.key = Some(Key::new(key));
         self
@@ -307,20 +308,21 @@ where
         viewport: &Rectangle,
     ) {
         let state = tree.state.downcast_ref::<Tracked<Renderer::Paragraph>>();
-        let resolve = |()| theme.style(&self.class);
-        let key = self
-            .key
-            .or_else(|| transition::key_in_item(self.fragment.as_ref()));
-        let style = if key.is_some() {
-            state.eased.look(
+        let mut style = theme.style(&self.class);
+
+        // Without a color of its own there is nothing to ease, and nothing to pay for.
+        if style.color.is_some()
+            && let Some(key) = self
+                .key
+                .or_else(|| transition::key_in_item(self.fragment.as_ref()))
+        {
+            style = state.eased.look(
                 (),
-                resolve,
-                Subject::at(layout.position()).keyed(key),
+                |()| style,
+                Subject::at(layout.position()).keyed(Some(key)),
                 Motion::Default,
-            )
-        } else {
-            resolve(())
-        };
+            );
+        }
 
         draw(
             renderer,

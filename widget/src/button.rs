@@ -228,6 +228,9 @@ where
     ///
     /// `key` says what the [`Button`] stands for, like the id of a row: with another key it
     /// shows its look at once. An index will not do, see [`Key`](transition::Key).
+    ///
+    /// Its texts and icons ease with it, each told apart by what it shows. Where some of them
+    /// come and go while reading the same, such as chips, give those a key of their own.
     #[must_use]
     pub fn eased(mut self, key: impl std::hash::Hash) -> Self {
         self.key = Some(Key::new(key));
