@@ -198,9 +198,10 @@ pub fn play<R: TextRenderer<Font = Font> + 'static>(
             let child = column.children().nth(child).expect("a control");
             (child.bounds(), reach)
         };
+        // It stays on the button, which would ease back behind the next control.
         let cursor = match change {
-            Some((Change::Hover, _)) => mouse::Cursor::Available(area(Change::Hover).0.center()),
-            _ => mouse::Cursor::Available(Point::new(1.0, 1.0)),
+            None | Some((Change::Card, _)) => mouse::Cursor::Available(Point::new(1.0, 1.0)),
+            Some(_) => mouse::Cursor::Available(area(Change::Hover).0.center()),
         };
         let position = cursor.position().expect("a pointer");
         for event in [
