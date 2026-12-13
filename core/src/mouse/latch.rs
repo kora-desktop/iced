@@ -1,7 +1,7 @@
 //! Keep one scroll with the widget it began to move.
 use crate::mouse;
 use crate::time::{Duration, Instant};
-use crate::{Event, Vector};
+use crate::{Event, Point, Rectangle, Vector};
 
 /// Which widget the wheel scrolls, as one that scrolls sees it.
 ///
@@ -10,7 +10,7 @@ use crate::{Event, Vector};
 ///
 /// A touchpad's scroll lasts from [`mouse::Event::ScrollStarted`] to
 /// [`mouse::Event::ScrollEnded`], its momentum included. Any other goes on while its
-/// events come less than [`ScrollLatch::PAUSE`] apart.
+/// events come less than [`ScrollLatch::PAUSE`] apart and the pointer stays.
 ///
 /// A widget keeps one in its state and, for each [`Event`]:
 /// 1. calls [`ScrollLatch::hear`];
@@ -23,6 +23,8 @@ pub struct ScrollLatch {
     owner: Owner,
     /// When the scroll under way last turned the wheel.
     last: Option<Instant>,
+    /// Where the pointer was as it began.
+    from: Option<Point>,
     /// Whether the platform tells when this scroll ends.
     is_tracked: bool,
 }
@@ -43,6 +45,9 @@ impl ScrollLatch {
     /// How long fingers rest on a touchpad before the scroll counts as over: a
     /// compositor need not tell that a pointing stick's scroll ended.
     const LOST: Duration = Duration::from_secs(1);
+
+    /// How far the pointer may stray during a wheel's scroll, as in Chromium.
+    const STRAY: f32 = 10.0;
 
     /// Follows where scrolls begin and end. Every event goes through here, before the
     /// widget or its content handles it.
@@ -66,10 +71,10 @@ impl ScrollLatch {
 
     /// Whether the wheel event at `now` goes on with a scroll of this widget.
     ///
-    /// `is_over` tells whether the pointer is over the widget. A touchpad's scroll
-    /// stays with the widget when the pointer leaves it, as its momentum does; a
-    /// wheel's does not.
-    pub fn holds(&mut self, is_over: bool, now: Instant) -> bool {
+    /// A touchpad's scroll stays with the widget when the pointer moves away, as its
+    /// momentum does; a wheel's does not.
+    pub fn holds(&mut self, cursor: mouse::Cursor, bounds: Rectangle, now: Instant) -> bool {
+        let is_over = cursor.is_over(bounds);
         let pause = if self.is_tracked {
             Self::LOST
         } else {
@@ -84,6 +89,17 @@ impl ScrollLatch {
         }
 
         self.last = Some(now);
+
+        if !self.is_tracked
+            && let (Some(from), Some(at)) = (self.from, cursor.position())
+            && from.distance(at) > Self::STRAY
+        {
+            self.owner = Owner::Nobody;
+        }
+
+        if self.owner == Owner::Nobody {
+            self.from = cursor.position();
+        }
 
         if !is_over {
             self.owner = match self.owner {
@@ -140,6 +156,14 @@ mod tests {
         *START + Duration::from_millis(ms)
     }
 
+    fn holds(latch: &mut ScrollLatch, x: f32, ms: u64) -> bool {
+        latch.holds(
+            mouse::Cursor::Available(Point::new(x, 50.0)),
+            Rectangle::with_size(crate::Size::new(100.0, 100.0)),
+            at(ms),
+        )
+    }
+
     fn started() -> ScrollLatch {
         let mut latch = ScrollLatch::default();
         latch.hear(&Event::Mouse(mouse::Event::ScrollStarted));
@@ -147,7 +171,7 @@ mod tests {
     }
 
     fn taken(mut latch: ScrollLatch) -> ScrollLatch {
-        assert!(!latch.holds(true, at(0)));
+        assert!(!holds(&mut latch, 50.0, 0));
         assert!(latch.begins(DOWN, [false, true]));
         latch.take();
         latch
@@ -159,25 +183,25 @@ mod tests {
 
         // Nine seconds of a free-spinning wheel.
         for turn in 1..=60 {
-            assert!(latch.holds(true, at(turn * 150)));
+            assert!(holds(&mut latch, 50.0, turn * 150));
         }
-        assert!(!latch.holds(true, at(60 * 150 + 200)));
+        assert!(!holds(&mut latch, 50.0, 60 * 150 + 200));
     }
 
     #[test]
     fn a_touchpad_is_held_until_its_scroll_ends() {
         let mut latch = taken(started());
 
-        assert!(latch.holds(true, at(900)), "fingers that rest");
+        assert!(holds(&mut latch, 50.0, 900), "fingers that rest");
         latch.hear(&Event::Mouse(mouse::Event::ScrollEnded));
-        assert!(!latch.holds(true, at(910)));
+        assert!(!holds(&mut latch, 50.0, 910));
 
         let mut latch = taken(started());
         latch.hear(&Event::Mouse(mouse::Event::ScrollStarted));
-        assert!(!latch.holds(true, at(10)), "the next swipe");
+        assert!(!holds(&mut latch, 50.0, 10), "the next swipe");
 
         let mut latch = taken(started());
-        assert!(!latch.holds(true, at(1000)), "an end that never came");
+        assert!(!holds(&mut latch, 50.0, 1000), "an end that never came");
     }
 
     #[test]
@@ -189,28 +213,31 @@ mod tests {
             for latch in [ScrollLatch::default(), started()] {
                 let mut latch = taken(latch);
                 latch.hear(&Event::Mouse(event));
-                assert!(!latch.holds(true, at(10)), "{event:?}");
+                assert!(!holds(&mut latch, 50.0, 10), "{event:?}");
             }
         }
     }
 
     #[test]
     fn a_pointer_that_moves_away_takes_a_wheel_but_not_a_touchpads_momentum() {
-        let mut wheel = taken(ScrollLatch::default());
-        assert!(!wheel.holds(false, at(10)));
-        assert!(!wheel.holds(true, at(20)));
-        assert!(wheel.begins(DOWN, [false, true]));
+        for away in [150.0, 80.0] {
+            let mut wheel = taken(ScrollLatch::default());
+            assert!(holds(&mut wheel, 55.0, 10), "a hand that is not still");
+            assert!(!holds(&mut wheel, away, 20));
+            assert!(!holds(&mut wheel, 50.0, 30));
+            assert!(wheel.begins(DOWN, [false, true]));
+        }
 
         let mut touchpad = taken(started());
-        assert!(touchpad.holds(false, at(10)));
+        assert!(holds(&mut touchpad, 150.0, 10));
 
         // Nor does that momentum move what the pointer comes to.
         let mut other = started();
-        assert!(!other.holds(false, at(0)));
-        assert!(!other.holds(true, at(10)));
+        assert!(!holds(&mut other, 150.0, 0));
+        assert!(!holds(&mut other, 50.0, 10));
         assert!(!other.begins(DOWN, [false, true]));
         other.hear(&Event::Mouse(mouse::Event::ScrollStarted));
-        assert!(!other.holds(true, at(20)));
+        assert!(!holds(&mut other, 50.0, 20));
         assert!(other.begins(DOWN, [false, true]));
     }
 

@@ -1224,7 +1224,7 @@ where
                     state.drag_click = None;
                 }
                 Update::Scroll(turned) => {
-                    let is_over = cursor.is_over(layout.bounds());
+                    let bounds = layout.bounds();
                     let lines = turned.y;
                     let can_scroll = {
                         let editor = &self.content.0.borrow().editor;
@@ -1232,8 +1232,8 @@ where
                         editor.bounds().height < i32::MAX as f32 && editor.can_scroll(lines)
                     };
 
-                    if !state.latch.holds(is_over, Instant::now()) {
-                        if !is_over
+                    if !state.latch.holds(cursor, bounds, Instant::now()) {
+                        if !cursor.is_over(bounds)
                             || shell.is_event_captured()
                             || !state.latch.begins(turned, [false, can_scroll])
                         {

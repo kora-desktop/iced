@@ -835,9 +835,7 @@ where
 
             // The rest of a scroll that moved this is not for what slid under the pointer.
             let holds_wheel = matches!(event, Event::Mouse(mouse::Event::WheelScrolled { .. }))
-                && state
-                    .latch
-                    .holds(cursor_over_scrollable.is_some(), Instant::now());
+                && state.latch.holds(cursor, bounds, Instant::now());
 
             if !holds_wheel {
                 let translation = state.translation(self.direction, bounds, content_bounds);
