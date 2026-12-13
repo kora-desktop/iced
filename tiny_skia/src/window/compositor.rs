@@ -192,6 +192,7 @@ pub fn present(
         .unwrap_or_else(|| vec![Rectangle::with_size(viewport.logical_size())]);
 
     if damage.is_empty() {
+        renderer.trim_captures();
         if let Some(last_frame) = last_frame {
             surface.frames.push_front(last_frame.clone());
         }
