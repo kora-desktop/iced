@@ -9,6 +9,9 @@ use crate::core::{
 };
 use crate::graphics::Viewport;
 
+mod cases;
+mod random;
+
 /// Twice the page each way: a page that changes all over is drawn whole.
 const WIDTH: u32 = 400;
 const HEIGHT: u32 = 320;
@@ -141,6 +144,45 @@ fn viewport(scale: f32) -> Viewport {
     Viewport::with_physical_size(Size::new(WIDTH, HEIGHT), scale)
 }
 
+/// Draws a frame into the `kept` renderer's texture and a `whole` one, and tells how they
+/// differ, if they do.
+fn differs(
+    kept: &mut Renderer,
+    whole: &mut Renderer,
+    viewport: &Viewport,
+    background: Color,
+    draw: impl Fn(&mut Renderer),
+) -> Option<String> {
+    let logical = Rectangle::with_size(viewport.logical_size());
+    let width = viewport.physical_width();
+
+    kept.reset(logical);
+    draw(kept);
+    let pixels = kept.screenshot_kept(viewport, background);
+
+    whole.reset(logical);
+    draw(whole);
+    let expected = whole.screenshot(viewport, background);
+
+    let apart: Vec<_> = pixels
+        .chunks(4)
+        .zip(expected.chunks(4))
+        .enumerate()
+        .filter(|(_, (a, b))| a != b)
+        .map(|(index, _)| (index as u32 % width, index as u32 / width))
+        .collect();
+
+    (!apart.is_empty()).then(|| {
+        format!(
+            "{} pixels differ, from {:?} to {:?} (drawn again: {:?})",
+            apart.len(),
+            apart.first(),
+            apart.last(),
+            kept.drawn_region,
+        )
+    })
+}
+
 /// Draws `steps` frames into the kept texture and checks each against a whole frame; returns
 /// where each was drawn again.
 fn kept_frames_match(
@@ -164,31 +206,14 @@ fn kept_windows_match(
 
     for step in steps {
         let (viewport, background) = window(step);
-        let logical = Rectangle::with_size(viewport.logical_size());
-        let width = viewport.physical_width();
-
-        kept.reset(logical);
-        scene(&mut kept, step);
-        let pixels = kept.screenshot_kept(&viewport, background);
+        let apart = differs(&mut kept, &mut whole, &viewport, background, |renderer| {
+            scene(renderer, step);
+        });
         regions.push(kept.drawn_region);
-
-        whole.reset(logical);
-        scene(&mut whole, step);
-        let expected = whole.screenshot(&viewport, background);
-
-        let apart = pixels
-            .chunks(4)
-            .zip(expected.chunks(4))
-            .enumerate()
-            .filter(|(_, (a, b))| a != b)
-            .map(|(index, _)| (index as u32 % width, index as u32 / width))
-            .collect::<Vec<_>>();
         assert!(
-            apart.is_empty(),
-            "step {step}: {} pixels differ, first at {:?} (drawn again: {:?})",
-            apart.len(),
-            apart.first(),
-            kept.drawn_region,
+            apart.is_none(),
+            "step {step}: {}",
+            apart.unwrap_or_default()
         );
     }
 
@@ -318,201 +343,6 @@ fn a_frame_on_an_opaque_background_is_drawn_again_in_part() {
 
     assert_eq!(regions[0], None);
     assert!(regions[1..].iter().all(partial), "{regions:?}");
-}
-
-/// A small, seeded random source, so a failure repeats.
-struct Dice(u64);
-
-impl Dice {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n
-    }
-
-    fn unit(&mut self) -> f32 {
-        (self.below(1000) as f32) / 1000.0
-    }
-
-    fn color(&mut self) -> Color {
-        Color::from_rgba(
-            self.unit(),
-            self.unit(),
-            self.unit(),
-            0.3 + 0.7 * self.unit(),
-        )
-    }
-
-    fn rectangle(&mut self) -> Rectangle {
-        // Fractional places and sizes, so damage lands between pixels too.
-        Rectangle::new(
-            Point::new(
-                self.unit() * (WIDTH as f32 - 20.0) - 10.0,
-                self.unit() * (HEIGHT as f32 - 20.0) - 10.0,
-            ),
-            Size::new(4.0 + self.unit() * 120.0, 4.0 + self.unit() * 90.0),
-        )
-    }
-}
-
-/// One thing on the screen.
-#[derive(Debug, Clone)]
-enum Item {
-    Quad {
-        bounds: Rectangle,
-        color: Color,
-        radius: f32,
-        shadow: f32,
-    },
-    Text {
-        at: Point,
-        words: &'static str,
-    },
-    /// Its items clipped to `bounds` and moved by `by`.
-    Layer {
-        bounds: Rectangle,
-        by: Vector,
-        items: Vec<Item>,
-    },
-}
-
-impl Item {
-    fn random(dice: &mut Dice, depth: u32) -> Self {
-        match dice.below(if depth < 2 { 5 } else { 3 }) {
-            0 | 1 => Self::Quad {
-                bounds: dice.rectangle(),
-                color: dice.color(),
-                radius: [0.0, 3.0, 9.5][dice.below(3) as usize],
-                shadow: [0.0, 0.0, 6.0][dice.below(3) as usize],
-            },
-            2 => Self::Text {
-                at: Point::new(dice.unit() * 300.0, dice.unit() * 280.0),
-                words: ["Salt", "Grain 42", "Keepers"][dice.below(3) as usize],
-            },
-            _ => Self::Layer {
-                bounds: dice.rectangle(),
-                by: Vector::new(dice.unit() * 6.0 - 3.0, dice.unit() * 6.0 - 3.0),
-                items: (0..1 + dice.below(3))
-                    .map(|_| Self::random(dice, depth + 1))
-                    .collect(),
-            },
-        }
-    }
-
-    /// Changes one thing about it, as an animation or a script does from frame to frame.
-    fn mutate(&mut self, dice: &mut Dice) {
-        match self {
-            Self::Quad {
-                bounds,
-                color,
-                radius,
-                ..
-            } => match dice.below(3) {
-                0 => *bounds = *bounds + Vector::new(dice.unit() * 4.0 - 2.0, dice.unit() * 3.0),
-                1 => *color = dice.color(),
-                _ => *radius = dice.unit() * 10.0,
-            },
-            Self::Text { at, .. } => *at += Vector::new(dice.unit() * 5.0 - 2.5, 1.0),
-            Self::Layer { by, items, .. } => {
-                if dice.below(2) == 0 {
-                    *by += Vector::new(dice.unit() * 2.0 - 1.0, dice.unit() * 2.0 - 1.0);
-                } else {
-                    let at = dice.below(items.len() as u64) as usize;
-                    items[at].mutate(dice);
-                }
-            }
-        }
-    }
-
-    fn draw(&self, renderer: &mut Renderer) {
-        match self {
-            Self::Quad {
-                bounds,
-                color,
-                radius,
-                shadow,
-            } => renderer.fill_quad(
-                Quad {
-                    bounds: *bounds,
-                    border: Border::default().rounded(*radius),
-                    shadow: Shadow {
-                        color: Color::from_rgba(0.0, 0.0, 0.0, 0.4),
-                        offset: Vector::new(1.0, 2.0),
-                        blur_radius: *shadow,
-                        ..Shadow::default()
-                    },
-                    ..Quad::default()
-                },
-                *color,
-            ),
-            Self::Text { at, words } => text(renderer, words, *at, Alignment::Default),
-            Self::Layer { bounds, by, items } => {
-                renderer.with_layer(*bounds, |renderer| {
-                    renderer.with_translation(*by, |renderer| {
-                        items.iter().for_each(|item| item.draw(renderer));
-                    });
-                });
-            }
-        }
-    }
-}
-
-/// Random scenes, each frame a few random changes from the last, drawn again only where they
-/// changed and drawn whole, compared pixel for pixel.
-fn random_frames_match(scale: f32) {
-    for seed in 1..=12_u64 {
-        let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let mut scene: Vec<Item> = (0..4 + dice.below(8))
-            .map(|_| Item::random(&mut dice, 0))
-            .collect();
-        let mut scenes = vec![scene.clone()];
-        for _ in 1..12 {
-            for _ in 0..1 + dice.below(2) {
-                match dice.below(8) {
-                    0 => scene.push(Item::random(&mut dice, 0)),
-                    1 if scene.len() > 1 => {
-                        let at = dice.below(scene.len() as u64) as usize;
-                        drop(scene.remove(at));
-                    }
-                    // Some frames change nothing.
-                    2 => {}
-                    _ => {
-                        let at = dice.below(scene.len() as u64) as usize;
-                        scene[at].mutate(&mut dice);
-                    }
-                }
-            }
-            scenes.push(scene.clone());
-        }
-
-        let regions = kept_frames_match(
-            |renderer, step| scenes[step].iter().for_each(|item| item.draw(renderer)),
-            0..scenes.len(),
-            scale,
-            Color::WHITE,
-        );
-        assert!(
-            regions[1..].iter().any(partial),
-            "seed {seed}: no frame was drawn in part: {regions:?}"
-        );
-    }
-}
-
-#[test]
-#[ignore = "needs a GPU adapter"]
-fn random_changes_drawn_again_in_part_match_frames_drawn_whole() {
-    random_frames_match(1.0);
-}
-
-#[test]
-#[ignore = "needs a GPU adapter"]
-fn random_changes_at_a_fractional_scale_match_frames_drawn_whole() {
-    random_frames_match(1.25);
 }
 
 /// A card whose shadow reaches far outside `bounds`.

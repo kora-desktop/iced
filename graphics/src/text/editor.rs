@@ -11,7 +11,7 @@ use cosmic_text::Edit as _;
 
 use std::borrow::Cow;
 use std::fmt;
-use std::sync::{self, Arc, RwLock};
+use std::sync::{self, Arc, OnceLock, RwLock};
 
 /// A multi-line text editor.
 #[derive(Debug, PartialEq)]
@@ -31,6 +31,8 @@ struct Internal {
     hint: bool,
     hint_factor: f32,
     version: text::Version,
+    /// Around everything it draws, once asked for.
+    ink: OnceLock<Option<Rectangle>>,
 }
 
 impl Editor {
@@ -42,6 +44,17 @@ impl Editor {
     /// Returns the buffer of the [`Editor`].
     pub fn buffer(&self) -> &cosmic_text::Buffer {
         buffer_from_editor(&self.internal().editor)
+    }
+
+    /// Around everything the [`Editor`] draws, in its buffer's units from its top left
+    /// corner.
+    pub(super) fn ink(&self) -> Option<Rectangle> {
+        *self.internal().ink.get_or_init(|| {
+            text::font_system()
+                .write()
+                .expect("Write font system")
+                .ink(self.buffer())
+        })
     }
 
     /// Creates a [`Weak`] reference to the [`Editor`].
@@ -77,6 +90,8 @@ impl Editor {
             .write()
             .expect("Write to cursor cache")
             .take();
+
+        internal.ink = OnceLock::new();
 
         let result = f(&mut internal);
 
@@ -144,6 +159,7 @@ impl editor::Editor for Editor {
         Editor(Some(Arc::new(Internal {
             editor: cosmic_text::Editor::new(buffer),
             version: font_system.version(),
+            ink: OnceLock::new(),
             ..Default::default()
         })))
     }
@@ -850,6 +866,8 @@ impl editor::Editor for Editor {
         let mut internal =
             Arc::try_unwrap(editor).expect("Editor cannot have multiple strong references");
 
+        internal.ink = OnceLock::new();
+
         let mut font_system = text::font_system().write().expect("Write font system");
 
         let letter_spacing = internal.letter_spacing;
@@ -1057,6 +1075,7 @@ impl Default for Internal {
             hint: false,
             hint_factor: 1.0,
             version: text::Version::default(),
+            ink: OnceLock::new(),
         }
     }
 }
@@ -1086,11 +1105,11 @@ impl Weak {
 }
 
 impl PartialEq for Weak {
+    /// The same editor, still alive and unchanged: two editors can look alike to
+    /// [`Internal`]'s equality and hold different text. One that changes moves, and the weak
+    /// reference keeps its old address from being reused.
     fn eq(&self, other: &Self) -> bool {
-        match (self.raw.upgrade(), other.raw.upgrade()) {
-            (Some(p1), Some(p2)) => p1 == p2,
-            _ => false,
-        }
+        self.raw.strong_count() > 0 && sync::Weak::ptr_eq(&self.raw, &other.raw)
     }
 }
 
