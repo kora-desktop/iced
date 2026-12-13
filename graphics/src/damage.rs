@@ -56,8 +56,7 @@ pub fn group(mut damage: Vec<Rectangle>, bounds: Rectangle) -> Vec<Rectangle> {
     let mut output = Vec::new();
     let mut scaled = damage
         .into_iter()
-        .filter_map(|region| region.intersection(&bounds))
-        .filter(|region| region.width >= 1.0 && region.height >= 1.0);
+        .filter_map(|region| region.intersection(&bounds));
 
     if let Some(mut current) = scaled.next() {
         for region in scaled {
