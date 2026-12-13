@@ -64,7 +64,7 @@ fn check(
         .filter(|step| {
             let (viewport, background) = window(*step);
             let apart = differs(&mut kept, &mut whole, &viewport, background, |r| {
-                scene(r, *step)
+                scene(r, *step);
             });
             if let Some(apart) = &apart {
                 println!("{name}: step {step}: {apart}");
