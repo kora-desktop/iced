@@ -35,6 +35,9 @@ jobs:
           rustup toolchain install 1.95.0 --profile minimal --target aarch64-apple-ios-sim
           rustup default 1.95.0
       - uses: Swatinem/rust-cache@v2
+      # Apps take iced's default features; the demo turns them off.
+      - name: Check iced with default features
+        run: cargo check --locked -p iced --target aarch64-apple-ios-sim
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Build, run and drive the demo

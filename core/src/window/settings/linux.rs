@@ -42,4 +42,10 @@ pub struct PlatformSpecific {
     /// the compositor keeps the parent's focus and input on it until it closes.
     /// Ignored on X11 and on compositors without the global.
     pub wayland_modal: bool,
+
+    /// Wayland-only: show the window as a picture-in-picture surface (`xdg_wm_pip_v1`), which
+    /// the compositor keeps small, in a corner and above every window. It has no title bar
+    /// and no minimize, maximize or fullscreen; `window::drag` moves it. An ordinary window
+    /// on X11 and on compositors without the global.
+    pub picture_in_picture: bool,
 }
