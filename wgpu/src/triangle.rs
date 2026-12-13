@@ -1029,7 +1029,12 @@ impl Layer {
             belt,
             &staged.solid_uniforms,
         );
-        write(&mut self.gradient.vertices, encoder, belt, &staged.gradients);
+        write(
+            &mut self.gradient.vertices,
+            encoder,
+            belt,
+            &staged.gradients,
+        );
         write(
             &mut self.gradient.uniforms,
             encoder,

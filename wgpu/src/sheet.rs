@@ -48,9 +48,10 @@ pub struct Plan {
 /// pixels. Returns where its corner lands.
 pub fn shares(picture: &Picture, scale_factor: f32) -> Option<(i32, i32)> {
     let blurs = !picture.filters.is_empty()
-        && picture.filters.iter().all(|step| {
-            matches!(step, Step::Blur(sigma) if sigma * scale_factor <= MAX_SIGMA)
-        });
+        && picture
+            .filters
+            .iter()
+            .all(|step| matches!(step, Step::Blur(sigma) if sigma * scale_factor <= MAX_SIGMA));
 
     (blurs
         && picture.blend == Blend::Normal

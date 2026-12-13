@@ -49,6 +49,35 @@ impl Span {
             each(start..start + length, row * length..(row + 1) * length);
         }
     }
+
+    /// The pixels of a picture `width` wide it spans.
+    fn copy(self, pixels: &[u8], width: usize) -> Vec<u8> {
+        let mut kept = Vec::with_capacity((self.right - self.left) * (self.bottom - self.top) * 4);
+        self.rows(width, |there, _| kept.extend_from_slice(&pixels[there]));
+        kept
+    }
+
+    /// The pixels of `bounds`, when they are whole and all inside.
+    fn part(self, bounds: Rectangle) -> Option<Self> {
+        let edges = [
+            bounds.x,
+            bounds.y,
+            bounds.x + bounds.width,
+            bounds.y + bounds.height,
+        ];
+        if edges.iter().any(|edge| *edge < 0.0 || edge.fract() != 0.0) {
+            return None;
+        }
+        let [left, top, right, bottom] = edges.map(|edge| edge as usize);
+
+        (left >= self.left && top >= self.top && right <= self.right && bottom <= self.bottom)
+            .then_some(Self {
+                left,
+                top,
+                right,
+                bottom,
+            })
+    }
 }
 
 impl Covers {
@@ -139,14 +168,73 @@ impl Covers {
             }
         } else {
             draw(pixels, path);
-            let mut kept =
-                Vec::with_capacity((within.right - within.left) * (within.bottom - within.top) * 4);
-            within.rows(width, |there, _| {
-                kept.extend_from_slice(&pixels.data_mut()[there]);
-            });
-            cover.pixels = Some(kept);
+            cover.pixels = Some(within.copy(pixels.data_mut(), width));
         }
         self.kept.push(cover);
+    }
+
+    /// Fills what `path` covers of `part` alone, when that is whole pixels it hides. Returns
+    /// whether it did.
+    pub fn fill_part(
+        &mut self,
+        pixels: &mut tiny_skia::PixmapMut<'_>,
+        path: &tiny_skia::Path,
+        paint: &tiny_skia::Paint<'static>,
+        rule: tiny_skia::FillRule,
+        transformation: Transformation,
+        part: Rectangle,
+    ) -> bool {
+        let Some((_, within)) = covers(pixels, path, paint, transformation) else {
+            return false;
+        };
+        let Some(part) = within.part(part) else {
+            return false;
+        };
+        let Some(found) = self.kept.iter().position(|cover| {
+            cover.within == within
+                && cover.transformation == transformation
+                && cover.path == *path
+                && cover.paint == *paint
+        }) else {
+            return false;
+        };
+        let mut cover = self.kept.remove(found);
+        cover.used = self.frame;
+
+        let (width, height) = (pixels.width(), pixels.height());
+        if cover.pixels.is_none()
+            && let Some(mut whole) = tiny_skia::Pixmap::new(width, height)
+        {
+            let transform = crate::engine::into_transform(transformation);
+            whole.fill_path(
+                &crate::curve::fine(path, transform),
+                paint,
+                rule,
+                transform,
+                None,
+            );
+            cover.pixels = Some(within.copy(whole.data(), width as usize));
+        }
+
+        let drawn = cover.pixels.is_some();
+        if let Some(kept) = &cover.pixels {
+            let here = Span {
+                left: part.left - within.left,
+                top: part.top - within.top,
+                right: part.right - within.left,
+                bottom: part.bottom - within.top,
+            };
+            let mut from = Vec::with_capacity(here.bottom - here.top);
+            here.rows(within.right - within.left, |row, _| from.push(row));
+            let mut rows = from.into_iter();
+            part.rows(width as usize, |there, _| {
+                if let Some(row) = rows.next() {
+                    pixels.data_mut()[there].copy_from_slice(&kept[row]);
+                }
+            });
+        }
+        self.kept.push(cover);
+        drawn
     }
 }
 
@@ -278,6 +366,48 @@ mod tests {
                 assert!(frames[0] == frames[1], "{end:?} {rect:?}");
                 assert!(frames[0] == frames[2], "{end:?} {rect:?}");
             }
+        }
+    }
+
+    #[test]
+    fn a_part_of_a_kept_gradient_is_that_part_of_it() {
+        let last = tiny_skia::Color::from_rgba8(20, 220, 120, 255);
+        let paint = gradient((240.0, 170.0), last);
+        let path = tiny_skia::PathBuilder::from_rect(
+            tiny_skia::Rect::from_ltrb(10.3, -7.1, 240.9, 180.7).expect("a rectangle"),
+        );
+        let part = Rectangle::new([40.0, 30.0].into(), crate::core::Size::new(200.0, 111.0));
+        let out = Rectangle::new([10.0, 30.0].into(), crate::core::Size::new(200.0, 111.0));
+        let halves = Rectangle::new([40.5, 30.0].into(), crate::core::Size::new(200.0, 111.0));
+        let ground = [40, 200, 90, 255];
+
+        let mut covers = Covers::default();
+        let mut whole = tiny_skia::Pixmap::new(400, 300).expect("a picture");
+        let mut pixmap = whole.clone();
+        pixmap.fill(tiny_skia::Color::from_rgba8(40, 200, 90, 255));
+        let scale = Transformation::scale(1.5);
+        let rule = tiny_skia::FillRule::Winding;
+
+        let mut fill = |covers: &mut Covers, bounds| {
+            covers.fill_part(&mut pixmap.as_mut(), &path, &paint, rule, scale, bounds)
+        };
+        assert!(!fill(&mut covers, part), "nothing is kept yet");
+        covers.fill(&mut whole.as_mut(), &path, &paint, rule, scale);
+        assert!(!fill(&mut covers, out));
+        assert!(!fill(&mut covers, halves));
+        assert!(fill(&mut covers, part));
+        assert!(fill(&mut covers, part));
+
+        for (index, (drawn, whole)) in pixmap
+            .data()
+            .chunks(4)
+            .zip(whole.data().chunks(4))
+            .enumerate()
+        {
+            let (x, y) = (index % 400, index / 400);
+            let inside = (40..240).contains(&x) && (30..141).contains(&y);
+            let expected = if inside { whole } else { &ground[..] };
+            assert_eq!(drawn, expected, "at {x}, {y}");
         }
     }
 
