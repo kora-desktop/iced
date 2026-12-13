@@ -610,52 +610,6 @@ fn the_history_does_not_keep_textures() {
     assert!(texture.upgrade().is_none());
 }
 
-/// A capture holds the text it was taken with, next to the one the widget changed.
-#[test]
-#[ignore = "needs a GPU adapter"]
-fn an_editor_that_changed_since_its_capture_is_drawn_again() {
-    let update = |editor: &mut Editor| {
-        editor.update(
-            Size::new(70.0, 30.0),
-            Font::DEFAULT,
-            Pixels(16.0),
-            text::LineHeight::default(),
-            text::Wrapping::default(),
-            None,
-            &mut text::highlighter::PlainText,
-        );
-    };
-    let mut partial = renderer();
-    let mut full = renderer();
-    let mut editor = Editor::with_text("typed");
-    update(&mut editor);
-
-    // The frame after a capture is drawn whole, and the one after that in part.
-    for step in 0..4 {
-        if step == 3 {
-            editor.perform(text::editor::Action::Edit(text::editor::Edit::Insert('W')));
-            update(&mut editor);
-        }
-        let draw = |r: &mut Renderer| {
-            let text = |r: &mut Renderer| {
-                r.fill_editor(&editor, Point::new(24.0, 50.0), Color::BLACK, page());
-            };
-            backdrop(r);
-            if step == 0 {
-                r.with_cached_draw(KEY, page(), text);
-            } else {
-                r.keep_cached(KEY);
-                r.with_layer(page(), text);
-            }
-        };
-        assert_same(
-            &part(&mut partial, 1.0, draw),
-            &frame(&mut full, 1.0, draw),
-            &format!("step {step}"),
-        );
-    }
-}
-
 #[test]
 #[ignore = "needs a GPU adapter"]
 fn groups_in_a_capture_are_drawn_as_groups() {

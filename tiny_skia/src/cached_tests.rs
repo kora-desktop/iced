@@ -572,7 +572,10 @@ fn an_editor_that_changed_since_its_capture_is_drawn_again() {
     editor.perform(text::editor::Action::Edit(text::editor::Edit::Insert('W')));
     update(&mut editor);
 
-    let _ = frame(&mut partial, 1.0, |r| draw(r, &editor));
+    let _ = frame(&mut partial, 1.0, |r| {
+        r.keep_cached(KEY);
+        draw(r, &editor);
+    });
     let shown = before
         .iter()
         .flat_map(|layer| layer.text.iter().flat_map(crate::layer::Item::as_slice));
