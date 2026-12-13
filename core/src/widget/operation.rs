@@ -32,6 +32,22 @@ pub struct PaintedOffset(pub Vector);
 /// visible.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Hidden;
+
+/// Asks an operation, through [`Operation::custom`], whether it takes the
+/// nodes given to [`Operation::accessible`]. Most operations drop them, so a
+/// widget whose nodes cost something to make, such as the blocks of a long
+/// page, asks with [`ReadsAccessible::asked`] first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReadsAccessible(pub bool);
+
+impl ReadsAccessible {
+    /// Whether `operation` takes accessible nodes.
+    pub fn asked<T>(operation: &mut dyn Operation<T>) -> bool {
+        let mut reads = Self::default();
+        operation.custom(None, Rectangle::default(), &mut reads);
+        reads.0
+    }
+}
 use std::marker::PhantomData;
 use std::sync::Arc;
 
