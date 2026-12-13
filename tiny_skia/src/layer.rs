@@ -430,18 +430,16 @@ impl Layer {
             &previous.quads,
             &current.quads,
             |(quad, _)| {
-                let Some(bounds) = quad.bounds.expand(1.0).intersection(&layer_bounds) else {
-                    return vec![];
-                };
-
-                vec![if quad.shadow.color.a > 0.0 {
-                    bounds.expand(
+                // The shadow of a quad outside the layer can still reach into it.
+                let mut bounds = quad.bounds.expand(1.0);
+                if quad.shadow.color.a > 0.0 {
+                    bounds = bounds.expand(
                         quad.shadow.offset.x.abs().max(quad.shadow.offset.y.abs())
                             + crate::shadow::reach(&quad.shadow),
-                    )
-                } else {
-                    bounds
-                }]
+                    );
+                }
+
+                bounds.intersection(&layer_bounds).into_iter().collect()
             },
             |(quad_a, background_a), (quad_b, background_b)| {
                 quad_a == quad_b && background_a == background_b
