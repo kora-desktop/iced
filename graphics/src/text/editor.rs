@@ -71,19 +71,7 @@ impl Editor {
     fn take_internal(&mut self) -> Internal {
         let editor = self.0.take().expect("Editor should always be initialized");
 
-        Arc::try_unwrap(editor).unwrap_or_else(|shared| Internal {
-            editor: shared.editor.clone(),
-            selection: RwLock::default(),
-            font: shared.font,
-            letter_spacing_px: shared.letter_spacing_px,
-            letter_spacing: shared.letter_spacing,
-            bounds: shared.bounds,
-            topmost_line_changed: shared.topmost_line_changed,
-            hint: shared.hint,
-            hint_factor: shared.hint_factor,
-            version: shared.version,
-            settled: shared.settled,
-        })
+        Arc::try_unwrap(editor).unwrap_or_else(|shared| shared.with_editor(shared.editor.clone()))
     }
 
     fn with_internal_mut<T>(&mut self, f: impl FnOnce(&mut Internal) -> T) -> T {
@@ -1100,6 +1088,23 @@ impl Default for Internal {
 }
 
 impl Internal {
+    /// The same settings around another text.
+    fn with_editor(&self, editor: cosmic_text::Editor<'static>) -> Self {
+        Self {
+            editor,
+            selection: RwLock::default(),
+            font: self.font,
+            letter_spacing_px: self.letter_spacing_px,
+            letter_spacing: self.letter_spacing,
+            bounds: self.bounds,
+            topmost_line_changed: self.topmost_line_changed,
+            hint: self.hint,
+            hint_factor: self.hint_factor,
+            version: self.version,
+            settled: self.settled,
+        }
+    }
+
     /// Whether `update` has nothing to do for these values.
     fn is_laid_out(
         &self,
@@ -1155,6 +1160,40 @@ impl Weak {
     /// Tries to update the reference into an [`Editor`].
     pub fn upgrade(&self) -> Option<Editor> {
         self.raw.upgrade().map(Some).map(Editor)
+    }
+
+    /// Copies the lines the [`Editor`] shows now, to draw them later.
+    ///
+    /// While something holds the [`Editor`] itself, its next change copies the whole text.
+    pub fn visible(&self) -> Option<Editor> {
+        let shared = self.raw.upgrade()?;
+        let buffer = buffer_from_editor(&shared.editor);
+        let scroll = buffer.scroll();
+        let end = buffer
+            .layout_runs()
+            .last()
+            .map_or(scroll.line, |run| run.line_i + 1);
+        let (width, height) = buffer.size();
+
+        let mut visible = cosmic_text::Buffer::new_empty(buffer.metrics());
+        visible.set_size(
+            text::font_system()
+                .write()
+                .expect("Write font system")
+                .raw(),
+            width,
+            height,
+        );
+        visible.lines = buffer
+            .lines
+            .get(scroll.line..end)
+            .unwrap_or_default()
+            .to_vec();
+        visible.set_scroll(cosmic_text::Scroll { line: 0, ..scroll });
+
+        Some(Editor(Some(Arc::new(
+            shared.with_editor(cosmic_text::Editor::new(visible)),
+        ))))
     }
 }
 
@@ -1457,6 +1496,11 @@ where
     }
 }
 
+/// Held by a test that loads a font, or that needs none loaded while it runs: a new font lays
+/// out every text again.
+#[cfg(test)]
+static FONTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1489,7 +1533,45 @@ mod tests {
     }
 
     #[test]
+    fn the_visible_copy_shows_the_same_without_the_rest_of_the_text() {
+        let shown = |editor: &Editor| {
+            editor
+                .buffer()
+                .layout_runs()
+                .map(|run| {
+                    format!(
+                        "{} {} {:?} {:?}",
+                        run.line_top, run.line_y, run.text, run.glyphs
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let text: String = (0..500)
+            .map(|line| format!("{line} {SENTENCE}\n"))
+            .collect();
+
+        for text in ["", text.as_str()] {
+            let mut editor = Editor::with_text(text);
+            for lines in [0, 3, 100, 2000, -50] {
+                editor.perform(Action::Scroll { lines });
+                update(
+                    &mut editor,
+                    Size::new(NARROW, 4.5 * LINE_HEIGHT),
+                    &mut PlainText,
+                );
+                let visible = editor.downgrade().visible().expect("alive");
+
+                assert_eq!(shown(&visible), shown(&editor), "scrolled by {lines}");
+                assert_eq!(visible.bounds(), editor.bounds());
+                assert!(visible.buffer().lines.len() <= 6);
+                assert_eq!(Arc::strong_count(editor.internal()), 1, "shared");
+            }
+        }
+    }
+
+    #[test]
     fn weak_references_to_contents_that_changed_differ() {
+        let _fonts = FONTS.lock().unwrap_or_else(sync::PoisonError::into_inner);
         let bounds = Size::new(NARROW, 4.0 * LINE_HEIGHT);
         let mut editor = Editor::with_text(SENTENCE);
         update(&mut editor, bounds, &mut PlainText);
@@ -1981,5 +2063,260 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+/// Compares an editor that skips the layouts it can with one that never does.
+#[cfg(test)]
+mod skipped_layout_tests {
+    use super::*;
+    use crate::core::text::editor::{Editor as _, Motion};
+    use crate::core::text::highlighter;
+    use crate::core::{Color, font};
+    use std::ops::Range;
+
+    /// Colours every word that starts with "w" and makes lines that start with '#' taller.
+    struct Marks {
+        line: usize,
+        changes: Vec<usize>,
+    }
+
+    impl Highlighter for Marks {
+        type Settings = ();
+        type Highlight = bool;
+        type Iterator<'a> = std::vec::IntoIter<(Range<usize>, bool)>;
+
+        fn new(_: &()) -> Self {
+            Self {
+                line: 0,
+                changes: Vec::new(),
+            }
+        }
+        fn update(&mut self, _: &()) {}
+        fn change_line(&mut self, line: usize) {
+            self.changes.push(line);
+            self.line = self.line.min(line);
+        }
+        fn highlight_line(&mut self, line: &str) -> Self::Iterator<'_> {
+            self.line += 1;
+            let mut found = Vec::new();
+            if line.starts_with('#') {
+                found.push((0..line.len(), true));
+            } else if let Some(at) = line.find('w') {
+                found.push((at..at + 1, false));
+            }
+            found.into_iter()
+        }
+        fn current_line(&self) -> usize {
+            self.line
+        }
+        fn metrics(&self, tall: &bool) -> Option<highlighter::Metrics> {
+            tall.then_some(highlighter::Metrics {
+                size: 30.0,
+                line_height: 40.0,
+            })
+        }
+    }
+
+    fn seen(editor: &Editor) -> String {
+        use std::fmt::Write as _;
+        let buffer = editor.buffer();
+        let mut out = format!(
+            "{:?} {:?} {:?} {:?} {:?} {:?} {:?}\n",
+            buffer.metrics(),
+            buffer.scroll(),
+            buffer.size(),
+            buffer.wrap(),
+            editor.bounds(),
+            editor.min_bounds(),
+            editor.cursor(),
+        );
+        let _ = writeln!(out, "{:?}", editor.selection());
+        for run in buffer.layout_runs() {
+            let _ = write!(
+                out,
+                "{} {} {} {:?}:",
+                run.line_i, run.line_top, run.line_height, run.text
+            );
+            for glyph in run.glyphs {
+                let _ = write!(
+                    out,
+                    " {},{},{},{:?},{:?}",
+                    glyph.start, glyph.x, glyph.w, glyph.font_id, glyph.color_opt
+                );
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) as usize % n
+        }
+    }
+
+    fn action(random: &mut Random) -> Action {
+        match random.below(24) {
+            0 => Action::Edit(Edit::Insert('w')),
+            1 => Action::Edit(Edit::Insert('é')),
+            2 => Action::Edit(Edit::Enter),
+            3 => Action::Edit(Edit::Backspace),
+            4 => Action::Edit(Edit::Delete),
+            5 | 6 => Action::Edit(Edit::Undo),
+            7 | 8 => Action::Edit(Edit::Redo),
+            9 => Action::Edit(Edit::Paste(Arc::new(
+                "# tall\nwide words here\n".to_owned(),
+            ))),
+            10 => Action::Edit(Edit::Indent),
+            11 => Action::Edit(Edit::Unindent),
+            12 => Action::Edit(Edit::DeleteSurrounding {
+                before: 2,
+                after: 1,
+            }),
+            13 => Action::Scroll { lines: 3 },
+            14 => Action::Scroll { lines: -2 },
+            15 => Action::SelectAll,
+            16 => Action::SelectWord,
+            17 => Action::Select(Motion::Down),
+            18 => Action::Move(Motion::DocumentEnd),
+            19 => Action::Move(Motion::DocumentStart),
+            20 => Action::Click(Point::new(40.0, 30.0)),
+            21 => Action::Drag(Point::new(90.0, 50.0)),
+            22 => Action::Move(Motion::Up),
+            _ => Action::Select(Motion::WordRight),
+        }
+    }
+
+    /// One editor skips what it can, the other is laid out every time.
+    #[test]
+    fn skipping_a_layout_changes_nothing() {
+        let _fonts = FONTS.lock().unwrap_or_else(sync::PoisonError::into_inner);
+        let texts = [
+            "one w two three four five six seven eight nine ten\n# title\nw end",
+            "two w one three four five six seven eight nine ten\n# tiles\nw end",
+            "",
+            "line\nline\nline\nline\nline\nline\nline\nline\nline\nline\nline",
+        ];
+        let (mut skipped, mut updates) = (0, 0);
+        for seed in 1..=150_u64 {
+            let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let first = random.below(4);
+            let mut pair = [
+                Editor::with_text(texts[first]),
+                Editor::with_text(texts[first]),
+            ];
+            let mut marks = [Marks::new(&()), Marks::new(&())];
+            let (mut width, mut height) = (200.0, 80.0);
+            let (mut size, mut line, mut wrap, mut spacing, mut bold) =
+                (14.0, 20.0, Wrapping::Word, None, false);
+            let mut held = Vec::new();
+
+            for step in 0..60 {
+                match random.below(14) {
+                    0 => width = [120.0, 200.0, 4000.0][random.below(3)],
+                    1 => height = [40.0, 80.0, 400.0][random.below(3)],
+                    2 => size = [14.0, 18.0, 28.0][random.below(3)],
+                    3 => line = [20.0, 26.0][random.below(2)],
+                    4 => {
+                        wrap = [
+                            Wrapping::None,
+                            Wrapping::Word,
+                            Wrapping::Glyph,
+                            Wrapping::WordOrGlyph,
+                        ][random.below(4)];
+                    }
+                    5 => spacing = [None, Some(Pixels(2.0)), Some(Pixels(5.0))][random.below(3)],
+                    6 => bold = !bold,
+                    // Other contents, as an app swaps them under one widget.
+                    7 if random.below(4) == 0 => {
+                        let next = random.below(4);
+                        pair = [
+                            Editor::with_text(texts[next]),
+                            Editor::with_text(texts[next]),
+                        ];
+                    }
+                    // A theme change highlights from the top again.
+                    8 => marks.iter_mut().for_each(|marks| marks.line = 0),
+                    // A font loads.
+                    9 if random.below(6) == 0 => {
+                        let bytes = include_bytes!("../../fonts/Iced-Icons.ttf").as_slice();
+                        text::font_system()
+                            .write()
+                            .expect("Write font system")
+                            .load_font(Cow::Borrowed(bytes));
+                    }
+                    10..=12 => {
+                        let action = action(&mut random);
+                        pair.iter_mut()
+                            .for_each(|editor| editor.perform(action.clone()));
+                    }
+                    _ => {}
+                }
+                // A capture holds both, or lets go.
+                if random.below(3) == 0 {
+                    held = pair
+                        .iter()
+                        .filter_map(|editor| editor.downgrade().upgrade())
+                        .collect();
+                } else if random.below(5) == 0 {
+                    held.clear();
+                }
+                let font = Font {
+                    weight: if bold {
+                        font::Weight::Bold
+                    } else {
+                        font::Weight::Normal
+                    },
+                    ..Font::DEFAULT
+                };
+                for (index, (editor, marks)) in pair.iter_mut().zip(&mut marks).enumerate() {
+                    if index == 1 {
+                        editor.with_internal_mut(|internal| internal.settled = false);
+                    }
+                    let before = editor.downgrade();
+                    editor.set_letter_spacing(spacing);
+                    editor.update(
+                        Size::new(width, height),
+                        font,
+                        Pixels(size),
+                        LineHeight::Absolute(Pixels(line)),
+                        wrap,
+                        Some(2.0),
+                        marks,
+                    );
+                    if index == 0 {
+                        updates += 1;
+                        skipped += usize::from(before == editor.downgrade());
+                    }
+                }
+                assert_eq!(
+                    seen(&pair[0]),
+                    seen(&pair[1]),
+                    "seed {seed}, step {step}, laid out"
+                );
+                for (editor, marks) in pair.iter_mut().zip(&mut marks) {
+                    editor.highlight(font, marks, |tall| highlighter::Format {
+                        color: (!tall).then_some(Color::WHITE),
+                        ..highlighter::Format::default()
+                    });
+                }
+                assert_eq!(
+                    seen(&pair[0]),
+                    seen(&pair[1]),
+                    "seed {seed}, step {step}, highlighted"
+                );
+                assert_eq!(
+                    marks[0].changes, marks[1].changes,
+                    "seed {seed}, step {step}"
+                );
+            }
+        }
+        assert!(skipped > 1000, "skipped {skipped} of {updates} layouts");
     }
 }

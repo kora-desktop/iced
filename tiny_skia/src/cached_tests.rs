@@ -445,6 +445,57 @@ fn a_capture_keeps_the_text_of_widgets_that_are_gone() {
 }
 
 #[test]
+fn a_capture_holds_only_the_lines_a_long_text_shows() {
+    let mut cached = renderer();
+    let text: String = (0..2000).map(|line| format!("{line}\n")).collect();
+    let mut editor = Editor::with_text(&text);
+    // The first layout gives the lines the height that scrolling counts in.
+    for lines in [0, 900] {
+        editor.perform(text::editor::Action::Scroll { lines });
+        editor.update(
+            Size::new(70.0, 50.0),
+            Font::DEFAULT,
+            Pixels(16.0),
+            text::LineHeight::default(),
+            text::Wrapping::default(),
+            None,
+            &mut text::highlighter::PlainText,
+        );
+    }
+    assert!(editor.buffer().scroll().line > 800);
+    let draw =
+        |r: &mut Renderer| r.fill_editor(&editor, Point::new(24.0, 30.0), Color::BLACK, page());
+
+    let plain = frame(&mut cached, 1.0, draw);
+    let _ = frame(&mut cached, 1.0, |r| r.with_cached_draw(KEY, page(), draw));
+    {
+        let super::State::Recorded(recorded) = &*cached.cached.kept[&KEY]
+            .content
+            .state
+            .lock()
+            .expect("Read a capture")
+        else {
+            panic!("the capture was drawn already");
+        };
+        let lines: Vec<_> = recorded
+            .layers
+            .iter()
+            .flat_map(|layer| layer.text.iter().flat_map(crate::layer::Item::as_slice))
+            .filter_map(|text| match text {
+                crate::graphics::Text::Editor { editor, .. } => editor.upgrade(),
+                _ => None,
+            })
+            .map(|editor| editor.buffer().lines.len())
+            .collect();
+        assert!(matches!(lines[..], [1..=5]), "{lines:?}");
+    }
+
+    let kept = frame(&mut cached, 1.0, |r| r.draw_cached(KEY, page(), 1.0));
+    let furthest = kept.iter().zip(&plain).map(|(a, b)| a.abs_diff(*b)).max();
+    assert!(furthest.is_some_and(|by| by <= 2), "{furthest:?} apart");
+}
+
+#[test]
 fn a_capture_is_freed_after_a_frame_without_it() {
     let mut cached = renderer();
     assert!(!cached.is_cached(KEY));
@@ -993,4 +1044,61 @@ fn a_turned_layer_leaves_no_trail() {
             &format!("step {step}"),
         );
     }
+}
+
+/// Keeping captures that nothing draws any more takes no more memory with each frame.
+#[test]
+fn captures_are_held_only_while_they_are_kept() {
+    let mut cached = renderer();
+    // A box that moves, so every frame has something to draw.
+    let mut at = 0.0_f32;
+    let mut moves = |r: &mut Renderer| {
+        at = (at + 1.0) % 50.0;
+        fill(r, rectangle(at, 0.0, 9.0, 9.0), 0.0, Color::BLACK);
+    };
+    let _ = frame(&mut cached, 1.0, |r| {
+        for key in 0..20 {
+            r.with_cached_draw(key, page(), content);
+        }
+    });
+    // Drawn once, so each holds its pixels.
+    let _ = frame(&mut cached, 1.0, |r| {
+        for key in 0..20 {
+            r.draw_cached(key, page(), 1.0);
+        }
+    });
+    let held = |r: &Renderer| {
+        let kept = &r.cached.kept;
+        let bytes: usize = kept
+            .values()
+            .map(
+                |kept| match &*kept.content.state.lock().expect("Read a capture") {
+                    super::State::Drawn(picture) => picture.pixmap.data().len(),
+                    _ => 0,
+                },
+            )
+            .sum();
+        (kept.len(), r.cached.replaced.len(), bytes)
+    };
+    let first = held(&cached);
+    for _ in 0..500 {
+        let _ = frame(&mut cached, 1.0, |r| {
+            moves(r);
+            (0..20).for_each(|key| r.keep_cached(key));
+        });
+    }
+    assert_eq!(held(&cached), first);
+    let _ = frame(&mut cached, 1.0, |r| {
+        moves(r);
+        (0..5).for_each(|key| r.keep_cached(key));
+    });
+    assert_eq!(held(&cached).0, 5);
+    let _ = frame(&mut cached, 1.0, &mut moves);
+    assert_eq!(held(&cached), (0, 0, 0));
+    // A key that was never captured holds nothing.
+    let _ = frame(&mut cached, 1.0, |r| {
+        moves(r);
+        (0..9).for_each(|key| r.keep_cached(key));
+    });
+    assert_eq!(held(&cached), (0, 0, 0));
 }

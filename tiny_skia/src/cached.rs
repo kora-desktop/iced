@@ -74,10 +74,14 @@ enum Pinned {
 }
 
 impl Pinned {
-    fn new(text: &Text) -> Option<Self> {
+    fn new(text: &mut Text) -> Option<Self> {
         match text {
             Text::Paragraph { paragraph, .. } => paragraph.upgrade().map(Self::Paragraph),
-            Text::Editor { editor, .. } => editor.upgrade().map(Self::Editor),
+            Text::Editor { editor, .. } => {
+                let visible = editor.visible()?;
+                *editor = visible.downgrade();
+                Some(Self::Editor(visible))
+            }
             Text::Raw { raw, .. } => raw.buffer.upgrade().map(Self::Buffer),
             Text::Cached { .. } => None,
         }
@@ -103,11 +107,11 @@ impl fmt::Debug for Content {
 
 impl Content {
     /// Captures what `layers` draw in `bounds`.
-    fn new(bounds: Rectangle, layers: Vec<Layer>, groups: Groups) -> Self {
+    fn new(bounds: Rectangle, mut layers: Vec<Layer>, groups: Groups) -> Self {
         let pinned = layers
-            .iter()
+            .iter_mut()
             .flat_map(|layer| {
-                let text = layer.text.iter().flat_map(Item::as_slice);
+                let text = layer.text.iter_mut().flat_map(Item::make_mut);
                 let cached = layer.cached.iter();
                 text.filter_map(Pinned::new)
                     .chain(cached.filter_map(|cached| cached.content.upgrade().map(Pinned::Cached)))
