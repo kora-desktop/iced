@@ -204,3 +204,38 @@ fn a_halved_wide_blur_matches_the_full_one() {
     assert_eq!(pixel(&halved, 2, 16), pixel(&full, 2, 16));
     assert_eq!(pixel(&halved, 6, 16), pixel(&full, 6, 16));
 }
+
+/// A glass card in a glass page: what is on the card is sharp, with no blurred copy under it.
+#[test]
+#[ignore = "draws on a GPU"]
+fn a_blur_inside_another_one_does_not_reach_its_own_content() {
+    let mut renderer = renderer();
+    let screen = Rectangle::with_size(Size::new(WIDTH as f32, HEIGHT as f32));
+    let card = Rectangle::new([16.0, 4.0].into(), Size::new(32.0, 24.0));
+    let fill = |renderer: &mut Renderer, bounds: Rectangle, color: Color| {
+        renderer.fill_quad(
+            Quad {
+                bounds,
+                ..Quad::default()
+            },
+            color,
+        );
+    };
+
+    fill(&mut renderer, screen, Color::WHITE);
+    renderer.draw_backdrop_blur(screen, 8.0, [0.0; 4], 1.0, 1.0);
+    renderer.start_post_blur_layer(screen);
+    renderer.draw_backdrop_blur(card, 8.0, [0.0; 4], 1.0, 1.0);
+    renderer.start_post_blur_layer(card);
+    let mark = Rectangle::new([28.0, 4.0].into(), Size::new(8.0, 24.0));
+    fill(&mut renderer, mark, Color::BLACK);
+    renderer.end_post_blur_layer();
+    renderer.end_post_blur_layer();
+
+    let pixels = renderer.screenshot(
+        &Viewport::with_physical_size(Size::new(WIDTH, HEIGHT), 1.0),
+        Color::TRANSPARENT,
+    );
+    assert_eq!(red(&pixels, 32, 16), 0);
+    assert!(red(&pixels, 25, 16) > 250, "a blurred copy is beside it");
+}
