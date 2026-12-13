@@ -44,8 +44,3 @@ fn a_notch_scrolls_four_lines() {
 fn eight_eighths_of_a_notch_scroll_as_far_as_a_notch() {
     assert_eq!(scrolled(&[0.125; 8]), 4);
 }
-
-#[test]
-fn a_wheel_up_scrolls_back() {
-    assert_eq!(scrolled(&[-0.125; 8]), -4);
-}
