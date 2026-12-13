@@ -377,7 +377,7 @@ where
         let _ = self.entries.insert(
             id,
             Popup {
-                frames: Default::default(),
+                frames: crate::core::animation::transition::Frames::default(),
                 id,
                 iced_id,
                 parent_id: parent.id,
