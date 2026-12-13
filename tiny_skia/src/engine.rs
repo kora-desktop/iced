@@ -1,5 +1,5 @@
 use crate::Primitive;
-use crate::clip::Clip;
+use crate::clip::{Clip, Damage};
 use crate::core::renderer::Quad;
 use crate::core::{Background, Color, Gradient, Point, Rectangle, Size, Transformation, Vector};
 use crate::gradient;
@@ -53,6 +53,7 @@ impl Engine {
         force_clip: bool,
         warp: Option<tiny_skia::Transform>,
         css: crate::core::css::Only<bool>,
+        damage: Option<Damage>,
     ) {
         // Whether the quad is drawn as a browser draws a CSS box.
         let css = css.get().copied().unwrap_or(false);
@@ -222,7 +223,11 @@ impl Engine {
         }
 
         let mask: &tiny_skia::Mask = clip_mask;
-        let clip_mask = (force_clip || !physical_bounds.is_within(&clip_bounds)).then_some(mask);
+        let is_cut = !physical_bounds.is_within(&clip_bounds);
+        // Only the damage cuts it: a full redraw draws it without the mask.
+        let damage = damage
+            .filter(|damage| is_cut && !force_clip && physical_bounds.is_within(&damage.whole));
+        let clip_mask = (force_clip || is_cut && damage.is_none()).then_some(mask);
 
         let sampled = match background {
             Background::Gradient(gradient) => gradient::sample(
@@ -328,29 +333,41 @@ impl Engine {
 
         // A rounded clip layer's mask spans the whole layer, so only a rect mask
         // can stand in for the damage the path would otherwise be filled across.
-        let part =
-            (!invisible && !force_clip && !under_border && !elliptical && clip_mask.is_some())
-                .then(|| damaged_part(quad.bounds, fill_border_radius, transformation, clip_bounds))
-                .flatten();
+        let part = (!invisible && !force_clip && !under_border && !elliptical && is_cut)
+            .then(|| damaged_part(quad.bounds, fill_border_radius, transformation, clip_bounds))
+            .flatten();
 
         if !invisible {
-            pixels.fill_path(
-                &crate::curve::fine(
-                    part.as_ref().or(background_path.as_ref()).unwrap_or(&path),
+            let path = part.as_ref().or(background_path.as_ref()).unwrap_or(&path);
+            let fill = |pixels: &mut tiny_skia::PixmapMut<'_>| {
+                pixels.fill_path(
+                    &crate::curve::fine(path, transform),
+                    &paint,
+                    tiny_skia::FillRule::EvenOdd,
                     transform,
-                ),
-                &paint,
-                tiny_skia::FillRule::EvenOdd,
-                transform,
-                clip_mask,
-            );
+                    clip_mask,
+                );
+            };
+            match damage {
+                Some(damage) => {
+                    let area = path.bounds();
+                    let area = Rectangle {
+                        x: area.x(),
+                        y: area.y(),
+                        width: area.width(),
+                        height: area.height(),
+                    };
+                    damage.cut(pixels, &[area * transformation], fill);
+                }
+                None => fill(pixels),
+            }
         }
 
         if quad.shadow.inset {
             shadow(pixels, mask);
         }
 
-        if border_width > 0.0 {
+        let border = |pixels: &mut tiny_skia::PixmapMut<'_>| {
             let border_paint = tiny_skia::Paint {
                 shader: tiny_skia::Shader::SolidColor(into_color(quad.border.color)),
                 anti_alias: true,
@@ -466,6 +483,18 @@ impl Engine {
                     transform,
                     clip_mask,
                 );
+            }
+        };
+        if border_width > 0.0 {
+            match damage {
+                Some(damage) => {
+                    let corner = corner_radii
+                        .iter()
+                        .fold(border_width, |most, (x, y)| most.max(*x).max(*y));
+                    let sides = sides(physical_bounds, corner * transformation.scale_factor());
+                    damage.cut(pixels, &sides, border);
+                }
+                None => border(pixels),
             }
         }
     }
@@ -1215,6 +1244,34 @@ fn arc_to(
     }
 }
 
+/// The four sides of `bounds`, as wide as `width`: everywhere a border can draw.
+fn sides(bounds: Rectangle, width: f32) -> [Rectangle; 4] {
+    let across = width.min(bounds.width);
+    let down = width.min(bounds.height);
+    let (row, column) = (
+        Rectangle {
+            height: down,
+            ..bounds
+        },
+        Rectangle {
+            width: across,
+            ..bounds
+        },
+    );
+    [
+        row,
+        Rectangle {
+            y: bounds.y + bounds.height - down,
+            ..row
+        },
+        column,
+        Rectangle {
+            x: bounds.x + bounds.width - across,
+            ..column
+        },
+    ]
+}
+
 /// The part of a rounded rectangle's fill that `clip_bounds` sees, as a smaller
 /// path that rasterises identically there, or `None` to fill the whole shape.
 ///
@@ -1636,6 +1693,7 @@ mod tests {
                             force_clip,
                             None,
                             crate::core::css::Only::default(),
+                            None,
                         );
                         pixmap
                     };
@@ -1851,6 +1909,7 @@ mod tests {
                 false,
                 None,
                 crate::core::css::Only::default(),
+                None,
             );
             let opaque = |x: u32, y: u32| pixmap.pixel(x, y).unwrap().alpha() == 255;
             let blank = |x: u32, y: u32| pixmap.pixel(x, y).unwrap().alpha() == 0;
@@ -1893,6 +1952,7 @@ mod tests {
             false,
             None,
             crate::core::css::Only::default(),
+            None,
         );
 
         // Along the rounded corner, the outline's part-covered pixels are
@@ -1939,6 +1999,7 @@ mod tests {
             false,
             None,
             crate::core::css::Only::default(),
+            None,
         );
 
         // The part of a pixel inside the outline's top-left corner.
@@ -2004,6 +2065,7 @@ mod tests {
                 false,
                 None,
                 crate::core::css::Only::default(),
+                None,
             );
             let row = |y: u32| {
                 (0..80)
@@ -2067,6 +2129,7 @@ mod tests {
             false,
             None,
             crate::core::css::Only::default(),
+            None,
         );
 
         assert!(pixmap.pixel(80, 101).unwrap().alpha() > 0);
