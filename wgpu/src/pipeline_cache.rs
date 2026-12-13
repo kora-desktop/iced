@@ -139,11 +139,7 @@ pub const FILTER: &str = "filter";
 pub const GROUP: &str = "group";
 
 /// Every pipeline built on first use, the likeliest to be drawn first, then the cheapest.
-#[cfg(any(
-    target_os = "android",
-    target_os = "ios",
-    all(test, target_os = "macos")
-))]
+#[cfg(not(target_arch = "wasm32"))]
 pub const LAZY: [&str; 7] = [
     CACHED_DRAW,
     BLUR,
@@ -211,6 +207,9 @@ pub fn presented() {
 
 /// Saves the cache when a pipeline was built after the first frame, so the next launch has it.
 pub fn built(device: &wgpu::Device) {
+    #[cfg(test)]
+    crate::warm_tests::built();
+
     if PRESENTED.load(Ordering::Relaxed) && HELD.load(Ordering::Relaxed) == 0 {
         save(device);
     }
