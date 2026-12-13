@@ -627,6 +627,8 @@ impl Engine {
         }
     }
 
+    /// Draws `primitive` inside `clip_bounds`, the part of `whole_bounds` drawn again: where it
+    /// may draw in a whole frame.
     pub fn draw_primitive(
         &mut self,
         primitive: &Primitive,
@@ -634,6 +636,7 @@ impl Engine {
         pixels: &mut tiny_skia::PixmapMut<'_>,
         clip_mask: &tiny_skia::Mask,
         clip_bounds: Rectangle,
+        whole_bounds: Rectangle,
     ) {
         match primitive {
             Primitive::Fill { path, paint, rule } => {
@@ -668,14 +671,33 @@ impl Engine {
                 paint,
                 stroke,
             } => {
-                let physical_bounds = primitive.visible_bounds() * transformation;
+                let physical_bounds = {
+                    let bounds = path.bounds();
 
-                if !clip_bounds.intersects(&physical_bounds) {
+                    Rectangle {
+                        x: bounds.x() - stroke.width / 2.0,
+                        y: bounds.y() - stroke.width / 2.0,
+                        width: bounds.width() + stroke.width,
+                        height: bounds.height() + stroke.width,
+                    } * transformation
+                };
+
+                if !whole_bounds.intersects(&physical_bounds) {
                     return;
                 }
 
-                let clip_mask =
-                    (!physical_bounds.is_within(&clip_bounds)).then_some(clip_mask as &_);
+                // Cut by a redraw of part of the frame, it stays inside that part. Otherwise it
+                // is drawn as in a whole frame: the mask rounds its edges differently.
+                let masked = if clip_bounds == whole_bounds {
+                    !physical_bounds.is_within(&clip_bounds)
+                } else {
+                    let ink = primitive.ink_bounds(transformation);
+                    if !clip_bounds.intersects(&ink) {
+                        return;
+                    }
+                    !physical_bounds.is_within(&whole_bounds) || !ink.is_within(&clip_bounds)
+                };
+                let clip_mask = masked.then_some(clip_mask as &_);
 
                 crate::curve::stroke(
                     pixels,
