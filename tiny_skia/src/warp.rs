@@ -162,6 +162,7 @@ pub fn through(path: &tiny_skia::Path, map: &Homography) -> Option<tiny_skia::Pa
 /// with perspective.
 pub fn drawable(layer: &Layer, flat: bool) -> bool {
     layer.backdrop.is_none()
+        && layer.cached.is_none()
         && layer.primitives.is_empty()
         && layer.images.is_empty()
         && layer.text.is_empty()

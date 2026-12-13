@@ -1,4 +1,5 @@
 use crate::Primitive;
+use crate::cached::Cached;
 use crate::core::renderer::{Panel, Quad};
 use crate::core::{self, Background, Color, Point, Rectangle, Svg, Transformation};
 use crate::graphics::damage;
@@ -36,6 +37,8 @@ pub struct Layer {
     pub primitives: Vec<Item<Primitive>>,
     pub images: Vec<Image>,
     pub text: Vec<Item<Text>>,
+    /// Content captured earlier, drawn in a layer of its own.
+    pub cached: Option<Cached>,
 }
 
 /// A quad whose border and shadow are `scale` times as large.
@@ -301,12 +304,14 @@ impl Layer {
             Item::Cached(_primitives, bounds, _transformation) => vec![*bounds],
         });
         let images = self.images.iter().map(Image::bounds);
+        let cached = self.cached.iter().map(|cached| cached.target);
 
         quads
             .chain(panels)
             .chain(text)
             .chain(primitives)
             .chain(images)
+            .chain(cached)
             .filter_map(|bounds| bounds.intersection(&self.bounds))
             .reduce(|a, b| a.union(&b))
     }
@@ -363,6 +368,7 @@ impl Layer {
             .backdrop
             .iter()
             .map(|(filter, _)| filter.bounds.expand(1.0));
+        let cached = self.cached.iter().map(Cached::area);
 
         quads
             .chain(panels)
@@ -370,6 +376,7 @@ impl Layer {
             .chain(primitives)
             .chain(images)
             .chain(backdrop)
+            .chain(cached)
             .filter_map(|bounds| bounds.intersection(&layer_bounds))
             .reduce(|a, b| a.union(&b))
     }
@@ -531,6 +538,13 @@ impl Layer {
                     .map(|(filter, _)| filter.bounds.expand(1.0)),
             );
         }
+        let cached = || previous.cached.iter().chain(&current.cached);
+        if previous.cached != current.cached
+            || (cached().next().is_some() && previous.bounds_radius != current.bounds_radius)
+        {
+            // Where it was and where it is, each as large as it is drawn.
+            damage.extend(cached().filter_map(|cached| cached.area().intersection(&layer_bounds)));
+        }
         damage
     }
 }
@@ -551,6 +565,7 @@ impl Default for Layer {
             primitives: Vec::new(),
             text: Vec::new(),
             images: Vec::new(),
+            cached: None,
         }
     }
 }
@@ -595,6 +610,7 @@ impl graphics::Layer for Layer {
         self.primitives.clear();
         self.text.clear();
         self.images.clear();
+        self.cached = None;
     }
 
     fn set_clip_radius(&mut self, radius: core::border::Radius) {
@@ -606,7 +622,7 @@ impl graphics::Layer for Layer {
     }
 
     fn start(&self) -> usize {
-        if self.backdrop.is_some() {
+        if self.backdrop.is_some() || self.cached.is_some() {
             return 0;
         }
         if !self.quads.is_empty() || !self.panels().is_empty() {
@@ -629,7 +645,7 @@ impl graphics::Layer for Layer {
     }
 
     fn end(&self) -> usize {
-        if self.backdrop.is_some() {
+        if self.backdrop.is_some() || self.cached.is_some() {
             return usize::MAX;
         }
         if !self.text.is_empty() {
