@@ -212,6 +212,14 @@ impl<T: Layer> Stack<T> {
         self.split_on_pop = true;
     }
 
+    /// Continues in a fresh layer, and leaves the order as it is without it: once an enclosing
+    /// clip resumes, what comes next still goes under the layers in it.
+    pub fn split_in_place(&mut self) {
+        let split_on_pop = self.split_on_pop;
+        self.split();
+        self.split_on_pop = split_on_pop;
+    }
+
     /// Starts layers of their own for what comes next, clipped as the current one is. What is
     /// in them is ordered as it is without: later content goes back under an inner layer.
     pub fn push_own(&mut self) {
@@ -470,6 +478,24 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn a_split_in_place_leaves_the_order_after_it() {
+        let order = |split: fn(&mut Stack<Test>)| {
+            let mut stack = Stack::<Test>::new();
+            split(&mut stack);
+            stack.push_clip(clip(100.0));
+            stack.current_mut().0.drawn.push((QUAD, "inner"));
+            stack.pop_clip();
+            stack.current_mut().0.drawn.push((QUAD, "after"));
+            stack.flush();
+            let drawn = stack.iter().flat_map(|layer| layer.drawn.clone());
+            drawn.map(|(_, name)| name).collect::<Vec<_>>()
+        };
+        assert_eq!(order(|_| {}), ["after", "inner"]);
+        assert_eq!(order(Stack::split_in_place), ["after", "inner"]);
+        assert_eq!(order(Stack::split), ["inner", "after"]);
     }
 
     #[test]

@@ -3918,10 +3918,10 @@ impl core::Renderer for Renderer {
     fn start_opacity(&mut self, _bounds: Rectangle, opacity: f32) {
         match self.groups.start(opacity) {
             graphics::opacity::Start::Pass => {}
-            graphics::opacity::Start::Split => self.layers.split(),
+            graphics::opacity::Start::Split => self.layers.split_in_place(),
             graphics::opacity::Start::Composite => {
                 self.groups.fill_picture();
-                self.layers.split();
+                self.layers.split_in_place();
                 self.groups.open(self.layers.active_count() - 1);
             }
         }
@@ -3930,7 +3930,7 @@ impl core::Renderer for Renderer {
     fn end_opacity(&mut self) {
         match self.groups.end() {
             graphics::opacity::End::Pass => {}
-            graphics::opacity::End::Split => self.layers.split(),
+            graphics::opacity::End::Split => self.layers.split_in_place(),
             graphics::opacity::End::Close => {
                 self.layers.flush();
                 let end = self.layers.active_count();
@@ -3947,7 +3947,7 @@ impl core::Renderer for Renderer {
                 if let Some(scaled) = scaled {
                     self.scale_group(scaled);
                 }
-                self.layers.split();
+                self.layers.split_in_place();
             }
         }
     }
@@ -3974,10 +3974,10 @@ impl core::Renderer for Renderer {
         };
         match self.groups.start_stretch(stretch) {
             graphics::opacity::Start::Pass => {}
-            graphics::opacity::Start::Split => self.layers.split(),
+            graphics::opacity::Start::Split => self.layers.split_in_place(),
             graphics::opacity::Start::Composite => {
                 self.groups.fill_picture();
-                self.layers.split();
+                self.layers.split_in_place();
                 self.groups.open(self.layers.active_count() - 1);
             }
         }
@@ -4199,14 +4199,14 @@ impl core::Renderer for Renderer {
             return;
         };
         self.groups.fill_picture();
-        self.layers.split();
+        self.layers.split_in_place();
         let (layer, transformation) = self.layers.current_mut();
         layer.cached = Some(cached_draw::Cached {
             content,
             target: bounds * transformation,
             opacity,
         });
-        self.layers.split();
+        self.layers.split_in_place();
     }
 
     fn draw_backdrop_blur(
