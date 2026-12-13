@@ -6,6 +6,7 @@ struct GradientVertexInput {
     @location(4) @interpolate(flat) colors_4: vec4<u32>,
     @location(5) @interpolate(flat) offsets: vec4<u32>,
     @location(6) direction: vec4<f32>,
+    @location(7) @interpolate(flat) gradient_type: u32,
 }
 
 struct GradientVertexOutput {
@@ -17,6 +18,7 @@ struct GradientVertexOutput {
     @location(4) @interpolate(flat) colors_4: vec4<u32>,
     @location(5) @interpolate(flat) offsets: vec4<u32>,
     @location(6) direction: vec4<f32>,
+    @location(7) @interpolate(flat) gradient_type: u32,
 }
 
 @vertex
@@ -31,6 +33,7 @@ fn gradient_vs_main(input: GradientVertexInput) -> GradientVertexOutput {
     output.colors_4 = input.colors_4;
     output.offsets = input.offsets;
     output.direction = input.direction;
+    output.gradient_type = input.gradient_type;
 
     return output;
 }
@@ -39,45 +42,45 @@ fn gradient_vs_main(input: GradientVertexInput) -> GradientVertexOutput {
 fn gradient(
     raw_position: vec2<f32>,
     direction: vec4<f32>,
+    gradient_type: u32,
     colors: array<vec4<f32>, 8>,
     offsets: array<f32, 8>,
     last_index: i32
 ) -> vec4<f32> {
-    let start = direction.xy;
-    let end = direction.zw;
+    let from_start = raw_position - direction.xy;
+    var coord_offset: f32;
 
-    let v1 = end - start;
-    let v2 = raw_position - start;
-    let unit = normalize(v1);
-    let coord_offset = dot(unit, v2) / length(v1);
+    if (gradient_type == 1u) {
+        // Radial: center and radii
+        coord_offset = length(from_start / max(direction.zw, vec2<f32>(0.000001)));
+    } else if (gradient_type == 2u) {
+        // Conic: center and angle, counterclockwise from the right
+        let turn = 6.283185307179586;
+        coord_offset = fract((atan2(-from_start.y, from_start.x) - direction.z) / turn);
+    } else {
+        // Linear: start and end
+        let along = direction.zw - direction.xy;
+        coord_offset = dot(along, from_start) / max(dot(along, along), 0.000001);
+    }
 
     //need to store these as a var to use dynamic indexing in a loop
     //this is already added to wgsl spec but not in wgpu yet
     var colors_arr = colors;
     var offsets_arr = offsets;
 
-    var color: vec4<f32>;
+    // The first and last stops go on past their ends.
+    var color = colors_arr[0];
 
     let noise_granularity: f32 = 0.3/255.0;
 
     for (var i: i32 = 0; i < last_index; i++) {
         let curr_offset = offsets_arr[i];
-        let next_offset = offsets_arr[i+1];
 
-        if (coord_offset <= offsets_arr[0]) {
-            color = colors_arr[0];
-        }
+        if (coord_offset >= curr_offset) {
+            let range = offsets_arr[i+1] - curr_offset;
+            let factor = select(1.0, min((coord_offset - curr_offset) / range, 1.0), range > 0.0);
 
-        if (curr_offset <= coord_offset && coord_offset <= next_offset) {
-            let from_ = colors_arr[i];
-            let to_ = colors_arr[i+1];
-            let factor = smoothstep(curr_offset, next_offset, coord_offset);
-
-            color = interpolate_color(from_, to_, factor);
-        }
-
-        if (coord_offset >= offsets_arr[last_index]) {
-            color = colors_arr[last_index];
+            color = interpolate_color(colors_arr[i], colors_arr[i+1], factor);
         }
     }
 
@@ -111,15 +114,15 @@ fn gradient_fs_main(input: GradientVertexOutput) -> @location(0) vec4<f32> {
         offsets_2.w,
     );
 
-    var last_index = 7;
-    for (var i: i32 = 0; i <= 7; i++) {
-        if (offsets[i] >= 1.0) {
+    // An offset past 1 is an unused stop.
+    var last_index = 0;
+    for (var i: i32 = 1; i <= 7; i++) {
+        if (offsets[i] <= 1.0) {
             last_index = i;
-            break;
         }
     }
 
-    return gradient(input.raw_position, input.direction, colors, offsets, last_index);
+    return gradient(input.raw_position, input.direction, input.gradient_type, colors, offsets, last_index);
 }
 
 fn random(coords: vec2<f32>) -> f32 {
