@@ -31,6 +31,7 @@
 //! }
 //! ```
 use crate::core::alignment;
+use crate::core::animation::transition::{self, Eased, Key, Marked, Motion, Subject, Turn};
 use crate::core::border;
 use crate::core::layout;
 use crate::core::mouse;
@@ -98,6 +99,8 @@ where
     font: Option<Renderer::Font>,
     class: Theme::Class<'a>,
     last_status: Option<Status>,
+    motion: Motion,
+    key: Option<Key>,
 }
 
 impl<'a, Message, Theme, Renderer> Toggler<'a, Message, Theme, Renderer>
@@ -133,6 +136,8 @@ where
             font: None,
             class: Theme::default(),
             last_status: None,
+            motion: Motion::default(),
+            key: None,
         }
     }
 
@@ -222,6 +227,56 @@ where
         self
     }
 
+    /// Sets how the [`Toggler`] goes from one look to the next when its own status changes:
+    /// hovered, toggled or disabled.
+    ///
+    /// By default it eases over the [process-wide transition](transition::set_default);
+    /// [`Motion::Snap`] steps, for a look that must never lag behind what it shows.
+    #[must_use]
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = motion;
+        self
+    }
+
+    /// Eases the changes the app makes to the look too, such as a selection.
+    ///
+    /// `key` says what the [`Toggler`] stands for, like the id of a row: with another key it
+    /// shows its look at once. An index will not do, see [`Key`](transition::Key).
+    ///
+    /// Without a key, its label is what tells it from the next one. One without either eases
+    /// only when it was pressed itself: the app may as well show another item in its place.
+    #[must_use]
+    pub fn eased(mut self, key: impl std::hash::Hash) -> Self {
+        self.key = Some(Key::new(key));
+        self
+    }
+
+    /// Whether anything tells it from another one that takes its place.
+    fn is_named(&self) -> bool {
+        self.key.is_some() || self.label.as_deref().is_some_and(|label| !label.is_empty())
+    }
+
+    /// What to paint now, on its way to the look its style asks for.
+    fn look(&self, tree: &Tree, theme: &Theme, origin: crate::core::Point) -> Marked<Style> {
+        let status = self.last_status.unwrap_or(Status::Disabled {
+            is_toggled: self.is_toggled,
+        });
+
+        let state = tree.state.downcast_ref::<State<Renderer::Paragraph>>();
+        let motion = state
+            .turn
+            .motion(status.is_toggled(), self.is_named(), self.motion);
+
+        state.eased.look(
+            status,
+            |status| Marked::new(theme.style(&self.class, status), status.is_toggled()),
+            Subject::at(origin)
+                .keyed(self.key)
+                .labelled(self.label.as_deref()),
+            motion,
+        )
+    }
+
     /// Sets the style of the [`Toggler`].
     #[must_use]
     pub fn style(mut self, style: impl Fn(&Theme, Status) -> Style + 'a) -> Self
@@ -248,11 +303,11 @@ where
     Renderer: text::Renderer,
 {
     fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<widget::text::State<Renderer::Paragraph>>()
+        tree::Tag::of::<State<Renderer::Paragraph>>()
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(widget::text::State::<Renderer::Paragraph>::default())
+        tree::State::new(State::<Renderer::Paragraph>::default())
     }
 
     fn size(&self) -> Size<Length> {
@@ -290,12 +345,10 @@ where
             },
             |limits| {
                 if let Some(label) = self.label.as_deref() {
-                    let state = tree
-                        .state
-                        .downcast_mut::<widget::text::State<Renderer::Paragraph>>();
+                    let state = tree.state.downcast_mut::<State<Renderer::Paragraph>>();
 
                     widget::text::layout(
-                        state,
+                        &mut state.label,
                         renderer,
                         limits,
                         label,
@@ -347,7 +400,7 @@ where
 
     fn update(
         &mut self,
-        _tree: &mut Tree,
+        tree: &mut Tree,
         event: &Event,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
@@ -355,6 +408,9 @@ where
         shell: &mut Shell<'_, Message>,
         _viewport: &Rectangle,
     ) {
+        let turn = &mut tree.state.downcast_mut::<State<Renderer::Paragraph>>().turn;
+        turn.observe(event);
+
         let Some(on_toggle) = &self.on_toggle else {
             return;
         };
@@ -365,6 +421,7 @@ where
                 let mouse_over = cursor.is_over(layout.bounds());
 
                 if mouse_over {
+                    turn.ask(!self.is_toggled);
                     shell.publish(on_toggle(!self.is_toggled));
                     shell.capture_event();
                 }
@@ -386,7 +443,17 @@ where
             }
         };
 
+        let is_easing = tree
+            .state
+            .downcast_ref::<State<Renderer::Paragraph>>()
+            .eased
+            .observe(current_status, self.motion);
+
         if let Event::Window(window::Event::RedrawRequested(_now)) = event {
+            if is_easing {
+                shell.request_redraw();
+            }
+
             self.last_status = Some(current_status);
         } else if self
             .last_status
@@ -428,22 +495,17 @@ where
         let mut children = layout.children();
         let toggler_layout = children.next().unwrap();
 
-        let style = theme.style(
-            &self.class,
-            self.last_status.unwrap_or(Status::Disabled {
-                is_toggled: self.is_toggled,
-            }),
-        );
+        let Marked { style, mark } = self.look(tree, theme, layout.position());
 
         if self.label.is_some() {
             let label_layout = children.next().unwrap();
-            let state: &widget::text::State<Renderer::Paragraph> = tree.state.downcast_ref();
+            let state: &State<Renderer::Paragraph> = tree.state.downcast_ref();
 
             crate::text::draw(
                 renderer,
                 defaults,
                 label_layout.bounds(),
-                state.raw(),
+                state.label.raw(),
                 crate::text::Style {
                     color: style.text_color,
                 },
@@ -483,12 +545,7 @@ where
             let padding = (style.padding_ratio * bounds.height).round();
 
             Rectangle {
-                x: bounds.x
-                    + if self.is_toggled {
-                        bounds.width - bounds.height + padding
-                    } else {
-                        padding
-                    },
+                x: bounds.x + padding + (bounds.width - bounds.height) * mark,
                 y: bounds.y + padding,
                 width: bounds.height - (2.0 * padding),
                 height: bounds.height - (2.0 * padding),
@@ -525,6 +582,45 @@ where
     }
 }
 
+struct State<P: text::Paragraph> {
+    label: widget::text::State<P>,
+    eased: Eased<Marked<Style>>,
+    turn: Turn,
+}
+
+impl<P: text::Paragraph> Default for State<P> {
+    fn default() -> Self {
+        Self {
+            label: widget::text::State::default(),
+            eased: Eased::default(),
+            turn: Turn::default(),
+        }
+    }
+}
+
+impl transition::Look for Style {
+    type Status = Status;
+
+    fn between(from: &Self, to: &Self, amount: f32, fill: f32) -> Self {
+        Self {
+            background: from.background.lerp(to.background, fill),
+            background_border_width: from.background_border_width
+                + (to.background_border_width - from.background_border_width) * amount,
+            background_border_color: from
+                .background_border_color
+                .lerp_premultiplied(to.background_border_color, amount),
+            foreground: from.foreground.lerp(to.foreground, fill),
+            foreground_border_width: from.foreground_border_width
+                + (to.foreground_border_width - from.foreground_border_width) * amount,
+            foreground_border_color: from
+                .foreground_border_color
+                .lerp_premultiplied(to.foreground_border_color, amount),
+            text_color: Color::lerp_maybe(from.text_color, to.text_color, fill),
+            ..*to
+        }
+    }
+}
+
 /// The possible status of a [`Toggler`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -543,6 +639,16 @@ pub enum Status {
         /// Indicates whether the [`Toggler`] is toggled.
         is_toggled: bool,
     },
+}
+
+impl Status {
+    fn is_toggled(self) -> bool {
+        match self {
+            Self::Active { is_toggled }
+            | Self::Hovered { is_toggled }
+            | Self::Disabled { is_toggled } => is_toggled,
+        }
+    }
 }
 
 /// The appearance of a toggler.
@@ -659,6 +765,30 @@ mod tests {
     use super::*;
 
     use crate::core::Point;
+    use crate::core::time::{Duration, Instant};
+
+    use std::cell::Cell;
+
+    thread_local! {
+        static NOW: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+
+    fn held() -> Instant {
+        NOW.get().expect("the clock is held")
+    }
+
+    fn advance(milliseconds: u64) {
+        NOW.set(Some(held() + Duration::from_millis(milliseconds)));
+    }
+
+    /// As an app with a toolkit and an event loop draws it.
+    fn ease() {
+        NOW.set(Some(Instant::now()));
+        transition::set_clock(held);
+        transition::set_default(transition::built_in);
+        transition::enable(true);
+    }
+
     use crate::core::widget::Id;
 
     #[derive(Default)]
@@ -698,5 +828,76 @@ mod tests {
     #[test]
     fn reports_nothing_without_a_label() {
         assert!(texts(Toggler::new(false)).0.is_empty());
+    }
+
+    type TestToggler = Toggler<'static, bool, Theme, ()>;
+
+    /// One that is drawn as `is_on`, and how far in its mark is.
+    fn mark(toggler: &mut TestToggler, tree: &Tree, is_on: bool) -> f32 {
+        toggler.is_toggled = is_on;
+        toggler.last_status = Some(Status::Active { is_toggled: is_on });
+        toggler.look(tree, &Theme::Dark, Point::ORIGIN).mark
+    }
+
+    /// Its mark before it turns on, right after, 40 ms into it and a second later.
+    fn turned_on(mut toggler: TestToggler, is_pressed: bool) -> [f32; 4] {
+        ease();
+        let mut tree = Tree::new(&toggler as &dyn Widget<bool, Theme, ()>);
+        let off = mark(&mut toggler, &tree, false);
+        advance(1000);
+
+        if is_pressed {
+            let bounds = Rectangle::with_size(Size::new(20.0, 20.0));
+            let mut messages = Vec::new();
+
+            toggler.update(
+                &mut tree,
+                &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Layout::new(&layout::Node::new(bounds.size())),
+                mouse::Cursor::Available(Point::new(10.0, 10.0)),
+                &(),
+                &mut Shell::new(&mut messages),
+                &bounds,
+            );
+            assert_eq!(messages, [true]);
+        }
+
+        let first = mark(&mut toggler, &tree, true);
+        advance(40);
+        let halfway = mark(&mut toggler, &tree, true);
+        advance(1000);
+        let _ = transition::take_frame_request();
+        let settled = mark(&mut toggler, &tree, true);
+        transition::enable(false);
+
+        assert!(!transition::take_frame_request(), "it comes to rest");
+        [off, first, halfway, settled]
+    }
+
+    fn assert_eases([off, first, halfway, settled]: [f32; 4]) {
+        assert_eq!([off, first, settled], [0.0, 0.0, 1.0]);
+        assert!(halfway > 0.0 && halfway < 1.0, "{halfway}");
+    }
+
+    #[test]
+    fn its_knob_slides_across() {
+        assert_eases(turned_on(
+            Toggler::new(false).label("Wi-Fi").on_toggle(|on| on),
+            false,
+        ));
+        assert_eases(turned_on(
+            Toggler::new(false).on_toggle(|on| on).eased("milk"),
+            false,
+        ));
+    }
+
+    /// An item is deleted above one that is done: the box there is on from the first frame.
+    #[test]
+    fn without_a_name_it_eases_only_when_it_was_pressed() {
+        assert_eq!(
+            turned_on(Toggler::new(false).on_toggle(|on| on), false),
+            [0.0, 1.0, 1.0, 1.0]
+        );
+        assert_eases(turned_on(Toggler::new(false).on_toggle(|on| on), true));
     }
 }
