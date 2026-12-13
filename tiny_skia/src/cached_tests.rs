@@ -167,6 +167,56 @@ fn a_moving_layer_with_a_shadow_leaves_no_trail() {
     }
 }
 
+/// The damage of the layer cuts the boxes under it, whose sides fall between two pixels.
+#[test]
+fn a_moving_layer_redraws_boxes_between_pixels_as_they_were() {
+    let frame_at = |renderer: &mut Renderer, step: usize| {
+        let blue = Color::from_rgb8(0x67, 0x71, 0xF3);
+        for (bounds, radius, width) in [
+            (rectangle(5.5, 7.5, 141.0, 99.5), 12.0, 0.0),
+            (rectangle(12.5, 14.5, 99.5, 70.0), 8.0, 1.0),
+            (rectangle(60.75, 40.25, 88.5, 60.5), 8.0, 1.5),
+            (rectangle(30.5, 50.5, 24.5, 24.5), 0.0, 1.0),
+        ] {
+            renderer.fill_quad(
+                Quad {
+                    bounds,
+                    border: Border::default().rounded(radius).width(width).color(blue),
+                    snap: false,
+                    ..Quad::default()
+                },
+                Color::from_rgba(1.0, 1.0, 1.0, 0.7),
+            );
+        }
+
+        let at = step as f32;
+        let by = Transformation::translate(at * 4.3 - 14.0, at * 2.1 - 8.0);
+        renderer.with_transformation(by, |renderer| {
+            renderer.with_layer_rounded(page(), Radius::from(10.0), |renderer| {
+                if renderer.is_cached(KEY) {
+                    renderer.draw_cached(KEY, page(), 0.6);
+                } else {
+                    renderer.with_cached_draw(KEY, page(), content);
+                }
+            });
+        });
+    };
+
+    for scale_factor in [1.25, 1.5, 1.75] {
+        let mut partial = renderer();
+        let mut whole = renderer();
+
+        for step in [0, 1, 2, 3, 4, 6, 9, 12, 12, 10, 7, 3, 0] {
+            whole.shot = None;
+            assert_same(
+                &frame(&mut partial, scale_factor, |r| frame_at(r, step)),
+                &frame(&mut whole, scale_factor, |r| frame_at(r, step)),
+                &format!("step {step} at {scale_factor}"),
+            );
+        }
+    }
+}
+
 #[test]
 fn a_moving_layer_damages_where_it_was_and_where_it_is() {
     let layers = |renderer: &mut Renderer, by: Transformation| -> Vec<Layer> {
@@ -664,12 +714,8 @@ fn groups_in_a_capture_are_drawn_as_groups() {
 }
 
 /// Strokes reach past their path, by half their width and further at square ends and corners.
-///
-/// Fails until <https://github.com/kora-desktop/iced/pull/276>, which counts that as changed:
-/// drop the `should_panic` then.
 #[cfg(feature = "geometry")]
 #[test]
-#[should_panic(expected = "pixels differ")]
 fn strokes_that_change_in_a_moving_layer_leave_no_trail() {
     use crate::graphics::geometry::frame::Backend as _;
     use crate::graphics::geometry::{LineCap, LineJoin, Path, Renderer as _, Stroke};

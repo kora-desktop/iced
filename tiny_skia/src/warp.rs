@@ -374,6 +374,7 @@ pub fn draw_layer(
                             true,
                             Some(flat),
                             css,
+                            None,
                         );
                         let mut pieces = clip.clone();
                         pieces.intersect_path(
@@ -424,6 +425,7 @@ pub fn draw_layer(
                     true,
                     Some(flat),
                     css,
+                    None,
                 );
             }
             None if matches!(background, Background::Color(_))
@@ -740,6 +742,7 @@ fn cached_corners(
             false,
             None,
             css,
+            None,
         );
         // Past its outer sides, as far as any smoothing reaches.
         let past = 4.0 / fine;
@@ -1013,6 +1016,7 @@ fn drawn_upright(
         false,
         None,
         css,
+        None,
     );
     Some((picture, x, y))
 }
