@@ -684,37 +684,36 @@ impl Engine {
         }
     }
 
-    /// Draws `primitive` inside `clip_bounds`, the part of `whole_bounds` drawn again: where it
-    /// may draw in a whole frame.
+    /// Draws `primitive` inside `clip_bounds`, what a redraw of `part` of the frame shows of
+    /// `whole_bounds`: where it may draw in a whole frame.
     pub fn draw_primitive(
         &mut self,
         primitive: &Primitive,
         transformation: Transformation,
         pixels: &mut tiny_skia::PixmapMut<'_>,
-        clip_mask: &tiny_skia::Mask,
+        clip: &mut Clip<'_>,
         clip_bounds: Rectangle,
         whole_bounds: Rectangle,
+        part: Rectangle,
     ) {
+        let ink = primitive.ink_bounds(transformation);
+
+        if !clip_bounds.intersects(&ink) {
+            return;
+        }
+
+        // What a whole frame draws without a mask is cut by the part alone: at an edge between
+        // two pixels, the mask would also drop the half that the shape covers outside.
+        let clip_mask = if !primitive.is_drawn_within(&whole_bounds, transformation) {
+            Some(clip.rectangle(clip_bounds))
+        } else if clip_bounds == whole_bounds || ink.is_within(&clip_bounds) {
+            None
+        } else {
+            Some(clip.rectangle(part))
+        };
+
         match primitive {
             Primitive::Fill { path, paint, rule } => {
-                let physical_bounds = {
-                    let bounds = path.bounds();
-
-                    Rectangle {
-                        x: bounds.x(),
-                        y: bounds.y(),
-                        width: bounds.width(),
-                        height: bounds.height(),
-                    } * transformation
-                };
-
-                if !clip_bounds.intersects(&physical_bounds) {
-                    return;
-                }
-
-                let clip_mask =
-                    (!physical_bounds.is_within(&clip_bounds)).then_some(clip_mask as &_);
-
                 pixels.fill_path(
                     &crate::curve::fine(path, into_transform(transformation)),
                     paint,
@@ -728,34 +727,6 @@ impl Engine {
                 paint,
                 stroke,
             } => {
-                let physical_bounds = {
-                    let bounds = path.bounds();
-
-                    Rectangle {
-                        x: bounds.x() - stroke.width / 2.0,
-                        y: bounds.y() - stroke.width / 2.0,
-                        width: bounds.width() + stroke.width,
-                        height: bounds.height() + stroke.width,
-                    } * transformation
-                };
-
-                if !whole_bounds.intersects(&physical_bounds) {
-                    return;
-                }
-
-                // Cut by a redraw of part of the frame, it stays inside that part. Otherwise it
-                // is drawn as in a whole frame: the mask rounds its edges differently.
-                let masked = if clip_bounds == whole_bounds {
-                    !physical_bounds.is_within(&clip_bounds)
-                } else {
-                    let ink = primitive.ink_bounds(transformation);
-                    if !clip_bounds.intersects(&ink) {
-                        return;
-                    }
-                    !physical_bounds.is_within(&whole_bounds) || !ink.is_within(&clip_bounds)
-                };
-                let clip_mask = masked.then_some(clip_mask as &_);
-
                 crate::curve::stroke(
                     pixels,
                     path,
@@ -775,6 +746,7 @@ impl Engine {
         _pixels: &mut tiny_skia::PixmapMut<'_>,
         _clip: &mut Clip<'_>,
         _clip_bounds: Rectangle,
+        _force_clip: bool,
     ) {
         match image {
             #[cfg(feature = "image")]
@@ -830,11 +802,7 @@ impl Engine {
             #[cfg(feature = "svg")]
             Image::Vector { svg, bounds, .. } => {
                 let physical_bounds = *bounds * _transformation;
-
-                if !_clip_bounds.intersects(&physical_bounds) {
-                    return;
-                }
-
+                let transform = into_transform(_transformation);
                 let radians = f32::from(svg.rotation);
                 // A turned image reaches past its bounds at the corners.
                 let (sin, cos) = radians.sin_cos();
@@ -852,8 +820,18 @@ impl Engine {
                     width: physical_bounds.width + reach.x * 2.0,
                     height: physical_bounds.height + reach.y * 2.0,
                 };
+                // It lands on whole pixels, which may not be those its bounds cover.
+                let drawn = crate::vector::drawn(*bounds, svg.rasterize_size, transform)
+                    .rotate(svg.rotation);
 
-                let clip_mask = (!turned_bounds.is_within(&_clip_bounds)).then_some(_clip.mask());
+                if !_clip_bounds.intersects(&drawn) {
+                    return;
+                }
+
+                let clip_mask = (_force_clip
+                    || !turned_bounds.is_within(&_clip_bounds)
+                    || !drawn.is_within(&_clip_bounds))
+                .then_some(_clip.mask());
 
                 self.vector_pipeline.draw(
                     &svg.handle,
@@ -863,7 +841,7 @@ impl Engine {
                     radians,
                     svg.opacity,
                     _pixels,
-                    into_transform(_transformation),
+                    transform,
                     clip_mask,
                 );
             }
@@ -2258,6 +2236,7 @@ mod tests {
             &mut pixmap.as_mut(),
             &mut Clip::new(&mut mask, &mut crate::clip::Held::default()),
             EVERYTHING,
+            false,
         );
         pixmap
     }

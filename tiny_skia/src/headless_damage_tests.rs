@@ -43,13 +43,33 @@ impl Dice {
     }
 
     fn rectangle(&mut self) -> Rectangle {
-        // Fractional places and sizes, so damage lands between pixels too.
-        let x = self.unit() * (WIDTH as f32 - 8.0) - 4.0;
-        let y = self.unit() * (HEIGHT as f32 - 8.0) - 4.0;
+        // Fractional places and sizes, so damage lands between pixels too; some beside the
+        // window, where only a shadow or a turned corner reaches into it.
+        let x = self.unit() * (WIDTH as f32 + 24.0) - 20.0;
+        let y = self.unit() * (HEIGHT as f32 + 24.0) - 20.0;
         Rectangle::new(
             Point::new(x, y),
             Size::new(2.0 + self.unit() * 40.0, 2.0 + self.unit() * 30.0),
         )
+    }
+
+    /// None, or one that reaches up to 30 past its box.
+    fn shadow(&mut self) -> Shadow {
+        if self.below(2) == 0 {
+            return Shadow::default();
+        }
+        Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.2 + 0.8 * self.unit()),
+            offset: Vector::new(self.unit() * 16.0 - 8.0, self.unit() * 16.0 - 8.0),
+            blur_radius: [0.0, 4.0, 12.0][self.below(3) as usize],
+            spread_radius: [0.0, 0.0, 4.0][self.below(3) as usize],
+            inset: self.below(4) == 0,
+        }
+    }
+
+    #[cfg(any(feature = "image", feature = "svg"))]
+    fn turn(&mut self) -> f32 {
+        [0.0, 0.4, 0.8, 1.6][self.below(4) as usize]
     }
 }
 
@@ -61,16 +81,34 @@ enum Item {
         color: Color,
         radius: f32,
         border: f32,
-        shadow: f32,
+        shadow: Shadow,
     },
     Text {
         at: Point,
         color: Color,
         words: &'static str,
     },
+    /// A picture turned on its centre and cut to a rounded card in its bounds.
+    #[cfg(feature = "image")]
+    Picture {
+        bounds: Rectangle,
+        turned: f32,
+        radius: f32,
+    },
+    /// A vector picture turned on its centre.
+    #[cfg(feature = "svg")]
+    Drawing { bounds: Rectangle, turned: f32 },
+    /// A bent line on a canvas, which cuts it, or a triangle when it has no width.
+    #[cfg(feature = "geometry")]
+    Stroke {
+        canvas: Rectangle,
+        points: [Point; 3],
+        width: f32,
+    },
     /// Its items clipped to `bounds`, moved by `by`, and faded to `opacity` when under one.
     Layer {
         bounds: Rectangle,
+        radius: f32,
         by: Vector,
         opacity: f32,
         items: Vec<Item>,
@@ -79,26 +117,52 @@ enum Item {
 
 impl Item {
     fn random(dice: &mut Dice, depth: u32) -> Self {
-        match dice.below(if depth < 2 { 5 } else { 3 }) {
-            0 | 1 => Self::Quad {
-                bounds: dice.rectangle(),
-                color: dice.color(),
-                radius: [0.0, 3.0, 9.5][dice.below(3) as usize],
-                border: [0.0, 1.0, 2.5][dice.below(3) as usize],
-                shadow: [0.0, 0.0, 4.0][dice.below(3) as usize],
-            },
-            2 => Self::Text {
+        match dice.below(if depth < 2 { 9 } else { 6 }) {
+            0 => Self::Text {
                 at: Point::new(dice.unit() * 60.0, dice.unit() * 50.0),
                 color: dice.color(),
                 words: ["Salt", "Grain 42", "Keepers of the tide"][dice.below(3) as usize],
             },
-            _ => Self::Layer {
+            #[cfg(feature = "image")]
+            1 => Self::Picture {
                 bounds: dice.rectangle(),
+                turned: dice.turn(),
+                radius: dice.unit() * 10.0,
+            },
+            #[cfg(feature = "svg")]
+            2 => Self::Drawing {
+                bounds: dice.rectangle(),
+                turned: dice.turn(),
+            },
+            #[cfg(feature = "geometry")]
+            3 => {
+                let canvas = dice.rectangle();
+                Self::Stroke {
+                    canvas,
+                    points: std::array::from_fn(|_| {
+                        Point::new(
+                            dice.unit() * canvas.width * 1.4 - canvas.width * 0.2,
+                            dice.unit() * canvas.height * 1.4 - canvas.height * 0.2,
+                        )
+                    }),
+                    width: [0.0, 0.5, 2.0, 7.0][dice.below(4) as usize],
+                }
+            }
+            6.. => Self::Layer {
+                bounds: dice.rectangle(),
+                radius: [0.0, 0.0, 8.0][dice.below(3) as usize],
                 by: Vector::new(dice.unit() * 6.0 - 3.0, dice.unit() * 6.0 - 3.0),
                 opacity: [1.0, 0.5][dice.below(2) as usize],
                 items: (0..1 + dice.below(3))
                     .map(|_| Self::random(dice, depth + 1))
                     .collect(),
+            },
+            _ => Self::Quad {
+                bounds: dice.rectangle(),
+                color: dice.color(),
+                radius: [0.0, 3.0, 9.5][dice.below(3) as usize],
+                border: [0.0, 1.0, 2.5][dice.below(3) as usize],
+                shadow: dice.shadow(),
             },
         }
     }
@@ -110,12 +174,37 @@ impl Item {
                 bounds,
                 color,
                 radius,
+                shadow,
                 ..
-            } => match dice.below(3) {
+            } => match dice.below(4) {
                 0 => *bounds = *bounds + Vector::new(dice.unit() * 4.0 - 2.0, dice.unit() * 3.0),
                 1 => *color = dice.color(),
+                2 => *shadow = dice.shadow(),
                 _ => *radius = dice.unit() * 10.0,
             },
+            #[cfg(feature = "image")]
+            Self::Picture {
+                bounds,
+                turned,
+                radius,
+            } => match dice.below(3) {
+                0 => *bounds = *bounds + Vector::new(dice.unit() * 4.0 - 2.0, dice.unit() * 3.0),
+                1 => *turned = dice.turn(),
+                _ => *radius = dice.unit() * 10.0,
+            },
+            #[cfg(feature = "svg")]
+            Self::Drawing { bounds, turned } => {
+                if dice.below(2) == 0 {
+                    *bounds = *bounds + Vector::new(dice.unit() * 4.0 - 2.0, dice.unit() * 3.0);
+                } else {
+                    *turned = dice.turn();
+                }
+            }
+            #[cfg(feature = "geometry")]
+            Self::Stroke { points, .. } => {
+                let at = dice.below(3) as usize;
+                points[at] += Vector::new(dice.unit() * 8.0 - 4.0, dice.unit() * 8.0 - 4.0);
+            }
             Self::Text { at, color, .. } => {
                 if dice.below(2) == 0 {
                     *at += Vector::new(dice.unit() * 5.0 - 2.5, 1.0);
@@ -124,10 +213,15 @@ impl Item {
                 }
             }
             Self::Layer {
-                by, opacity, items, ..
-            } => match dice.below(3) {
+                radius,
+                by,
+                opacity,
+                items,
+                ..
+            } => match dice.below(4) {
                 0 => *by += Vector::new(dice.unit() * 2.0 - 1.0, dice.unit() * 2.0 - 1.0),
                 1 => *opacity = 0.2 + 0.8 * dice.unit(),
+                2 => *radius = dice.unit() * 10.0,
                 _ => {
                     let at = dice.below(items.len() as u64) as usize;
                     items[at].mutate(dice);
@@ -153,16 +247,63 @@ impl Item {
                         radius: (*radius).into(),
                         ..Border::default()
                     },
-                    shadow: Shadow {
-                        color: Color::from_rgba(0.0, 0.0, 0.0, 0.4),
-                        offset: Vector::new(1.0, 2.0),
-                        blur_radius: *shadow,
-                        ..Shadow::default()
-                    },
+                    shadow: *shadow,
                     ..Quad::default()
                 },
                 *color,
             ),
+            #[cfg(feature = "image")]
+            Self::Picture {
+                bounds,
+                turned,
+                radius,
+            } => {
+                use crate::core::image::{Handle, Image, Renderer as _};
+
+                static SQUARES: std::sync::LazyLock<Handle> = std::sync::LazyLock::new(|| {
+                    Handle::from_rgba(
+                        2,
+                        2,
+                        [[200, 30, 60, 255], [20, 90, 180, 160]].repeat(2).concat(),
+                    )
+                });
+                let mut image = Image::new(SQUARES.clone()).rotation(*turned);
+                image.border_radius = (*radius).into();
+                renderer.draw_image(image, *bounds, *bounds);
+            }
+            #[cfg(feature = "svg")]
+            Self::Drawing { bounds, turned } => {
+                use crate::core::svg::{Handle, Renderer as _, Svg};
+
+                const DISC: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" preserveAspectRatio="none"><rect width="20" height="20" fill="teal"/></svg>"#;
+                let svg = Svg::new(Handle::from_memory(DISC)).rotation(*turned);
+                renderer.draw_svg(svg, *bounds, screen());
+            }
+            #[cfg(feature = "geometry")]
+            Self::Stroke {
+                canvas,
+                points: [from, corner, to],
+                width,
+            } => {
+                use crate::graphics::geometry::frame::Backend as _;
+                use crate::graphics::geometry::{Path, Renderer as _, Stroke};
+
+                let mut frame = renderer.new_frame(Rectangle::with_size(canvas.size()));
+                let line = Path::new(|path| {
+                    path.move_to(*from);
+                    path.line_to(*corner);
+                    path.line_to(*to);
+                });
+                if *width > 0.0 {
+                    frame.stroke(&line, Stroke::default().with_width(*width));
+                } else {
+                    frame.fill(&line, Color::BLACK);
+                }
+                let line = frame.into_geometry();
+                renderer.with_translation(Vector::new(canvas.x, canvas.y), |renderer| {
+                    renderer.draw_geometry(line);
+                });
+            }
             Self::Text { at, color, words } => renderer.fill_text(
                 text::Text {
                     content: (*words).to_owned(),
@@ -184,6 +325,7 @@ impl Item {
             ),
             Self::Layer {
                 bounds,
+                radius,
                 by,
                 opacity,
                 items,
@@ -193,13 +335,18 @@ impl Item {
                         items.iter().for_each(|item| item.draw(renderer));
                     });
                 };
-                renderer.with_layer(*bounds, |renderer| {
+                let faded = |renderer: &mut Renderer| {
                     if *opacity < 1.0 {
                         renderer.with_opacity(*bounds, *opacity, inner);
                     } else {
                         inner(renderer);
                     }
-                });
+                };
+                if *radius > 0.0 {
+                    renderer.with_layer_rounded(*bounds, (*radius).into(), faded);
+                } else {
+                    renderer.with_layer(*bounds, faded);
+                }
             }
         }
     }
@@ -220,16 +367,23 @@ fn shot(renderer: &mut Renderer, scene: &[Item], scale: f32) -> Vec<u8> {
 }
 
 /// Draws many frames of random scenes, each a few random changes from the last, both
-/// redrawing only the damage and from nothing, and compares every pixel.
+/// redrawing only the damage and from nothing, and compares every pixel. `DAMAGE_SEEDS` says
+/// how many scenes; a seed always draws the same one.
 fn damage_matches_a_full_redraw(scale: f32) {
-    for seed in 1..=24_u64 {
+    let seeds: u64 = std::env::var("DAMAGE_SEEDS")
+        .ok()
+        .and_then(|seeds| seeds.parse().ok())
+        .unwrap_or(150);
+    let (mut frames, mut wrong) = (0, Vec::new());
+
+    'scenes: for seed in 1..=seeds {
         let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let mut scene: Vec<Item> = (0..3 + dice.below(6))
             .map(|_| Item::random(&mut dice, 0))
             .collect();
         let mut damaged = Renderer::new(Font::DEFAULT, Pixels(16.0));
         for frame in 0..12 {
-            let before = format!("{scene:#?}");
+            let before = format!("{scene:?}");
             for _ in 0..1 + dice.below(2) {
                 match dice.below(8) {
                     0 => scene.push(Item::random(&mut dice, 0)),
@@ -248,23 +402,34 @@ fn damage_matches_a_full_redraw(scale: f32) {
             let mut fresh = Renderer::new(Font::DEFAULT, Pixels(16.0));
             let expected = shot(&mut fresh, &scene, scale);
             let drawn = shot(&mut damaged, &scene, scale);
-            let wrong = expected
+            frames += 1;
+
+            let apart: Vec<_> = expected
                 .chunks(4)
                 .zip(drawn.chunks(4))
-                .position(|(a, b)| a != b);
-            if let Some(at) = wrong {
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .collect();
+            if let Some((at, (expected, drawn))) = apart.first() {
                 let width = (WIDTH as f32 * scale) as usize;
-                panic!(
-                    "seed {seed}, frame {frame}: pixel ({}, {}) is {:?}, a full redraw {:?}\n\
-                     before: {before}\nafter: {scene:#?}",
+                wrong.push(format!(
+                    "seed {seed}, frame {frame}: {} pixels, the first ({}, {}) is {drawn:?}, a full \
+                     redraw {expected:?}\nbefore: {before}\nafter: {scene:?}",
+                    apart.len(),
                     at % width,
                     at / width,
-                    &drawn[at * 4..at * 4 + 4],
-                    &expected[at * 4..at * 4 + 4],
-                );
+                ));
+                // The wrong pixels stay: on to the next scene.
+                continue 'scenes;
             }
         }
     }
+    assert!(
+        wrong.is_empty(),
+        "{} of {seeds} scenes wrong at scale {scale}, {frames} frames drawn\n{}",
+        wrong.len(),
+        wrong[..wrong.len().min(6)].join("\n\n"),
+    );
 }
 
 #[test]
@@ -275,6 +440,149 @@ fn a_damaged_screenshot_matches_a_full_redraw() {
 #[test]
 fn a_damaged_screenshot_matches_a_full_redraw_at_twice_the_scale() {
     damage_matches_a_full_redraw(2.0);
+}
+
+#[test]
+fn a_damaged_screenshot_matches_a_full_redraw_at_a_fractional_scale() {
+    damage_matches_a_full_redraw(1.25);
+}
+
+/// What each draws reaches past the box it is placed by, or is cut by another's clip.
+#[test]
+#[cfg(all(feature = "geometry", feature = "image", feature = "svg"))]
+fn what_reaches_past_its_box_matches_a_full_redraw() {
+    let layer = |bounds, radius, items| Item::Layer {
+        bounds,
+        radius,
+        by: Vector::ZERO,
+        opacity: 1.0,
+        items,
+    };
+    let square = |bounds, shadow| Item::Quad {
+        bounds,
+        color: Color::BLACK,
+        radius: 0.0,
+        border: 0.0,
+        shadow,
+    };
+    let dot = |x, y| square(rectangle(x, y, 2.0, 2.0), Shadow::default());
+    let shadowed = |y| {
+        let shadow = Shadow {
+            color: Color::BLACK,
+            blur_radius: 8.0,
+            ..Shadow::default()
+        };
+        square(rectangle(6.0, y, 10.0, 10.0), shadow)
+    };
+    let drawing = |bounds, turned| Item::Drawing { bounds, turned };
+    let picture = || Item::Picture {
+        bounds: rectangle(4.0, 4.0, 10.0, 10.0),
+        turned: 0.0,
+        radius: 0.0,
+    };
+    let stroke = |canvas, points: [(f32, f32); 3], width| Item::Stroke {
+        canvas,
+        points: points.map(|(x, y)| Point::new(x, y)),
+        width,
+    };
+    let words = Item::Text {
+        at: Point::new(40.0, 30.0),
+        color: Color::BLACK,
+        words: "Salt",
+    };
+    let page = rectangle(20.0, 10.0, 60.0, 40.0);
+
+    let cases = [
+        (
+            "the shadow of a box outside its layer",
+            vec![layer(page, 0.0, vec![shadowed(14.0)])],
+            vec![layer(page, 0.0, vec![shadowed(24.0)])],
+        ),
+        (
+            "a corner of a turned drawing beside a change",
+            vec![
+                drawing(rectangle(20.0, 28.0, 50.0, 6.0), 1.6),
+                dot(44.0, 8.0),
+            ],
+            vec![
+                drawing(rectangle(20.0, 28.0, 50.0, 6.0), 1.6),
+                dot(45.0, 8.0),
+            ],
+        ),
+        (
+            "the corners of a layer",
+            vec![layer(page, 2.0, vec![square(page, Shadow::default())])],
+            vec![layer(page, 12.0, vec![square(page, Shadow::default())])],
+        ),
+        (
+            "a drawing past the frame, after a picture",
+            vec![
+                picture(),
+                drawing(rectangle(80.0, 20.0, 30.0, 20.0), 0.0),
+                dot(90.0, 25.0),
+            ],
+            vec![
+                picture(),
+                drawing(rectangle(80.0, 20.0, 30.0, 20.0), 0.0),
+                dot(92.0, 25.0),
+            ],
+        ),
+        (
+            "a drawing in the corner of a round layer",
+            vec![layer(page, 12.0, vec![drawing(page, 0.0)]), dot(20.0, 10.0)],
+            vec![layer(page, 12.0, vec![drawing(page, 0.0)]), dot(21.0, 10.0)],
+        ),
+        (
+            "a text in place of a canvas",
+            vec![stroke(
+                rectangle(60.0, 2.0, 20.0, 10.0),
+                [(0.0, 0.0), (9.0, 9.0), (0.0, 9.0)],
+                1.0,
+            )],
+            vec![words],
+        ),
+        (
+            "a sharp corner past its canvas",
+            vec![stroke(page, [(10.0, 34.0), (20.0, 8.0), (30.0, 34.0)], 9.0)],
+            vec![stroke(page, [(30.0, 34.0), (40.0, 8.0), (50.0, 34.0)], 9.0)],
+        ),
+        (
+            "a hairline in a pixel its canvas covers in part",
+            vec![stroke(
+                rectangle(20.6, 10.0, 30.0, 40.0),
+                [(0.6, 2.0), (0.6, 20.0), (0.6, 30.0)],
+                0.5,
+            )],
+            vec![stroke(
+                rectangle(20.6, 10.0, 30.0, 40.0),
+                [(0.6, 2.0), (0.6, 20.0), (0.6, 35.0)],
+                0.5,
+            )],
+        ),
+    ];
+    let mut wrong = Vec::new();
+
+    for (name, before, after) in cases {
+        for scale in [1.0, 1.25, 2.0] {
+            let mut damaged = Renderer::new(Font::DEFAULT, Pixels(16.0));
+            drop(shot(&mut damaged, &before, scale));
+            let drawn = shot(&mut damaged, &after, scale);
+            let expected = shot(
+                &mut Renderer::new(Font::DEFAULT, Pixels(16.0)),
+                &after,
+                scale,
+            );
+            let apart = drawn
+                .chunks(4)
+                .zip(expected.chunks(4))
+                .filter(|(a, b)| a != b);
+            let apart = apart.count();
+            if apart > 0 {
+                wrong.push(format!("{name}, at scale {scale}: {apart} pixels"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// A page that moves and ends a part of a pixel past the frame, which cuts it. At these scales
@@ -460,7 +768,7 @@ fn a_new_size_or_background_draws_everything() {
         color: Color::BLACK,
         radius: 0.0,
         border: 0.0,
-        shadow: 0.0,
+        shadow: Shadow::default(),
     }];
     let mut renderer = Renderer::new(Font::DEFAULT, Pixels(16.0));
     drop(shot(&mut renderer, &scene, 1.0));

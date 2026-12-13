@@ -321,17 +321,7 @@ impl Layer {
     pub fn content_bounds(&self) -> Option<Rectangle> {
         let layer_bounds = self.bounds.expand(1.0);
 
-        let quads = self.quads.iter().map(|(quad, _)| {
-            let bounds = quad.bounds.expand(1.0);
-            if quad.shadow.color.a > 0.0 {
-                bounds.expand(
-                    quad.shadow.offset.x.abs().max(quad.shadow.offset.y.abs())
-                        + crate::shadow::reach(&quad.shadow),
-                )
-            } else {
-                bounds
-            }
-        });
+        let quads = self.quads.iter().map(|(quad, _)| reach(quad));
 
         // Only `css` draws panels; without it the code goes.
         #[cfg(feature = "css")]
@@ -362,7 +352,7 @@ impl Layer {
             Item::Cached(_primitives, bounds, _transformation) => vec![*bounds],
         });
 
-        let images = self.images.iter().map(|image| image.bounds().expand(1.0));
+        let images = self.images.iter().map(image_reach);
 
         let backdrop = self
             .backdrop
@@ -408,7 +398,7 @@ impl Layer {
     }
 
     fn content_damage(previous: &Self, current: &Self) -> Vec<Rectangle> {
-        if previous.bounds != current.bounds {
+        if previous.bounds != current.bounds || previous.bounds_radius != current.bounds_radius {
             return vec![previous.bounds, current.bounds];
         }
 
@@ -430,48 +420,40 @@ impl Layer {
             &previous.quads,
             &current.quads,
             |(quad, _)| {
-                let Some(bounds) = quad.bounds.expand(1.0).intersection(&layer_bounds) else {
-                    return vec![];
-                };
-
-                vec![if quad.shadow.color.a > 0.0 {
-                    bounds.expand(
-                        quad.shadow.offset.x.abs().max(quad.shadow.offset.y.abs())
-                            + crate::shadow::reach(&quad.shadow),
-                    )
-                } else {
-                    bounds
-                }]
+                reach(quad)
+                    .intersection(&layer_bounds)
+                    .into_iter()
+                    .collect()
             },
             |(quad_a, background_a), (quad_b, background_b)| {
                 quad_a == quad_b && background_a == background_b
             },
         );
 
-        let text = damage::diff(
-            &previous.text,
-            &current.text,
-            |item| {
-                item.as_slice()
-                    .iter()
-                    .filter_map(Text::visible_bounds)
-                    .map(|bounds| bounds * item.transformation())
-                    .collect()
-            },
-            |text_a, text_b| {
-                damage::list(
-                    text_a.as_slice(),
-                    text_b.as_slice(),
-                    |text| {
-                        text.visible_bounds()
-                            .into_iter()
-                            .map(|bounds| bounds * text_a.transformation())
-                            .collect()
-                    },
-                    |text_a, text_b| text_a == text_b,
-                )
-            },
-        );
+        let drawn = |item: &Item<Text>| -> Vec<_> {
+            item.as_slice()
+                .iter()
+                .filter_map(Text::visible_bounds)
+                .map(|bounds| bounds * item.transformation())
+                .collect()
+        };
+        let text = damage::diff(&previous.text, &current.text, drawn, |text_a, text_b| {
+            // Another text can take the place of one drawn through another transformation.
+            if text_a.transformation() != text_b.transformation() {
+                return drawn(text_a).into_iter().chain(drawn(text_b)).collect();
+            }
+            damage::list(
+                text_a.as_slice(),
+                text_b.as_slice(),
+                |text| {
+                    text.visible_bounds()
+                        .into_iter()
+                        .map(|bounds| bounds * text_a.transformation())
+                        .collect()
+                },
+                |text_a, text_b| text_a == text_b,
+            )
+        });
 
         let primitives = damage::list(
             &previous.primitives,
@@ -504,7 +486,7 @@ impl Layer {
         let images = damage::list(
             &previous.images,
             &current.images,
-            |image| vec![image.bounds().expand(1.0)],
+            |image| vec![image_reach(image)],
             Image::eq,
         );
 
@@ -527,8 +509,6 @@ impl Layer {
         damage.extend(images);
         if previous.backdrop != current.backdrop
             || previous.backdrop_steps != current.backdrop_steps
-            || ((previous.backdrop.is_some() || current.backdrop.is_some())
-                && previous.bounds_radius != current.bounds_radius)
         {
             damage.extend(
                 previous
@@ -539,14 +519,37 @@ impl Layer {
             );
         }
         let cached = || previous.cached.iter().chain(&current.cached);
-        if previous.cached != current.cached
-            || (cached().next().is_some() && previous.bounds_radius != current.bounds_radius)
-        {
+        if previous.cached != current.cached {
             // Where it was and where it is, each as large as it is drawn.
             damage.extend(cached().filter_map(|cached| cached.area().intersection(&layer_bounds)));
         }
         damage
     }
+}
+
+/// Everywhere `quad` can draw: a box outside its layer can still cast a shadow into it.
+fn reach(quad: &Quad) -> Rectangle {
+    // Antialiasing and snapping reach a pixel past it.
+    let bounds = quad.bounds.expand(1.0);
+
+    if quad.shadow.color.a > 0.0 {
+        bounds.expand(
+            quad.shadow.offset.x.abs().max(quad.shadow.offset.y.abs())
+                + crate::shadow::reach(&quad.shadow),
+        )
+    } else {
+        bounds
+    }
+}
+
+/// Everywhere `image` can draw.
+fn image_reach(image: &Image) -> Rectangle {
+    image.bounds().expand(match image {
+        Image::Raster { .. } => 1.0,
+        // Its corner and its size are each cut to whole pixels, which moves the centre it
+        // is turned on too.
+        Image::Vector { .. } => 2.0,
+    })
 }
 
 impl Default for Layer {
