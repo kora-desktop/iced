@@ -2,6 +2,7 @@
 use crate::core::Event;
 use crate::core::mouse;
 use crate::core::time::{Duration, Instant};
+use crate::core::window;
 
 use winit::dpi::PhysicalPosition;
 use winit::event::{MouseScrollDelta, TouchPhase, WindowEvent};
@@ -12,13 +13,13 @@ const MOMENTUM_STARTS: Duration = Duration::from_millis(100);
 
 /// The touchpad scroll under way, from winit's phases.
 ///
-/// Wheels never begin or end one, nor does any device on X11 and Windows, where every
-/// phase is [`TouchPhase::Moved`].
+/// Wheels and pointing sticks never begin or end one, nor does any device on X11 and
+/// Windows: there every phase is [`TouchPhase::Moved`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Tracker {
     stage: Stage,
-    /// A [`TouchPhase::Started`] came before.
-    has_phases: bool,
+    /// The window told that it began, which is to hear the end too.
+    window: Option<window::Id>,
     pointer: Option<PhysicalPosition<f64>>,
 }
 
@@ -33,11 +34,15 @@ enum Stage {
 }
 
 impl Tracker {
-    /// The events to send before and after the one `event` becomes.
-    pub fn around(&mut self, event: &WindowEvent) -> [Option<Event>; 2] {
+    /// Puts where a scroll begins and ends around what `event` of `window` becomes.
+    pub fn around(
+        &mut self,
+        window: window::Id,
+        event: &WindowEvent,
+    ) -> impl FnOnce(Option<Event>) -> Vec<(window::Id, Event)> + use<> {
         let has_momentum = cfg!(target_os = "macos");
 
-        match event {
+        let [before, after] = match event {
             WindowEvent::MouseWheel { delta, phase, .. } => self.turn(
                 matches!(delta, MouseScrollDelta::PixelDelta(_)),
                 *phase,
@@ -48,11 +53,45 @@ impl Tracker {
                 [self.point(*position, has_momentum), None]
             }
             _ => [None, None],
+        };
+        let [lost, before, after] = self.address(window, [before, after]);
+
+        move |event| {
+            [lost, before, event.map(|event| (window, event)), after]
+                .into_iter()
+                .flatten()
+                .collect()
         }
     }
 
-    /// Fingers that scroll do not move the pointer: one that moves tells that a
-    /// pointing stick's scroll is over, which a compositor need not.
+    /// Tells the window a scroll began in of its end, wherever the pointer is by then.
+    fn address(
+        &mut self,
+        window: window::Id,
+        [before, after]: [Option<Event>; 2],
+    ) -> [Option<(window::Id, Event)>; 3] {
+        let mut lost = None;
+        let mut to = |event: Event| {
+            let is_start = matches!(event, Event::Mouse(mouse::Event::ScrollStarted));
+
+            if is_start {
+                lost = self
+                    .window
+                    .replace(window)
+                    .filter(|told| *told != window)
+                    .map(|told| (told, Event::Mouse(mouse::Event::ScrollEnded)));
+                (window, event)
+            } else {
+                (self.window.take().unwrap_or(window), event)
+            }
+        };
+        let [before, after] = [before.map(&mut to), after.map(&mut to)];
+
+        [lost, before, after]
+    }
+
+    /// Fingers that scroll do not move the pointer, so one that moves tells of an end
+    /// that went to another app's window.
     fn point(&mut self, position: PhysicalPosition<f64>, has_momentum: bool) -> Option<Event> {
         let has_moved = self.pointer.replace(position) != Some(position);
 
@@ -80,14 +119,7 @@ impl Tracker {
             {
                 (Stage::Momentum, [None, None])
             }
-            (_, TouchPhase::Started) => {
-                self.has_phases = true;
-                (Stage::Fingers, [STARTED, None])
-            }
-            // winit's Wayland leaves out the start of a swipe that follows a wheel.
-            (Stage::Idle, TouchPhase::Moved) if self.has_phases && !has_momentum => {
-                (Stage::Fingers, [STARTED, None])
-            }
+            (_, TouchPhase::Started) => (Stage::Fingers, [STARTED, None]),
             (Stage::Lifted(_), TouchPhase::Moved) => (Stage::Idle, [ENDED, None]),
             (Stage::Fingers, TouchPhase::Ended | TouchPhase::Cancelled) if has_momentum => {
                 (Stage::Lifted(now), [None, None])
@@ -181,11 +213,36 @@ mod tests {
             "("
         );
         assert_eq!(told_by(&mut tracker, false, false, &[(0, Moved)]), ")");
-        // winit tells no start here.
+        // A pointing stick turns by pixels too.
+        assert_eq!(told_by(&mut tracker, false, true, &[(0, Moved)]), "");
+    }
+
+    #[test]
+    fn a_window_hears_the_end_of_what_began_there() {
+        let [page, menu] = [window::Id::unique(), window::Id::unique()];
+        let turn = |delta, phase| WindowEvent::MouseWheel {
+            device_id: winit::event::DeviceId::dummy(),
+            delta,
+            phase,
+        };
+        let pixels = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 1.0));
+        let swipe = |phase| turn(pixels, phase);
+        let started = Event::Mouse(mouse::Event::ScrollStarted);
+        let ended = Event::Mouse(mouse::Event::ScrollEnded);
+        let mut tracker = Tracker::default();
+
         assert_eq!(
-            told_by(&mut tracker, false, true, &[(0, Moved), (10, Ended)]),
-            "()"
+            tracker.around(page, &swipe(Started))(None),
+            [(page, started.clone())]
         );
+        // A menu opened under the pointer, and the swipe goes on over it.
+        assert_eq!(tracker.around(menu, &swipe(Moved))(None), []);
+        assert_eq!(
+            tracker.around(menu, &swipe(Started))(None),
+            [(page, ended.clone()), (menu, started.clone())]
+        );
+        let notch = turn(MouseScrollDelta::LineDelta(0.0, 1.0), Moved);
+        assert_eq!(tracker.around(page, &notch)(None), [(menu, ended)]);
     }
 
     #[test]
