@@ -1,5 +1,5 @@
 use crate::Primitive;
-use crate::clip::{Clip, Damage};
+use crate::clip::{Clip, Damage, Saved};
 use crate::core::renderer::Quad;
 use crate::core::{Background, Color, Gradient, Point, Rectangle, Size, Transformation, Vector};
 use crate::gradient;
@@ -17,6 +17,7 @@ pub struct Engine {
     /// Whether a CSS box's border widths keep their lengths, for a piece of
     /// it cached finer than the pixels it lands on.
     pub(crate) css_exact_widths: bool,
+    saved: Saved,
 
     #[cfg(feature = "image")]
     pub(crate) raster_pipeline: crate::raster::Pipeline,
@@ -35,6 +36,7 @@ impl Engine {
             text_pipeline: text::Pipeline::new(),
             css_axes: None,
             css_exact_widths: false,
+            saved: Saved::default(),
             #[cfg(feature = "image")]
             raster_pipeline: crate::raster::Pipeline::new(),
             #[cfg(feature = "svg")]
@@ -336,6 +338,26 @@ impl Engine {
         let part = (!invisible && !force_clip && !under_border && !elliptical && is_cut)
             .then(|| damaged_part(quad.bounds, fill_border_radius, transformation, clip_bounds))
             .flatten();
+        // The widest part of the sides that the corners and the border take.
+        let corner = corner_radii
+            .iter()
+            .fold(border_width, |most, (x, y)| most.max(*x).max(*y));
+        let part = part.or_else(|| {
+            let _ = damage.filter(|_| !invisible)?;
+            let shape = background_path.as_ref().unwrap_or(&path).bounds();
+            middle_part(
+                quad.bounds,
+                corner,
+                Rectangle {
+                    x: shape.x(),
+                    y: shape.y(),
+                    width: shape.width(),
+                    height: shape.height(),
+                },
+                transformation,
+                clip_bounds,
+            )
+        });
 
         if !invisible {
             let path = part.as_ref().or(background_path.as_ref()).unwrap_or(&path);
@@ -357,7 +379,7 @@ impl Engine {
                         width: area.width(),
                         height: area.height(),
                     };
-                    damage.cut(pixels, &[area * transformation], fill);
+                    damage.cut(&mut self.saved, pixels, &[area * transformation], fill);
                 }
                 None => fill(pixels),
             }
@@ -488,11 +510,8 @@ impl Engine {
         if border_width > 0.0 {
             match damage {
                 Some(damage) => {
-                    let corner = corner_radii
-                        .iter()
-                        .fold(border_width, |most, (x, y)| most.max(*x).max(*y));
                     let sides = sides(physical_bounds, corner * transformation.scale_factor());
-                    damage.cut(pixels, &sides, border);
+                    damage.cut(&mut self.saved, pixels, &sides, border);
                 }
                 None => border(pixels),
             }
@@ -852,6 +871,7 @@ impl Engine {
 
     pub fn trim(&mut self) {
         self.text_pipeline.trim_cache();
+        self.saved.trim();
 
         #[cfg(feature = "image")]
         self.raster_pipeline.trim_cache();
@@ -1246,18 +1266,18 @@ fn arc_to(
 
 /// The four sides of `bounds`, as wide as `width`: everywhere a border can draw.
 fn sides(bounds: Rectangle, width: f32) -> [Rectangle; 4] {
-    let across = width.min(bounds.width);
-    let down = width.min(bounds.height);
-    let (row, column) = (
-        Rectangle {
-            height: down,
-            ..bounds
-        },
-        Rectangle {
-            width: across,
-            ..bounds
-        },
-    );
+    let across = width.min(bounds.width / 2.0);
+    let down = width.min(bounds.height / 2.0);
+    let row = Rectangle {
+        height: down,
+        ..bounds
+    };
+    let column = Rectangle {
+        y: bounds.y + down,
+        width: across,
+        height: bounds.height - 2.0 * down,
+        ..bounds
+    };
     [
         row,
         Rectangle {
@@ -1270,6 +1290,40 @@ fn sides(bounds: Rectangle, width: f32) -> [Rectangle; 4] {
             ..column
         },
     ]
+}
+
+/// The part that `clip_bounds` sees of a `shape` inside `bounds`, when it is away from the
+/// corners of `bounds`: the shape is a plain rectangle there.
+fn middle_part(
+    bounds: Rectangle,
+    corner: f32,
+    shape: Rectangle,
+    transformation: Transformation,
+    clip_bounds: Rectangle,
+) -> Option<tiny_skia::Path> {
+    let outer = (bounds * transformation).expand(1.0);
+    let corner = corner * transformation.scale_factor() + 2.0;
+    let near = |x: f32, y: f32| {
+        clip_bounds.intersects(&Rectangle {
+            x,
+            y,
+            width: corner,
+            height: corner,
+        })
+    };
+    let (right, bottom) = (
+        outer.x + outer.width - corner,
+        outer.y + outer.height - corner,
+    );
+    if near(outer.x, outer.y)
+        || near(right, outer.y)
+        || near(outer.x, bottom)
+        || near(right, bottom)
+    {
+        return None;
+    }
+
+    damaged_part(shape, [0.0; 4], transformation, clip_bounds)
 }
 
 /// The part of a rounded rectangle's fill that `clip_bounds` sees, as a smaller
