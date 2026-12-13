@@ -35,10 +35,11 @@ named = [t for t in types if t["name"] == os.environ["DEVICE"]]
 phones = [t for t in types if os.environ["KIND"] in t["name"]]
 runtimes = [r for r in listed["runtimes"] if r["isAvailable"] and r["name"].startswith("iOS")]
 runtimes.sort(key=lambda r: [int(n) for n in r["version"].split(".")], reverse=True)
-for runtime in runtimes:
-    for kind in named + phones[::-1]:
+for kind in named + phones[::-1]:
+    for runtime in runtimes:
         made = subprocess.run(
-            ["xcrun", "simctl", "create", os.environ.get("SIMULATOR_NAME", "iced-demo"), kind["identifier"], runtime["identifier"]],
+            ["xcrun", "simctl", "create", os.environ.get("SIMULATOR_NAME", "iced-demo"),
+             kind["identifier"], runtime["identifier"]],
             capture_output=True, text=True)
         if made.returncode == 0:
             print(made.stdout.strip())
