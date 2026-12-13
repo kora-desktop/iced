@@ -31,6 +31,16 @@ pub trait Selector {
     /// Returns a short description of the [`Selector`] for debugging purposes.
     fn description(&self) -> String;
 
+    /// Whether this [`Selector`] selects a [`Candidate::Accessible`].
+    ///
+    /// A widget whose accessible nodes cost something to make gives none to a
+    /// selector that says no; see
+    /// [`ReadsAccessible`](widget::operation::ReadsAccessible). A closure always says
+    /// no; to find such nodes, implement [`Selector`] on a type of your own.
+    fn reads_accessible(&self) -> bool {
+        false
+    }
+
     /// Returns a [`widget::Operation`] that runs the [`Selector`] and stops after
     /// the first [`Output`](Self::Output) is produced.
     fn find(self) -> Find<Self>
@@ -181,6 +191,10 @@ pub fn by_role(
         fn description(&self) -> String {
             format!("role == {:?}", self.0)
         }
+
+        fn reads_accessible(&self) -> bool {
+            true
+        }
     }
 
     ByRole(role)
@@ -217,6 +231,10 @@ pub fn by_label(label: &str) -> impl Selector<Output = AccessibleMatch> + '_ {
         fn description(&self) -> String {
             format!("label == {:?}", self.0)
         }
+
+        fn reads_accessible(&self) -> bool {
+            true
+        }
     }
 
     ByLabel(label)
@@ -251,6 +269,7 @@ pub fn is_focused() -> impl Selector<Output = Target> {
 mod tests {
     use super::*;
     use crate::core::Rectangle;
+    use crate::core::widget::operation::ReadsAccessible;
     use crate::core::widget::operation::accessible::{Accessible, Role as IcedRole};
     use crate::target::Candidate;
 
@@ -294,6 +313,15 @@ mod tests {
         );
         let m = result.unwrap();
         assert_eq!(m.role, IcedRole::Button);
+    }
+
+    #[test]
+    fn only_selectors_of_accessible_nodes_say_they_read_them() {
+        assert!(ReadsAccessible::asked(&mut by_role(IcedRole::Link).find()));
+        assert!(ReadsAccessible::asked(&mut by_label("Docs").find_all()));
+        assert!(!ReadsAccessible::asked(&mut Selector::find("Docs")));
+        assert!(!ReadsAccessible::asked(&mut id("docs").find()));
+        assert!(!ReadsAccessible::asked(&mut is_focused().find_all()));
     }
 
     #[test]
