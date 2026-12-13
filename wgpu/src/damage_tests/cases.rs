@@ -593,43 +593,81 @@ fn frames_on_any_ground_match() {
     assert_eq!(bad, 0);
 }
 
-/// Solid grounds of many colors, cleared when drawn whole and shaded when drawn in part.
+/// Solid grounds, cleared when drawn whole and shaded when drawn in part: every level of every
+/// channel, the colors halfway to the next level, and random ones.
 #[test]
 #[ignore = "needs a GPU adapter"]
 fn grounds_of_any_color_match() {
+    let random = std::env::var("DAMAGE_COLORS")
+        .ok()
+        .and_then(|colors| colors.parse().ok())
+        .unwrap_or(200);
     let mut dice = super::random::Dice(77);
-    let colors: Vec<_> = (0..300)
-        .map(|_| Color::from_rgb(dice.unit(), dice.unit(), dice.unit() * 0.1))
+    // An odd factor takes each level once, so the channels hold different ones.
+    let colors: Vec<_> = [0.0, 0.5]
+        .into_iter()
+        .flat_map(|off| (0..256).map(move |level| (off, level)))
+        .map(|(off, level)| {
+            let channel = |level: u32| ((level % 256) as f32 + off).min(255.0) / 255.0;
+            Color::from_rgb(
+                channel(level),
+                channel(level * 37 + 11),
+                channel(level * 91 + 128),
+            )
+        })
+        .chain((0..random).map(|_| Color::from_rgb(dice.unit(), dice.unit(), dice.unit())))
         .collect();
-    let mut bad = 0;
+    // Small frames do not show it on AMD.
+    let v = Viewport::with_physical_size(Size::new(W, H), 1.0);
+    let (mut kept, mut whole) = (renderer(), renderer());
+    let (mut wrong, mut off) = (Vec::new(), Vec::new());
+
     for ground in [true, false] {
-        let mut kept = renderer();
-        let mut whole = renderer();
-        let v = Viewport::with_physical_size(Size::new(128, 128), 1.0);
-        let mut wrong = 0;
         for color in &colors {
-            for step in 0..2 {
-                let draw = |r: &mut Renderer| {
-                    r.reset(rect(0.0, 0.0, 128.0, 128.0));
-                    if ground {
-                        fill(r, all(), *color);
-                    }
-                    fill(
-                        r,
-                        rect(10.0 + step as f32, 10.0, 20.0, 20.0),
-                        Color::from_rgba(1.0, 1.0, 1.0, 0.5),
-                    );
-                };
-                let background = if ground { Color::WHITE } else { *color };
-                draw(&mut kept);
-                let a = kept.screenshot_kept(&v, background);
-                draw(&mut whole);
-                wrong += usize::from(a != whole.screenshot(&v, background));
+            let background = if ground { Color::WHITE } else { *color };
+            let draw = |r: &mut Renderer, step: usize| {
+                r.reset(Rectangle::with_size(v.logical_size()));
+                if ground {
+                    fill(r, all(), *color);
+                }
+                let x = 40.0 + step as f32;
+                fill(r, rect(x, 40.0, 60.0, 60.0), Color::BLACK);
+                r.fill_quad(
+                    Quad {
+                        bounds: rect(x, 160.0, 60.0, 60.0),
+                        border: Border::default().rounded(8.0),
+                        shadow: Shadow {
+                            color: Color::BLACK,
+                            blur_radius: 10.0,
+                            ..Shadow::default()
+                        },
+                        ..Quad::default()
+                    },
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.5),
+                );
+            };
+            kept.forget_frame();
+            draw(&mut kept, 0);
+            let _ = kept.screenshot_kept(&v, background);
+            draw(&mut kept, 1);
+            let shown = kept.screenshot_kept(&v, background);
+            assert!(kept.drawn_region.is_some(), "it is drawn in part");
+            draw(&mut whole, 1);
+            if shown != whole.screenshot(&v, background) {
+                wrong.push(*color);
+            }
+            let nearest = [color.r, color.g, color.b]
+                .iter()
+                .zip(&shown)
+                .all(|(exact, shown)| (exact * 255.0 - f32::from(*shown)).abs() < 0.51);
+            if !nearest {
+                off.push(*color);
             }
         }
-        bad += wrong;
     }
-    assert_eq!(bad, 0);
+    println!("{} grounds, {} wrong", colors.len() * 2, wrong.len());
+    assert!(wrong.is_empty(), "{} wrong, {:?}", wrong.len(), wrong[0]);
+    assert!(off.is_empty(), "{} off, {:?}", off.len(), off[0]);
 }
 
 /// The text atlas grows and drops glyphs while most of the page is not drawn again.

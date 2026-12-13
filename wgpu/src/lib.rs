@@ -293,16 +293,21 @@ fn mark_post_blur_layers(
     rendered[content.start_layer.min(end)..end].fill(true);
 }
 
-/// An opaque `color` as an 8-bit sRGB target stores it. A GPU rounds a color between two levels
+/// An opaque `color` as an 8-bit target stores it. A GPU rounds a color between two levels
 /// one way when it clears to it and the other when it draws it.
 fn stored(color: graphics::color::Packed) -> graphics::color::Packed {
     let [r, g, b, a] = color.components();
-    if !graphics::color::GAMMA_CORRECTION || a < 1.0 {
+    if a < 1.0 {
         return color;
     }
-    let [r, g, b, _] = Color::from_linear_rgba(r, g, b, 1.0).into_rgba8();
+    let color = if graphics::color::GAMMA_CORRECTION {
+        Color::from_linear_rgba(r, g, b, 1.0)
+    } else {
+        Color::from_rgb(r, g, b)
+    };
+    let [r, g, b, _] = color.into_rgba8();
 
-    graphics::color::pack(Color::from_rgba8(r, g, b, 1.0))
+    graphics::color::pack(Color::from_rgb8(r, g, b))
 }
 
 impl Renderer {
