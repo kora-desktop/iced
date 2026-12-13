@@ -473,11 +473,12 @@ impl Store {
     }
 
     /// Keeps the capture of `key`, if there is one, for another frame.
-    pub fn keep_alive(&mut self, key: u64) {
-        if let Some(kept) = self.kept.get_mut(&key) {
-            kept.used = true;
-        }
+    pub fn keep_alive(&mut self, key: u64) -> bool {
         self.live.keep(key);
+        self.kept.get_mut(&key).is_some_and(|kept| {
+            kept.used = true;
+            true
+        })
     }
 
     pub fn contains(&self, key: u64) -> bool {

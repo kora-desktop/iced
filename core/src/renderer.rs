@@ -536,8 +536,10 @@ pub trait Renderer {
     /// When this is `false`, draw the content with
     /// [`with_cached_draw`](Self::with_cached_draw). It always is for a renderer that
     /// cannot capture, and stays so for content with a backdrop blur while it moves, so the
-    /// content does not switch between live and captured on the way. A capture that a frame
-    /// neither draws, takes again nor [keeps](Self::keep_cached) may be freed.
+    /// content does not switch between live and captured on the way. It is `false` too once an
+    /// image that a capture was drawn without has arrived, and while there is no memory for
+    /// the capture. A capture that a frame neither draws, takes again nor
+    /// [keeps](Self::keep_cached) may be freed.
     fn is_cached(&self, _key: u64) -> bool {
         false
     }
@@ -546,9 +548,13 @@ pub trait Renderer {
     ///
     /// A capture is freed after a frame that has no use for it. Call this in each frame that
     /// draws its content plainly and may still need the capture later, such as a page at
-    /// rest that was captured ahead of the transition it leaves with. Does nothing if `key`
-    /// was never captured.
-    fn keep_cached(&mut self, _key: u64) {}
+    /// rest that was captured ahead of the transition it leaves with.
+    ///
+    /// Returns `false` when there is no capture to keep, or it lacks an image that has arrived
+    /// since. Draw the content with [`with_cached_draw`](Self::with_cached_draw) then.
+    fn keep_cached(&mut self, _key: u64) -> bool {
+        false
+    }
 
     /// Draws the content captured under `key` as one picture.
     ///
@@ -562,8 +568,8 @@ pub trait Renderer {
     /// ```
     ///
     /// Draws nothing if `key` was never captured. If it was, but
-    /// [`is_cached`](Self::is_cached) is `false`, the picture lacks a backdrop blur: use it
-    /// only for content that is gone and cannot be drawn any more.
+    /// [`is_cached`](Self::is_cached) is `false`, the picture lacks a backdrop blur or an
+    /// image: use it only for content that is gone and cannot be drawn any more.
     ///
     /// # Arguments
     /// * `key` - The identifier used in the corresponding `start_cached_draw` call

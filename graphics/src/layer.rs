@@ -212,6 +212,34 @@ impl<T: Layer> Stack<T> {
         self.split_on_pop = true;
     }
 
+    /// Starts layers of their own for what comes next, clipped as the current one is. What is
+    /// in them is ordered as it is without: later content goes back under an inner layer.
+    pub fn push_own(&mut self) {
+        let bounds = self.layers[self.current].bounds();
+        let radius = self.layers[self.current].clip_radius();
+        self.transformations.push(Transformation::IDENTITY);
+        self.push_clip(bounds);
+        let _ = self.transformations.pop();
+        if let Some(radius) = radius {
+            self.layers[self.current].set_clip_radius(radius);
+        }
+    }
+
+    /// Ends what [`push_own`](Self::push_own) started. What comes next is drawn over it.
+    pub fn pop_own(&mut self) {
+        let split_on_pop = std::mem::replace(&mut self.split_on_pop, true);
+        self.pop_clip();
+        self.split_on_pop = split_on_pop;
+    }
+
+    /// Ends the picture started last, which is drawn elsewhere: what comes next goes on as if
+    /// it was never there.
+    pub fn pop_apart(&mut self) {
+        let split_on_pop = self.split_on_pop;
+        let _ = self.pop_picture();
+        self.split_on_pop = split_on_pop;
+    }
+
     /// Where a group that starts now is placed.
     pub fn place(&self, scale_factor: f32) -> group::Place {
         let layer = &self.layers[self.current];

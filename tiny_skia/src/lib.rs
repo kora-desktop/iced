@@ -1158,8 +1158,8 @@ impl core::Renderer for Renderer {
         self.cached.contains(key)
     }
 
-    fn keep_cached(&mut self, key: u64) {
-        self.cached.keep_alive(key);
+    fn keep_cached(&mut self, key: u64) -> bool {
+        self.cached.keep_alive(key)
     }
 
     fn draw_cached(&mut self, key: u64, bounds: Rectangle, opacity: f32) {

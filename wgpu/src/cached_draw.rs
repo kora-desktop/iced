@@ -7,7 +7,9 @@
 //! A placed capture is in a [`Layer`](crate::Layer), so it is cut, ordered and compared with
 //! the last frame like everything else there.
 
-use crate::core::{Rectangle, Size, Transformation};
+#[cfg(feature = "image")]
+use crate::core::image;
+use crate::core::{Rectangle, Size, Transformation, Vector};
 use crate::graphics::Viewport;
 use crate::graphics::cached::{self, Live, Take};
 use crate::graphics::stretch::Stretch;
@@ -48,12 +50,17 @@ pub struct Content {
     /// The captured bounds, in logical pixels of the texture.
     area: Rectangle,
     picture: Mutex<Option<Picture>>,
+    /// The images it was drawn without, or with a coarser copy of.
+    #[cfg(feature = "image")]
+    awaited: Mutex<Vec<image::Id>>,
 }
 
 #[derive(Debug, Clone)]
 struct Picture {
+    texture: wgpu::Texture,
     view: wgpu::TextureView,
-    size: Size<u32>,
+    /// The pixels of the frame it was drawn on that the texture holds.
+    region: Rectangle<u32>,
     scale_factor: f32,
     /// Whether the content is in the texture yet.
     drawn: bool,
@@ -68,29 +75,69 @@ impl Content {
         self.picture().as_ref().is_some_and(|picture| picture.drawn)
     }
 
-    /// The texture to draw the content into now, as large as the frame: what is prepared to
-    /// be drawn is projected onto one of that size.
-    pub fn target(
-        &self,
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
-        viewport: &Viewport,
-    ) -> wgpu::TextureView {
-        let mut picture = self.picture();
-        let size = viewport.physical_size();
-        let view = match picture.take() {
-            Some(picture) if picture.size == size => picture.view,
-            _ => create_texture(device, format, size)
-                .create_view(&wgpu::TextureViewDescriptor::default()),
-        };
-        *picture = Some(Picture {
-            view: view.clone(),
-            size,
-            scale_factor: viewport.scale_factor(),
-            drawn: true,
-        });
-        view
+    #[cfg(feature = "image")]
+    /// Notes that the content is drawn while `images` are on their way.
+    pub fn awaits(&self, images: impl IntoIterator<Item = image::Id>) {
+        self.awaited().extend(images);
     }
+
+    #[cfg(feature = "image")]
+    pub fn awaited(&self) -> std::sync::MutexGuard<'_, Vec<image::Id>> {
+        self.awaited.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Where a capture is drawn. What is prepared to be drawn is projected onto a texture as large
+/// as the frame, so a smaller capture is drawn onto one that is shared, then copied.
+#[derive(Debug)]
+pub struct Target {
+    pub view: wgpu::TextureView,
+    copy: Option<(wgpu::Texture, wgpu::Texture, Rectangle<u32>)>,
+}
+
+impl Target {
+    /// Moves what was drawn into the texture of the capture.
+    pub fn finish(self, encoder: &mut wgpu::CommandEncoder) {
+        let Some((shared, own, region)) = self.copy else {
+            return;
+        };
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                origin: wgpu::Origin3d {
+                    x: region.x,
+                    y: region.y,
+                    z: 0,
+                },
+                ..shared.as_image_copy()
+            },
+            own.as_image_copy(),
+            wgpu::Extent3d {
+                width: region.width,
+                height: region.height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+}
+
+/// The pixels of a frame to keep of a capture of `area`: those it touches, or the whole frame
+/// when it is most of it, which saves a copy.
+fn region(area: Rectangle, scale_factor: f32, frame: Size<u32>) -> Rectangle<u32> {
+    let whole = Rectangle::with_size(Size::new(frame.width.max(1), frame.height.max(1)));
+    let region = cached::pixels(area, scale_factor)
+        .intersection(&Rectangle::<f32>::from(whole))
+        .and_then(Rectangle::snap)
+        .unwrap_or(Rectangle::with_size(Size::new(1, 1)));
+
+    if count(region) * 4 >= count(whole) * 3 {
+        whole
+    } else {
+        region
+    }
+}
+
+fn count(region: Rectangle<u32>) -> u64 {
+    u64::from(region.width) * u64::from(region.height)
 }
 
 /// Uniform data for the cached draw shader.
@@ -338,8 +385,8 @@ impl Pipeline {
         if !picture.drawn {
             return None;
         }
-        let pixels = cached::pixels(content.area, picture.scale_factor)
-            .intersection(&Rectangle::<f32>::from(Rectangle::with_size(picture.size)))?;
+        let region = Rectangle::<f32>::from(picture.region);
+        let pixels = cached::pixels(content.area, picture.scale_factor).intersection(&region)?;
         let land = cached::land(
             pixels,
             picture.scale_factor,
@@ -359,13 +406,8 @@ impl Pipeline {
                 around.width / target.width as f32,
                 around.height / target.height as f32,
             ],
-            params: [
-                cached.opacity,
-                1.0 / picture.size.width.max(1) as f32,
-                1.0 / picture.size.height.max(1) as f32,
-                1.0,
-            ],
-            source: rectangle(pixels),
+            params: [cached.opacity, 1.0 / region.width, 1.0 / region.height, 1.0],
+            source: rectangle(pixels - Vector::new(region.x, region.y)),
             land: rectangle(land),
             clip_bounds: clip.bounds,
             clip_radius: clip.radius,
@@ -459,6 +501,8 @@ pub struct Open {
     pub take: Take,
     /// Whether the content blurs what is under it.
     pub blurs: bool,
+    /// The pixels the capture takes.
+    pub pixels: u64,
 }
 
 impl Open {
@@ -477,6 +521,13 @@ pub struct State {
     /// What this frame drew before it captured something else under the same key.
     replaced: Vec<Arc<Content>>,
     live: Live,
+    /// Counts the frames.
+    now: u64,
+    /// The content that is drawn live because there was no room for its capture.
+    refused: HashMap<u64, Refused>,
+    starved: Option<Starved>,
+    /// What captures smaller than the frame are drawn onto.
+    shared: Option<wgpu::Texture>,
 }
 
 #[derive(Debug)]
@@ -484,6 +535,33 @@ struct Kept {
     content: Arc<Content>,
     /// Whether this frame captured, drew or kept it.
     used: bool,
+    /// The last frame that captured or drew it.
+    drawn_at: u64,
+    pixels: u64,
+    /// Whether an image it was drawn without has arrived.
+    stale: bool,
+}
+
+/// How many times the pixels of the frame all captures can take together.
+const FRAMES: u64 = 4;
+
+#[derive(Debug)]
+struct Refused {
+    /// Where it was drawn last, if it was. It stays live until it rests.
+    target: Option<Rectangle>,
+    /// Whether this frame asked for it.
+    asked: bool,
+}
+
+/// The device ran out of memory while it held captures. Taking them again would only run out
+/// again, until one of them is no longer asked for or the frame changes its size.
+#[derive(Debug)]
+struct Starved {
+    frame: Option<Size<u32>>,
+    /// The captures held then, and whether this frame asked for them.
+    keys: HashMap<u64, bool>,
+    /// Whether a frame was started since.
+    started: bool,
 }
 
 impl State {
@@ -517,6 +595,110 @@ impl State {
         self.live.take(key, target, apart)
     }
 
+    /// The pixels that a capture of `area` takes on a frame of the size `frame`, when there is
+    /// room for it. Frees what was not drawn for longest to make room. `None` when the content
+    /// is to be drawn live.
+    pub fn room(
+        &mut self,
+        key: u64,
+        target: Rectangle,
+        area: Rectangle,
+        scale_factor: f32,
+        frame: Size<u32>,
+    ) -> Option<u64> {
+        self.ask(key);
+        let pixels = count(region(area, scale_factor, frame));
+        if let Some(starved) = &mut self.starved
+            && *starved.frame.get_or_insert(frame) != frame
+        {
+            self.starved = None;
+        }
+
+        let refused = self.refused.get(&key);
+        let rests = refused
+            .and_then(|refused| refused.target)
+            .is_none_or(|last| last == target);
+        let may_free = refused.is_none();
+        let fits = self.starved.is_none()
+            && rests
+            && self.make_room(
+                key,
+                pixels,
+                FRAMES * count(Rectangle::with_size(frame)),
+                may_free,
+            );
+
+        if fits {
+            let _ = self.refused.remove(&key);
+            return Some(pixels);
+        }
+        self.refuse(key, Some(target));
+        None
+    }
+
+    fn make_room(&mut self, key: u64, pixels: u64, limit: u64, may_free: bool) -> bool {
+        let held: u64 = self
+            .kept
+            .iter()
+            .filter(|(other, _)| **other != key)
+            .map(|(_, kept)| kept.pixels)
+            .sum();
+        let mut over = (held + pixels).saturating_sub(limit);
+        if over == 0 {
+            return true;
+        }
+        if !may_free {
+            return false;
+        }
+
+        // What this frame or the last one drew is needed.
+        let mut idle: Vec<_> = self
+            .kept
+            .iter()
+            .filter(|(other, kept)| **other != key && kept.drawn_at + 1 < self.now)
+            .map(|(other, kept)| (kept.drawn_at, *other, kept.pixels))
+            .collect();
+        if idle.iter().map(|(_, _, pixels)| pixels).sum::<u64>() < over {
+            return false;
+        }
+        idle.sort_unstable();
+        for (_, other, freed) in idle {
+            self.refuse(other, None);
+            over = over.saturating_sub(freed);
+            if over == 0 {
+                break;
+            }
+        }
+        true
+    }
+
+    fn refuse(&mut self, key: u64, target: Option<Rectangle>) {
+        if let Some(kept) = self.kept.remove(&key).filter(|kept| kept.used) {
+            self.replaced.push(kept.content);
+        }
+        let _ = self.refused.insert(
+            key,
+            Refused {
+                target,
+                asked: true,
+            },
+        );
+    }
+
+    /// Notes that this frame has a use for the capture of `key`, even if there is none.
+    fn ask(&mut self, key: u64) {
+        if let Some(refused) = self.refused.get_mut(&key) {
+            refused.asked = true;
+        }
+        if let Some(asked) = self
+            .starved
+            .as_mut()
+            .and_then(|starved| starved.keys.get_mut(&key))
+        {
+            *asked = true;
+        }
+    }
+
     /// Notes that what is drawn now blurs what is under it.
     pub fn blurs(&mut self) {
         for open in &mut self.open {
@@ -546,6 +728,8 @@ impl State {
         let content = Arc::new(Content {
             area: open.area,
             picture: Mutex::new(picture),
+            #[cfg(feature = "image")]
+            awaited: Mutex::default(),
         });
         self.captures.push(Capture {
             key: open.key,
@@ -559,32 +743,102 @@ impl State {
             Kept {
                 content,
                 used: true,
+                drawn_at: self.now,
+                pixels: open.pixels,
+                stale: false,
             },
         );
     }
 
+    /// The texture to draw `content` onto now.
+    pub fn target(
+        &mut self,
+        content: &Content,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        viewport: &Viewport,
+    ) -> Target {
+        let frame = viewport.physical_size();
+        let region = region(content.area, viewport.scale_factor(), frame);
+        let size = Size::new(region.width, region.height);
+        let mut picture = content.picture();
+        let (texture, view) = match picture.take() {
+            Some(picture) if is_sized(&picture.texture, size) => (picture.texture, picture.view),
+            _ => {
+                let texture = create_texture(device, format, size);
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                (texture, view)
+            }
+        };
+        *picture = Some(Picture {
+            texture: texture.clone(),
+            view: view.clone(),
+            region,
+            scale_factor: viewport.scale_factor(),
+            drawn: true,
+        });
+        if size == frame {
+            return Target { view, copy: None };
+        }
+
+        let shared = self
+            .shared
+            .take()
+            .filter(|shared| is_sized(shared, frame))
+            .unwrap_or_else(|| create_texture(device, format, frame));
+        self.shared = Some(shared.clone());
+        Target {
+            view: shared.create_view(&wgpu::TextureViewDescriptor::default()),
+            copy: Some((shared, texture, region)),
+        }
+    }
+
     pub fn contains(&self, key: u64) -> bool {
-        self.kept.contains_key(&key) && !self.live.contains(key)
+        self.kept.get(&key).is_some_and(|kept| !kept.stale) && !self.live.contains(key)
     }
 
     /// The capture of `key`, to place on this frame.
     pub fn get(&mut self, key: u64) -> Option<Weak<Content>> {
+        self.ask(key);
         let kept = self.kept.get_mut(&key)?;
         kept.used = true;
+        kept.drawn_at = self.now;
         Some(Arc::downgrade(&kept.content))
     }
 
-    /// Keeps the capture of `key`, if there is one, for another frame.
-    pub fn keep_alive(&mut self, key: u64) {
-        if let Some(kept) = self.kept.get_mut(&key) {
-            kept.used = true;
-        }
+    /// Keeps the capture of `key` for another frame. `false` when there is none, or it lacks
+    /// an image that has arrived since.
+    pub fn keep_alive(&mut self, key: u64) -> bool {
+        self.ask(key);
         self.live.keep(key);
+        self.kept.get_mut(&key).is_some_and(|kept| {
+            kept.used = true;
+            !kept.stale
+        })
+    }
+
+    /// Whether a capture was drawn while an image was on its way.
+    #[cfg(feature = "image")]
+    pub fn awaits(&self) -> bool {
+        self.kept
+            .values()
+            .any(|kept| !kept.stale && !kept.content.awaited().is_empty())
+    }
+
+    /// Marks the captures that lack an image which is no longer `pending` to be taken again.
+    #[cfg(feature = "image")]
+    pub fn arrived(&mut self, pending: impl Fn(image::Id) -> bool) {
+        for kept in self.kept.values_mut() {
+            kept.stale |= kept.content.awaited().iter().any(|id| !pending(*id));
+        }
     }
 
     /// Frees the captures that the frame, now complete, does not use.
     pub fn trim(&mut self) {
         self.kept.retain(|_, kept| kept.used);
+        if self.captures.is_empty() {
+            self.shared = None;
+        }
     }
 
     /// Whether a capture starts in the layers `start..=end`.
@@ -606,16 +860,52 @@ impl State {
         &self.captures
     }
 
-    /// Forgets every capture: its texture may hold nothing after the device ran out of memory.
+    /// The pixels of every texture held.
+    #[cfg(test)]
+    pub fn held(&self) -> u64 {
+        let pictures = self.kept.values().filter_map(|kept| {
+            let picture = kept.content.picture();
+            picture.as_ref().map(|picture| picture.texture.clone())
+        });
+        pictures
+            .chain(self.shared.clone())
+            .map(|texture| u64::from(texture.width()) * u64::from(texture.height()))
+            .sum()
+    }
+
+    /// Forgets every capture, as its texture may hold nothing after the device ran out of
+    /// memory, and takes none until there can be room for it.
     pub fn release(&mut self) {
-        self.kept.clear();
+        let keys: HashMap<_, _> = self.kept.drain().map(|(key, _)| (key, false)).collect();
+        self.shared = None;
+        if !keys.is_empty() {
+            self.starved = Some(Starved {
+                frame: None,
+                keys,
+                started: false,
+            });
+        }
     }
 
     /// Starts a frame, and frees the captures that the last one neither took nor drew.
     pub fn next_frame(&mut self) {
+        self.now += 1;
         self.open.clear();
         self.replaced.clear();
         self.live.next_frame();
+        self.refused
+            .retain(|_, refused| std::mem::take(&mut refused.asked));
+        if let Some(starved) = &mut self.starved
+            && std::mem::replace(&mut starved.started, true)
+        {
+            let mut given_up = false;
+            for asked in starved.keys.values_mut() {
+                given_up |= !std::mem::take(asked);
+            }
+            if given_up {
+                self.starved = None;
+            }
+        }
         // One whose frame was never drawn holds nothing.
         for capture in self.captures.drain(..) {
             if !capture.content.is_drawn()
@@ -629,6 +919,10 @@ impl State {
         }
         self.kept.retain(|_, kept| std::mem::take(&mut kept.used));
     }
+}
+
+fn is_sized(texture: &wgpu::Texture, size: Size<u32>) -> bool {
+    texture.width() == size.width && texture.height() == size.height
 }
 
 fn create_texture(
@@ -647,7 +941,10 @@ fn create_texture(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
         texture_binding_view_dimension: None,
     })
@@ -657,6 +954,21 @@ fn create_texture(
 mod tests {
     use super::*;
 
+    const FRAME: Size<u32> = Size::new(10, 10);
+
+    /// Asks to capture the content of `key`, which fills the frame when it is at `x` 0.
+    fn ask(state: &mut State, key: u64, x: f32) -> bool {
+        let area = Rectangle::with_size(Size::new(10.0, 10.0));
+        let target = area + Vector::new(x, 0.0);
+        let room = state.room(key, target, area, 1.0, FRAME);
+        if room.is_some() {
+            capture(state, key);
+            // As if its frame was drawn.
+            state.captures.clear();
+        }
+        room.is_some()
+    }
+
     fn capture(state: &mut State, key: u64) {
         state.start(Open {
             key,
@@ -665,6 +977,7 @@ mod tests {
             target: Rectangle::with_size(Size::new(10.0, 10.0)),
             take: Take::Placed,
             blurs: false,
+            pixels: 100,
         });
         let (open, _) = state.end().expect("a capture is open");
         state.keep(&open, 2);
@@ -692,6 +1005,98 @@ mod tests {
 
         state.next_frame();
         assert!(!state.contains(1));
+    }
+
+    #[test]
+    fn a_small_capture_takes_only_the_pixels_it_touches() {
+        let frame = Size::new(1000, 1000);
+        let card = Rectangle::new(crate::core::Point::new(10.5, 20.0), Size::new(100.0, 30.0));
+        assert_eq!(
+            region(card, 2.0, frame),
+            Rectangle {
+                x: 21,
+                y: 40,
+                width: 200,
+                height: 60,
+            }
+        );
+        // Most of the frame is drawn straight into a texture of its size.
+        let page = Rectangle::with_size(Size::new(1000.0, 900.0));
+        assert_eq!(region(page, 1.0, frame), Rectangle::with_size(frame));
+    }
+
+    #[test]
+    fn what_was_not_drawn_for_longest_makes_room() {
+        let mut state = State::default();
+        for key in 0..4 {
+            state.next_frame();
+            assert!(ask(&mut state, key, 0.0));
+            (0..key).for_each(|key| assert!(state.keep_alive(key)));
+        }
+        for _ in 0..2 {
+            state.next_frame();
+            (0..4).for_each(|key| assert!(state.keep_alive(key)));
+        }
+        state.next_frame();
+        let _ = state.get(0);
+        (1..4).for_each(|key| assert!(state.keep_alive(key)));
+        assert!(ask(&mut state, 4, 0.0));
+        assert!(state.contains(0) && !state.contains(1));
+        (2..5).for_each(|key| assert!(state.contains(key)));
+
+        // The one let go does not push out the next: they would take turns for ever.
+        state.next_frame();
+        assert!(!state.keep_alive(1));
+        for key in [0, 2, 3, 4] {
+            assert!(state.keep_alive(key));
+        }
+        assert!(!ask(&mut state, 1, 0.0));
+        (2..5).for_each(|key| assert!(state.contains(key)));
+    }
+
+    #[test]
+    fn content_without_room_is_live_until_it_rests() {
+        let mut state = State::default();
+        let mut step = |keys: std::ops::Range<u64>, x: f32| {
+            state.next_frame();
+            keys.map(|key| ask(&mut state, key, x)).collect::<Vec<_>>()
+        };
+        assert_eq!(step(0..5, 0.0), [true, true, true, true, false]);
+        // There is room now, but it moves.
+        assert_eq!(step(4..5, 1.0), [false]);
+        assert_eq!(step(4..5, 2.0), [false]);
+        assert_eq!(step(4..5, 2.0), [true]);
+    }
+
+    #[test]
+    fn out_of_memory_takes_no_capture_until_one_is_given_up() {
+        let mut state = State::default();
+        state.next_frame();
+        assert!(ask(&mut state, 1, 0.0) && ask(&mut state, 2, 0.0));
+        state.release();
+        for _ in 0..3 {
+            state.next_frame();
+            assert!(!ask(&mut state, 1, 0.0) && !state.keep_alive(2));
+        }
+        // This frame has no use for the second.
+        state.next_frame();
+        assert!(!ask(&mut state, 1, 0.0));
+        state.next_frame();
+        assert!(ask(&mut state, 1, 0.0));
+    }
+
+    #[test]
+    fn out_of_memory_takes_captures_again_on_a_frame_of_another_size() {
+        let mut state = State::default();
+        state.next_frame();
+        assert!(ask(&mut state, 1, 0.0));
+        state.release();
+        state.next_frame();
+        assert!(!ask(&mut state, 1, 0.0));
+        state.next_frame();
+        let area = Rectangle::with_size(Size::new(10.0, 10.0));
+        let larger = Size::new(20, 10);
+        assert!(state.room(1, area, area, 1.0, larger).is_some());
     }
 
     #[test]
