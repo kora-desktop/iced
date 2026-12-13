@@ -1106,7 +1106,7 @@ fn present_and_tell(
                 );
                 crate::graphics::frame_stats::set(2, swap_start.elapsed());
                 renderer.open_image_uploads();
-                renderer.engine.presented();
+                let _warming = renderer.engine.presented();
 
                 // Started only now, so the first frame waits for no thread.
                 if crate::raster::enabled() {
