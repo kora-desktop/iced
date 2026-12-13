@@ -18,6 +18,8 @@ pub struct Engine {
     /// it cached finer than the pixels it lands on.
     pub(crate) css_exact_widths: bool,
 
+    covers: crate::cover::Covers,
+
     #[cfg(feature = "image")]
     pub(crate) raster_pipeline: crate::raster::Pipeline,
     #[cfg(feature = "svg")]
@@ -35,6 +37,7 @@ impl Engine {
             text_pipeline: text::Pipeline::new(),
             css_axes: None,
             css_exact_widths: false,
+            covers: crate::cover::Covers::default(),
             #[cfg(feature = "image")]
             raster_pipeline: crate::raster::Pipeline::new(),
             #[cfg(feature = "svg")]
@@ -655,6 +658,11 @@ impl Engine {
                 let clip_mask =
                     (!physical_bounds.is_within(&clip_bounds)).then_some(clip_mask as &_);
 
+                if clip_mask.is_none() {
+                    self.covers.fill(pixels, path, paint, *rule, transformation);
+                    return;
+                }
+
                 pixels.fill_path(
                     &crate::curve::fine(path, into_transform(transformation)),
                     paint,
@@ -810,6 +818,7 @@ impl Engine {
 
     pub fn trim(&mut self) {
         self.text_pipeline.trim_cache();
+        self.covers.trim();
 
         #[cfg(feature = "image")]
         self.raster_pipeline.trim_cache();
