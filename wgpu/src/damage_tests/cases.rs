@@ -670,6 +670,66 @@ fn grounds_of_any_color_match() {
     assert!(off.is_empty(), "{} off, {:?}", off.len(), off[0]);
 }
 
+/// The same words in two boxes of one size, laid out another way in each, where only the second
+/// is drawn again.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn the_same_words_keep_their_own_layout() {
+    let words = |(wrapping, ellipsis)| Text {
+        wrapping,
+        ellipsis,
+        ..content(
+            "Some words that wrap".to_owned(),
+            Size::new(120.0, 60.0),
+            30.0,
+            1.0,
+            Alignment::Left,
+        )
+    };
+    let mut bad = Vec::new();
+    for (first, second) in [
+        (
+            (Wrapping::None, Ellipsis::None),
+            (Wrapping::Word, Ellipsis::None),
+        ),
+        (
+            (Wrapping::None, Ellipsis::None),
+            (Wrapping::None, Ellipsis::End),
+        ),
+        (
+            (Wrapping::None, Ellipsis::Start),
+            (Wrapping::None, Ellipsis::End),
+        ),
+    ] {
+        let name = format!("{first:?} then {second:?}");
+        let wrong = check(
+            &name,
+            |r, step| {
+                fill(r, all(), Color::WHITE);
+                let x = 40.0 + step.saturating_sub(1) as f32 * 20.0;
+                fill(
+                    r,
+                    rect(x, 310.0, 50.0, 50.0),
+                    Color::from_rgb(0.8, 0.9, 1.0),
+                );
+                for (y, layout) in [(100.0, first), (300.0, second)] {
+                    // Layers apart, so that the first is not laid out with the second.
+                    r.with_layer(rect(0.0, y - 20.0, 600.0, 160.0), |r| {
+                        let at = Point::new(40.0, y);
+                        r.fill_text(words(layout), at, Color::BLACK, all());
+                    });
+                }
+            },
+            0..6,
+            at(1.0),
+        );
+        if wrong > 0 {
+            bad.push(name);
+        }
+    }
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
 /// The text atlas grows and drops glyphs while most of the page is not drawn again.
 #[test]
 #[ignore = "needs a GPU adapter"]
