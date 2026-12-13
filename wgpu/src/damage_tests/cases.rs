@@ -593,43 +593,186 @@ fn frames_on_any_ground_match() {
     assert_eq!(bad, 0);
 }
 
-/// Solid grounds of many colors, cleared when drawn whole and shaded when drawn in part.
+/// Solid grounds, cleared when drawn whole and shaded when drawn in part: every level of every
+/// channel, the colors halfway to the next level, and random ones.
 #[test]
 #[ignore = "needs a GPU adapter"]
 fn grounds_of_any_color_match() {
+    let random = std::env::var("DAMAGE_COLORS")
+        .ok()
+        .and_then(|colors| colors.parse().ok())
+        .unwrap_or(200);
     let mut dice = super::random::Dice(77);
-    let colors: Vec<_> = (0..300)
-        .map(|_| Color::from_rgb(dice.unit(), dice.unit(), dice.unit() * 0.1))
+    // An odd factor takes each level once, so the channels hold different ones.
+    let colors: Vec<_> = [0.0, 0.5]
+        .into_iter()
+        .flat_map(|off| (0..256).map(move |level| (off, level)))
+        .map(|(off, level)| {
+            let channel = |level: u32| ((level % 256) as f32 + off).min(255.0) / 255.0;
+            Color::from_rgb(
+                channel(level),
+                channel(level * 37 + 11),
+                channel(level * 91 + 128),
+            )
+        })
+        .chain((0..random).map(|_| Color::from_rgb(dice.unit(), dice.unit(), dice.unit())))
         .collect();
-    let mut bad = 0;
+    // Small frames do not show it on AMD.
+    let v = Viewport::with_physical_size(Size::new(W, H), 1.0);
+    let (mut kept, mut whole) = (renderer(), renderer());
+    let (mut wrong, mut off) = (Vec::new(), Vec::new());
+
     for ground in [true, false] {
-        let mut kept = renderer();
-        let mut whole = renderer();
-        let v = Viewport::with_physical_size(Size::new(128, 128), 1.0);
-        let mut wrong = 0;
         for color in &colors {
-            for step in 0..2 {
-                let draw = |r: &mut Renderer| {
-                    r.reset(rect(0.0, 0.0, 128.0, 128.0));
-                    if ground {
-                        fill(r, all(), *color);
-                    }
-                    fill(
-                        r,
-                        rect(10.0 + step as f32, 10.0, 20.0, 20.0),
-                        Color::from_rgba(1.0, 1.0, 1.0, 0.5),
-                    );
-                };
-                let background = if ground { Color::WHITE } else { *color };
-                draw(&mut kept);
-                let a = kept.screenshot_kept(&v, background);
-                draw(&mut whole);
-                wrong += usize::from(a != whole.screenshot(&v, background));
+            let background = if ground { Color::WHITE } else { *color };
+            let draw = |r: &mut Renderer, step: usize| {
+                r.reset(Rectangle::with_size(v.logical_size()));
+                if ground {
+                    fill(r, all(), *color);
+                }
+                let x = 40.0 + step as f32;
+                fill(r, rect(x, 40.0, 60.0, 60.0), Color::BLACK);
+                r.fill_quad(
+                    Quad {
+                        bounds: rect(x, 160.0, 60.0, 60.0),
+                        border: Border::default().rounded(8.0),
+                        shadow: Shadow {
+                            color: Color::BLACK,
+                            blur_radius: 10.0,
+                            ..Shadow::default()
+                        },
+                        ..Quad::default()
+                    },
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.5),
+                );
+            };
+            kept.forget_frame();
+            draw(&mut kept, 0);
+            let _ = kept.screenshot_kept(&v, background);
+            draw(&mut kept, 1);
+            let shown = kept.screenshot_kept(&v, background);
+            assert!(kept.drawn_region.is_some(), "it is drawn in part");
+            draw(&mut whole, 1);
+            if shown != whole.screenshot(&v, background) {
+                wrong.push(*color);
+            }
+            let nearest = [color.r, color.g, color.b]
+                .iter()
+                .zip(&shown)
+                .all(|(exact, shown)| (exact * 255.0 - f32::from(*shown)).abs() < 0.51);
+            if !nearest {
+                off.push(*color);
             }
         }
-        bad += wrong;
     }
-    assert_eq!(bad, 0);
+    println!("{} grounds, {} wrong", colors.len() * 2, wrong.len());
+    assert!(wrong.is_empty(), "{} wrong, {:?}", wrong.len(), wrong[0]);
+    assert!(off.is_empty(), "{} off, {:?}", off.len(), off[0]);
+}
+
+/// The same words in two boxes of one size, laid out another way in each, where only the second
+/// is drawn again.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn the_same_words_keep_their_own_layout() {
+    let words = |(wrapping, ellipsis)| Text {
+        wrapping,
+        ellipsis,
+        ..content(
+            "Some words that wrap".to_owned(),
+            Size::new(120.0, 60.0),
+            30.0,
+            1.0,
+            Alignment::Left,
+        )
+    };
+    let mut bad = Vec::new();
+    for (first, second) in [
+        (
+            (Wrapping::None, Ellipsis::None),
+            (Wrapping::Word, Ellipsis::None),
+        ),
+        (
+            (Wrapping::None, Ellipsis::None),
+            (Wrapping::None, Ellipsis::End),
+        ),
+        (
+            (Wrapping::None, Ellipsis::Start),
+            (Wrapping::None, Ellipsis::End),
+        ),
+    ] {
+        let name = format!("{first:?} then {second:?}");
+        let wrong = check(
+            &name,
+            |r, step| {
+                fill(r, all(), Color::WHITE);
+                let x = 40.0 + step.saturating_sub(1) as f32 * 20.0;
+                fill(
+                    r,
+                    rect(x, 310.0, 50.0, 50.0),
+                    Color::from_rgb(0.8, 0.9, 1.0),
+                );
+                for (y, layout) in [(100.0, first), (300.0, second)] {
+                    // Layers apart, so that the first is not laid out with the second.
+                    r.with_layer(rect(0.0, y - 20.0, 600.0, 160.0), |r| {
+                        let at = Point::new(40.0, y);
+                        r.fill_text(words(layout), at, Color::BLACK, all());
+                    });
+                }
+            },
+            0..6,
+            at(1.0),
+        );
+        if wrong > 0 {
+            bad.push(name);
+        }
+    }
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
+/// Text the atlas had no room for shows up once there is, though nothing about it changed.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn text_left_out_of_a_full_atlas_comes_back() {
+    let glyphs: String = ('!'..='~').collect();
+    let regions = super::kept_windows_match(
+        |r, step| {
+            fill(r, all(), Color::WHITE);
+            if step == 0 {
+                for size in 0..8 {
+                    r.fill_text(
+                        content(
+                            glyphs.clone(),
+                            Size::new(f32::INFINITY, 2000.0),
+                            1000.0 + size as f32 * 50.0,
+                            1.0,
+                            Alignment::Left,
+                        ),
+                        Point::new(300.0, 0.0),
+                        Color::BLACK,
+                        rect(300.0, 0.0, 300.0, 480.0),
+                    );
+                }
+            }
+            r.fill_text(
+                content(
+                    "Left out".to_owned(),
+                    Size::new(200.0, 60.0),
+                    30.0,
+                    1.2,
+                    Alignment::Left,
+                ),
+                Point::new(20.0, 100.0),
+                Color::BLACK,
+                all(),
+            );
+        },
+        0..3,
+        at(1.0),
+    );
+
+    assert_eq!(regions[1], None, "the atlas was full");
+    assert!(regions[2].is_some(), "and is not any more");
 }
 
 /// The text atlas grows and drops glyphs while most of the page is not drawn again.
@@ -731,4 +874,84 @@ fn a_picture_that_arrives_late_is_drawn() {
     draw(&mut kept, None);
     let gone = window.present(&mut kept, &v, Color::WHITE, false).unwrap();
     assert!(gone.iter().all(|byte| *byte == 255), "and it goes");
+}
+
+/// Frames drawn while a thread still builds the pipelines they are the first to need, as after
+/// a window's first frame: each waits for its own and is drawn whole or in part as any other.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn frames_match_while_the_pipelines_are_built() {
+    let scene = |r: &mut Renderer, step: usize| {
+        fill(r, all(), Color::WHITE);
+        fill(r, rect(20.0, 20.0, 60.0, 40.0), Color::BLACK);
+
+        // Plain at first, so a later frame is the first to need each pipeline.
+        let card = Quad {
+            bounds: rect(120.0 + step as f32, 60.0, 90.0, 60.0),
+            ..Quad::default()
+        };
+        let card = match step {
+            0 => card,
+            _ => Quad {
+                border: Border::default().rounded(8.0),
+                shadow: Shadow {
+                    color: Color::BLACK,
+                    blur_radius: 12.0,
+                    ..Shadow::default()
+                },
+                ..card
+            },
+        };
+        r.fill_quad(card, Color::from_rgb(0.2, 0.5, 0.9));
+
+        if step > 1 {
+            r.with_layer(rect(300.0, 50.0, 80.0, 100.0), |r| {
+                r.fill_quad(
+                    Quad {
+                        bounds: rect(300.0, 60.0, 80.0, 60.0 + step as f32),
+                        ..Quad::default()
+                    },
+                    crate::core::gradient::Linear::new(0.7)
+                        .add_stop(0.0, Color::BLACK)
+                        .add_stop(1.0, Color::WHITE),
+                );
+            });
+        }
+        // Drawn whole, and so is the one after it.
+        if step == 3 {
+            r.with_opacity(all(), 0.5, |r| r.fill_quad(card, Color::BLACK));
+        }
+    };
+    let (viewport, background) = at(1.0)(0);
+    let mut whole = renderer();
+
+    for _ in 0..4 {
+        let mut kept = renderer();
+        let mut warming = None;
+
+        for step in 0..7 {
+            let apart = differs(&mut kept, &mut whole, &viewport, background, |r| {
+                scene(r, step);
+            });
+            assert!(
+                apart.is_none(),
+                "step {step}: {}",
+                apart.unwrap_or_default()
+            );
+            assert_eq!(
+                kept.drawn_region.is_some(),
+                ![0, 3, 4].contains(&step),
+                "step {step}"
+            );
+
+            if step == 0 {
+                warming = kept.engine.presented();
+                assert!(warming.is_some() || cfg!(any(target_os = "android", target_os = "ios")));
+            }
+        }
+        if let Some(warming) = warming {
+            warming.join().expect("the pipelines build");
+        }
+    }
 }
