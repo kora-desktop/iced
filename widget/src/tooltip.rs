@@ -469,7 +469,7 @@ fn overflow(position: Position, bounds: Rectangle, viewport: Rectangle) -> f32 {
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct State {
     hover: Hover,
-    /// A widget inside the content holds the focus.
+    /// A widget inside the content holds the focus, and shows it.
     focused: bool,
     /// Escape put the tooltip away.
     dismissed: bool,
@@ -503,7 +503,7 @@ enum Hover {
     },
 }
 
-/// Finds whether any focusable it visits holds the focus.
+/// Finds whether any focusable it visits holds a focus that shows.
 struct HoldsFocus(bool);
 
 impl widget::Operation for HoldsFocus {
@@ -517,7 +517,7 @@ impl widget::Operation for HoldsFocus {
         _bounds: Rectangle,
         state: &mut dyn widget::operation::Focusable,
     ) {
-        self.0 |= state.is_focused();
+        self.0 |= state.is_focus_visible();
     }
 }
 
@@ -709,6 +709,7 @@ mod tests {
     use super::*;
 
     use crate::core::keyboard::key;
+    use crate::core::touch;
     use crate::{Button, Space, Theme};
 
     type TestTooltip<'a> = Tooltip<'a, (), Theme, ()>;
@@ -730,7 +731,10 @@ mod tests {
 
     impl Setup {
         fn new(delay: Duration) -> Self {
-            let mut tooltip = tooltip(delay);
+            Self::with(tooltip(delay))
+        }
+
+        fn with(mut tooltip: TestTooltip<'static>) -> Self {
             let mut tree = widget::Tree::new(&tooltip as &dyn Widget<(), Theme, ()>);
             let node = tooltip.layout(
                 &mut tree,
@@ -873,6 +877,124 @@ mod tests {
         setup.send(moved(Point::new(150.0, 80.0)), mouse::Cursor::Unavailable);
         setup.send(moved(Point::new(10.0, 10.0)), over);
         assert!(setup.shown(), "coming back does");
+    }
+
+    /// A button that tells a focus by a press from one by a key.
+    struct TellsThemApart;
+
+    #[derive(Default)]
+    struct Focus {
+        held: bool,
+        by_key: bool,
+    }
+
+    impl widget::operation::Focusable for Focus {
+        fn is_focused(&self) -> bool {
+            self.held
+        }
+
+        fn is_focus_visible(&self) -> bool {
+            self.held && self.by_key
+        }
+
+        fn focus(&mut self) {
+            *self = Self {
+                held: true,
+                by_key: true,
+            };
+        }
+
+        fn unfocus(&mut self) {
+            *self = Self::default();
+        }
+    }
+
+    impl Widget<(), Theme, ()> for TellsThemApart {
+        fn state(&self) -> widget::tree::State {
+            widget::tree::State::new(Focus::default())
+        }
+
+        fn size(&self) -> Size<Length> {
+            Size::new(Length::Shrink, Length::Shrink)
+        }
+
+        fn layout(
+            &mut self,
+            _tree: &mut widget::Tree,
+            _renderer: &(),
+            _limits: &layout::Limits,
+        ) -> layout::Node {
+            layout::Node::new(Size::new(40.0, 20.0))
+        }
+
+        fn update(
+            &mut self,
+            tree: &mut widget::Tree,
+            event: &Event,
+            _layout: Layout<'_>,
+            _cursor: mouse::Cursor,
+            _renderer: &(),
+            _shell: &mut Shell<'_, ()>,
+            _viewport: &Rectangle,
+        ) {
+            if matches!(
+                event,
+                Event::Mouse(mouse::Event::ButtonPressed(_))
+                    | Event::Touch(touch::Event::FingerPressed { .. })
+            ) {
+                *tree.state.downcast_mut::<Focus>() = Focus {
+                    held: true,
+                    by_key: false,
+                };
+            }
+        }
+
+        fn operate(
+            &mut self,
+            tree: &mut widget::Tree,
+            layout: Layout<'_>,
+            _renderer: &(),
+            operation: &mut dyn widget::Operation,
+        ) {
+            operation.focusable(None, layout.bounds(), tree.state.downcast_mut::<Focus>());
+        }
+
+        fn draw(
+            &self,
+            _tree: &widget::Tree,
+            _renderer: &mut (),
+            _theme: &Theme,
+            _style: &renderer::Style,
+            _layout: Layout<'_>,
+            _cursor: mouse::Cursor,
+            _viewport: &Rectangle,
+        ) {
+        }
+    }
+
+    #[test]
+    fn a_focus_by_a_press_shows_no_tooltip_and_one_by_a_key_does() {
+        let position = Point::new(10.0, 10.0);
+        let finger = Event::Touch(touch::Event::FingerPressed {
+            id: touch::Finger(0),
+            position,
+        });
+        let click = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+
+        for press in [finger, click] {
+            let mut setup = Setup::with(Tooltip::new(
+                Element::new(TellsThemApart),
+                Space::new().width(30).height(10),
+                Position::Bottom,
+            ));
+            // The pointer is not reported over it, so only the focus can show the tooltip.
+            setup.send(press, mouse::Cursor::Unavailable);
+            setup.redraw();
+            assert!(!setup.shown(), "a press focused it");
+
+            setup.focus(true);
+            assert!(setup.shown(), "a key focused it");
+        }
     }
 
     /// Where a 30 x 30 tooltip opens for a 40 x 20 widget at `anchor` in a 200 x 100 window.
