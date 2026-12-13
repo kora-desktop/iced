@@ -16,7 +16,7 @@ use crate::triangle::Shelves;
 use wgpu::util::DeviceExt;
 
 /// The most textures of the size of the frame a frame draws such pictures on.
-const MAX_SHEETS: usize = 4;
+const MAX_SHEETS: usize = 6;
 
 /// The widest blur shared, as a standard deviation in pixels. Wider ones need so much room between
 /// them that little is gained.
