@@ -93,6 +93,8 @@ mod opacity_tests;
 mod pass_tests;
 #[cfg(test)]
 mod text_clip_tests;
+#[cfg(test)]
+mod warm_tests;
 
 use buffer::Buffer;
 
