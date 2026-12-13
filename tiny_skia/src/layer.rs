@@ -356,6 +356,23 @@ impl Layer {
         Some((bounds * item.transformation()).expand(2.0))
     }
 
+    /// Each quad and panel, in the order they are drawn.
+    fn boxes(&self) -> Vec<Shape<'_>> {
+        let mut panels = self.panels().iter().peekable();
+        let mut boxes = Vec::with_capacity(self.quads.len() + self.panels().len());
+
+        for index in 0..=self.quads.len() {
+            while let Some((_, panel, snap)) = panels.next_if(|(below, ..)| *below <= index) {
+                boxes.push(Shape::Panel(panel, *snap));
+            }
+            if let Some(quad) = self.quads.get(index) {
+                boxes.push(Shape::Quad(quad, self.is_css(index)));
+            }
+        }
+
+        boxes
+    }
+
     /// Each text, with how it is placed and where it draws its glyphs, in logical pixels.
     fn texts(&self) -> Vec<(Transformation, &Text, Option<Rectangle>)> {
         let items = self.text.iter().enumerate();
@@ -462,17 +479,16 @@ impl Layer {
         let layer_bounds = current.bounds.expand(1.0);
 
         let mut damage = damage::list(
-            &previous.quads,
-            &current.quads,
-            |(quad, _)| {
-                reach(quad)
-                    .intersection(&layer_bounds)
-                    .into_iter()
-                    .collect()
+            &previous.boxes(),
+            &current.boxes(),
+            |item| {
+                let reach = match item {
+                    Shape::Quad((quad, _), _) => reach(quad),
+                    Shape::Panel(panel, _) => panel.bounds.expand(1.0),
+                };
+                reach.intersection(&layer_bounds).into_iter().collect()
             },
-            |(quad_a, background_a), (quad_b, background_b)| {
-                quad_a == quad_b && background_a == background_b
-            },
+            Shape::eq,
         );
 
         let text = damage::list(
@@ -523,20 +539,6 @@ impl Layer {
             Image::eq,
         );
 
-        #[cfg(feature = "css")]
-        damage.extend(damage::list(
-            previous.panels(),
-            current.panels(),
-            |(_, panel, _)| {
-                panel
-                    .bounds
-                    .expand(1.0)
-                    .intersection(&layer_bounds)
-                    .into_iter()
-                    .collect()
-            },
-            |panel_a, panel_b| panel_a == panel_b,
-        ));
         damage.extend(text);
         damage.extend(primitives);
         damage.extend(images);
@@ -558,6 +560,15 @@ impl Layer {
         }
         damage
     }
+}
+
+/// A quad or a panel of a [`Layer`].
+#[derive(Clone, Copy, PartialEq)]
+enum Shape<'a> {
+    /// With whether it is drawn as a CSS box.
+    Quad(&'a (Quad, Background), bool),
+    /// With whether it lands on whole pixels.
+    Panel(&'a Panel, bool),
 }
 
 /// Everywhere `quad` can draw: a box outside its layer can still cast a shadow into it.
