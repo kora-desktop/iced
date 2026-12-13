@@ -75,6 +75,8 @@ mod image;
 #[cfg(test)]
 mod blur_tests;
 #[cfg(test)]
+mod cached_tests;
+#[cfg(test)]
 mod damage_tests;
 #[cfg(test)]
 mod ground_tests;
@@ -118,6 +120,7 @@ use crate::core::renderer;
 use crate::core::{
     Background, Color, Font, Pixels, Point, Rectangle, Size, Transformation, Vector,
 };
+use crate::graphics::cached;
 use crate::graphics::mesh;
 use crate::graphics::text::{Editor, Paragraph};
 use crate::graphics::{Shell, Viewport};
@@ -325,7 +328,7 @@ impl Renderer {
 
             cached_scale_state: cached_scale::State::new(),
 
-            cached_draw_state: cached_draw::State::new(),
+            cached_draw_state: cached_draw::State::default(),
 
             blur_state: blur::State::new(),
             blur_cache: blur::TextureCache::new(),
@@ -391,7 +394,14 @@ impl Renderer {
         let end = scaled.end.min(layers.len());
         let start = scaled.start.min(end);
 
-        for layer in &mut layers[start..end] {
+        for (index, layer) in layers.iter_mut().enumerate().take(end).skip(start) {
+            // The capture stays as it is, and its place fades.
+            if self.cached_draw_state.holds_apart(0, index) {
+                continue;
+            }
+            if let Some(cached) = &mut layer.cached {
+                cached.opacity *= scaled.opacity;
+            }
             layer.quads.scale_opacity(scaled.opacity);
             layer.overlay_quads.scale_opacity(scaled.opacity);
             for item in &mut layer.text {
@@ -983,30 +993,11 @@ impl Renderer {
             // Rounded clip (physical px) for this layer's quads, or a no-op
             // sentinel for ordinary rectangular layers.
             let warp = warps.get(index).and_then(Option::as_ref);
-            let quad_clip = match layer.bounds_radius {
+            let quad_clip = if warp.is_some() {
                 // A warp clips the layer in its own pixels.
-                _ if warp.is_some() => crate::quad::Clip::NONE,
-                Some(radius) => {
-                    // Clamp each corner to half the smaller side so a small clip
-                    // surface can't distort (mirrors the tiny_skia mask).
-                    let max_radius = (clip_bounds.width.min(clip_bounds.height) / 2.0).max(0.0);
-                    let r = <[f32; 4]>::from(radius * scale_factor);
-                    crate::quad::Clip {
-                        bounds: [
-                            clip_bounds.x,
-                            clip_bounds.y,
-                            clip_bounds.width,
-                            clip_bounds.height,
-                        ],
-                        radius: [
-                            r[0].min(max_radius),
-                            r[1].min(max_radius),
-                            r[2].min(max_radius),
-                            r[3].min(max_radius),
-                        ],
-                    }
-                }
-                None => crate::quad::Clip::NONE,
+                crate::quad::Clip::NONE
+            } else {
+                rounded_clip(layer, scale_factor)
             };
 
             if !layer.quads.is_empty() {
@@ -1235,7 +1226,7 @@ impl Renderer {
     /// quad without a shadow or border, or an image. Such a group looks the same with its opacity in
     /// its colour, and needs no texture.
     fn draws_once(&self, start: usize, end: usize) -> bool {
-        // A replay adds no layer, and a capture would keep the fade.
+        // A capture would keep the fade.
         if self.cached_draw_state.touches(start, end) {
             return false;
         }
@@ -1254,7 +1245,10 @@ impl Renderer {
             {
                 return false;
             }
-            drawn += layer.quads.len() + layer.overlay_quads.len() + layer.images.len();
+            drawn += layer.quads.len()
+                + layer.overlay_quads.len()
+                + layer.images.len()
+                + usize::from(layer.cached.is_some());
         }
 
         // A group inside it is composited onto it.
@@ -1303,9 +1297,11 @@ impl Renderer {
             region.picture().is_none()
                 && region.start < region.end
                 && region.end <= layers.len()
-                && layers[region.start..region.end]
-                    .iter()
-                    .all(|layer| layer.triangles.is_empty() && layer.primitives.is_empty())
+                && layers[region.start..region.end].iter().all(|layer| {
+                    layer.triangles.is_empty()
+                        && layer.primitives.is_empty()
+                        && layer.cached.is_none()
+                })
         };
 
         let scale_factor = viewport.scale_factor();
@@ -1570,10 +1566,13 @@ impl Renderer {
         let scale_regions = self.cached_scale_state.take_regions();
         let mut scale_applied = vec![false; scale_regions.len()];
 
-        // Take cached draw regions and composite requests
-        let cached_draw_regions = self.cached_draw_state.take_regions();
-        let cached_draw_composites = self.cached_draw_state.take_composites();
-        let mut composites_applied = vec![false; cached_draw_composites.len()];
+        // What is drawn apart from the frame leaves with the effects in it.
+        let captures = self.cached_draw_state.captures().to_vec();
+        let apart = |start: usize| {
+            captures
+                .iter()
+                .any(|capture| capture.apart && capture.encloses(start))
+        };
 
         let layer_count = self.layers.as_slice().len();
 
@@ -1588,10 +1587,18 @@ impl Renderer {
             scale,
         );
 
-        let effects = !(fade_regions.is_empty()
-            && scale_regions.is_empty()
-            && cached_draw_regions.is_empty()
-            && cached_draw_composites.is_empty());
+        // Before the frame, which can place them already.
+        for capture in &captures {
+            self.render_capture(encoder, capture, &fade_regions, &scale_regions, viewport);
+        }
+        for (applied, region) in fade_applied.iter_mut().zip(&fade_regions) {
+            *applied = apart(region.start_layer);
+        }
+        for (applied, region) in scale_applied.iter_mut().zip(&scale_regions) {
+            *applied = apart(region.start_layer);
+        }
+
+        let effects = !(fade_regions.is_empty() && scale_regions.is_empty() && captures.is_empty());
         let (lifted, lifted_targets, regions) = if effects {
             (Vec::new(), Vec::new(), self.groups.regions().to_vec())
         } else {
@@ -1608,9 +1615,7 @@ impl Renderer {
         let ground = self.ground.take().filter(|_| {
             fade_regions.iter().all(|region| region.start_layer > 0)
                 && scale_regions.iter().all(|region| region.start_layer > 0)
-                && cached_draw_regions
-                    .iter()
-                    .all(|region| region.start_layer > 0)
+                && captures.iter().all(|capture| capture.start_layer > 0)
                 && !self.groups.blends_frame()
                 && !groups.opens_at(0)
                 && lifted.iter().all(|group| group.region.start > 0)
@@ -1678,13 +1683,6 @@ impl Renderer {
                         break;
                     }
                 }
-                // Check for cached draw composites that need to be inserted at this layer
-                for (i, composite) in cached_draw_composites.iter().enumerate() {
-                    if !composites_applied[i] && layer_index >= composite.at_layer {
-                        needs_offscreen = true;
-                        break;
-                    }
-                }
                 if needs_offscreen {
                     let _ = ManuallyDrop::into_inner(render_pass);
                     for (i, region) in fade_regions.iter().enumerate() {
@@ -1697,14 +1695,6 @@ impl Renderer {
                         if !scale_applied[i] && layer_index >= region.end_layer {
                             self.apply_cached_scale_region(encoder, &current, region, viewport);
                             scale_applied[i] = true;
-                        }
-                    }
-                    for (i, composite) in cached_draw_composites.iter().enumerate() {
-                        if !composites_applied[i] && layer_index >= composite.at_layer {
-                            self.apply_cached_draw_composite(
-                                encoder, &current, composite, viewport,
-                            );
-                            composites_applied[i] = true;
                         }
                     }
                     render_pass =
@@ -1809,7 +1799,7 @@ impl Renderer {
                 .iter()
                 .any(|r| layer_index >= r.start_layer && layer_index < r.end_layer);
 
-            if in_fade || in_cached_scale {
+            if in_fade || in_cached_scale || self.cached_draw_state.holds_apart(0, layer_index) {
                 // Still need to count primitives so offsets are correct,
                 // but only if prepare() actually processed this layer
                 // (prepare skips layers with no physical bounds intersection)
@@ -1824,6 +1814,7 @@ impl Renderer {
                     if !layer.overlay_quads.is_empty() {
                         overlay_quad_layer += 1;
                     }
+                    mesh_layer += self.triangle.len_of(&layer.triangles);
                     text_layer += layer
                         .text
                         .iter()
@@ -1926,6 +1917,8 @@ impl Renderer {
             } else {
                 vec![scissor_rect]
             };
+
+            self.place_cached(&mut render_pass, layer, &scissors, viewport);
 
             if !layer.quads.is_empty() {
                 let render_span = debug::render(debug::Primitive::Quad);
@@ -2172,18 +2165,6 @@ impl Renderer {
             if !scale_applied[i] {
                 self.apply_cached_scale_region(encoder, frame, region, viewport);
             }
-        }
-
-        // Apply any remaining cached draw composites.
-        for (i, composite) in cached_draw_composites.iter().enumerate() {
-            if !composites_applied[i] {
-                self.apply_cached_draw_composite(encoder, frame, composite, viewport);
-            }
-        }
-
-        // Capture cached_draw regions to persistent textures for future replay.
-        for region in &cached_draw_regions {
-            self.capture_cached_draw_region(encoder, region, viewport);
         }
 
         debug::layers_rendered(|| {
@@ -2645,6 +2626,7 @@ impl Renderer {
         for (layer_index, layer) in self.layers.as_slice().iter().enumerate() {
             // Check if this layer is within any post-blur region
             let is_post_blur = !skip_layers.get(layer_index).copied().unwrap_or(false)
+                && !self.cached_draw_state.holds_apart(0, layer_index)
                 && post_blur_content.iter().any(|content| {
                     let end = content.end_layer.unwrap_or(usize::MAX);
                     layer_index >= content.start_layer && layer_index < end
@@ -2736,6 +2718,8 @@ impl Renderer {
                 layer_index,
                 scissor_rect
             );
+
+            self.place_cached(&mut render_pass, layer, &[scissor_rect], viewport);
 
             if !layer.quads.is_empty() {
                 log::trace!("Rendering quads at quad_layer {}", quad_layer);
@@ -3139,6 +3123,22 @@ impl Renderer {
                 };
                 let scissor_rect = groups.clip(scissor_rect);
 
+                if self.cached_draw_state.holds_apart(start_idx, layer_index) {
+                    quad_layer += usize::from(!layer.quads.is_empty());
+                    #[cfg(any(feature = "svg", feature = "image"))]
+                    {
+                        image_layer += usize::from(!layer.images.is_empty());
+                    }
+                    text_layer += layer
+                        .text
+                        .iter()
+                        .filter(|item| matches!(item, text::Item::Group { .. }))
+                        .count();
+                    continue;
+                }
+
+                self.place_cached(&mut render_pass, layer, &[scissor_rect], viewport);
+
                 if !layer.quads.is_empty() {
                     self.quad.render(
                         &self.engine.quad_pipeline,
@@ -3361,6 +3361,22 @@ impl Renderer {
                 };
                 let scissor_rect = groups.clip(scissor_rect);
 
+                if self.cached_draw_state.holds_apart(start, layer_index) {
+                    quad_layer += usize::from(!layer.quads.is_empty());
+                    #[cfg(any(feature = "svg", feature = "image"))]
+                    {
+                        image_layer += usize::from(!layer.images.is_empty());
+                    }
+                    text_layer += layer
+                        .text
+                        .iter()
+                        .filter(|item| matches!(item, text::Item::Group { .. }))
+                        .count();
+                    continue;
+                }
+
+                self.place_cached(&mut render_pass, layer, &[scissor_rect], viewport);
+
                 if !layer.quads.is_empty() {
                     self.quad.render(
                         &self.engine.quad_pipeline,
@@ -3425,147 +3441,122 @@ impl Renderer {
         }
     }
 
-    /// Composite a cached texture onto the main target with opacity.
-    fn apply_cached_draw_composite(
-        &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        target: &wgpu::TextureView,
-        composite: &cached_draw::CachedDrawComposite,
+    /// Draws the capture of `layer` in the open pass, if it has one.
+    fn place_cached(
+        &self,
+        render_pass: &mut wgpu::RenderPass<'_>,
+        layer: &Layer,
+        scissors: &[Rectangle<u32>],
         viewport: &Viewport,
     ) {
-        if let Some(texture_view) = self.cached_draw_state.texture_view(composite.key) {
-            self.engine.cached_draw_pipeline().render(
-                &self.engine.device,
-                encoder,
-                texture_view,
-                target,
-                composite.bounds,
-                composite.opacity,
-                viewport,
-            );
+        let Some(cached) = &layer.cached else {
+            return;
+        };
+        let pipeline = self.engine.cached_draw_pipeline();
+        let clip = rounded_clip(layer, viewport.scale_factor());
+        let Some(placed) = pipeline.place(&self.engine.device, cached, &clip, viewport) else {
+            return;
+        };
+        for scissor in scissors {
+            render_pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
+            pipeline.draw(render_pass, &placed);
         }
     }
 
-    /// Capture a cached_draw region's layers to a persistent texture.
-    fn capture_cached_draw_region(
+    /// Draws the layers of a capture, and the effects in them, into its texture.
+    fn render_capture(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
-        region: &cached_draw::CachedDrawRegion,
+        capture: &cached_draw::Capture,
+        fades: &[gradient_fade::GradientFadeRegion],
+        scales: &[cached_scale::CachedScaleRegion],
         viewport: &Viewport,
     ) {
-        let physical_size = viewport.physical_size();
+        use std::mem::ManuallyDrop;
+
         let scale_factor = viewport.scale_factor();
-        let physical_bounds =
-            Rectangle::<f32>::from(Rectangle::with_size(viewport.physical_size()));
+        let frame = Rectangle::<f32>::from(Rectangle::with_size(viewport.physical_size()));
+        let on_frame = |layer: &Layer| {
+            frame
+                .intersection(&(layer.bounds * scale_factor))
+                .and_then(Rectangle::snap)
+        };
+        let scale = Transformation::scale(scale_factor);
 
-        let total_layers = self.layers.as_slice().len();
-        let start = region.start_layer.min(total_layers);
-        let end = region.end_layer.min(total_layers);
+        let view = capture
+            .content
+            .target(&self.engine.device, self.engine.format, viewport);
+        let mut render_pass = ManuallyDrop::new(group::begin_pass(
+            encoder,
+            &view,
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+        ));
 
-        // Ensure the persistent texture exists for this key
-        {
-            let _ = self.cached_draw_state.get_or_create_texture(
-                region.key,
-                &self.engine.device,
-                self.engine.format,
-                physical_size,
-            );
-        }
+        // The effects in the capture, by the layer after their last.
+        let fades: Vec<_> = fades
+            .iter()
+            .filter(|region| capture.encloses(region.start_layer))
+            .collect();
+        let scales: Vec<_> = scales
+            .iter()
+            .filter(|region| capture.encloses(region.start_layer))
+            .collect();
 
-        // Clear the texture
-        {
-            let view = self.cached_draw_state.texture_view(region.key).unwrap();
-            let _clear_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("iced_wgpu.cached_draw.clear_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-        }
+        let end = capture.end_layer.min(self.layers.as_slice().len());
+        let mut quad_layer = 0;
+        let mut overlay_quad_layer = 0;
+        let mut text_layer = 0;
+        #[cfg(any(feature = "svg", feature = "image"))]
+        let mut image_layer = 0;
 
-        // Render layers to the persistent texture
-        {
-            use std::mem::ManuallyDrop;
+        let regions = self.groups.regions().to_vec();
+        let mut groups = group::Pass::new(&regions, &view, true, viewport);
+        let mut current = view.clone();
 
-            let view = self.cached_draw_state.texture_view(region.key).unwrap();
-            let mut render_pass =
-                ManuallyDrop::new(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("iced_wgpu.cached_draw.layer_render_pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                }));
+        for index in 0..=end {
+            // Nothing is drawn in the layer past the last; what ends there is.
+            let past = index == end;
 
-            render_pass.set_viewport(
-                0.0,
-                0.0,
-                physical_size.width as f32,
-                physical_size.height as f32,
-                0.0,
-                1.0,
-            );
-            render_pass.set_scissor_rect(0, 0, physical_size.width, physical_size.height);
-
-            let layers_slice = self.layers.as_slice();
-
-            // Count primitives in layers before our range to calculate offsets
-            let mut quad_offset = 0usize;
-            let mut text_offset = 0usize;
-            #[cfg(any(feature = "svg", feature = "image"))]
-            let mut image_offset = 0usize;
-
-            for layer in &layers_slice[..start] {
-                if physical_bounds
-                    .intersection(&(layer.bounds * scale_factor))
-                    .and_then(Rectangle::snap)
-                    .is_none()
-                {
-                    continue;
-                }
-                if !layer.quads.is_empty() {
-                    quad_offset += 1;
-                }
-                text_offset += layer
-                    .text
+            if fades
+                .iter()
+                .any(|region| region.end_layer.min(end) == index)
+                || scales
                     .iter()
-                    .filter(|item| matches!(item, text::Item::Group { .. }))
-                    .count();
-                #[cfg(any(feature = "svg", feature = "image"))]
-                if !layer.images.is_empty() {
-                    image_offset += 1;
+                    .any(|region| region.end_layer.min(end) == index)
+            {
+                let _ = ManuallyDrop::into_inner(render_pass);
+                for region in &fades {
+                    if region.end_layer.min(end) == index {
+                        self.apply_gradient_fade_region(encoder, &current, region, viewport);
+                    }
                 }
+                for region in &scales {
+                    if region.end_layer.min(end) == index {
+                        self.apply_cached_scale_region(encoder, &current, region, viewport);
+                    }
+                }
+                render_pass =
+                    ManuallyDrop::new(group::begin_pass(encoder, &current, wgpu::LoadOp::Load));
+            }
+            if past {
+                break;
             }
 
-            let mut quad_layer = quad_offset;
-            let mut text_layer = text_offset;
-            #[cfg(any(feature = "svg", feature = "image"))]
-            let mut image_layer = image_offset;
+            // A group inside an effect opens in the pass that draws the effect.
+            let drawn = capture.holds(index)
+                && !self
+                    .cached_draw_state
+                    .holds_apart(capture.start_layer + 1, index)
+                && !fades
+                    .iter()
+                    .any(|region| (region.start_layer..region.end_layer).contains(&index))
+                && !scales
+                    .iter()
+                    .any(|region| (region.start_layer..region.end_layer).contains(&index));
 
-            let mut groups = group::Pass::new(self.groups.regions(), view, true, viewport);
-
-            for (layer_index, layer) in layers_slice.iter().enumerate().take(end).skip(start) {
+            if drawn {
                 groups.step_direct(
-                    layer_index,
+                    index,
                     compositor(
                         &self.engine,
                         &self.groups,
@@ -3574,11 +3565,10 @@ impl Renderer {
                         viewport,
                     ),
                 );
-                if groups.changes_at(layer_index) {
+                if groups.changes_at(index) {
                     let _ = ManuallyDrop::into_inner(render_pass);
-
                     groups.step(
-                        layer_index,
+                        index,
                         &mut self.group_pool,
                         compositor(
                             &self.engine,
@@ -3589,57 +3579,167 @@ impl Renderer {
                         ),
                         encoder,
                     );
+                    current = groups.target().clone();
                     render_pass = ManuallyDrop::new(groups.begin(encoder));
                 }
+            }
 
-                let Some(layer_physical_bounds) =
-                    physical_bounds.intersection(&(layer.bounds * scale_factor))
-                else {
-                    continue;
-                };
+            let layer = &self.layers.as_slice()[index];
+            // One off the frame was not prepared, and has no place in the buffers.
+            let Some(scissor) = on_frame(layer) else {
+                continue;
+            };
+            let scissor = if drawn { groups.clip(scissor) } else { scissor };
 
-                let Some(scissor_rect) = layer_physical_bounds.snap() else {
-                    continue;
-                };
-                let scissor_rect = groups.clip(scissor_rect);
+            if drawn {
+                self.place_cached(&mut render_pass, layer, &[scissor], viewport);
+            }
 
-                if !layer.quads.is_empty() {
+            if !layer.quads.is_empty() {
+                if drawn {
                     self.quad.render(
                         &self.engine.quad_pipeline,
                         quad_layer,
-                        scissor_rect,
+                        scissor,
                         &layer.quads,
                         0,
                         &mut render_pass,
                     );
-                    quad_layer += 1;
                 }
+                quad_layer += 1;
+            }
 
-                #[cfg(any(feature = "svg", feature = "image"))]
-                if !layer.images.is_empty() {
-                    self.image.render(
-                        &self.engine.image_pipeline,
-                        image_layer,
-                        scissor_rect,
-                        &mut render_pass,
+            if drawn && !layer.triangles.is_empty() {
+                let _ = ManuallyDrop::into_inner(render_pass);
+                let _ = self.triangle.render(
+                    &self.engine.triangle_pipeline,
+                    encoder,
+                    &current,
+                    self.triangle.start_of(&layer.triangles),
+                    &layer.triangles,
+                    Rectangle::<f32>::from(scissor),
+                    scale,
+                );
+                render_pass =
+                    ManuallyDrop::new(group::begin_pass(encoder, &current, wgpu::LoadOp::Load));
+            }
+
+            if drawn && !layer.primitives.is_empty() {
+                let storage = self
+                    .engine
+                    .primitive_storage
+                    .read()
+                    .expect("Read primitive storage");
+                let mut own_pass = Vec::new();
+
+                for instance in &layer.primitives {
+                    let bounds = instance.bounds * scale_factor;
+                    let Some(clip) = bounds
+                        .intersection(&Rectangle::<f32>::from(scissor))
+                        .and_then(Rectangle::snap)
+                    else {
+                        continue;
+                    };
+                    render_pass.set_viewport(
+                        bounds.x,
+                        bounds.y,
+                        bounds.width,
+                        bounds.height,
+                        0.0,
+                        1.0,
                     );
-                    image_layer += 1;
+                    render_pass.set_scissor_rect(clip.x, clip.y, clip.width, clip.height);
+                    if !instance.primitive.draw(&storage, &mut render_pass) {
+                        own_pass.push((instance, clip));
+                    }
                 }
+                render_pass.set_viewport(0.0, 0.0, frame.width, frame.height, 0.0, 1.0);
 
-                if !layer.text.is_empty() {
-                    text_layer += self.text.render(
-                        &self.engine.text_pipeline,
-                        &self.text_viewport,
-                        text_layer,
-                        &layer.text,
-                        scissor_rect,
-                        &mut render_pass,
-                    );
+                if !own_pass.is_empty() {
+                    let _ = ManuallyDrop::into_inner(render_pass);
+                    for (instance, clip) in own_pass {
+                        instance
+                            .primitive
+                            .render(&storage, encoder, &current, &clip);
+                    }
+                    render_pass =
+                        ManuallyDrop::new(group::begin_pass(encoder, &current, wgpu::LoadOp::Load));
                 }
             }
 
-            let _ = ManuallyDrop::into_inner(render_pass);
+            #[cfg(any(feature = "svg", feature = "image"))]
+            if !layer.images.is_empty() {
+                if drawn {
+                    self.image.render(
+                        &self.engine.image_pipeline,
+                        image_layer,
+                        scissor,
+                        &mut render_pass,
+                    );
+                }
+                image_layer += 1;
+            }
+
+            if drawn && !layer.text.is_empty() {
+                text_layer += self.text.render(
+                    &self.engine.text_pipeline,
+                    &self.text_viewport,
+                    text_layer,
+                    &layer.text,
+                    scissor,
+                    &mut render_pass,
+                );
+            } else {
+                text_layer += layer
+                    .text
+                    .iter()
+                    .filter(|item| matches!(item, text::Item::Group { .. }))
+                    .count();
+            }
+
+            if !layer.overlay_quads.is_empty() {
+                if drawn {
+                    self.overlay_quad.render(
+                        &self.engine.quad_pipeline,
+                        overlay_quad_layer,
+                        scissor,
+                        &layer.overlay_quads,
+                        0,
+                        &mut render_pass,
+                    );
+                }
+                overlay_quad_layer += 1;
+            }
         }
+
+        let _ = ManuallyDrop::into_inner(render_pass);
+        groups.finish(
+            &mut self.group_pool,
+            compositor(
+                &self.engine,
+                &self.groups,
+                &self.direct,
+                &self.outlines,
+                viewport,
+            ),
+            encoder,
+        );
+    }
+}
+
+/// The rounded clip of a layer in physical pixels, or none for a rectangular one.
+fn rounded_clip(layer: &Layer, scale_factor: f32) -> quad::Clip {
+    let Some(radius) = layer.bounds_radius else {
+        return quad::Clip::NONE;
+    };
+    let bounds = layer.bounds * scale_factor;
+    // Clamp each corner to half the smaller side so a small clip surface can't
+    // distort (mirrors the tiny_skia mask).
+    let max_radius = (bounds.width.min(bounds.height) / 2.0).max(0.0);
+
+    quad::Clip {
+        bounds: [bounds.x, bounds.y, bounds.width, bounds.height],
+        radius: <[f32; 4]>::from(radius * scale_factor).map(|radius| radius.min(max_radius)),
     }
 }
 
@@ -3756,7 +3856,7 @@ impl core::Renderer for Renderer {
         self.groups.clear();
         self.gradient_fade.clear();
         self.cached_scale_state.clear();
-        self.cached_draw_state.clear_frame();
+        self.cached_draw_state.next_frame();
         self.blur_state.clear();
     }
 
@@ -3841,6 +3941,12 @@ impl core::Renderer for Renderer {
         overflow_margin: f32,
     ) {
         self.groups.fill_picture();
+        // A texture has lengths of its own.
+        let bounds = if self.cached_draw_state.is_apart() {
+            bounds * self.layers.transformation()
+        } else {
+            bounds
+        };
         // Flush current layer to ensure all prior content is committed
         self.layers.flush();
         let layer_count = self.layers.active_count();
@@ -3950,29 +4056,77 @@ impl core::Renderer for Renderer {
     fn start_cached_draw(&mut self, key: u64, bounds: Rectangle) {
         self.groups.fill_picture();
         self.layers.flush();
-        let layer_count = self.layers.active_count();
-        self.cached_draw_state.start(key, bounds, layer_count);
-        // Push a dedicated clip layer so content gets its own layer slot
-        // (otherwise it draws into the current layer and active_count won't change)
-        self.start_layer(bounds);
+
+        let transformation = self.layers.transformation();
+        let frame = self.layers.as_slice()[0].bounds;
+        let (layer, _) = self.layers.current_mut();
+        let cut = layer.bounds_radius.is_some()
+            || !(bounds * transformation).is_within(&layer.bounds.expand(0.01));
+        let apart = cached::apart(
+            bounds,
+            transformation,
+            frame,
+            self.scale_factor.unwrap_or(1.0),
+            cut,
+        );
+
+        // A clip of its own gives the content its own layers.
+        let start_layer = self.layers.active_count();
+        if let Some(apart) = apart {
+            let area = (bounds * apart).expand(1.0);
+            let size = Size::new(area.x + area.width, area.y + area.height);
+            let _ = self.layers.push_picture(size, apart);
+        } else {
+            self.start_layer(bounds);
+        }
+
+        self.cached_draw_state.start(cached_draw::Open {
+            key,
+            bounds,
+            area: bounds * apart.unwrap_or(transformation),
+            start_layer,
+            apart: apart.is_some(),
+        });
     }
 
     fn end_cached_draw(&mut self) {
-        // Pop the clip layer we pushed in start_cached_draw
-        self.end_layer();
+        let Some(open) = self.cached_draw_state.end() else {
+            return;
+        };
+        if open.apart {
+            let _ = self.layers.pop_picture();
+        } else {
+            self.end_layer();
+        }
         self.layers.flush();
-        let layer_count = self.layers.active_count();
-        self.cached_draw_state.end(layer_count);
+        self.cached_draw_state
+            .keep(&open, self.layers.active_count());
+
+        if open.apart {
+            self.draw_cached(open.key, open.bounds, 1.0);
+        }
+    }
+
+    fn is_cached(&self, key: u64) -> bool {
+        self.cached_draw_state.contains(key)
     }
 
     fn draw_cached(&mut self, key: u64, bounds: Rectangle, opacity: f32) {
+        if opacity <= 0.0 {
+            return;
+        }
+        let Some(content) = self.cached_draw_state.get(key) else {
+            return;
+        };
         self.groups.fill_picture();
-        // Record a composite request at the current layer position.
-        // The actual compositing happens during the render phase.
-        self.layers.flush();
-        let at_layer = self.layers.active_count();
-        self.cached_draw_state
-            .request_composite(key, bounds, opacity, at_layer);
+        self.layers.split();
+        let (layer, transformation) = self.layers.current_mut();
+        layer.cached = Some(cached_draw::Cached {
+            content,
+            target: bounds * transformation,
+            opacity,
+        });
+        self.layers.split();
     }
 
     fn draw_backdrop_blur(
@@ -4020,7 +4174,8 @@ impl core::Renderer for Renderer {
         fade_end: f32,
         saturation: f32,
     ) {
-        if self.groups.in_picture() {
+        // What is drawn apart from the frame has nothing under it to blur.
+        if self.groups.in_picture() || self.cached_draw_state.is_apart() {
             return;
         }
 
@@ -4075,7 +4230,7 @@ impl core::Renderer for Renderer {
     }
 
     fn start_post_blur_layer(&mut self, bounds: Rectangle) {
-        if self.groups.in_picture() {
+        if self.groups.in_picture() || self.cached_draw_state.is_apart() {
             self.layers.push_clip(bounds);
             return;
         }
@@ -4128,7 +4283,7 @@ impl core::Renderer for Renderer {
     }
 
     fn end_post_blur_layer(&mut self) {
-        if self.groups.in_picture() {
+        if self.groups.in_picture() || self.cached_draw_state.is_apart() {
             self.layers.pop_clip();
             return;
         }

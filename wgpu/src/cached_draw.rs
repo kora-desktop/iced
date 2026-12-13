@@ -1,50 +1,94 @@
-//! Cached draw rendering support.
+//! Content drawn once into a texture, then drawn again wherever it has moved
+//! (see [`Renderer::draw_cached`](crate::core::Renderer::draw_cached)).
 //!
-//! This module provides the ability to render content to a persistent offscreen
-//! texture and replay it in subsequent frames without re-executing draw calls.
-//!
-//! Used for crossfade transitions: on each non-transitioning frame the content
-//! is rendered normally AND captured to a keyed texture. When a transition starts,
-//! the cached texture represents the "old" page and is composited at decreasing
-//! opacity while the new page fades in.
-//!
-//! Implementation uses layer-index tracking (same pattern as gradient_fade):
-//! 1. `start_cached_draw(key)` → flush layers, record start_layer index
-//! 2. Content drawn normally (primitives added to layers)
-//! 3. `end_cached_draw()` → flush layers, record end_layer index
-//! 4. During render: layers in the region are rendered to both the main target
-//!    AND the persistent texture. The texture persists for use by `draw_cached()`.
+//! A capture is a range of the frame's layers, drawn into the texture before the frame's own
+//! pass. One that is drawn where it is shown is also part of the frame; one taken apart is
+//! only drawn into its texture, and placed on the frame like any later use of it.
+//! A placed capture is in a [`Layer`](crate::Layer), so it is cut, ordered and compared with
+//! the last frame like everything else there.
 
 use crate::core::{Rectangle, Size};
 use crate::graphics::Viewport;
+use crate::graphics::cached;
 use crate::graphics::stretch::Stretch;
+
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use wgpu::util::DeviceExt;
 
-/// A cached draw region with layer indices for tracking which layers to capture.
+/// Captured content, placed on a frame.
 #[derive(Debug, Clone)]
-pub struct CachedDrawRegion {
-    /// Stable key identifying this cached surface.
-    pub key: u64,
-    /// The logical bounds of the content.
-    pub bounds: Rectangle,
-    /// The starting layer index (inclusive).
-    pub start_layer: usize,
-    /// The ending layer index (exclusive).
-    pub end_layer: usize,
+pub struct Cached {
+    pub content: Arc<Content>,
+    /// Where the captured bounds land, in logical pixels of the frame.
+    pub target: Rectangle,
+    pub opacity: f32,
 }
 
-/// A request to composite a previously cached texture.
+impl Cached {
+    /// Everywhere it can draw: its edges are smoothed over the pixels they touch.
+    pub fn area(&self) -> Rectangle {
+        cached::reach(self.target)
+    }
+}
+
+impl PartialEq for Cached {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.content, &other.content)
+            && self.target == other.target
+            && self.opacity == other.opacity
+    }
+}
+
+/// The texture of a capture.
+#[derive(Debug)]
+pub struct Content {
+    /// The captured bounds, in logical pixels of the texture.
+    area: Rectangle,
+    picture: Mutex<Option<Picture>>,
+}
+
 #[derive(Debug, Clone)]
-pub struct CachedDrawComposite {
-    /// The key identifying which cached texture to draw.
-    pub key: u64,
-    /// The logical bounds at which to composite.
-    pub bounds: Rectangle,
-    /// Opacity for compositing (0.0 to 1.0).
-    pub opacity: f32,
-    /// The layer index at which this composite should be inserted in draw order.
-    pub at_layer: usize,
+struct Picture {
+    view: wgpu::TextureView,
+    size: Size<u32>,
+    scale_factor: f32,
+    /// Whether the content is in the texture yet.
+    drawn: bool,
+}
+
+impl Content {
+    fn picture(&self) -> std::sync::MutexGuard<'_, Option<Picture>> {
+        self.picture.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is_drawn(&self) -> bool {
+        self.picture().as_ref().is_some_and(|picture| picture.drawn)
+    }
+
+    /// The texture to draw the content into now, as large as the frame: what is prepared to
+    /// be drawn is projected onto one of that size.
+    pub fn target(
+        &self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        viewport: &Viewport,
+    ) -> wgpu::TextureView {
+        let mut picture = self.picture();
+        let size = viewport.physical_size();
+        let view = match picture.take() {
+            Some(picture) if picture.size == size => picture.view,
+            _ => create_texture(device, format, size)
+                .create_view(&wgpu::TextureViewDescriptor::default()),
+        };
+        *picture = Some(Picture {
+            view: view.clone(),
+            size,
+            scale_factor: viewport.scale_factor(),
+            drawn: true,
+        });
+        view
+    }
 }
 
 /// Uniform data for the cached draw shader.
@@ -53,21 +97,26 @@ pub struct CachedDrawComposite {
 struct CachedDrawUniforms {
     /// Bounds in normalized device coordinates (x, y, width, height).
     bounds: [f32; 4],
-    /// params.x = opacity, params.yz = one texel, normalized; params.w = unused.
+    /// params.x = opacity, params.yz = one texel, normalized; params.w = 1 when placed.
     params: [f32; 4],
     /// The stretched bounds, normalized (x, y, width, height).
     stretch_bounds: [f32; 4],
     /// stretch.xy = the stretch intensity on each axis; stretch.zw = unused.
     stretch: [f32; 4],
+    /// Placed: the pixels of the texture to draw (x, y, width, height).
+    source: [f32; 4],
+    /// Placed: the pixels they land on.
+    land: [f32; 4],
+    /// Placed: the rounded rectangle that cuts them, in pixels.
+    clip_bounds: [f32; 4],
+    clip_radius: [f32; 4],
 }
 
-/// A persistent cached texture entry.
+/// Content to draw in an open pass, set up once for all the parts of the frame it is drawn in.
 #[derive(Debug)]
-struct CachedEntry {
-    #[allow(dead_code)]
-    texture: wgpu::Texture,
-    view: wgpu::TextureView,
-    size: Size<u32>,
+pub struct Placed {
+    constants: wgpu::BindGroup,
+    texture: wgpu::BindGroup,
 }
 
 /// GPU pipeline for compositing cached textures.
@@ -171,29 +220,6 @@ impl Pipeline {
         }
     }
 
-    /// Composites a cached texture onto the target with the given opacity.
-    pub fn render(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-        source_texture: &wgpu::TextureView,
-        target: &wgpu::TextureView,
-        bounds: Rectangle,
-        opacity: f32,
-        viewport: &Viewport,
-    ) {
-        self.render_stretched(
-            device,
-            encoder,
-            source_texture,
-            target,
-            bounds,
-            opacity,
-            None,
-            viewport,
-        );
-    }
-
     /// Composites a cached texture onto the target with the given opacity,
     /// distorted by `stretch` within its bounds.
     #[allow(clippy::too_many_arguments)]
@@ -290,15 +316,75 @@ impl Pipeline {
             ],
             stretch_bounds,
             stretch: [intensity[0], intensity[1], 0.0, 0.0],
+            ..bytemuck::Zeroable::zeroed()
         };
 
+        self.draw(pass, &self.bind(device, source_texture, &uniforms));
+    }
+
+    /// Sets up `cached` to be drawn with [`draw`](Self::draw), cut by the rounded rectangle
+    /// `clip` in pixels. `None` when it has nothing to draw.
+    pub fn place(
+        &self,
+        device: &wgpu::Device,
+        cached: &Cached,
+        clip: &crate::quad::Clip,
+        viewport: &Viewport,
+    ) -> Option<Placed> {
+        let picture = cached.content.picture().clone()?;
+        if !picture.drawn {
+            return None;
+        }
+        let pixels = cached::pixels(cached.content.area, picture.scale_factor)
+            .intersection(&Rectangle::<f32>::from(Rectangle::with_size(picture.size)))?;
+        let land = cached::land(
+            pixels,
+            picture.scale_factor,
+            cached.content.area,
+            cached.target,
+            viewport.scale_factor(),
+        );
+        let target = viewport.physical_size();
+        let rectangle = |bounds: Rectangle| [bounds.x, bounds.y, bounds.width, bounds.height];
+
+        // Out to the pixels its edges are smoothed over.
+        let around = land.expand(1.0);
+        let uniforms = CachedDrawUniforms {
+            bounds: [
+                around.x / target.width as f32,
+                around.y / target.height as f32,
+                around.width / target.width as f32,
+                around.height / target.height as f32,
+            ],
+            params: [
+                cached.opacity,
+                1.0 / picture.size.width.max(1) as f32,
+                1.0 / picture.size.height.max(1) as f32,
+                1.0,
+            ],
+            source: rectangle(pixels),
+            land: rectangle(land),
+            clip_bounds: clip.bounds,
+            clip_radius: clip.radius,
+            ..bytemuck::Zeroable::zeroed()
+        };
+
+        Some(self.bind(device, &picture.view, &uniforms))
+    }
+
+    fn bind(
+        &self,
+        device: &wgpu::Device,
+        source_texture: &wgpu::TextureView,
+        uniforms: &CachedDrawUniforms,
+    ) -> Placed {
         let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("iced_wgpu.cached_draw.uniform_buffer"),
-            contents: bytemuck::bytes_of(&uniforms),
+            contents: bytemuck::bytes_of(uniforms),
             usage: wgpu::BufferUsages::UNIFORM,
         });
 
-        let constant_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let constants = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("iced_wgpu.cached_draw.constant_bind_group"),
             layout: &self.constant_layout,
             entries: &[
@@ -313,7 +399,7 @@ impl Pipeline {
             ],
         });
 
-        let texture_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let texture = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("iced_wgpu.cached_draw.texture_bind_group"),
             layout: &self.texture_layout,
             entries: &[wgpu::BindGroupEntry {
@@ -322,193 +408,172 @@ impl Pipeline {
             }],
         });
 
+        Placed { constants, texture }
+    }
+
+    /// Draws what was set up, inside the scissor of the pass.
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, placed: &Placed) {
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &constant_bind_group, &[]);
-        pass.set_bind_group(1, &texture_bind_group, &[]);
+        pass.set_bind_group(0, &placed.constants, &[]);
+        pass.set_bind_group(1, &placed.texture, &[]);
         pass.draw(0..6, 0..1);
     }
 }
 
-/// State for managing cached draw rendering.
-///
-/// Tracks layer indices for active recordings and maintains persistent
-/// textures keyed by u64 identifiers.
-#[derive(Debug)]
-pub struct State {
-    /// Completed cached draw regions for the current frame.
-    completed_regions: Vec<CachedDrawRegion>,
-    /// Pending composite operations for the current frame.
-    composite_requests: Vec<CachedDrawComposite>,
-    /// Active (not yet closed) recording.
-    active: Option<ActiveCachedDraw>,
-    /// Persistent cached textures keyed by ID.
-    cache: HashMap<u64, CachedEntry>,
+/// Layers of the frame to draw into a texture.
+#[derive(Debug, Clone)]
+pub struct Capture {
+    key: u64,
+    pub content: Arc<Content>,
+    /// The first layer (inclusive) and the last one (exclusive).
+    pub start_layer: usize,
+    pub end_layer: usize,
+    /// Whether the layers are only drawn into the texture, and not on the frame.
+    pub apart: bool,
 }
 
-/// An active (not yet closed) cached draw recording.
-#[derive(Debug, Clone)]
-struct ActiveCachedDraw {
-    key: u64,
-    bounds: Rectangle,
-    start_layer: usize,
+impl Capture {
+    pub fn holds(&self, layer: usize) -> bool {
+        self.start_layer <= layer && layer < self.end_layer
+    }
+
+    /// Whether an effect whose layers start at `start` is in the capture. One that starts at
+    /// its first layer is around it: the capture begins with a layer of its own.
+    pub fn encloses(&self, start: usize) -> bool {
+        self.start_layer < start && start < self.end_layer
+    }
+}
+
+/// A capture that is being recorded.
+#[derive(Debug)]
+pub struct Open {
+    pub key: u64,
+    /// The bounds to place a capture taken apart at, in the lengths of its place.
+    pub bounds: Rectangle,
+    /// The captured bounds, in logical pixels of the texture.
+    pub area: Rectangle,
+    pub start_layer: usize,
+    pub apart: bool,
+}
+
+/// The captures of a renderer.
+#[derive(Debug, Default)]
+pub struct State {
+    /// The captures of this frame, an inner one before the one around it.
+    captures: Vec<Capture>,
+    open: Vec<Open>,
+    kept: HashMap<u64, Kept>,
+}
+
+#[derive(Debug)]
+struct Kept {
+    content: Arc<Content>,
+    /// Whether this frame captured or drew it.
+    used: bool,
 }
 
 impl State {
-    /// Creates a new cached draw state.
-    pub fn new() -> Self {
-        Self {
-            completed_regions: Vec::new(),
-            composite_requests: Vec::new(),
-            active: None,
-            cache: HashMap::new(),
-        }
-    }
-
-    /// Whether this state is holding on to any layer indices.
-    ///
-    /// Layer merging renumbers layers, so anything recorded as an index range
-    /// is invalidated by it. `prepare` asks every index-keeping state this
-    /// before merging; a state that answers wrongly loses its regions silently,
-    /// because a range that no longer resolves is indistinguishable from one
-    /// that was never recorded.
+    /// Whether this state is holding on to any layer indices, which merging layers would
+    /// change. What [`Cached`] places needs none.
     pub fn tracks_layers(&self) -> bool {
-        !self.completed_regions.is_empty()
-            || !self.composite_requests.is_empty()
-            || self.active.is_some()
+        !self.captures.is_empty() || !self.open.is_empty()
     }
 
-    /// Returns whether a cached draw is currently being recorded.
-    pub fn is_active(&self) -> bool {
-        self.active.is_some()
+    /// Whether what is drawn now only goes into a texture.
+    pub fn is_apart(&self) -> bool {
+        self.open.iter().any(|open| open.apart)
     }
 
-    /// Starts a new cached draw recording.
-    pub fn start(&mut self, key: u64, bounds: Rectangle, current_layer_count: usize) {
-        self.active = Some(ActiveCachedDraw {
-            key,
-            bounds,
-            start_layer: current_layer_count,
-        });
+    pub fn start(&mut self, open: Open) {
+        self.open.push(open);
     }
 
-    /// Ends the current cached draw recording.
-    pub fn end(&mut self, current_layer_count: usize) {
-        if let Some(active) = self.active.take() {
-            self.completed_regions.push(CachedDrawRegion {
-                key: active.key,
-                bounds: active.bounds,
-                start_layer: active.start_layer,
-                end_layer: current_layer_count,
+    pub fn end(&mut self) -> Option<Open> {
+        self.open.pop()
+    }
+
+    /// Keeps the layers from the start of `open` up to `end_layer` under its key.
+    pub fn keep(&mut self, open: &Open, end_layer: usize) {
+        // A texture that nothing draws any more is drawn over.
+        let picture = self
+            .kept
+            .remove(&open.key)
+            .and_then(|kept| Arc::try_unwrap(kept.content).ok())
+            .and_then(|content| {
+                content
+                    .picture
+                    .into_inner()
+                    .unwrap_or_else(PoisonError::into_inner)
+            })
+            .map(|picture| Picture {
+                drawn: false,
+                ..picture
             });
-        }
-    }
-
-    /// Requests compositing a previously cached texture.
-    pub fn request_composite(
-        &mut self,
-        key: u64,
-        bounds: Rectangle,
-        opacity: f32,
-        at_layer: usize,
-    ) {
-        self.composite_requests.push(CachedDrawComposite {
-            key,
-            bounds,
-            opacity,
-            at_layer,
+        let content = Arc::new(Content {
+            area: open.area,
+            picture: Mutex::new(picture),
         });
+        self.captures.push(Capture {
+            key: open.key,
+            content: Arc::clone(&content),
+            start_layer: open.start_layer,
+            end_layer,
+            apart: open.apart,
+        });
+        let _ = self.kept.insert(
+            open.key,
+            Kept {
+                content,
+                used: true,
+            },
+        );
     }
 
-    /// Whether a capture starts, or a replay is drawn, in the layers `start..=end`.
+    pub fn contains(&self, key: u64) -> bool {
+        self.kept.contains_key(&key)
+    }
+
+    /// The capture of `key`, to place on this frame.
+    pub fn get(&mut self, key: u64) -> Option<Arc<Content>> {
+        let kept = self.kept.get_mut(&key)?;
+        kept.used = true;
+        Some(Arc::clone(&kept.content))
+    }
+
+    /// Whether a capture starts in the layers `start..=end`.
     pub fn touches(&self, start: usize, end: usize) -> bool {
-        let within = |layer: usize| start <= layer && layer <= end;
-
-        self.composite_requests
+        self.captures
             .iter()
-            .any(|composite| within(composite.at_layer))
-            || self
-                .completed_regions
-                .iter()
-                .any(|region| within(region.start_layer))
+            .any(|capture| start <= capture.start_layer && capture.start_layer <= end)
     }
 
-    /// Returns completed regions and clears the per-frame list.
-    pub fn take_regions(&mut self) -> Vec<CachedDrawRegion> {
-        std::mem::take(&mut self.completed_regions)
-    }
-
-    /// Returns composite requests and clears the per-frame list.
-    pub fn take_composites(&mut self) -> Vec<CachedDrawComposite> {
-        std::mem::take(&mut self.composite_requests)
-    }
-
-    /// Returns true if a layer index is within any cached draw region.
-    pub fn is_layer_in_region(&self, layer_index: usize) -> bool {
-        self.completed_regions
+    /// Whether `layer` is only drawn into a texture by a capture that starts at `start` or
+    /// after it, and is skipped by what draws the layers from `start` on.
+    pub fn holds_apart(&self, start: usize, layer: usize) -> bool {
+        self.captures
             .iter()
-            .any(|r| layer_index >= r.start_layer && layer_index < r.end_layer)
+            .any(|capture| capture.apart && capture.start_layer >= start && capture.holds(layer))
     }
 
-    /// Gets or creates a persistent texture for the given key and size.
-    pub fn get_or_create_texture(
-        &mut self,
-        key: u64,
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
-        size: Size<u32>,
-    ) -> &wgpu::TextureView {
-        let entry = self.cache.entry(key).or_insert_with(|| {
-            let texture = create_texture(device, format, size, key);
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            CachedEntry {
-                texture,
-                view,
-                size,
+    pub fn captures(&self) -> &[Capture] {
+        &self.captures
+    }
+
+    /// Starts a frame, and frees the captures that the last one neither took nor drew.
+    pub fn next_frame(&mut self) {
+        self.open.clear();
+        // One whose frame was never drawn holds nothing.
+        for capture in self.captures.drain(..) {
+            if !capture.content.is_drawn()
+                && self
+                    .kept
+                    .get(&capture.key)
+                    .is_some_and(|kept| Arc::ptr_eq(&kept.content, &capture.content))
+            {
+                let _ = self.kept.remove(&capture.key);
             }
-        });
-
-        // Recreate if size changed
-        if entry.size != size {
-            let texture = create_texture(device, format, size, key);
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            *entry = CachedEntry {
-                texture,
-                view,
-                size,
-            };
         }
-
-        &entry.view
-    }
-
-    /// Returns the texture view for a previously cached key, if it exists.
-    pub fn texture_view(&self, key: u64) -> Option<&wgpu::TextureView> {
-        self.cache.get(&key).map(|e| &e.view)
-    }
-
-    /// Returns whether a cached texture exists for the given key.
-    pub fn has_cache(&self, key: u64) -> bool {
-        self.cache.contains_key(&key)
-    }
-
-    /// Clears per-frame state (called at the start of a new frame).
-    /// Does NOT clear persistent textures.
-    pub fn clear_frame(&mut self) {
-        self.completed_regions.clear();
-        self.composite_requests.clear();
-        self.active = None;
-    }
-
-    /// Removes a cached texture by key.
-    #[allow(dead_code)]
-    pub fn remove(&mut self, key: u64) {
-        let _ = self.cache.remove(&key);
-    }
-}
-
-impl Default for State {
-    fn default() -> Self {
-        Self::new()
+        self.kept.retain(|_, kept| std::mem::take(&mut kept.used));
     }
 }
 
@@ -516,10 +581,9 @@ fn create_texture(
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
     size: Size<u32>,
-    key: u64,
 ) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(&format!("iced_wgpu.cached_draw.texture.{key}")),
+        label: Some("iced_wgpu.cached_draw.texture"),
         size: wgpu::Extent3d {
             width: size.width.max(1),
             height: size.height.max(1),
@@ -539,16 +603,40 @@ fn create_texture(
 mod tests {
     use super::*;
 
+    fn capture(state: &mut State, key: u64) {
+        state.start(Open {
+            key,
+            bounds: Rectangle::with_size(Size::new(10.0, 10.0)),
+            area: Rectangle::with_size(Size::new(10.0, 10.0)),
+            start_layer: 1,
+            apart: false,
+        });
+        let open = state.end().expect("a capture is open");
+        state.keep(&open, 2);
+    }
+
     #[test]
-    fn a_composite_keeps_its_place_between_layers() {
-        let mut state = State::new();
+    fn a_capture_holds_its_layers_and_its_place_holds_none() {
+        let mut state = State::default();
         assert!(!state.tracks_layers());
 
-        state.request_composite(1, Rectangle::with_size(crate::core::Size::INFINITE), 0.5, 2);
+        capture(&mut state, 1);
         assert!(state.tracks_layers());
+        assert!(state.touches(0, 1) && !state.touches(2, 3));
 
-        let _ = state.take_composites();
+        let _ = state.captures.drain(..);
+        assert!(state.get(1).is_some());
         assert!(!state.tracks_layers());
+    }
+
+    #[test]
+    fn a_capture_whose_frame_was_never_drawn_is_dropped() {
+        let mut state = State::default();
+        capture(&mut state, 1);
+        assert!(state.contains(1));
+
+        state.next_frame();
+        assert!(!state.contains(1));
     }
 
     #[test]

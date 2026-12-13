@@ -1037,7 +1037,7 @@ impl core::Renderer for Renderer {
         let scale_factor = self.scale_factor.unwrap_or(1.0);
 
         let record = if let Some(apart) =
-            graphics::cached::apart(bounds, transformation, frame, scale_factor)
+            graphics::cached::apart(bounds, transformation, frame, scale_factor, false)
         {
             let area = bounds * apart;
             let mut layers = layer::Stack::new();

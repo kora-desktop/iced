@@ -7,16 +7,19 @@ use crate::core::{Point, Rectangle, Size, Transformation};
 /// `None` when they are captured where they are drawn. Content that is drawn smaller than
 /// it is, or partly off the frame, is captured apart instead: from the first pixel of the
 /// frame on, at the transformation returned, whole and no smaller than unscaled. Only
-/// content larger than the frame is shrunk to fit it.
+/// content larger than the frame is shrunk to fit it. `cut` says that something else would
+/// cut them where they are drawn.
 pub fn apart(
     bounds: Rectangle,
     transformation: Transformation,
     frame: Rectangle,
     scale_factor: f32,
+    cut: bool,
 ) -> Option<Transformation> {
     let area = bounds * transformation;
     let scale = transformation.scale_factor();
-    if scale > 0.999
+    if !cut
+        && scale > 0.999
         && area.x >= frame.x
         && area.y >= frame.y
         && area.x + area.width <= frame.x + frame.width + 0.01
@@ -98,9 +101,12 @@ mod tests {
 
     #[test]
     fn what_is_whole_on_the_frame_is_captured_there() {
-        assert_eq!(apart(page(), Transformation::IDENTITY, FRAME, 2.0), None);
+        assert_eq!(
+            apart(page(), Transformation::IDENTITY, FRAME, 2.0, false),
+            None
+        );
         let moved = Transformation::translate(40.0, 0.0);
-        assert_eq!(apart(page(), moved, FRAME, 2.0), None);
+        assert_eq!(apart(page(), moved, FRAME, 2.0, false), None);
     }
 
     #[test]
@@ -110,7 +116,7 @@ mod tests {
             Transformation::translate(400.0, 0.0),
             Transformation::scale(0.4),
         ] {
-            let apart = apart(page(), transformation, FRAME, 2.0).expect("captured apart");
+            let apart = apart(page(), transformation, FRAME, 2.0, false).expect("captured apart");
             assert_eq!(apart.scale_factor(), 1.0);
             let area = page() * apart;
             // 20.8 pixels from the left is 0.8 from a whole one.
@@ -120,9 +126,15 @@ mod tests {
     }
 
     #[test]
+    fn what_a_clip_cuts_is_captured_apart() {
+        assert!(apart(page(), Transformation::IDENTITY, FRAME, 1.0, true).is_some());
+    }
+
+    #[test]
     fn what_is_larger_than_the_frame_is_captured_to_fit() {
         let tall = Rectangle::with_size(Size::new(300.0, 900.0));
-        let apart = apart(tall, Transformation::IDENTITY, FRAME, 1.0).expect("captured apart");
+        let apart =
+            apart(tall, Transformation::IDENTITY, FRAME, 1.0, false).expect("captured apart");
         assert_eq!((tall * apart).height, 300.0);
     }
 
