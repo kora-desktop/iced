@@ -2,7 +2,7 @@ use crate::core::{Rectangle, Size, Transformation};
 use crate::graphics::cache;
 use crate::graphics::color;
 use crate::graphics::text::cache::{self as text_cache, Cache as BufferCache};
-use crate::graphics::text::{Editor, Paragraph, anchored, font_system, placed, to_color};
+use crate::graphics::text::{Editor, Paragraph, Version, anchored, font_system, placed, to_color};
 
 use rustc_hash::FxHashMap;
 use std::collections::hash_map;
@@ -149,8 +149,9 @@ impl Storage {
         cache: &Cache,
         new_transformation: Transformation,
         bounds: Rectangle,
-    ) {
+    ) -> Result<(), cryoglyph::PrepareError> {
         let group_count = self.groups.len();
+        let mut result = Ok(());
 
         let group = self.groups.entry(cache.group).or_insert_with(|| {
             log::debug!(
@@ -178,7 +179,7 @@ impl Storage {
                     || upload.transformation != new_transformation
                 {
                     if !cache.text.is_empty() {
-                        let _ = prepare(
+                        result = prepare(
                             device,
                             queue,
                             viewport,
@@ -215,7 +216,7 @@ impl Storage {
                 let mut buffer_cache = BufferCache::new();
 
                 if !cache.text.is_empty() {
-                    let _ = prepare(
+                    result = prepare(
                         device,
                         queue,
                         viewport,
@@ -249,6 +250,8 @@ impl Storage {
                 );
             }
         }
+
+        result
     }
 
     pub fn trim(&mut self) {
@@ -347,11 +350,33 @@ pub struct State {
     prepare_layer: usize,
     cache: BufferCache,
     storage: Storage,
+    /// The fonts its texts are laid out with.
+    fonts: Option<Version>,
+    /// Whether the atlas had no room for some text of this frame.
+    overflowed: bool,
 }
 
 impl State {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Forgets the texts laid out with other fonts than the ones loaded now, and tells
+    /// whether the fonts changed since it was last asked.
+    pub fn follow_fonts(&mut self) -> bool {
+        let fonts = font_system().read().expect("Read font system").version();
+        if self.fonts.replace(fonts) == Some(fonts) {
+            return false;
+        }
+
+        self.cache = BufferCache::new();
+        self.storage.uploads.clear();
+        true
+    }
+
+    /// Whether some text was left out since this was last asked, for want of room in the atlas.
+    pub fn take_overflowed(&mut self) -> bool {
+        std::mem::take(&mut self.overflowed)
     }
 
     pub fn prepare(
@@ -402,6 +427,7 @@ impl State {
                         // If the atlas cannot grow, then all bets are off.
                         // Instead of panicking, we will just pray that the result
                         // will be somewhat readable...
+                        self.overflowed = true;
                     }
 
                     // Always increment even on AtlasFull — the renderer at this
@@ -412,7 +438,7 @@ impl State {
                     transformation,
                     cache,
                 } => {
-                    self.storage.prepare(
+                    let result = self.storage.prepare(
                         device,
                         queue,
                         &viewport.0,
@@ -423,6 +449,7 @@ impl State {
                         layer_transformation * *transformation,
                         layer_bounds * layer_transformation,
                     );
+                    self.overflowed |= result.is_err();
                 }
             }
         }

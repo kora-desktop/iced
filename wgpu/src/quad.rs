@@ -558,11 +558,7 @@ impl Pipeline {
         )
     }
 
-    #[cfg(any(
-        target_os = "android",
-        target_os = "ios",
-        all(test, target_os = "macos")
-    ))]
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn full(&self) -> &wgpu::RenderPipeline {
         self.solid.full()
     }
@@ -847,6 +843,13 @@ impl Batch {
         Some((last + 1, self.solids[last].color))
     }
 
+    /// Draws the [`ground`](Self::ground) of `target` in the color a clear to it leaves.
+    pub fn store_ground(&mut self, scale: f32, target: Rectangle) {
+        if let Some((count, color)) = self.ground(scale, target) {
+            self.solids[count - 1].color = crate::stored(color);
+        }
+    }
+
     /// Puts a solid of `color` over `bounds` under all the quads: inside it, drawing the
     /// batch then draws what clearing to an opaque `color` and drawing the batch would.
     pub fn underlay(&mut self, color: Color, bounds: Rectangle) {
@@ -856,7 +859,7 @@ impl Batch {
         self.solids.insert(
             0,
             Solid {
-                color: color::pack(color),
+                color: crate::stored(color::pack(color)),
                 quad,
             },
         );

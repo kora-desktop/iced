@@ -100,6 +100,8 @@ mod opacity_tests;
 mod pass_tests;
 #[cfg(test)]
 mod text_clip_tests;
+#[cfg(test)]
+mod warm_tests;
 
 use buffer::Buffer;
 
@@ -294,6 +296,23 @@ fn mark_post_blur_layers(
         .unwrap_or(tracked_layer_count)
         .min(tracked_layer_count);
     rendered[content.start_layer.min(end)..end].fill(true);
+}
+
+/// An opaque `color` as an 8-bit target stores it. A GPU rounds a color between two levels
+/// one way when it clears to it and the other when it draws it.
+fn stored(color: graphics::color::Packed) -> graphics::color::Packed {
+    let [r, g, b, a] = color.components();
+    if a < 1.0 {
+        return color;
+    }
+    let color = if graphics::color::GAMMA_CORRECTION {
+        Color::from_linear_rgba(r, g, b, 1.0)
+    } else {
+        Color::from_rgb(r, g, b)
+    };
+    let [r, g, b, _] = color.into_rgba8();
+
+    graphics::color::pack(Color::from_rgb8(r, g, b))
 }
 
 impl Renderer {
@@ -579,6 +598,10 @@ impl Renderer {
         self.overlay_quad.trim();
         self.triangle.trim();
         self.text.trim();
+        // What was left out is drawn once there is room, though it did not change.
+        if self.text.take_overflowed() {
+            self.forget_frame();
+        }
 
         // TODO: Provide window id (?)
         self.engine.trim();
@@ -897,6 +920,15 @@ impl Renderer {
         background: Option<Color>,
     ) {
         let scale_factor = viewport.scale_factor();
+
+        // The same text can draw other glyphs now.
+        if self.text.follow_fonts() {
+            self.forget_frame();
+            #[cfg(feature = "css")]
+            {
+                self.outline_text = graphics::text::Cache::new();
+            }
+        }
 
         self.text_viewport
             .update(&self.engine.queue, viewport.physical_size());
@@ -1237,6 +1269,12 @@ impl Renderer {
             .map(|shot| shot.reach.map(|reach| reach * scale_factor))
             .collect();
         self.history = Some(damage::History { key, layers: shots });
+        if parts.is_some()
+            && let Some(first) = self.layers.as_mut_slice().first_mut()
+        {
+            let frame = Rectangle::from(Rectangle::with_size(viewport.physical_size()));
+            first.quads.store_ground(scale_factor, frame);
+        }
         if let Some(color) = underlay.filter(|_| parts.is_some())
             && let Some(first) = self.layers.as_mut_slice().first_mut()
         {
@@ -1684,7 +1722,7 @@ impl Renderer {
                             .filter(|_| self.region.is_none())
                         {
                             Some(background_color) => wgpu::LoadOp::Clear({
-                                let [r, g, b, a] = background_color.components();
+                                let [r, g, b, a] = stored(background_color).components();
 
                                 wgpu::Color {
                                     r: f64::from(r * a),
