@@ -108,6 +108,8 @@ where
                 renderer,
                 mouse_interaction: mouse::Interaction::None,
                 redraw_at: None,
+                #[cfg(target_os = "android")]
+                last_frame: None,
                 #[cfg(all(feature = "automation", target_os = "linux"))]
                 redraw_requested_at: None,
                 preedit: None,
@@ -212,6 +214,9 @@ where
     pub occluded: bool,
     pub renderer: P::Renderer,
     pub redraw_at: Option<Instant>,
+    /// The time the last frame was drawn for.
+    #[cfg(target_os = "android")]
+    last_frame: Option<Instant>,
     /// When a frame was last asked for and not yet drawn, for the automation door.
     #[cfg(all(feature = "automation", target_os = "linux"))]
     pub redraw_requested_at: Option<Instant>,
@@ -253,6 +258,26 @@ where
 
     pub fn logical_size(&self) -> Size {
         self.state.logical_size()
+    }
+
+    /// The time to draw the frame that begins now for. On Android that is the display's vsync:
+    /// frames begin up to a few milliseconds after it, and what moves by the time they begin at
+    /// moves unevenly. Never earlier than the last frame's.
+    #[cfg(target_os = "android")]
+    pub fn frame_time(&mut self) -> Instant {
+        use winit::platform::android::WindowExtAndroid;
+
+        let time = self.raw.frame_time().unwrap_or_else(Instant::now);
+        let time = self.last_frame.map_or(time, |last| last.max(time));
+        self.last_frame = Some(time);
+
+        time
+    }
+
+    /// The time to draw the frame that begins now for.
+    #[cfg(not(target_os = "android"))]
+    pub fn frame_time(&mut self) -> Instant {
+        Instant::now()
     }
 
     /// Reads the platform's safe area and returns it when it changed.
