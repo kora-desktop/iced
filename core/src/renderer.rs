@@ -496,8 +496,12 @@ pub trait Renderer {
     /// The capture is the whole of `bounds`, even where the current layer or the window
     /// cuts it, so a page can be captured while it is still outside the window. It is at
     /// least as sharp as `bounds` drawn unscaled, unless they are larger than the window and
-    /// shrunk to fit it. What reaches outside `bounds`, such as a
-    /// shadow, is not captured: widen `bounds` to hold it, or draw it on its own.
+    /// shrunk to fit it. What reaches outside `bounds`, such as a shadow, is not captured:
+    /// widen `bounds` to hold it, or draw it on its own.
+    ///
+    /// A backdrop blur reads what is under the content, which a capture does not hold. So
+    /// content with one is drawn live for as long as it moves, and is not
+    /// [cached](Self::is_cached).
     ///
     /// # Arguments
     /// * `key` - Stable identifier for this cached surface (unique per widget instance)
@@ -505,23 +509,35 @@ pub trait Renderer {
     fn start_cached_draw(&mut self, _key: u64, _bounds: Rectangle) {}
 
     /// Ends recording the current cached draw region.
-    fn end_cached_draw(&mut self) {}
+    ///
+    /// Returns `false` when the content is not on the frame: it was only captured, and then
+    /// turned out to need what is under it. Draw it once more between
+    /// [`start_cached_draw`](Self::start_cached_draw) and this, which then returns `true`.
+    fn end_cached_draw(&mut self) -> bool {
+        true
+    }
 
     /// Draws content while caching it for later replay.
     ///
     /// Convenience wrapper around [`start_cached_draw`](Self::start_cached_draw)
-    /// and [`end_cached_draw`](Self::end_cached_draw).
-    fn with_cached_draw(&mut self, key: u64, bounds: Rectangle, f: impl FnOnce(&mut Self)) {
+    /// and [`end_cached_draw`](Self::end_cached_draw), which calls `f` again if needed.
+    fn with_cached_draw(&mut self, key: u64, bounds: Rectangle, f: impl Fn(&mut Self)) {
         self.start_cached_draw(key, bounds);
         f(self);
-        self.end_cached_draw();
+        if !self.end_cached_draw() {
+            self.start_cached_draw(key, bounds);
+            f(self);
+            let _ = self.end_cached_draw();
+        }
     }
 
-    /// Whether [`draw_cached`](Self::draw_cached) has content to draw for `key`.
+    /// Whether [`draw_cached`](Self::draw_cached) draws the content of `key` as it was.
     ///
     /// When this is `false`, draw the content with
     /// [`with_cached_draw`](Self::with_cached_draw). It always is for a renderer that
-    /// cannot capture. A capture that a frame neither draws nor takes again may be freed.
+    /// cannot capture, and stays so for content with a backdrop blur while it moves, so the
+    /// content does not switch between live and captured on the way. A capture that a frame
+    /// neither draws nor takes again may be freed.
     fn is_cached(&self, _key: u64) -> bool {
         false
     }
@@ -537,7 +553,9 @@ pub trait Renderer {
     /// });
     /// ```
     ///
-    /// Draws nothing if [`is_cached`](Self::is_cached) is `false`.
+    /// Draws nothing if `key` was never captured. If it was, but
+    /// [`is_cached`](Self::is_cached) is `false`, the picture lacks a backdrop blur: use it
+    /// only for content that is gone and cannot be drawn any more.
     ///
     /// # Arguments
     /// * `key` - The identifier used in the corresponding `start_cached_draw` call

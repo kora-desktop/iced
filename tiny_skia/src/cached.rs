@@ -4,9 +4,9 @@
 //! A capture only records what was drawn: nothing is rasterized until a frame draws the
 //! capture, so content that is captured and never moves costs a copy of its layers.
 use crate::core::border::Radius;
-use crate::core::{Color, Rectangle, Size};
+use crate::core::{Color, Rectangle, Size, Transformation};
 use crate::engine::Engine;
-use crate::graphics::cached;
+use crate::graphics::cached::{self, Take};
 use crate::graphics::opacity::Groups;
 use crate::graphics::text::cosmic_text::Buffer;
 use crate::graphics::text::{Editor, Paragraph, Text};
@@ -372,6 +372,7 @@ fn over(target: &mut [u8], color: [u32; 4]) {
 pub struct Store {
     kept: HashMap<u64, Kept>,
     open: Vec<Open>,
+    live: cached::Live,
 }
 
 #[derive(Debug)]
@@ -387,7 +388,11 @@ pub struct Open {
     pub key: u64,
     /// As given, under the transformation it was started in.
     pub bounds: Rectangle,
+    /// Where the bounds land on the frame.
+    pub target: Rectangle,
     pub record: Record,
+    /// Whether the content blurs what is under it.
+    pub blurs: bool,
 }
 
 /// Where a capture is recorded.
@@ -402,6 +407,8 @@ pub enum Record {
     },
     /// Drawn apart from the frame, whole and unscaled, then placed on it as a capture is.
     Apart { area: Rectangle, frame: Frame },
+    /// Only drawn on the frame.
+    Live,
 }
 
 /// What a renderer had recorded when it set the frame aside to record a capture.
@@ -418,8 +425,27 @@ impl Store {
         self.open.push(open);
     }
 
-    pub fn end(&mut self) -> Option<Open> {
-        self.open.pop()
+    /// Ends the capture started last, and says whether its content is on the frame.
+    pub fn end(&mut self) -> Option<(Open, bool)> {
+        let open = self.open.pop()?;
+        self.live.record(open.key, open.target, open.blurs);
+        if matches!(open.record, Record::Live) {
+            let _ = self.get(open.key);
+        }
+        let drawn = !(open.blurs && matches!(open.record, Record::Apart { .. }));
+        Some((open, drawn))
+    }
+
+    /// How to take the content of `key`; see [`cached::Live::take`].
+    pub fn take(&self, key: u64, target: Rectangle, apart: Option<Transformation>) -> Take {
+        self.live.take(key, target, apart)
+    }
+
+    /// Notes that what is drawn now blurs what is under it.
+    pub fn blurs(&mut self) {
+        for open in &mut self.open {
+            open.blurs = true;
+        }
     }
 
     pub fn keep(&mut self, key: u64, bounds: Rectangle, layers: Vec<Layer>, groups: Groups) {
@@ -434,7 +460,7 @@ impl Store {
     }
 
     pub fn contains(&self, key: u64) -> bool {
-        self.kept.contains_key(&key)
+        self.kept.contains_key(&key) && !self.live.contains(key)
     }
 
     pub fn get(&mut self, key: u64) -> Option<Arc<Content>> {
@@ -446,6 +472,7 @@ impl Store {
     /// Starts a new frame, and frees what the last one did not use.
     pub fn next_frame(&mut self) {
         self.open.clear();
+        self.live.next_frame();
         self.kept
             .retain(|_, kept| std::mem::replace(&mut kept.used, false));
     }

@@ -50,6 +50,7 @@ use crate::core::{
 };
 use crate::engine::Engine;
 use crate::graphics::Viewport;
+use crate::graphics::cached::Take;
 use crate::graphics::compositor;
 use crate::graphics::text::{Editor, Paragraph};
 
@@ -964,6 +965,7 @@ impl core::Renderer for Renderer {
         self.layers.current_mut().0.backdrop = Some((filter, 1.0));
         self.split_layer();
         self.pending_backdrop = true;
+        self.cached.blurs();
     }
 
     fn draw_backdrop_filters(
@@ -999,6 +1001,7 @@ impl core::Renderer for Renderer {
         layer.backdrop_steps = steps;
         self.split_layer();
         self.pending_backdrop = true;
+        self.cached.blurs();
     }
 
     fn draw_backdrop_blur(
@@ -1036,55 +1039,62 @@ impl core::Renderer for Renderer {
         let frame = self.layers.as_slice()[0].bounds;
         let scale_factor = self.scale_factor.unwrap_or(1.0);
 
-        let record = if let Some(apart) =
-            graphics::cached::apart(bounds, transformation, frame, scale_factor, false)
-        {
-            let area = bounds * apart;
-            let mut layers = layer::Stack::new();
-            // The canvas cuts it, on whole pixels.
-            layers.reset(area.expand(1.0));
-            layers.push_transformation(apart);
-            cached::Record::Apart {
-                area,
-                frame: cached::Frame {
-                    layers: std::mem::replace(&mut self.layers, layers),
-                    groups: std::mem::take(&mut self.groups),
-                    pending_backdrop: std::mem::take(&mut self.pending_backdrop),
-                    backdrop_layers: std::mem::take(&mut self.backdrop_layers),
-                },
+        let target = bounds * transformation;
+        let apart = graphics::cached::apart(bounds, transformation, frame, scale_factor, false);
+        let record = match self.cached.take(key, target, apart) {
+            Take::Placed => {
+                let (layer, _) = self.layers.current_mut();
+                let clip = (layer.bounds, layer.bounds_radius);
+                self.split_layer();
+                cached::Record::Placed {
+                    start: self.layers.active_count() - 1,
+                    area: target,
+                    clip,
+                }
             }
-        } else {
-            let (layer, _) = self.layers.current_mut();
-            let clip = (layer.bounds, layer.bounds_radius);
-            self.split_layer();
-            cached::Record::Placed {
-                start: self.layers.active_count() - 1,
-                area: bounds * transformation,
-                clip,
+            Take::Apart(apart) => {
+                let area = bounds * apart;
+                let mut layers = layer::Stack::new();
+                // The canvas cuts it, on whole pixels.
+                layers.reset(area.expand(1.0));
+                layers.push_transformation(apart);
+                cached::Record::Apart {
+                    area,
+                    frame: cached::Frame {
+                        layers: std::mem::replace(&mut self.layers, layers),
+                        groups: std::mem::take(&mut self.groups),
+                        pending_backdrop: std::mem::take(&mut self.pending_backdrop),
+                        backdrop_layers: std::mem::take(&mut self.backdrop_layers),
+                    },
+                }
             }
+            Take::Live => cached::Record::Live,
         };
         self.cached.start(cached::Open {
             key,
             bounds,
+            target,
             record,
+            blurs: false,
         });
     }
 
-    fn end_cached_draw(&mut self) {
-        let Some(cached::Open {
+    fn end_cached_draw(&mut self) -> bool {
+        let Some((open, drawn)) = self.cached.end() else {
+            return true;
+        };
+        let cached::Open {
             key,
             bounds,
             record,
-        }) = self.cached.end()
-        else {
-            return;
-        };
+            ..
+        } = open;
         match record {
             cached::Record::Placed { start, area, clip } => {
                 self.split_layer();
                 let drawn = start..self.layers.active_count() - 1;
                 if self.layout_only {
-                    return;
+                    return true;
                 }
                 let mut layers = self.layers.as_slice()[drawn.clone()].to_vec();
                 for layer in &mut layers {
@@ -1104,9 +1114,14 @@ impl core::Renderer for Renderer {
                 layers.flush();
                 self.cached
                     .keep(key, area, layers.as_slice().to_vec(), groups);
-                self.draw_cached(key, bounds, 1.0);
+                if drawn {
+                    self.draw_cached(key, bounds, 1.0);
+                }
             }
+            cached::Record::Live => {}
         }
+
+        drawn
     }
 
     fn is_cached(&self, key: u64) -> bool {
