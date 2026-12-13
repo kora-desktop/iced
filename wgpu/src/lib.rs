@@ -77,6 +77,8 @@ mod blur_tests;
 #[cfg(test)]
 mod cached_tests;
 #[cfg(test)]
+mod capture_tests;
+#[cfg(test)]
 mod damage_tests;
 #[cfg(test)]
 mod ground_tests;
@@ -1038,29 +1040,6 @@ impl Renderer {
                 prepare_span.finish();
             }
 
-            if !layer.primitives.is_empty() {
-                let prepare_span = debug::prepare(debug::Primitive::Shader);
-
-                let mut primitive_storage = self
-                    .engine
-                    .primitive_storage
-                    .write()
-                    .expect("Write primitive storage");
-
-                for instance in &layer.primitives {
-                    instance.primitive.prepare(
-                        &mut primitive_storage,
-                        &self.engine.device,
-                        &self.engine.queue,
-                        self.engine.format,
-                        &instance.bounds,
-                        viewport,
-                    );
-                }
-
-                prepare_span.finish();
-            }
-
             #[cfg(any(feature = "svg", feature = "image"))]
             if !layer.images.is_empty() {
                 let prepare_span = debug::prepare(debug::Primitive::Image);
@@ -1077,6 +1056,25 @@ impl Renderer {
                 );
 
                 prepare_span.finish();
+            }
+
+            #[cfg(feature = "image")]
+            for capture in self.cached_draw_state.captures() {
+                if capture.holds(index) {
+                    let cache = self.image_cache.borrow();
+                    let placed = layer.cached.as_ref().and_then(|it| it.content.upgrade());
+                    capture.content.awaits(
+                        layer
+                            .images
+                            .iter()
+                            .filter_map(|image| match image {
+                                graphics::Image::Raster { image, .. } => Some(image.handle.id()),
+                                graphics::Image::Vector { .. } => None,
+                            })
+                            .chain(placed.iter().flat_map(|it| it.awaited().clone()))
+                            .filter(|id| cache.is_pending(*id)),
+                    );
+                }
             }
 
             if !layer.text.is_empty() {
@@ -1115,6 +1113,50 @@ impl Renderer {
                 prepare_span.finish();
             }
         }
+
+        self.prepare_primitives(physical_bounds, viewport);
+    }
+
+    /// Prepares the primitives once for each time they are drawn, and in that order: one may
+    /// count its draws to find what it prepared for them. The captures come first.
+    fn prepare_primitives(&self, physical_bounds: Rectangle, viewport: &Viewport) {
+        let layers = self.layers.as_slice();
+        if layers.iter().all(|layer| layer.primitives.is_empty()) {
+            return;
+        }
+        let prepare_span = debug::prepare(debug::Primitive::Shader);
+        let state = &self.cached_draw_state;
+        let captured = state.captures().iter().flat_map(|capture| {
+            (capture.start_layer..capture.end_layer)
+                .filter(|index| !state.holds_apart(capture.start_layer + 1, *index))
+        });
+        let shown = (0..layers.len()).filter(|index| !state.holds_apart(0, *index));
+
+        let mut primitive_storage = self
+            .engine
+            .primitive_storage
+            .write()
+            .expect("Write primitive storage");
+        for layer in captured.chain(shown).filter_map(|index| layers.get(index)) {
+            if physical_bounds
+                .intersection(&(layer.bounds * viewport.scale_factor()))
+                .and_then(Rectangle::snap)
+                .is_none()
+            {
+                continue;
+            }
+            for instance in &layer.primitives {
+                instance.primitive.prepare(
+                    &mut primitive_storage,
+                    &self.engine.device,
+                    &self.engine.queue,
+                    self.engine.format,
+                    &instance.bounds,
+                    viewport,
+                );
+            }
+        }
+        prepare_span.finish();
     }
 
     /// The parts of this frame, drawn into the kept texture `target`, that differ from the
@@ -3485,9 +3527,13 @@ impl Renderer {
         };
         let scale = Transformation::scale(scale_factor);
 
-        let view = capture
-            .content
-            .target(&self.engine.device, self.engine.format, viewport);
+        let target = self.cached_draw_state.target(
+            &capture.content,
+            &self.engine.device,
+            self.engine.format,
+            viewport,
+        );
+        let view = target.view.clone();
         let mut render_pass = ManuallyDrop::new(group::begin_pass(
             encoder,
             &view,
@@ -3726,6 +3772,7 @@ impl Renderer {
             ),
             encoder,
         );
+        target.finish(encoder);
     }
 }
 
@@ -3858,6 +3905,12 @@ impl core::Renderer for Renderer {
         self.groups.clear();
         self.gradient_fade.clear();
         self.cached_scale_state.clear();
+        #[cfg(feature = "image")]
+        if self.cached_draw_state.awaits() {
+            let cache = self.image_cache.get_mut();
+            cache.receive();
+            self.cached_draw_state.arrived(|id| cache.is_pending(id));
+        }
         self.cached_draw_state.next_frame();
         self.blur_state.clear();
     }
@@ -4073,24 +4126,34 @@ impl core::Renderer for Renderer {
         );
 
         let target = bounds * transformation;
-        let take = self.cached_draw_state.take(key, target, apart);
-
-        // A clip of its own gives the content its own layers.
-        let start_layer = self.layers.active_count();
+        let mut take = self.cached_draw_state.take(key, target, apart);
         let area = match take {
-            Take::Placed => {
-                self.start_layer(bounds);
-                target
+            Take::Apart(apart) => bounds * apart,
+            Take::Placed | Take::Live => target,
+        };
+        let mut pixels = 0;
+        if take != Take::Live {
+            let scale = self.scale_factor.unwrap_or(1.0);
+            let size = frame.size() * scale;
+            let size = Size::new(size.width.round() as u32, size.height.round() as u32);
+            match self.cached_draw_state.room(key, target, area, scale, size) {
+                Some(room) => pixels = room,
+                None => take = Take::Live,
             }
+        }
+
+        match take {
+            // Layers of its own, cut like what is around them: the capture leaves out what
+            // reaches outside the bounds, but the frame shows it.
+            Take::Placed => self.layers.push_own(),
             Take::Apart(apart) => {
-                let area = bounds * apart;
                 let held = area.expand(1.0);
                 let size = Size::new(held.x + held.width, held.y + held.height);
                 let _ = self.layers.push_picture(size, apart);
-                area
             }
-            Take::Live => target,
-        };
+            Take::Live => {}
+        }
+        let start_layer = self.layers.active_count() - 1;
 
         self.cached_draw_state.start(cached_draw::Open {
             key,
@@ -4099,6 +4162,7 @@ impl core::Renderer for Renderer {
             target,
             take,
             blurs: false,
+            pixels,
         });
     }
 
@@ -4109,10 +4173,8 @@ impl core::Renderer for Renderer {
         // Closing the capture can open a layer for what comes after it.
         let end = self.layers.active_count();
         match open.take {
-            Take::Placed => self.end_layer(),
-            Take::Apart(_) => {
-                let _ = self.layers.pop_picture();
-            }
+            Take::Placed => self.layers.pop_own(),
+            Take::Apart(_) => self.layers.pop_apart(),
             Take::Live => return drawn,
         }
         self.layers.flush();
@@ -4125,8 +4187,8 @@ impl core::Renderer for Renderer {
         self.cached_draw_state.contains(key)
     }
 
-    fn keep_cached(&mut self, key: u64) {
-        self.cached_draw_state.keep_alive(key);
+    fn keep_cached(&mut self, key: u64) -> bool {
+        self.cached_draw_state.keep_alive(key)
     }
 
     fn draw_cached(&mut self, key: u64, bounds: Rectangle, opacity: f32) {

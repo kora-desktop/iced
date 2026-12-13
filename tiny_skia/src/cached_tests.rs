@@ -569,7 +569,7 @@ fn a_kept_capture_outlives_the_frames_that_do_not_draw_it() {
     for _ in 0..3 {
         let _ = frame(&mut cached, 1.0, |r| {
             content(r);
-            r.keep_cached(KEY);
+            let _ = r.keep_cached(KEY);
         });
     }
     let kept = frame(&mut cached, 1.0, |r| {
@@ -674,7 +674,7 @@ fn an_editor_that_changed_since_its_capture_is_drawn_again() {
     update(&mut editor);
 
     let _ = frame(&mut partial, 1.0, |r| {
-        r.keep_cached(KEY);
+        let _ = r.keep_cached(KEY);
         draw(r, &editor);
     });
     let shown = before
@@ -1130,13 +1130,17 @@ fn captures_are_held_only_while_they_are_kept() {
     for _ in 0..500 {
         let _ = frame(&mut cached, 1.0, |r| {
             moves(r);
-            (0..20).for_each(|key| r.keep_cached(key));
+            (0..20).for_each(|key| {
+                let _ = r.keep_cached(key);
+            });
         });
     }
     assert_eq!(held(&cached), first);
     let _ = frame(&mut cached, 1.0, |r| {
         moves(r);
-        (0..5).for_each(|key| r.keep_cached(key));
+        (0..5).for_each(|key| {
+            let _ = r.keep_cached(key);
+        });
     });
     assert_eq!(held(&cached).0, 5);
     let _ = frame(&mut cached, 1.0, &mut moves);
@@ -1144,7 +1148,9 @@ fn captures_are_held_only_while_they_are_kept() {
     // A key that was never captured holds nothing.
     let _ = frame(&mut cached, 1.0, |r| {
         moves(r);
-        (0..9).for_each(|key| r.keep_cached(key));
+        (0..9).for_each(|key| {
+            let _ = r.keep_cached(key);
+        });
     });
     assert_eq!(held(&cached), (0, 0, 0));
 }

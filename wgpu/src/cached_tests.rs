@@ -18,16 +18,16 @@ const HEIGHT: u32 = 320;
 const KEY: u64 = 7;
 const SCALES: [f32; 5] = [1.0, 1.25, 1.5, 2.0, 2.67];
 
-fn rectangle(x: f32, y: f32, width: f32, height: f32) -> Rectangle {
+pub fn rectangle(x: f32, y: f32, width: f32, height: f32) -> Rectangle {
     Rectangle::new(Point::new(x, y), Size::new(width, height))
 }
 
 /// What the captured content fills.
-fn page() -> Rectangle {
+pub fn page() -> Rectangle {
     rectangle(20.0, 16.0, 80.0, 64.0)
 }
 
-fn renderer() -> Renderer {
+pub fn renderer() -> Renderer {
     futures::executor::block_on(<Renderer as Headless>::new(
         Font::DEFAULT,
         Pixels(16.0),
@@ -52,7 +52,11 @@ fn start(renderer: &mut Renderer, scale_factor: f32) {
 }
 
 /// A frame drawn whole.
-fn frame(renderer: &mut Renderer, scale_factor: f32, draw: impl FnOnce(&mut Renderer)) -> Vec<u8> {
+pub fn frame(
+    renderer: &mut Renderer,
+    scale_factor: f32,
+    draw: impl FnOnce(&mut Renderer),
+) -> Vec<u8> {
     start(renderer, scale_factor);
     draw(renderer);
     renderer.screenshot(&viewport(scale_factor), Color::WHITE)
@@ -93,7 +97,7 @@ fn shadow(blur: f32) -> Shadow {
 }
 
 /// A page with a shadow of its own and a card that casts one inside it.
-fn content(renderer: &mut Renderer) {
+pub fn content(renderer: &mut Renderer) {
     fill(
         renderer,
         page().shrink(8.0),
@@ -119,12 +123,12 @@ fn content(renderer: &mut Renderer) {
     });
 }
 
-fn pixel(pixels: &[u8], x: u32, y: u32) -> [u8; 4] {
+pub fn pixel(pixels: &[u8], x: u32, y: u32) -> [u8; 4] {
     let at = ((y * WIDTH + x) * 4) as usize;
     [pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]]
 }
 
-fn assert_same(a: &[u8], b: &[u8], what: &str) {
+pub fn assert_same(a: &[u8], b: &[u8], what: &str) {
     assert_eq!(a.len(), b.len(), "{what}");
     let differ = a
         .chunks_exact(4)
@@ -525,7 +529,7 @@ fn a_kept_capture_outlives_the_frames_that_do_not_draw_it() {
     for _ in 0..3 {
         let _ = frame(&mut cached, 1.0, |r| {
             content(r);
-            r.keep_cached(KEY);
+            let _ = r.keep_cached(KEY);
         });
     }
     let kept = frame(&mut cached, 1.0, |r| {
@@ -1014,32 +1018,5 @@ fn a_turned_layer_leaves_no_trail() {
             &frame(&mut full, 1.0, draw),
             &format!("step {step}"),
         );
-    }
-}
-
-/// Out of memory, a texture may hold nothing: it is not drawn from again.
-#[test]
-#[ignore = "needs a GPU adapter"]
-fn captures_are_taken_again_after_the_gpu_ran_out_of_memory() {
-    let mut partial = renderer();
-    let mut full = renderer();
-    for step in 0..6 {
-        if step == 3 {
-            partial.release_memory();
-            assert!(!partial.is_cached(KEY));
-        }
-        // The window's history goes with the memory.
-        let pixels = if step == 3 {
-            frame(&mut partial, 1.0, |r| moving(r, step))
-        } else {
-            part(&mut partial, 1.0, |r| moving(r, step))
-        };
-        let whole = frame(&mut full, 1.0, |r| moving(r, step));
-        // Taken again, it is drawn in its full opacity.
-        if step == 3 {
-            assert!(partial.is_cached(KEY));
-        } else {
-            assert_same(&pixels, &whole, &format!("step {step}"));
-        }
     }
 }
