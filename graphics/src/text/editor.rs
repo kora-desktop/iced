@@ -101,6 +101,29 @@ fn max_scroll(buffer: &cosmic_text::Buffer) -> Option<f32> {
     Some((content - buffer.size().1.unwrap_or(0.0)).max(0.0))
 }
 
+/// How far down `buffer` is scrolled, and the furthest it can be, in buffer pixels.
+///
+/// A line not laid out yet counts as one line of the buffer's height, so the
+/// furthest can be short of the real one, never of the text laid out so far.
+fn scroll_extent(buffer: &cosmic_text::Buffer) -> (f32, f32) {
+    let heights = buffer.lines.iter().map(|line| {
+        if line.layout_opt().is_some() {
+            line_layout_height(buffer, line)
+        } else {
+            buffer.metrics().line_height
+        }
+    });
+
+    let scroll = buffer.scroll();
+    let above: f32 = heights.clone().take(scroll.line).sum();
+    let content: f32 = heights.sum();
+
+    (
+        above + scroll.vertical,
+        (content - buffer.size().1.unwrap_or(0.0)).max(0.0),
+    )
+}
+
 impl editor::Editor for Editor {
     type Font = Font;
 
@@ -361,6 +384,19 @@ impl editor::Editor for Editor {
         }
     }
 
+    fn can_scroll(&self, lines: f32) -> bool {
+        // Less than a pixel is rounding, not text out of view.
+        const VISIBLE: f32 = 1.0;
+
+        let (offset, max) = scroll_extent(self.buffer());
+
+        if lines < 0.0 {
+            offset >= VISIBLE
+        } else {
+            lines > 0.0 && max - offset >= VISIBLE
+        }
+    }
+
     fn perform(&mut self, action: Action) {
         let mut font_system = text::font_system().write().expect("Write font system");
 
@@ -593,24 +629,10 @@ impl editor::Editor for Editor {
                 Action::Scroll { lines } => {
                     let buffer = buffer_from_editor(editor);
                     let line_height = buffer.metrics().line_height;
-                    let buffer_height = buffer.size().1.unwrap_or(0.0);
-
-                    // Calculate total content height; a line not laid out yet
-                    // counts one line of the buffer's height.
-                    let total_content_height: f32 = buffer
-                        .lines
-                        .iter()
-                        .map(|line| {
-                            if line.layout_opt().is_some() {
-                                line_layout_height(buffer, line)
-                            } else {
-                                line_height
-                            }
-                        })
-                        .sum();
-
-                    // Calculate maximum scroll offset
-                    let max_scroll = (total_content_height - buffer_height).max(0.0);
+                    let (offset, max_scroll) = scroll_extent(buffer);
+                    // `vertical` counts from the top of `scroll.line`, so the lines
+                    // above that one are below zero.
+                    let above = offset - buffer.scroll().vertical;
 
                     editor.action(
                         font_system.raw(),
@@ -622,7 +644,7 @@ impl editor::Editor for Editor {
                     // Clamp scroll to valid bounds (cosmic_text doesn't do this)
                     let buffer_mut = buffer_mut_from_editor(editor);
                     let mut scroll_after = buffer_mut.scroll();
-                    let clamped_vertical = scroll_after.vertical.clamp(0.0, max_scroll);
+                    let clamped_vertical = scroll_after.vertical.clamp(-above, max_scroll);
 
                     if (scroll_after.vertical - clamped_vertical).abs() > 0.001 {
                         scroll_after.vertical = clamped_vertical;
@@ -1852,6 +1874,53 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_scroll_up_brings_back_the_lines_above() {
+        let mut editor = Editor::with_text(&"line\n".repeat(100));
+        let mut highlighter = PlainText::new(&());
+        let viewport = Size::new(NARROW, LINE_HEIGHT * 5.0);
+        let mut scroll = |lines| {
+            editor.perform(Action::Scroll { lines });
+            update(&mut editor, viewport, &mut highlighter);
+            editor.buffer().scroll().line
+        };
+
+        let _ = scroll(0);
+        assert_eq!([scroll(8), scroll(-4), scroll(-40)], [8, 4, 0]);
+        // The last of the 101 lines is at the bottom.
+        assert_eq!([scroll(200), scroll(-1)], [96, 95]);
+    }
+
+    #[test]
+    fn text_can_scroll_only_toward_what_is_out_of_view() {
+        let mut highlighter = PlainText::new(&());
+        let viewport = Size::new(NARROW, LINE_HEIGHT * 2.0);
+        let ways = |editor: &Editor| [editor.can_scroll(-0.1), editor.can_scroll(0.1)];
+
+        for fits in ["", "line", "line\nline"] {
+            let mut editor = Editor::with_text(fits);
+            update(&mut editor, viewport, &mut highlighter);
+            assert_eq!(ways(&editor), [false, false], "{fits:?}");
+        }
+
+        // Lines, and one line that wraps.
+        for text in ["line\n".repeat(50), SENTENCE.to_owned()] {
+            let mut editor = Editor::with_text(&text);
+            update(&mut editor, viewport, &mut highlighter);
+            assert_eq!(ways(&editor), [false, true]);
+            assert!(!editor.can_scroll(0.0));
+
+            editor.perform(Action::Scroll { lines: 1 });
+            update(&mut editor, viewport, &mut highlighter);
+            assert_eq!(ways(&editor), [true, true]);
+
+            editor.perform(Action::Scroll { lines: 100 });
+            assert_eq!(ways(&editor), [true, false], "before the next layout");
+            update(&mut editor, viewport, &mut highlighter);
+            assert_eq!(ways(&editor), [true, false]);
         }
     }
 }

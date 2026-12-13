@@ -52,6 +52,8 @@ iced_highlighter.optional = true
 
 [dev-dependencies]
 iced_test.workspace = true
+# Text that is laid out, which iced_renderer has only with a backend
+iced_tiny_skia = { workspace = true, features = ["x11"] }
 
 iced_widget.workspace = true
 # The selectable markdown view draws images
