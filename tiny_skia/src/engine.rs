@@ -336,24 +336,33 @@ impl Engine {
         // A rounded clip layer's mask spans the whole layer, so only a rect mask
         // can stand in for the damage the path would otherwise be filled across.
         let part = (!invisible && !force_clip && !under_border && !elliptical && is_cut)
-            .then(|| damaged_part(quad.bounds, fill_border_radius, transformation, clip_bounds))
+            .then(|| {
+                let edges = match damage {
+                    Some(_) => drawn_edges(&path, transform),
+                    None => edges(quad.bounds),
+                };
+                damaged_part(
+                    quad.bounds,
+                    fill_border_radius,
+                    edges,
+                    transformation,
+                    clip_bounds,
+                )
+            })
             .flatten();
         // The widest part of the sides that the corners and the border take.
         let corner = corner_radii
             .iter()
             .fold(border_width, |most, (x, y)| most.max(*x).max(*y));
         let part = part.or_else(|| {
-            let _ = damage.filter(|_| !invisible)?;
-            let shape = background_path.as_ref().unwrap_or(&path).bounds();
+            // Inside a border wider than half the box, the corners can be all of the shape.
+            if damage.is_none() || invisible || border_widths.iter().any(|w| *w > border_width) {
+                return None;
+            }
             middle_part(
                 quad.bounds,
                 corner,
-                Rectangle {
-                    x: shape.x(),
-                    y: shape.y(),
-                    width: shape.width(),
-                    height: shape.height(),
-                },
+                drawn_edges(background_path.as_ref().unwrap_or(&path), transform),
                 transformation,
                 clip_bounds,
             )
@@ -1292,12 +1301,29 @@ fn sides(bounds: Rectangle, width: f32) -> [Rectangle; 4] {
     ]
 }
 
-/// The part that `clip_bounds` sees of a `shape` inside `bounds`, when it is away from the
-/// corners of `bounds`: the shape is a plain rectangle there.
+/// The left, top, right and bottom of `bounds`.
+fn edges(bounds: Rectangle) -> [f32; 4] {
+    [
+        bounds.x,
+        bounds.y,
+        bounds.x + bounds.width,
+        bounds.y + bounds.height,
+    ]
+}
+
+/// The edges `path` is drawn with. Flattening its curves can move them by the last bit,
+/// which at a tie between two pixels' shares is a quarter of a pixel.
+fn drawn_edges(path: &tiny_skia::Path, transform: tiny_skia::Transform) -> [f32; 4] {
+    let bounds = crate::curve::fine(path, transform).bounds();
+    [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()]
+}
+
+/// The part that `clip_bounds` sees of a shape inside `bounds`, when it is away from the
+/// corners of `bounds`: the shape is a plain rectangle with these `edges` there.
 fn middle_part(
     bounds: Rectangle,
     corner: f32,
-    shape: Rectangle,
+    edges: [f32; 4],
     transformation: Transformation,
     clip_bounds: Rectangle,
 ) -> Option<tiny_skia::Path> {
@@ -1323,7 +1349,14 @@ fn middle_part(
         return None;
     }
 
-    damaged_part(shape, [0.0; 4], transformation, clip_bounds)
+    let [left, top, right, bottom] = edges;
+    let shape = Rectangle {
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+    };
+    damaged_part(shape, [0.0; 4], edges, transformation, clip_bounds)
 }
 
 /// The part of a rounded rectangle's fill that `clip_bounds` sees, as a smaller
@@ -1333,9 +1366,11 @@ fn middle_part(
 /// part is cut a whole pixel outside the damage, where the clip mask discards it,
 /// and keeps the shape's own straight edges and arcs, built from the same values
 /// as `rounded_rectangle`, so every pixel the mask lets through is unchanged.
+/// Away from the corners it is a rectangle with the shape's `edges`.
 fn damaged_part(
     bounds: Rectangle,
     radii: [f32; 4],
+    edges: [f32; 4],
     transformation: Transformation,
     clip_bounds: Rectangle,
 ) -> Option<tiny_skia::Path> {
@@ -1387,22 +1422,22 @@ fn damaged_part(
             let left = if clip_left > physical.x {
                 clip_left / scale
             } else {
-                bounds.x
+                edges[0]
             };
             let top = if clip_top > physical.y {
                 clip_top / scale
             } else {
-                bounds.y
+                edges[1]
             };
             let right = if clip_right < physical_right {
                 clip_right / scale
             } else {
-                right
+                edges[2]
             };
             let bottom = if clip_bottom < physical_bottom {
                 clip_bottom / scale
             } else {
-                bottom_edge
+                edges[3]
             };
             return Some(tiny_skia::PathBuilder::from_rect(
                 tiny_skia::Rect::from_ltrb(left, top, right, bottom)?,
@@ -1730,7 +1765,8 @@ mod tests {
                 ] {
                     let radii = <[f32; 4]>::from(quad.border.radius);
                     cut += usize::from(
-                        damaged_part(quad.bounds, radii, transformation, clip).is_some(),
+                        damaged_part(quad.bounds, radii, edges(quad.bounds), transformation, clip)
+                            .is_some(),
                     );
 
                     let draw = |force_clip| {
@@ -1779,8 +1815,14 @@ mod tests {
                 width: clip.2,
                 height: clip.3,
             };
-            damaged_part(bounds, radii, Transformation::scale(2.0), clip)
-                .map(|path| (path.bounds().height() * 2.0).round())
+            damaged_part(
+                bounds,
+                radii,
+                edges(bounds),
+                Transformation::scale(2.0),
+                clip,
+            )
+            .map(|path| (path.bounds().height() * 2.0).round())
         };
         let rounded = [16.0; 4];
 
@@ -1803,6 +1845,7 @@ mod tests {
             damaged_part(
                 circle,
                 [60.0; 4],
+                edges(circle),
                 Transformation::scale(2.0),
                 Rectangle {
                     x: 0.0,

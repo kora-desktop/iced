@@ -11,6 +11,9 @@ use crate::core::{
 const WIDTH: u32 = 96;
 const HEIGHT: u32 = 64;
 
+/// How many random boxes are compared.
+const RANDOM_FRAMES: usize = 2000;
+
 /// A small, seeded random source, so a failure repeats.
 struct Dice(u64);
 
@@ -737,6 +740,214 @@ fn a_rounded_quad_redrawn_in_part_matches_a_full_redraw() {
         }
     }
     assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+}
+
+/// The most any colour differs between `draw` drawn whole and the same with `damage` drawn
+/// again over it.
+fn levels_apart(scale: f32, damage: &[Rectangle], draw: impl FnOnce(&mut Renderer)) -> u8 {
+    let size = Size::new(
+        (WIDTH as f32 * scale) as u32,
+        (HEIGHT as f32 * scale) as u32,
+    );
+    let viewport = crate::graphics::Viewport::with_physical_size(size, scale);
+    let mut renderer = Renderer::new(Font::DEFAULT, Pixels(16.0));
+    renderer.reset(screen());
+    draw(&mut renderer);
+
+    let mut mask = tiny_skia::Mask::new(size.width, size.height).expect("Create mask");
+    let mut whole = tiny_skia::Pixmap::new(size.width, size.height).expect("Create pixmap");
+    let mut draw = |pixmap: &mut tiny_skia::Pixmap, damage: &[Rectangle]| {
+        renderer.draw(
+            &mut pixmap.as_mut(),
+            &mut mask,
+            &viewport,
+            damage,
+            Color::from_rgb8(0x2B, 0x2D, 0x31),
+        );
+    };
+    draw(&mut whole, &[Rectangle::with_size(viewport.logical_size())]);
+    let mut part = whole.clone();
+    draw(&mut part, damage);
+
+    whole
+        .data()
+        .iter()
+        .zip(part.data())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or_default()
+}
+
+/// The sides of a box between two pixels fall where they did when all of it was drawn.
+#[test]
+fn a_box_between_pixels_redrawn_in_part_matches_a_full_redraw() {
+    let blue = Color::from_rgb8(0x67, 0x71, 0xF3);
+    let mut wrong = Vec::new();
+    for scale in [1.25, 1.5, 1.75] {
+        for width in [0.0, 1.0] {
+            for (x, y) in (0..64).map(|at| (at % 8, at / 8)) {
+                let bounds = rectangle(
+                    3.0 + x as f32 * 0.75,
+                    3.5 + y as f32 * 0.25,
+                    59.5 + y as f32 * 0.5,
+                    38.0 + x as f32 * 0.25,
+                );
+                // Across both sides, and from the top to the bottom.
+                let damage = [
+                    rectangle(0.0, 20.0, 90.0, 4.0),
+                    rectangle(30.0, 0.0, 4.0, 60.0),
+                ];
+                let apart = levels_apart(scale, &damage, |renderer| {
+                    renderer.fill_quad(
+                        Quad {
+                            bounds,
+                            border: Border::default().rounded(8.0).width(width).color(blue),
+                            snap: false,
+                            ..Quad::default()
+                        },
+                        Color::WHITE,
+                    );
+                });
+                if apart > 0 {
+                    wrong.push(format!(
+                        "{bounds:?}, border {width}, scale {scale}: {apart}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+}
+
+/// Inside a bottom border taller than half the box, the fill is thinner than its corners.
+#[test]
+fn a_box_with_a_thick_side_redrawn_in_part_matches_a_full_redraw() {
+    let mut wrong = Vec::new();
+    for at in 0..160 {
+        let bounds = rectangle(
+            4.6,
+            (30 + at % 40) as f32 / 10.0,
+            60.0,
+            (196 + at / 40) as f32 / 10.0,
+        );
+        for scale in [1.0, 1.25, 1.5, 1.75] {
+            let apart = levels_apart(scale, &[rectangle(30.0, 0.0, 4.0, 60.0)], |renderer| {
+                renderer.fill_quad(
+                    Quad {
+                        bounds,
+                        border: Border {
+                            sides: Some([1.0, 1.0, 20.0, 1.0]),
+                            ..Border::default()
+                                .rounded(4.0)
+                                .color(Color::from_rgb8(0x67, 0x71, 0xF3))
+                        },
+                        snap: false,
+                        ..Quad::default()
+                    },
+                    Color::WHITE,
+                );
+            });
+            if apart > 0 {
+                wrong.push(format!("{bounds:?}, scale {scale}: {apart}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+}
+
+/// Boxes on halves, quarters and eighths of a pixel, where rounding goes either way, and
+/// anywhere else, with any corners and borders, some in a layer that cuts them.
+#[test]
+fn random_boxes_redrawn_in_part_match_a_full_redraw() {
+    let mut dice = Dice(0x1234_5678_9ABC_DEF1);
+    let mut wrong = Vec::new();
+    for frame in 0..RANDOM_FRAMES {
+        let scale = [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.67][dice.below(7) as usize];
+        let parts = [1.0, 2.0, 4.0, 8.0, 0.0][dice.below(5) as usize];
+        let length = |dice: &mut Dice, from: f32, to: f32| {
+            let length = from + dice.unit() * (to - from);
+            if parts > 0.0 {
+                (length * parts).round() / parts
+            } else {
+                length
+            }
+        };
+        let boxes: Vec<_> = (0..2)
+            .map(|_| {
+                let bounds = rectangle(
+                    length(&mut dice, -3.0, 30.0),
+                    length(&mut dice, -3.0, 20.0),
+                    length(&mut dice, 10.0, 85.0),
+                    length(&mut dice, 8.0, 58.0),
+                );
+                let mut corner = || [0.0, 1.5, 4.0, 9.0, 30.0][dice.below(5) as usize];
+                let radius = crate::core::border::Radius {
+                    top_left: corner(),
+                    top_right: corner(),
+                    bottom_right: corner(),
+                    bottom_left: corner(),
+                };
+                let mut width = || [0.0_f32, 1.0, 1.6, 3.0, 20.0][dice.below(5) as usize];
+                let sides = [width(), width(), width(), width()];
+                let border = Border {
+                    radius,
+                    width: sides[0].min(3.0),
+                    sides: (dice.below(3) == 0).then_some(sides),
+                    color: Color {
+                        a: [1.0, 1.0, 0.5][dice.below(3) as usize],
+                        ..Color::from_rgb8(0x67, 0x71, 0xF3)
+                    },
+                    ..Border::default()
+                };
+                let fill = Color {
+                    r: dice.unit(),
+                    g: dice.unit(),
+                    b: dice.unit(),
+                    a: [1.0, 1.0, 0.4][dice.below(3) as usize],
+                };
+                let layer = (dice.below(3) == 0).then(|| {
+                    rectangle(
+                        length(&mut dice, 0.0, 30.0),
+                        length(&mut dice, 0.0, 20.0),
+                        length(&mut dice, 20.0, 66.0),
+                        length(&mut dice, 15.0, 44.0),
+                    )
+                });
+                let quad = Quad {
+                    bounds,
+                    border,
+                    snap: dice.below(3) == 0,
+                    ..Quad::default()
+                };
+                (quad, fill, layer)
+            })
+            .collect();
+        // A patch, and strips across the sides of the boxes.
+        let damage = [
+            rectangle(
+                dice.unit() * 80.0,
+                dice.unit() * 50.0,
+                1.0 + dice.unit() * 15.0,
+                1.0 + dice.unit() * 14.0,
+            ),
+            rectangle(0.0, dice.unit() * 50.0, WIDTH as f32, 3.0),
+            rectangle(dice.unit() * 80.0, 0.0, 3.0, HEIGHT as f32),
+        ];
+
+        let apart = levels_apart(scale, &damage, |renderer| {
+            for (quad, fill, layer) in &boxes {
+                renderer.with_layer(layer.unwrap_or(screen()), |renderer| {
+                    renderer.fill_quad(*quad, *fill);
+                });
+            }
+        });
+        if apart > 0 {
+            wrong.push(format!(
+                "frame {frame}, scale {scale}: {apart} levels, {boxes:#?}, {damage:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong: {}", wrong.len(), wrong[0]);
 }
 
 fn rectangle(x: f32, y: f32, width: f32, height: f32) -> Rectangle {
