@@ -35,7 +35,8 @@ pub trait Selector {
     ///
     /// A widget whose accessible nodes cost something to make gives none to a
     /// selector that says no; see
-    /// [`ReadsAccessible`](widget::operation::ReadsAccessible).
+    /// [`ReadsAccessible`](widget::operation::ReadsAccessible). A closure always says
+    /// no; to find such nodes, implement [`Selector`] on a type of your own.
     fn reads_accessible(&self) -> bool {
         false
     }
