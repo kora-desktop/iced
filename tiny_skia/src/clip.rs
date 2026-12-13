@@ -19,6 +19,7 @@ impl Damage {
     /// full redraw draws without one gets the same pixels.
     pub fn cut(
         &self,
+        saved: &mut Saved,
         pixels: &mut tiny_skia::PixmapMut<'_>,
         areas: &[Rectangle],
         draw: impl FnOnce(&mut tiny_skia::PixmapMut<'_>),
@@ -39,8 +40,7 @@ impl Damage {
             bottom: row(self.part.y + self.part.height),
         };
 
-        let mut runs = Vec::new();
-        let mut kept = Vec::new();
+        saved.runs.clear();
         for area in areas {
             // One more pixel around them for the anti-aliased edge.
             let (left, right) = (
@@ -56,22 +56,56 @@ impl Damage {
                 };
                 for (from, to) in sides {
                     if from < to {
-                        let run = (y * width + from) * 4..(y * width + to) * 4;
-                        kept.extend_from_slice(&pixels.data_mut()[run.clone()]);
-                        runs.push(run);
+                        saved
+                            .runs
+                            .push((y * width + from) * 4..(y * width + to) * 4);
                     }
                 }
             }
         }
 
+        let size = saved.runs.iter().map(ExactSizeIterator::len).sum();
+        saved.most = saved.most.max(size);
+        saved.bytes.clear();
+        saved.bytes.reserve_exact(size);
+        for run in &saved.runs {
+            saved
+                .bytes
+                .extend_from_slice(&pixels.data_mut()[run.clone()]);
+        }
+
         draw(pixels);
 
-        let mut kept = kept.as_slice();
-        for run in runs {
-            let (row, rest) = kept.split_at(run.len());
-            pixels.data_mut()[run].copy_from_slice(row);
-            kept = rest;
+        let mut bytes = saved.bytes.as_slice();
+        for run in &saved.runs {
+            let (row, rest) = bytes.split_at(run.len());
+            pixels.data_mut()[run.clone()].copy_from_slice(row);
+            bytes = rest;
         }
+    }
+}
+
+/// The pixels [`Damage::cut`] puts back, in memory kept between frames: a new buffer for
+/// most of a 4K frame costs more than drawing the box.
+#[derive(Debug, Default)]
+pub struct Saved {
+    bytes: Vec<u8>,
+    runs: Vec<std::ops::Range<usize>>,
+    /// The most bytes saved at once in this frame, and in the one before.
+    most: usize,
+    before: usize,
+}
+
+impl Saved {
+    /// Ends a frame, and gives back memory the last two frames had little use for.
+    pub fn trim(&mut self) {
+        let needed = self.most.max(self.before);
+        if self.bytes.capacity() > needed * 2 {
+            self.bytes.clear();
+            self.bytes.shrink_to(needed);
+            self.runs = Vec::new();
+        }
+        self.before = std::mem::take(&mut self.most);
     }
 }
 
@@ -247,6 +281,44 @@ impl<'a> Clip<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_pixels_keep_their_memory_until_frames_need_less() {
+        let frame = |saved: &mut Saved, size: u32| {
+            let mut pixmap = tiny_skia::Pixmap::new(size, size).expect("Create pixmap");
+            let whole = Rectangle::with_size(crate::core::Size::new(size as f32, size as f32));
+            let damage = Damage {
+                part: Rectangle {
+                    width: 4.0,
+                    ..whole
+                },
+                whole,
+            };
+            damage.cut(saved, &mut pixmap.as_mut(), &[whole], |pixels| {
+                pixels.data_mut().fill(255);
+            });
+            saved.trim();
+            let left = pixmap.data().chunks(4).filter(|pixel| pixel[3] == 255);
+            assert_eq!(left.count(), 4 * size as usize, "only the part is drawn");
+        };
+        let mut saved = Saved::default();
+        frame(&mut saved, 400);
+        let large = saved.bytes.capacity();
+        assert!(large >= 396 * 400 * 4);
+        frame(&mut saved, 400);
+        assert_eq!(saved.bytes.capacity(), large);
+
+        for _ in 0..3 {
+            frame(&mut saved, 100);
+        }
+        assert!(saved.bytes.capacity() <= 2 * 100 * 100 * 4);
+
+        // Frames that save nothing.
+        for _ in 0..3 {
+            saved.trim();
+        }
+        assert_eq!(saved.bytes.capacity(), 0);
+    }
 
     fn rebuilt(width: u32, height: u32, build: impl FnOnce(&mut Clip<'_>)) -> Vec<u8> {
         let mut mask = tiny_skia::Mask::new(width, height).unwrap();
