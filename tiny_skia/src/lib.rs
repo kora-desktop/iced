@@ -244,24 +244,15 @@ fn draw_layers(
     };
     let size = Size::new(pixels.width(), pixels.height());
 
-    // Whole pixels: the background below is cleared without anti-aliasing, so a pixel the
-    // damage only partly covers would keep last frame's colour under the new drawing.
-    let whole_pixels = |damage: Rectangle| {
-        let damage = damage * scale_factor;
-        let (left, top) = (damage.x.floor(), damage.y.floor());
-        Rectangle::new(
-            Point::new(left, top),
-            Size::new(
-                (damage.x + damage.width).ceil() - left,
-                (damage.y + damage.height).ceil() - top,
-            ),
-        )
-    };
     let whole = Rectangle::with_size(Size::new(size.width as f32, size.height as f32));
 
     for &damage_bounds in damage {
+        // Whole pixels: the background below is cleared without anti-aliasing, so a pixel the
+        // damage only partly covers would keep last frame's colour under the new drawing.
         // A sum rounded past the frame's edge would not clip there, as a full redraw does.
-        let Some(damage_bounds) = whole_pixels(damage_bounds).intersection(&whole) else {
+        let Some(damage_bounds) =
+            engine::whole_pixels(damage_bounds * scale_factor).intersection(&whole)
+        else {
             continue;
         };
 
@@ -496,24 +487,6 @@ fn draw_layers(
     }
 }
 
-/// Whether `bounds` reaches into one of the corners that `radius` rounds off `container`.
-fn is_in_a_corner(bounds: Rectangle, container: Rectangle, radius: core::border::Radius) -> bool {
-    let (right, bottom) = (
-        container.x + container.width,
-        container.y + container.height,
-    );
-    let corner = |radius: f32, x: f32, y: f32| {
-        radius > 0.0
-            && bounds.intersects(&Rectangle::new(Point::new(x, y), Size::new(radius, radius)))
-    };
-    let [top_left, top_right, bottom_right, bottom_left] = <[f32; 4]>::from(radius);
-
-    corner(top_left, container.x, container.y)
-        || corner(top_right, right - top_right, container.y)
-        || corner(bottom_right, right - bottom_right, bottom - bottom_right)
-        || corner(bottom_left, container.x, bottom - bottom_left)
-}
-
 /// Draws one layer onto `pixels`, within the damaged bounds; `whole` is what they are in a
 /// full redraw.
 fn draw_layer(
@@ -537,13 +510,10 @@ fn draw_layer(
     // right place, cut to the area this redraw cleared: a quad reaching past
     // the damage would cover what the redraw leaves as it was.
     let rounded_clip = layer.bounds_radius;
-    // A layer that draws nothing, or only boxes well inside a plain clip, never reads the
-    // mask. Each of a page's many small layers refilled a mask as large as the clip.
+    // Canvases, pictures and texts set the mask they need, and boxes well inside a plain clip
+    // read none. Each of a page's many small layers refilled a mask as large as the clip.
     let unread = layer.backdrop.is_none()
         && (layer.cached.is_none() || rounded_clip.is_none())
-        && layer.primitives.is_empty()
-        && layer.images.is_empty()
-        && layer.text.is_empty()
         && layer.panels().is_empty()
         && (layer.quads.is_empty()
             || rounded_clip.is_none()
@@ -553,7 +523,6 @@ fn draw_layer(
                             .expand(1.0)
                             .is_within(&layer_bounds)
                 }));
-    // A canvas, a picture or a text leaves the mask cut to itself.
     let clip_to_layer = |clip: &mut Clip<'_>| {
         if let Some(radius) = rounded_clip {
             let _ = clip.rounded(physical_bounds, radius * scale_factor, damage_bounds);
@@ -663,7 +632,6 @@ fn draw_layer(
                 );
             }
         }
-        clip_to_layer(clip);
 
         render_span.finish();
     }
@@ -672,25 +640,16 @@ fn draw_layer(
         let render_span = debug::render(debug::Primitive::Image);
 
         for image in &layer.images {
-            // Only a vector picture that its layer cuts, or rounds, reads the mask as it is.
-            let drawn = (image.bounds() * scale_factor).expand(2.0);
-            let is_rounded = matches!(image, graphics::Image::Vector { .. })
-                && rounded_clip.is_some_and(|radius| {
-                    is_in_a_corner(drawn, physical_bounds, radius * scale_factor)
-                });
-            if is_rounded
-                || matches!(image, graphics::Image::Vector { .. })
-                    && !drawn.is_within(&layer_bounds)
-            {
-                clip_to_layer(clip);
-            }
             engine.draw_image(
                 image,
                 Transformation::scale(scale_factor),
                 pixels,
                 clip,
-                layer_bounds,
-                is_rounded,
+                &clip::LayerClip {
+                    bounds: physical_bounds,
+                    radius: rounded_clip.map(|radius| radius * scale_factor),
+                    part: damage_bounds,
+                },
             );
         }
 

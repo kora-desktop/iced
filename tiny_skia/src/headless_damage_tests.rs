@@ -148,15 +148,29 @@ impl Item {
                     width: [0.0, 0.5, 2.0, 7.0][dice.below(4) as usize],
                 }
             }
-            6.. => Self::Layer {
-                bounds: dice.rectangle(),
-                radius: [0.0, 0.0, 8.0][dice.below(3) as usize],
-                by: Vector::new(dice.unit() * 6.0 - 3.0, dice.unit() * 6.0 - 3.0),
-                opacity: [1.0, 0.5][dice.below(2) as usize],
-                items: (0..1 + dice.below(3))
+            6.. => {
+                let bounds = dice.rectangle();
+                let by = Vector::new(dice.unit() * 6.0 - 3.0, dice.unit() * 6.0 - 3.0);
+                #[cfg_attr(not(feature = "svg"), allow(unused_mut))]
+                let mut items: Vec<_> = (0..1 + dice.below(3))
                     .map(|_| Self::random(dice, depth + 1))
-                    .collect(),
-            },
+                    .collect();
+                #[cfg(feature = "svg")]
+                if dice.below(3) == 0 {
+                    // It fills the layer, whose edges are its own.
+                    items.push(Self::Drawing {
+                        bounds: bounds - by,
+                        turned: dice.turn(),
+                    });
+                }
+                Self::Layer {
+                    bounds,
+                    radius: [0.0, 0.0, 8.0][dice.below(3) as usize],
+                    by,
+                    opacity: [1.0, 0.5][dice.below(2) as usize],
+                    items,
+                }
+            }
             _ => Self::Quad {
                 bounds: dice.rectangle(),
                 color: dice.color(),
@@ -580,6 +594,89 @@ fn what_reaches_past_its_box_matches_a_full_redraw() {
             if apart > 0 {
                 wrong.push(format!("{name}, at scale {scale}: {apart} pixels"));
             }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A drawing in a layer of its own size, as an icon in a box that clips, at every 64th of a
+/// pixel. Its first pixel can begin before the layer does.
+#[test]
+#[cfg(feature = "svg")]
+fn a_drawing_that_fills_its_layer_is_not_cut() {
+    let mut wrong = Vec::new();
+
+    for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+        let mut damaged = Renderer::new(Font::DEFAULT, Pixels(16.0));
+        let mut count = 0;
+
+        for place in 0..64 {
+            for size in (0..64).step_by(9) {
+                // Moved by a sum that rounds, and not.
+                for by in [Vector::ZERO, Vector::new(1.0 / 3.0, 5.7)] {
+                    let part = |of: u32| of as f32 / 64.0;
+                    let bounds = rectangle(
+                        5.0 + part(place),
+                        7.0 + part(63 - place),
+                        12.0 + part(size),
+                        9.0 + part(place),
+                    );
+                    let moved = |items| Item::Layer {
+                        bounds: screen(),
+                        radius: 0.0,
+                        by,
+                        opacity: 1.0,
+                        items,
+                    };
+                    let drawing = || Item::Drawing {
+                        bounds,
+                        turned: 0.0,
+                    };
+                    let filled = || Item::Layer {
+                        bounds,
+                        radius: 0.0,
+                        by: Vector::ZERO,
+                        opacity: 1.0,
+                        items: vec![drawing()],
+                    };
+                    let dot = |x| Item::Quad {
+                        bounds: rectangle(x, 9.0, 1.0, 1.0),
+                        color: Color::BLACK,
+                        radius: 0.0,
+                        border: 0.0,
+                        shadow: Shadow::default(),
+                    };
+                    let whole = |scene: &[Item]| {
+                        shot(
+                            &mut Renderer::new(Font::DEFAULT, Pixels(16.0)),
+                            scene,
+                            scale,
+                        )
+                    };
+                    let expected = whole(&[dot(5.0), moved(vec![drawing()])]);
+                    let scene = [dot(5.0), moved(vec![filled()])];
+
+                    drop(shot(
+                        &mut damaged,
+                        &[dot(2.0), moved(vec![filled()])],
+                        scale,
+                    ));
+                    let part = shot(&mut damaged, &scene, scale) == expected;
+                    let whole = whole(&scene) == expected;
+
+                    if !(whole && part) {
+                        count += 1;
+                        if count == 1 {
+                            wrong.push(format!(
+                                "{bounds:?} moved {by:?} at scale {scale}: whole {whole}, in part {part}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if count > 1 {
+            wrong.push(format!("and {} more at scale {scale}", count - 1));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
