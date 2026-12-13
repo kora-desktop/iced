@@ -389,8 +389,9 @@ impl State {
     }
 
     /// Draws, in one MSAA pass ahead of the frame, every batch that overlaps no
-    /// batch before it, and the others side by side on a few more pages of that
-    /// size. `render_in_pass` then composites each one inside the frame's pass,
+    /// batch before it, and the others on a few more pages of that size: side by
+    /// side if the frame `moves` them, else each in its place. Edges may round
+    /// differently once moved, so a frame that may be drawn in part moves nothing. `render_in_pass` then composites each one inside the frame's pass,
     /// where `render` would end that pass for a full-target MSAA pass and blit
     /// per batch.
     pub fn prerender<'b>(
@@ -400,6 +401,7 @@ impl State {
         encoder: &mut wgpu::CommandEncoder,
         batches: impl IntoIterator<Item = (&'b Batch, Rectangle)>,
         screen_transformation: Transformation,
+        moves: bool,
     ) {
         self.drawn.clear();
         self.ahead = false;
@@ -457,12 +459,27 @@ impl State {
             return;
         }
 
-        covered.sort_by_key(|(.., extent)| std::cmp::Reverse(extent.height));
+        if moves {
+            covered.sort_by_key(|(.., extent)| std::cmp::Reverse(extent.height));
+        }
         let mut shelves = Shelves::new(frame, 0, MAX_EXTRA);
+        let mut in_place: [Vec<Rectangle<u32>>; MAX_EXTRA] = Default::default();
         let mut plans = vec![plan];
         for (start, batch, bounds, extent) in covered {
+            let place = if moves {
+                shelves.place(Size::new(extent.width, extent.height))
+            } else {
+                in_place
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(_, taken)| !taken.iter().any(|other| overlaps(other, &extent)))
+                    .map(|(page, taken)| {
+                        taken.push(extent);
+                        (page, Point::new(extent.x, extent.y))
+                    })
+            };
             // What finds no room is drawn where it comes.
-            let Some((page, at)) = shelves.place(Size::new(extent.width, extent.height)) else {
+            let Some((page, at)) = place else {
                 continue;
             };
             let drawn = Drawn {
