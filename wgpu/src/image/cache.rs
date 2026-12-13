@@ -323,6 +323,12 @@ impl Cache {
         self.vector.trim(&mut self.atlas); // TODO: Concurrency
     }
 
+    /// Whether the pixels of an image, or finer ones, are on their way to the device.
+    #[cfg(feature = "image")]
+    pub fn is_pending(&self, id: core::image::Id) -> bool {
+        self.raster.pending.contains_key(&id)
+    }
+
     #[cfg(feature = "image")]
     pub fn receive(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
