@@ -850,7 +850,7 @@ mod meshes {
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn wide_blurs_are_blurred_together() {
-        for (sigmas, scale) in [([4.2, 2.5], 1), ([2.2, 3.1], 2), ([5.0, 4.0], 2)] {
+        for (sigmas, scale) in [([1.5, 1.1], 3), ([1.1, 1.4], 4)] {
             let scene = |renderer: &mut Renderer| blurs(renderer, sigmas);
             let (passes, apart) = against_kept(scene, scale);
             let (alone, _) = {

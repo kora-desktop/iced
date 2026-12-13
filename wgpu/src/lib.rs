@@ -151,6 +151,8 @@ pub struct Renderer {
     /// Where the last frame was drawn again, when not all of it was.
     #[cfg(test)]
     drawn_region: Option<Rectangle>,
+    /// Whether this frame holds nothing that keeps it from being drawn in part.
+    plain: bool,
     /// How many CSS scopes the quads drawn now are in.
     css: core::css::Only<usize>,
     groups: graphics::opacity::Groups,
@@ -374,6 +376,7 @@ impl Renderer {
             ground_skipped: 0,
             #[cfg(test)]
             drawn_region: None,
+            plain: false,
 
             engine,
         }
@@ -969,13 +972,13 @@ impl Renderer {
         let warps = self.warps(tracks_layers, viewport);
 
         self.region = None;
+        self.plain = !tracks_layers
+            && warps.iter().all(Option::is_none)
+            && self.groups.regions().is_empty()
+            && !self.groups.blends_frame()
+            && self.layers.iter().all(|layer| layer.primitives.is_empty());
         if let Some(target) = keep {
-            let plain = !tracks_layers
-                && warps.iter().all(Option::is_none)
-                && self.groups.regions().is_empty()
-                && !self.groups.blends_frame()
-                && self.layers.iter().all(|layer| layer.primitives.is_empty());
-            if plain {
+            if self.plain {
                 match self.damaged(target, viewport, background) {
                     Some(parts) => {
                         self.region = Some(damage::union(&parts));
@@ -1751,6 +1754,7 @@ impl Renderer {
                     .zip(physical_bounds.intersection(&(layer.bounds * scale_factor)))
             }),
             scale,
+            !self.plain,
         );
 
         let effects = !(fade_regions.is_empty()
