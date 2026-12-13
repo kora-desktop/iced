@@ -8,8 +8,8 @@
 //! A change the app makes, such as a row it now styles as selected, steps: the widget cannot
 //! tell it from a list whose next row took this one's place, and an old look must never show on
 //! the wrong row. An app that can tell says what the widget stands for, with `.eased(key)`, and
-//! then every change eases for as long as the [`Key`] stays the same, the item's texts and icons
-//! included.
+//! then every change eases for as long as the [`Key`] stays the same. The texts and icons of a
+//! button with a key ease with it, see [`draw_item`].
 //!
 //! An event loop that can draw another frame on request calls [`enable`] once on its thread,
 //! and for each window [`Frames::begin`] before a draw and [`take_frame_request`] after it.
@@ -19,6 +19,10 @@
 //! How long a change takes comes from [`set_default`]. A toolkit with a theme calls it once for
 //! every widget of the process; until somebody does, looks step. [`set_reduced_motion`] shortens
 //! every transition, those a widget names itself included.
+mod turn;
+
+pub use turn::Turn;
+
 use crate::Point;
 use crate::animation::Easing;
 use crate::theme::{self, Mode};
@@ -177,8 +181,9 @@ impl<S: Look> Look for Marked<S> {
 
 /// What a widget stands for, such as the id of the row it shows.
 ///
-/// Anything that tells two items apart will do. An index will not: after a deletion the next
-/// item has it.
+/// It has to tell the item from every other one that may take its place. An index does not:
+/// after a deletion the next item has it. Where a widget shows one list and then another whose
+/// ids start over, the key names the list too: `(list, id)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Key(NonZeroU64);
 
@@ -194,15 +199,13 @@ impl Key {
 }
 
 /// Draws the content of the item `key`, so that its texts and icons ease with it: a label whose
-/// color says that its row is selected. Without a key it just draws.
+/// color says that its row is selected.
 ///
 /// Each of them is told apart by what it shows, so a label that reads something else, in
-/// another color, changes at once.
+/// another color, changes at once. That only works for one item: two rows can read the same.
+/// So without a key the content belongs to no item, not even to one further out, and a widget
+/// that may hold a list, such as a container, never passes its own key on.
 pub fn draw_item<T>(key: Option<Key>, draw: impl FnOnce() -> T) -> T {
-    if key.is_none() {
-        return draw();
-    }
-
     let outer = ITEM.replace(key);
     let drawn = draw();
     ITEM.set(outer);
@@ -1209,11 +1212,16 @@ mod tests {
             label("Saved"),
             draw_item(Some(Key::new("other")), || key_in_item("Saved"))
         );
-        // A plain button in the row is part of it, and the row ends with its draw.
-        assert_eq!(
-            label("Saved"),
-            draw_item(row, || draw_item(None, || key_in_item("Saved")))
-        );
+        // A button without a key in it may be another one next time, and the row ends with
+        // its draw.
+        let (inner, after) = draw_item(row, || {
+            (
+                draw_item(None, || key_in_item("Saved")),
+                key_in_item("Saved"),
+            )
+        });
+        assert_eq!(inner, None);
+        assert_eq!(after, label("Saved"));
         assert_eq!(key_in_item("Saved"), None);
     }
 }

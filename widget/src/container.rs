@@ -73,6 +73,8 @@ where
     content: Element<'a, Message, Theme, Renderer>,
     class: Theme::Class<'a>,
     key: Option<Key>,
+    /// Whether it has a place of its own in the widget tree, to keep its look in.
+    is_tracked: bool,
 }
 
 impl<'a, Message, Theme, Renderer> Container<'a, Message, Theme, Renderer>
@@ -97,6 +99,7 @@ where
             clip: false,
             class: Theme::default(),
             key: None,
+            is_tracked: false,
             content,
         }
     }
@@ -215,12 +218,25 @@ where
     /// `key` says what the [`Container`] stands for, like the id of the card: with another key
     /// it shows its look at once. An index will not do, see [`Key`].
     ///
+    /// What is inside eases with it as far as it takes its color from [`Style::text_color`]. A
+    /// text, an icon or a row with a color of its own needs a key of its own: in a list, the
+    /// next one can look just like it.
+    ///
     /// An eased [`Container`] has a place of its own in the widget tree, where a plain one
-    /// shares its content's. Call this always or never for the same container: one that starts
-    /// or stops easing resets the state of its content, such as the focus of a text input.
+    /// shares its content's. One that starts or stops easing resets the state of its content,
+    /// such as the focus of a text input, so where the key can be missing call
+    /// [`eased_maybe`](Self::eased_maybe) every time.
     #[must_use]
-    pub fn eased(mut self, key: impl std::hash::Hash) -> Self {
-        self.key = Some(Key::new(key));
+    pub fn eased(self, key: impl std::hash::Hash) -> Self {
+        self.eased_maybe(Some(key))
+    }
+
+    /// Like [`eased`](Self::eased) when there is a `key`. Without one it changes at once, and
+    /// its content keeps its state when a key comes or goes.
+    #[must_use]
+    pub fn eased_maybe(mut self, key: Option<impl std::hash::Hash>) -> Self {
+        self.key = key.map(Key::new);
+        self.is_tracked = true;
         self
     }
 
@@ -241,7 +257,7 @@ where
     fn look(&self, tree: &Tree, theme: &Theme, origin: Point) -> Style {
         let resolve = |()| theme.style(&self.class);
 
-        if self.key.is_none() {
+        if !self.is_tracked {
             return resolve(());
         }
 
@@ -255,16 +271,12 @@ where
 }
 
 /// Where the state of the content is: an eased container keeps it below its own.
-fn content_tree(key: Option<Key>, tree: &Tree) -> &Tree {
-    if key.is_some() {
-        &tree.children[0]
-    } else {
-        tree
-    }
+fn content_tree(is_tracked: bool, tree: &Tree) -> &Tree {
+    if is_tracked { &tree.children[0] } else { tree }
 }
 
-fn content_tree_mut(key: Option<Key>, tree: &mut Tree) -> &mut Tree {
-    if key.is_some() {
+fn content_tree_mut(is_tracked: bool, tree: &mut Tree) -> &mut Tree {
+    if is_tracked {
         &mut tree.children[0]
     } else {
         tree
@@ -303,7 +315,7 @@ where
     Renderer: core::Renderer,
 {
     fn tag(&self) -> tree::Tag {
-        if self.key.is_some() {
+        if self.is_tracked {
             tree::Tag::of::<State>()
         } else {
             self.content.as_widget().tag()
@@ -311,7 +323,7 @@ where
     }
 
     fn state(&self) -> tree::State {
-        if self.key.is_some() {
+        if self.is_tracked {
             tree::State::new(State::default())
         } else {
             self.content.as_widget().state()
@@ -319,7 +331,7 @@ where
     }
 
     fn children(&self) -> Vec<Tree> {
-        if self.key.is_some() {
+        if self.is_tracked {
             vec![Tree::new(&self.content)]
         } else {
             self.content.as_widget().children()
@@ -327,7 +339,7 @@ where
     }
 
     fn diff(&self, tree: &mut Tree) {
-        if self.key.is_some() {
+        if self.is_tracked {
             tree.diff_children(std::slice::from_ref(&self.content));
         } else {
             self.content.as_widget().diff(tree);
@@ -358,7 +370,7 @@ where
             self.vertical_alignment,
             |limits| {
                 self.content.as_widget_mut().layout(
-                    content_tree_mut(self.key, tree),
+                    content_tree_mut(self.is_tracked, tree),
                     renderer,
                     limits,
                 )
@@ -376,7 +388,7 @@ where
         operation.container(self.id.as_ref(), layout.bounds());
         operation.traverse(&mut |operation| {
             self.content.as_widget_mut().operate(
-                content_tree_mut(self.key, tree),
+                content_tree_mut(self.is_tracked, tree),
                 layout.children().next().unwrap(),
                 renderer,
                 operation,
@@ -395,7 +407,7 @@ where
         viewport: &Rectangle,
     ) {
         self.content.as_widget_mut().update(
-            content_tree_mut(self.key, tree),
+            content_tree_mut(self.is_tracked, tree),
             event,
             layout.children().next().unwrap(),
             cursor,
@@ -414,7 +426,7 @@ where
         renderer: &Renderer,
     ) -> mouse::Interaction {
         self.content.as_widget().mouse_interaction(
-            content_tree(self.key, tree),
+            content_tree(self.is_tracked, tree),
             layout.children().next().unwrap(),
             cursor,
             viewport,
@@ -438,9 +450,9 @@ where
         if let Some(clipped_viewport) = bounds.intersection(viewport) {
             draw_background(renderer, &style, bounds);
 
-            transition::draw_item(self.key, || {
+            let mut draw = || {
                 self.content.as_widget().draw(
-                    content_tree(self.key, tree),
+                    content_tree(self.is_tracked, tree),
                     renderer,
                     theme,
                     &renderer::Style {
@@ -454,7 +466,14 @@ where
                         viewport
                     },
                 );
-            });
+            };
+
+            // What is inside may be a list, so it does not stand for this container's item.
+            if self.key.is_some() {
+                transition::draw_item(None, draw);
+            } else {
+                draw();
+            }
         }
     }
 
@@ -467,7 +486,7 @@ where
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
         self.content.as_widget_mut().overlay(
-            content_tree_mut(self.key, tree),
+            content_tree_mut(self.is_tracked, tree),
             layout.children().next().unwrap(),
             renderer,
             viewport,
@@ -843,41 +862,41 @@ mod tests {
         assert_eq!(selected_over_time(), ([1.0; 3], false));
     }
 
+    struct Content;
+
+    impl Widget<(), Theme, ()> for Content {
+        fn tag(&self) -> tree::Tag {
+            tree::Tag::of::<u32>()
+        }
+
+        fn state(&self) -> tree::State {
+            tree::State::new(0_u32)
+        }
+
+        fn size(&self) -> Size<Length> {
+            Size::new(Length::Shrink, Length::Shrink)
+        }
+
+        fn layout(&mut self, _: &mut Tree, (): &(), _: &layout::Limits) -> layout::Node {
+            layout::Node::new(Size::ZERO)
+        }
+
+        fn draw(
+            &self,
+            _: &Tree,
+            (): &mut (),
+            _: &Theme,
+            _: &renderer::Style,
+            _: Layout<'_>,
+            _: mouse::Cursor,
+            _: &Rectangle,
+        ) {
+        }
+    }
+
     /// A field that gains or loses a plain container around it keeps its focus and its text.
     #[test]
     fn a_plain_container_shares_the_state_of_its_content() {
-        struct Content;
-
-        impl Widget<(), Theme, ()> for Content {
-            fn tag(&self) -> tree::Tag {
-                tree::Tag::of::<u32>()
-            }
-
-            fn state(&self) -> tree::State {
-                tree::State::new(0_u32)
-            }
-
-            fn size(&self) -> Size<Length> {
-                Size::new(Length::Shrink, Length::Shrink)
-            }
-
-            fn layout(&mut self, _: &mut Tree, (): &(), _: &layout::Limits) -> layout::Node {
-                layout::Node::new(Size::ZERO)
-            }
-
-            fn draw(
-                &self,
-                _: &Tree,
-                (): &mut (),
-                _: &Theme,
-                _: &renderer::Style,
-                _: Layout<'_>,
-                _: mouse::Cursor,
-                _: &Rectangle,
-            ) {
-            }
-        }
-
         let mut tree = Tree::new(&Content as &dyn Widget<(), Theme, ()>);
         *tree.state.downcast_mut::<u32>() = 7;
 
@@ -887,5 +906,239 @@ mod tests {
 
         tree.diff(&Content as &dyn Widget<(), Theme, ()>);
         assert_eq!(*tree.state.downcast_ref::<u32>(), 7);
+    }
+
+    /// So does one in a card whose key comes and goes.
+    #[test]
+    fn a_key_that_may_be_missing_keeps_the_state_of_the_content() {
+        let card = |key: Option<u32>| -> Container<'_, (), Theme, ()> {
+            Container::new(Element::new(Content)).eased_maybe(key)
+        };
+
+        let mut tree = Tree::new(&card(None) as &dyn Widget<(), Theme, ()>);
+        *tree.children[0].state.downcast_mut::<u32>() = 7;
+
+        for key in [Some(1), Some(2), None] {
+            tree.diff(&card(key) as &dyn Widget<(), Theme, ()>);
+            assert_eq!(*tree.children[0].state.downcast_ref::<u32>(), 7);
+        }
+
+        tree.diff(&card(None).eased(3) as &dyn Widget<(), Theme, ()>);
+        assert_eq!(*tree.children[0].state.downcast_ref::<u32>(), 7);
+    }
+
+    /// A renderer that only remembers the colors of the texts and the icons.
+    #[derive(Default)]
+    struct Recorder {
+        labels: Vec<Color>,
+        icons: Vec<Color>,
+    }
+
+    impl core::Renderer for Recorder {
+        fn start_layer(&mut self, _: Rectangle) {}
+
+        fn end_layer(&mut self) {}
+
+        fn start_transformation(&mut self, _: core::Transformation) {}
+
+        fn end_transformation(&mut self) {}
+
+        fn fill_quad(&mut self, _: renderer::Quad, _: impl Into<Background>) {}
+
+        fn allocate_image(
+            &mut self,
+            _: &core::image::Handle,
+            _: impl FnOnce(Result<core::image::Allocation, core::image::Error>) + Send + 'static,
+        ) {
+        }
+
+        fn hint(&mut self, _: f32) {}
+
+        fn scale_factor(&self) -> Option<f32> {
+            None
+        }
+
+        fn reset(&mut self, _: Rectangle) {}
+    }
+
+    impl core::text::Renderer for Recorder {
+        type Font = core::Font;
+        type Paragraph = ();
+        type Editor = ();
+
+        const ICON_FONT: core::Font = core::Font::DEFAULT;
+        const CHECKMARK_ICON: char = '0';
+        const ARROW_DOWN_ICON: char = '0';
+        const SCROLL_UP_ICON: char = '0';
+        const SCROLL_DOWN_ICON: char = '0';
+        const SCROLL_LEFT_ICON: char = '0';
+        const SCROLL_RIGHT_ICON: char = '0';
+        const ICED_LOGO: char = '0';
+
+        fn default_font(&self) -> core::Font {
+            core::Font::DEFAULT
+        }
+
+        fn default_size(&self) -> Pixels {
+            Pixels(16.0)
+        }
+
+        fn fill_paragraph(&mut self, (): &(), _: Point, color: Color, _: Rectangle) {
+            self.labels.push(color);
+        }
+
+        fn fill_editor(&mut self, (): &(), _: Point, _: Color, _: Rectangle) {}
+
+        fn fill_text(&mut self, _: core::Text, _: Point, color: Color, _: Rectangle) {
+            self.labels.push(color);
+        }
+    }
+
+    impl core::svg::Renderer for Recorder {
+        fn measure_svg(&self, _: &core::svg::Handle) -> Size<u32> {
+            Size::new(16, 16)
+        }
+
+        fn draw_svg(&mut self, svg: core::svg::Svg, _: Rectangle, _: Rectangle) {
+            self.icons.extend(svg.color);
+        }
+    }
+
+    type Listed<'a> = Element<'a, (), Theme, Recorder>;
+
+    /// A label with a size, as [`Recorder`] measures none and an empty one is not drawn.
+    fn label() -> crate::Text<'static, Theme, Recorder> {
+        crate::Text::new("Untitled").width(60).height(16)
+    }
+
+    /// The text and the icon every row of the list has, in the color that tells them apart.
+    fn untitled(color: Color) -> Listed<'static> {
+        let row = crate::Row::new().height(20).push(label().color(color));
+
+        #[cfg(feature = "svg")]
+        let row = row.push(
+            crate::Svg::new(core::svg::Handle::from_memory(b"<svg/>".as_slice()))
+                .width(16)
+                .height(16)
+                .style(move |_, _| crate::svg::Style { color: Some(color) }),
+        );
+
+        row.into()
+    }
+
+    /// Draws `view` the way an event loop does, after what `tree` has seen before.
+    fn paint(mut view: Container<'_, (), Theme, Recorder>, tree: &mut Tree) -> Recorder {
+        let size = Size::new(200.0, 200.0);
+        let mut renderer = Recorder::default();
+
+        tree.diff(&view as &dyn Widget<(), Theme, Recorder>);
+        let node = view.layout(tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+        view.draw(
+            tree,
+            &mut renderer,
+            &Theme::Dark,
+            &renderer::Style::default(),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &Rectangle::with_size(size),
+        );
+
+        renderer
+    }
+
+    fn hold_and_ease() {
+        NOW.set(Some(Instant::now()));
+        transition::set_clock(held);
+        transition::set_default(transition::built_in);
+        transition::enable(true);
+    }
+
+    /// The first of two rows that read the same is marked, and deleted. The other takes its
+    /// place, and not one frame shows it in the color of the mark.
+    #[test]
+    fn a_row_never_shows_the_color_of_the_deleted_one_before_it() {
+        const MARKED: Color = Color::WHITE;
+        const PLAIN: Color = Color::BLACK;
+
+        let rows: [fn(Color) -> Listed<'static>; 5] = [
+            untitled,
+            |color| Container::new(untitled(color)).into(),
+            |color| crate::MouseArea::new(untitled(color)).into(),
+            |color| crate::Button::new(untitled(color)).into(),
+            |color| {
+                crate::Button::new(untitled(color))
+                    .eased(color == MARKED)
+                    .into()
+            },
+        ];
+
+        hold_and_ease();
+        for (kind, row) in rows.into_iter().enumerate() {
+            let list = |colors: &[Color], has_focus: bool| {
+                Container::new(crate::Column::with_children(
+                    colors.iter().map(|color| row(*color)),
+                ))
+                .eased("list")
+                .style(move |_| Style {
+                    background: has_focus.then(|| Color::WHITE.into()),
+                    ..Style::default()
+                })
+            };
+            let mut tree = Tree::empty();
+
+            let before = paint(list(&[MARKED, PLAIN], true), &mut tree);
+            assert_eq!(before.labels, [MARKED, PLAIN], "row {kind}");
+            advance(1000);
+
+            for frame in 0..12 {
+                let after = paint(list(&[PLAIN], false), &mut tree);
+                let icons = if cfg!(feature = "svg") { 1 } else { 0 };
+
+                assert_eq!(after.labels, [PLAIN], "row {kind}, frame {frame}");
+                assert_eq!(after.icons, vec![PLAIN; icons], "row {kind}, frame {frame}");
+                advance(16);
+            }
+        }
+        transition::enable(false);
+    }
+
+    /// What takes the text color of a card eases with the card, and what a button with a key
+    /// shows eases with the button.
+    #[test]
+    fn a_label_eases_with_the_card_or_the_row_it_names() {
+        fn card(is_selected: bool) -> Container<'static, (), Theme, Recorder> {
+            let ink = if is_selected {
+                Color::WHITE
+            } else {
+                Color::BLACK
+            };
+
+            Container::new(crate::column![
+                label(),
+                crate::Button::new(untitled(ink)).eased("row"),
+            ])
+            .eased("card")
+            .style(move |_| Style {
+                text_color: Some(ink),
+                ..Style::default()
+            })
+        }
+
+        hold_and_ease();
+        let mut tree = Tree::empty();
+        let _ = paint(card(false), &mut tree);
+        advance(1000);
+        let _ = paint(card(true), &mut tree);
+        advance(40);
+        let halfway = paint(card(true), &mut tree);
+        advance(1000);
+        let settled = paint(card(true), &mut tree);
+        transition::enable(false);
+
+        assert_eq!(halfway.labels.len(), 2);
+        for color in halfway.labels.into_iter().chain(halfway.icons) {
+            assert!(color.r > 0.0 && color.r < 1.0, "{color:?}");
+        }
+        assert_eq!(settled.labels, [Color::WHITE; 2]);
     }
 }

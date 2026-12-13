@@ -57,7 +57,7 @@
 //! }
 //! ```
 use crate::core::alignment;
-use crate::core::animation::transition::{self, Eased, Key, Marked, Motion, Subject};
+use crate::core::animation::transition::{self, Eased, Key, Marked, Motion, Subject, Turn};
 use crate::core::border::{self, Border};
 use crate::core::layout;
 use crate::core::mouse;
@@ -268,10 +268,18 @@ where
     ///
     /// `key` says what the [`Radio`] stands for, like the id of a row: with another key it
     /// shows its look at once. An index will not do, see [`Key`](transition::Key).
+    ///
+    /// Without a key, its label is what tells it from the next one. One without either eases
+    /// only when it was pressed itself: the app may as well show another item in its place.
     #[must_use]
     pub fn eased(mut self, key: impl std::hash::Hash) -> Self {
         self.key = Some(Key::new(key));
         self
+    }
+
+    /// Whether anything tells it from another one that takes its place.
+    fn is_named(&self) -> bool {
+        self.key.is_some() || !self.label.is_empty()
     }
 
     /// What to paint now, on its way to the look its style asks for.
@@ -280,17 +288,19 @@ where
             is_selected: self.is_selected,
         });
 
-        tree.state
-            .downcast_ref::<State<Renderer::Paragraph>>()
-            .eased
-            .look(
-                status,
-                |status| Marked::new(theme.style(&self.class, status), status.is_selected()),
-                Subject::at(origin)
-                    .keyed(self.key)
-                    .labelled(Some(&self.label)),
-                self.motion,
-            )
+        let state = tree.state.downcast_ref::<State<Renderer::Paragraph>>();
+        let motion = state
+            .turn
+            .motion(status.is_selected(), self.is_named(), self.motion);
+
+        state.eased.look(
+            status,
+            |status| Marked::new(theme.style(&self.class, status), status.is_selected()),
+            Subject::at(origin)
+                .keyed(self.key)
+                .labelled(Some(&self.label)),
+            motion,
+        )
     }
 
     /// Sets the style of the [`Radio`] button.
@@ -400,11 +410,15 @@ where
         shell: &mut Shell<'_, Message>,
         _viewport: &Rectangle,
     ) {
+        let turn = &mut tree.state.downcast_mut::<State<Renderer::Paragraph>>().turn;
+        turn.observe(event);
+
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
             | Event::Touch(touch::Event::FingerPressed { .. })
                 if cursor.is_over(layout.bounds()) =>
             {
+                turn.ask(true);
                 shell.publish(self.on_click.clone());
                 shell.capture_event();
             }
@@ -545,6 +559,7 @@ where
 struct State<P: text::Paragraph> {
     label: widget::text::State<P>,
     eased: Eased<Marked<Style>>,
+    turn: Turn,
 }
 
 impl<P: text::Paragraph> Default for State<P> {
@@ -552,6 +567,7 @@ impl<P: text::Paragraph> Default for State<P> {
         Self {
             label: widget::text::State::default(),
             eased: Eased::default(),
+            turn: Turn::default(),
         }
     }
 }
@@ -663,44 +679,96 @@ pub fn default(theme: &Theme, status: Status) -> Style {
 mod tests {
     use super::*;
 
-    #[test]
-    fn its_dot_grows_in() {
-        use crate::core::Point;
-        use crate::core::time::{Duration, Instant};
-        use std::cell::Cell;
+    use crate::core::Point;
+    use crate::core::time::{Duration, Instant};
 
-        thread_local! {
-            static NOW: Cell<Option<Instant>> = const { Cell::new(None) };
-        }
+    use std::cell::Cell;
 
-        fn held() -> Instant {
-            NOW.get().expect("the clock is held")
-        }
+    thread_local! {
+        static NOW: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
 
+    fn held() -> Instant {
+        NOW.get().expect("the clock is held")
+    }
+
+    fn advance(milliseconds: u64) {
+        NOW.set(Some(held() + Duration::from_millis(milliseconds)));
+    }
+
+    /// As an app with a toolkit and an event loop draws it.
+    fn ease() {
         NOW.set(Some(Instant::now()));
         transition::set_clock(held);
+        transition::set_default(transition::built_in);
         transition::enable(true);
+    }
 
-        let mut radio = Radio::<bool, Theme, ()>::new("", true, None, |on| on);
-        radio.last_status = Some(Status::Active { is_selected: false });
-        let tree = Tree::new(&radio as &dyn Widget<bool, Theme, ()>);
-        let mark = |radio: &Radio<'_, bool, Theme, ()>| {
-            radio.look(&tree, &Theme::Dark, Point::ORIGIN).mark
-        };
-        assert_eq!(mark(&radio), 0.0);
+    type TestRadio = Radio<'static, bool, Theme, ()>;
 
-        radio.is_selected = true;
-        radio.last_status = Some(Status::Active { is_selected: true });
-        assert_eq!(mark(&radio), 0.0);
-        NOW.set(Some(held() + Duration::from_millis(40)));
-        let halfway = mark(&radio);
-        NOW.set(Some(held() + Duration::from_secs(1)));
+    /// One that is drawn as `is_on`, and how far in its mark is.
+    fn mark(radio: &mut TestRadio, tree: &Tree, is_on: bool) -> f32 {
+        radio.is_selected = is_on;
+        radio.last_status = Some(Status::Active { is_selected: is_on });
+        radio.look(tree, &Theme::Dark, Point::ORIGIN).mark
+    }
+
+    /// Its mark before it turns on, right after, 40 ms into it and a second later.
+    fn turned_on(mut radio: TestRadio, is_pressed: bool) -> [f32; 4] {
+        ease();
+        let mut tree = Tree::new(&radio as &dyn Widget<bool, Theme, ()>);
+        let off = mark(&mut radio, &tree, false);
+        advance(1000);
+
+        if is_pressed {
+            let bounds = Rectangle::with_size(Size::new(20.0, 20.0));
+            let mut messages = Vec::new();
+
+            radio.update(
+                &mut tree,
+                &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Layout::new(&layout::Node::new(bounds.size())),
+                mouse::Cursor::Available(Point::new(10.0, 10.0)),
+                &(),
+                &mut Shell::new(&mut messages),
+                &bounds,
+            );
+            assert_eq!(messages, [true]);
+        }
+
+        let first = mark(&mut radio, &tree, true);
+        advance(40);
+        let halfway = mark(&mut radio, &tree, true);
+        advance(1000);
         let _ = transition::take_frame_request();
-        let settled = mark(&radio);
+        let settled = mark(&mut radio, &tree, true);
         transition::enable(false);
 
+        assert!(!transition::take_frame_request(), "it comes to rest");
+        [off, first, halfway, settled]
+    }
+
+    fn assert_eases([off, first, halfway, settled]: [f32; 4]) {
+        assert_eq!([off, first, settled], [0.0, 0.0, 1.0]);
         assert!(halfway > 0.0 && halfway < 1.0, "{halfway}");
-        assert_eq!(settled, 1.0);
-        assert!(!transition::take_frame_request());
+    }
+
+    #[test]
+    fn its_dot_grows_in() {
+        assert_eases(turned_on(Radio::new("Milk", true, None, |on| on), false));
+        assert_eases(turned_on(
+            Radio::new("", true, None, |on| on).eased("milk"),
+            false,
+        ));
+    }
+
+    /// An item is deleted above one that is done: the box there is on from the first frame.
+    #[test]
+    fn without_a_name_it_eases_only_when_it_was_pressed() {
+        assert_eq!(
+            turned_on(Radio::new("", true, None, |on| on), false),
+            [0.0, 1.0, 1.0, 1.0]
+        );
+        assert_eases(turned_on(Radio::new("", true, None, |on| on), true));
     }
 }
