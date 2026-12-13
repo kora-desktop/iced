@@ -257,10 +257,13 @@ fn draw_layers(
             ),
         )
     };
-    let whole = whole_pixels(full[0]);
+    let whole = Rectangle::with_size(Size::new(size.width as f32, size.height as f32));
 
     for &damage_bounds in damage {
-        let damage_bounds = whole_pixels(damage_bounds);
+        // A sum rounded past the frame's edge would not clip there, as a full redraw does.
+        let Some(damage_bounds) = whole_pixels(damage_bounds).intersection(&whole) else {
+            continue;
+        };
 
         let path = tiny_skia::PathBuilder::from_rect(
             tiny_skia::Rect::from_xywh(
