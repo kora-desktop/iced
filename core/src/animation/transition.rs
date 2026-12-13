@@ -27,8 +27,8 @@ use crate::time::{Duration, Instant};
 use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::num::NonZeroU64;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 /// How a widget travels from one look to the next.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -180,7 +180,7 @@ impl<S: Look> Look for Marked<S> {
 /// Anything that tells two items apart will do. An index will not: after a deletion the next
 /// item has it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Key(u64);
+pub struct Key(NonZeroU64);
 
 impl Key {
     /// The [`Key`] of an item.
@@ -188,7 +188,8 @@ impl Key {
         let mut hasher = DefaultHasher::new();
         item.hash(&mut hasher);
 
-        Self(hasher.finish())
+        // Never zero, so that the key most widgets do not have takes no room of its own.
+        Self(NonZeroU64::new(hasher.finish()).unwrap_or(NonZeroU64::MAX))
     }
 }
 
@@ -260,12 +261,13 @@ pub type Source = fn(Change) -> Option<Transition>;
 
 static SOURCE: RwLock<Option<Source>> = RwLock::new(None);
 static REDUCED_MOTION: RwLock<Option<fn() -> bool>> = RwLock::new(None);
-static RESTYLED: AtomicU32 = AtomicU32::new(0);
 
 thread_local! {
     static CLOCK: Cell<fn() -> Instant> = const { Cell::new(Instant::now) };
     static ENABLED: Cell<bool> = const { Cell::new(false) };
+    static RESTYLED: Cell<u32> = const { Cell::new(0) };
     static FRAME_REQUESTED: Cell<bool> = const { Cell::new(false) };
+    static FRAME: Cell<Option<Instant>> = const { Cell::new(None) };
     static PREVIOUS_FRAME: Cell<Option<Instant>> = const { Cell::new(None) };
     static ITEM: Cell<Option<Key>> = const { Cell::new(None) };
 }
@@ -303,13 +305,13 @@ pub fn set_reduced_motion(is_reduced: fn() -> bool) {
     }
 }
 
-/// Makes every widget take its next look straight, for a change of theme: easing would show the
-/// old colors of one widget on the new ones of another.
+/// Makes every widget of this thread take its next look straight, for a change of theme: easing
+/// would show the old colors of one widget on the new ones of another.
 ///
 /// [`Frames::begin`] does it when the theme it is given has changed. Only a toolkit whose colors
 /// change under the same theme has to call it.
 pub fn restyle() {
-    let _ = RESTYLED.fetch_add(1, Ordering::Relaxed);
+    RESTYLED.set(RESTYLED.get().wrapping_add(1));
 }
 
 /// Sets the clock transitions run on, on this thread, so a test can hold it.
@@ -343,6 +345,7 @@ pub fn request_frame() {
 /// Whether a widget asked for another frame while drawing, since the last call. Ends the frame
 /// that [`Frames::begin`] began.
 pub fn take_frame_request() -> bool {
+    FRAME.set(None);
     PREVIOUS_FRAME.set(None);
     FRAME_REQUESTED.take()
 }
@@ -361,7 +364,10 @@ impl Frames {
     /// straight when it returns. A `theme` other than the last one [restyles](restyle)
     /// everything.
     pub fn begin(&mut self, theme: &impl theme::Base) {
-        PREVIOUS_FRAME.set(self.last.replace(now()));
+        let now = now();
+
+        FRAME.set(Some(now));
+        PREVIOUS_FRAME.set(self.last.replace(now));
 
         let (mode, base, palette) = (theme.mode(), theme.base(), theme.palette());
         let is_same = self.theme.as_ref().is_some_and(|last| {
@@ -527,6 +533,12 @@ impl<S: Look> Eased<S> {
             return false;
         };
 
+        // Every widget gets every event, so at rest this has to cost nothing.
+        if track.status == status && track.running.is_none() {
+            track.noted = None;
+            return false;
+        }
+
         let now = now();
 
         if track.status == status {
@@ -562,8 +574,9 @@ impl<S: Look> Eased<S> {
         motion: Motion,
     ) -> S {
         let target = resolve(status);
-        let now = now();
-        let restyled = RESTYLED.load(Ordering::Relaxed);
+        // One moment for the whole frame, so that what eases together stays together.
+        let now = FRAME.get().unwrap_or_else(now);
+        let restyled = RESTYLED.get();
         let mut slot = self.track.borrow_mut();
 
         let Some(track) = slot.as_mut() else {
@@ -589,6 +602,15 @@ impl<S: Look> Eased<S> {
 
         track.subject = subject;
         track.restyled = restyled;
+
+        // At rest, as nearly every widget is in nearly every frame: nothing to keep.
+        if track.running.is_none() && track.status == status && track.target == target {
+            if !is_continuous {
+                track.app_change = None;
+            }
+
+            return target;
+        }
 
         let previous_status = std::mem::replace(&mut track.status, status);
         let previous_target = std::mem::replace(&mut track.target, target);
@@ -989,6 +1011,31 @@ mod tests {
         frames.begin(&theme);
         close(paint(&other, Status::Hovered), 0.0);
         assert!(take_frame_request());
+    }
+
+    #[test]
+    fn everything_in_a_frame_is_drawn_at_the_same_moment() {
+        let mut frames = Frames::default();
+        let (first, last) = (start(), Eased::default());
+
+        for status in [Status::Rest, Status::Hovered] {
+            frames.begin(&Themed("light"));
+            let _ = (paint(&first, status), paint(&last, status));
+            let _ = take_frame_request();
+            advance(50);
+        }
+
+        frames.begin(&Themed("light"));
+        let painted = paint(&first, Status::Hovered);
+        // A slow frame: the clock goes on between two widgets.
+        advance(30);
+        close(painted, 0.5);
+        close(paint(&last, Status::Hovered), 0.5);
+    }
+
+    #[test]
+    fn a_key_takes_no_more_room_when_it_may_be_missing() {
+        assert_eq!(size_of::<Option<Key>>(), size_of::<u64>());
     }
 
     #[test]
