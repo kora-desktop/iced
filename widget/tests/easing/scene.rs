@@ -15,9 +15,10 @@ use std::cell::Cell;
 /// The window, in logical pixels. The controls take less than half of it.
 pub const SIZE: Size = Size::new(320.0, 400.0);
 
-/// How far the card may draw outside of it, for its shadow: up to the next control. And any other.
+/// How far the shadow of the card may reach outside of it: up to the next control. And the ink of
+/// a label outside of its box.
 const SHADOW: f32 = 16.0;
-const EDGE: f32 = 2.0;
+const EDGE: f32 = 8.0;
 
 /// When each change is drawn, in milliseconds. The longest one takes 120.
 const TIMES: [u64; 7] = [0, 16, 40, 64, 100, 300, 316];
