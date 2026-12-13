@@ -1154,3 +1154,69 @@ fn captures_are_held_only_while_they_are_kept() {
     });
     assert_eq!(held(&cached), (0, 0, 0));
 }
+
+/// What is drawn in and after a capture or a fade is ordered as it is without them.
+#[test]
+fn captures_and_fades_keep_the_order() {
+    let corner = rectangle(22.0, 18.0, 12.0, 12.0);
+    let card = |r: &mut Renderer| {
+        fill(r, corner, 0.0, Color::BLACK);
+        fill(r, corner.shrink(3.0), 0.0, Color::WHITE);
+    };
+    let after = |r: &mut Renderer| {
+        r.with_layer(rectangle(30.0, 30.0, 20.0, 20.0), |r| {
+            fill(r, page(), 0.0, Color::from_rgb(1.0, 0.0, 0.0));
+        });
+        fill(
+            r,
+            rectangle(40.0, 40.0, 20.0, 20.0),
+            0.0,
+            Color::from_rgb(0.0, 0.0, 1.0),
+        );
+    };
+    let plain = frame(&mut renderer(), 1.0, |r| {
+        card(r);
+        after(r);
+    });
+    let (red, blue) = ([255, 0, 0, 255], [0, 0, 255, 255]);
+    assert_eq!((pixel(&plain, 45, 45), pixel(&plain, 55, 55)), (red, blue));
+
+    let mut cached = renderer();
+    let taken = frame(&mut cached, 1.0, |r| {
+        r.with_cached_draw(1, corner, card);
+        after(r);
+    });
+    assert_same(&taken, &plain, "after a capture is taken");
+    let placed = frame(&mut cached, 1.0, |r| {
+        r.draw_cached(1, corner, 1.0);
+        after(r);
+    });
+    assert_same(&placed, &plain, "after a capture is drawn");
+
+    let mut cached = renderer();
+    let inside = frame(&mut cached, 1.0, |r| {
+        r.with_cached_draw(2, page(), |r| {
+            card(r);
+            after(r);
+        });
+    });
+    assert_same(&inside, &plain, "in a capture");
+    let placed = frame(&mut cached, 1.0, |r| r.draw_cached(2, page(), 1.0));
+    assert_same(&placed, &plain, "from a capture");
+
+    let faded = frame(&mut renderer(), 1.0, |r| {
+        r.with_opacity(corner, 0.5, card);
+        after(r);
+    });
+    assert_ne!(pixel(&faded, 23, 19), pixel(&plain, 23, 19));
+    assert_eq!((pixel(&faded, 45, 45), pixel(&faded, 55, 55)), (red, blue));
+
+    let stretched = frame(&mut renderer(), 1.0, |r| {
+        r.with_stretch(corner, Vector::new(0.0, 0.3), card);
+        after(r);
+    });
+    assert_eq!(
+        (pixel(&stretched, 45, 45), pixel(&stretched, 55, 55)),
+        (red, blue)
+    );
+}
