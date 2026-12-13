@@ -3,6 +3,7 @@
 //! By default, the tooltip is displayed immediately, however, this can be adjusted
 //! with [`Tooltip::delay`]. It also shows at once, whatever the delay, while a widget inside
 //! it holds the keyboard focus, and Escape hides it until the focus or the pointer moves on.
+//! Enter and Space hide it too: it stays away when a dialog they opened closes again.
 //!
 //! # Example
 //! ```no_run
@@ -277,6 +278,23 @@ where
             shell.request_redraw();
         }
 
+        if let Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) = event {
+            let state = tree.state.downcast_mut::<State>();
+
+            match key {
+                keyboard::Key::Named(keyboard::key::Named::Enter | keyboard::key::Named::Space) => {
+                    if state.held {
+                        state.used = true;
+                    }
+                }
+                // Closes what the press opened, so the focus may be on its way back.
+                keyboard::Key::Named(
+                    keyboard::key::Named::Escape | keyboard::key::Named::BrowserBack,
+                ) => {}
+                _ => state.used = false,
+            }
+        }
+
         // Focus moves by key, by press or by an operation, which redraws.
         if matches!(
             event,
@@ -285,20 +303,30 @@ where
                 | Event::Touch(_)
         ) || redraw
         {
-            let mut holds = HoldsFocus(false);
+            let mut focus = FindFocus::default();
             self.content.as_widget_mut().operate(
                 &mut tree.children[0],
                 layout,
                 renderer,
-                &mut holds,
+                &mut focus,
             );
 
             let state = tree.state.downcast_mut::<State>();
-            if holds.0 != state.focused {
-                state.focused = holds.0;
-                if holds.0 {
+            let was_focused = state.focused;
+
+            if focus.held && !state.held {
+                state.focused = focus.visible && !state.used;
+
+                if state.focused {
                     state.dismissed = false;
                 }
+            } else if !focus.visible || state.used {
+                state.focused = false;
+            }
+
+            state.held = focus.held;
+
+            if state.focused != was_focused {
                 shell.invalidate_layout();
 
                 if !redraw {
@@ -469,8 +497,13 @@ fn overflow(position: Position, bounds: Rectangle, viewport: Rectangle) -> f32 {
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct State {
     hover: Hover,
-    /// A widget inside the content holds the focus, and shows it.
+    /// A widget inside the content holds the focus, shown or not.
+    held: bool,
+    /// The focus came by a move of the user's, and shows the tooltip.
     focused: bool,
+    /// Enter or Space used the content, and no key has moved on since. A focus given back, as
+    /// when the dialog it opened closes, is no new one.
+    used: bool,
     /// Escape put the tooltip away.
     dismissed: bool,
 }
@@ -503,10 +536,14 @@ enum Hover {
     },
 }
 
-/// Finds whether any focusable it visits holds a focus that shows.
-struct HoldsFocus(bool);
+/// Finds whether any focusable it visits holds the focus, and whether that focus shows.
+#[derive(Default)]
+struct FindFocus {
+    held: bool,
+    visible: bool,
+}
 
-impl widget::Operation for HoldsFocus {
+impl widget::Operation for FindFocus {
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn widget::Operation)) {
         operate(self);
     }
@@ -517,7 +554,8 @@ impl widget::Operation for HoldsFocus {
         _bounds: Rectangle,
         state: &mut dyn widget::operation::Focusable,
     ) {
-        self.0 |= state.is_focus_visible();
+        self.held |= state.is_focused();
+        self.visible |= state.is_focus_visible();
     }
 }
 
@@ -805,11 +843,15 @@ mod tests {
         }
 
         fn escape(&mut self) {
+            self.key(key::Named::Escape);
+        }
+
+        fn key(&mut self, named: key::Named) {
             self.send(
                 Event::Keyboard(keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Named(key::Named::Escape),
-                    modified_key: keyboard::Key::Named(key::Named::Escape),
-                    physical_key: key::Physical::Code(key::Code::Escape),
+                    key: keyboard::Key::Named(named),
+                    modified_key: keyboard::Key::Named(named),
+                    physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
                     location: keyboard::Location::Standard,
                     modifiers: keyboard::Modifiers::empty(),
                     text: None,
@@ -992,9 +1034,68 @@ mod tests {
             setup.redraw();
             assert!(!setup.shown(), "a press focused it");
 
+            setup.focus(false);
             setup.focus(true);
             assert!(setup.shown(), "a key focused it");
         }
+    }
+
+    /// What a dialog's close does to the button that opened it, which kept the focus beneath.
+    #[test]
+    fn a_dialog_that_closes_brings_no_tooltip_back() {
+        let tells = || {
+            Setup::with(Tooltip::new(
+                Element::new(TellsThemApart),
+                Space::new().width(30).height(10),
+                Position::Bottom,
+            ))
+        };
+
+        // Opened by a press; keys used inside the dialog make the focus beneath show.
+        let mut setup = tells();
+        setup.send(
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            mouse::Cursor::Unavailable,
+        );
+        setup.tree.children[0].state.downcast_mut::<Focus>().by_key = true;
+        setup.redraw();
+        assert!(!setup.shown(), "after a press");
+
+        // Opened by a key.
+        for opens in [key::Named::Enter, key::Named::Space] {
+            let mut setup = tells();
+            setup.focus(true);
+            assert!(setup.shown());
+            setup.key(opens);
+            assert!(!setup.shown(), "using the button puts it away");
+            setup.redraw();
+            assert!(!setup.shown(), "after the keyboard opened and closed it");
+
+            setup.key(key::Named::Tab);
+            assert!(!setup.shown(), "not while Tab leaves it");
+            setup.focus(false);
+            setup.focus(true);
+            assert!(setup.shown(), "a new move shows it");
+        }
+    }
+
+    /// The same where the focus left the button, and is given back as the page returns.
+    #[test]
+    fn a_focus_given_back_shows_no_tooltip() {
+        let mut setup = Setup::new(Duration::ZERO);
+        setup.focus(true);
+        setup.key(key::Named::Enter);
+        setup.focus(false);
+        setup.escape();
+        setup.focus(true);
+        assert!(!setup.shown());
+
+        let over = Point::new(10.0, 10.0);
+        setup.send(
+            Event::Mouse(mouse::Event::CursorMoved { position: over }),
+            mouse::Cursor::Available(over),
+        );
+        assert!(setup.shown(), "hover still shows it");
     }
 
     /// Where a 30 x 30 tooltip opens for a 40 x 20 widget at `anchor` in a 200 x 100 window.
