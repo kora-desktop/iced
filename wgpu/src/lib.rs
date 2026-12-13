@@ -291,6 +291,22 @@ fn mark_post_blur_layers(
     rendered[content.start_layer.min(end)..end].fill(true);
 }
 
+/// The clear color for `color`, as a target of `format` stores it. Some drivers blend the first
+/// quads over an sRGB clear with the color they were given, one step from a ground drawn in it.
+fn stored(color: graphics::color::Packed, format: wgpu::TextureFormat) -> wgpu::Color {
+    let [r, g, b, a] = color.components();
+    let mut clear = [r * a, g * a, b * a, a];
+
+    if format.is_srgb() {
+        let [r, g, b, a] = clear;
+        let [r, g, b, a] = Color::from_linear_rgba(r, g, b, a).into_rgba8();
+        clear = Color::from_rgba8(r, g, b, f32::from(a) / 255.0).into_linear();
+    }
+    let [r, g, b, a] = clear.map(f64::from);
+
+    wgpu::Color { r, g, b, a }
+}
+
 impl Renderer {
     pub fn new(engine: Engine, default_font: Font, default_text_size: Pixels) -> Self {
         Self {
@@ -1636,16 +1652,9 @@ impl Renderer {
                             .or(clear_color.map(graphics::color::pack))
                             .filter(|_| self.region.is_none())
                         {
-                            Some(background_color) => wgpu::LoadOp::Clear({
-                                let [r, g, b, a] = background_color.components();
-
-                                wgpu::Color {
-                                    r: f64::from(r * a),
-                                    g: f64::from(g * a),
-                                    b: f64::from(b * a),
-                                    a: f64::from(a),
-                                }
-                            }),
+                            Some(background_color) => {
+                                wgpu::LoadOp::Clear(stored(background_color, self.engine.format))
+                            }
                             None => wgpu::LoadOp::Load,
                         },
                         store: wgpu::StoreOp::Store,
