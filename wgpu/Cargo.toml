@@ -79,7 +79,7 @@ wgpu = { workspace = true, features = ["gles"] }
 bincode.workspace = true
 naga = { workspace = true, features = ["wgsl-in"] }
 
-[target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "redox"), not(target_os = "android")))'.dependencies]
+[target.'cfg(all(unix, not(target_vendor = "apple"), not(target_os = "redox"), not(target_os = "android")))'.dependencies]
 raw-window-handle = { version = "0.6", optional = true }
 rustix = { version = "0.38", features = ["fs"], optional = true }
 smithay-client-toolkit = { version = "0.19", default-features = false, optional = true }
