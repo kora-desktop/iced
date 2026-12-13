@@ -31,7 +31,7 @@
 //! }
 //! ```
 use crate::core::alignment;
-use crate::core::animation::transition::{self, Eased, Motion};
+use crate::core::animation::transition::{self, Eased, Marked, Motion};
 use crate::core::border;
 use crate::core::layout;
 use crate::core::mouse;
@@ -234,6 +234,23 @@ where
     pub fn motion(mut self, motion: Motion) -> Self {
         self.motion = motion;
         self
+    }
+
+    /// What to paint now, on its way to the look its style asks for.
+    fn look(&self, tree: &Tree, theme: &Theme, origin: crate::core::Point) -> Marked<Style> {
+        let status = self.last_status.unwrap_or(Status::Disabled {
+            is_toggled: self.is_toggled,
+        });
+
+        tree.state
+            .downcast_ref::<State<Renderer::Paragraph>>()
+            .eased
+            .look(
+                Marked::new(theme.style(&self.class, status), self.is_toggled),
+                status,
+                origin,
+                self.motion,
+            )
     }
 
     /// Sets the style of the [`Toggler`].
@@ -440,19 +457,7 @@ where
         let mut children = layout.children();
         let toggler_layout = children.next().unwrap();
 
-        let status = self.last_status.unwrap_or(Status::Disabled {
-            is_toggled: self.is_toggled,
-        });
-        let style = tree
-            .state
-            .downcast_ref::<State<Renderer::Paragraph>>()
-            .eased
-            .look(
-                theme.style(&self.class, status),
-                status,
-                layout.position(),
-                self.motion,
-            );
+        let Marked { style, mark } = self.look(tree, theme, layout.position());
 
         if self.label.is_some() {
             let label_layout = children.next().unwrap();
@@ -502,12 +507,7 @@ where
             let padding = (style.padding_ratio * bounds.height).round();
 
             Rectangle {
-                x: bounds.x
-                    + if self.is_toggled {
-                        bounds.width - bounds.height + padding
-                    } else {
-                        padding
-                    },
+                x: bounds.x + padding + (bounds.width - bounds.height) * mark,
                 y: bounds.y + padding,
                 width: bounds.height - (2.0 * padding),
                 height: bounds.height - (2.0 * padding),
@@ -546,7 +546,7 @@ where
 
 struct State<P: text::Paragraph> {
     label: widget::text::State<P>,
-    eased: Eased<Style>,
+    eased: Eased<Marked<Style>>,
 }
 
 impl<P: text::Paragraph> Default for State<P> {
