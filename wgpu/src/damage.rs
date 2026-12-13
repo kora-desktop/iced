@@ -303,7 +303,8 @@ fn area(text: &Text, item: Transformation) -> Option<Rectangle> {
             transformation,
             ..
         } => {
-            // A line of a wider box can be aligned anywhere in it, right-to-left text too.
+            // Its position is its top left corner, however it is aligned. A line of a wider
+            // box can be anywhere in it, right-to-left text too.
             let size = paragraph.upgrade().map_or(paragraph.min_bounds, |strong| {
                 let bounds = strong.bounds();
                 Size::new(
@@ -312,7 +313,7 @@ fn area(text: &Text, item: Transformation) -> Option<Rectangle> {
                 )
             });
             (
-                aligned(*position, size, paragraph.align_x, paragraph.align_y),
+                Rectangle::new(*position, size),
                 *clip_bounds,
                 *transformation,
             )
@@ -483,6 +484,53 @@ mod tests {
         let union = union(&parts);
         assert!(union.x <= 15.0 && union.y <= 15.0, "{union:?}");
         assert!(union.x + union.width >= 315.0, "{union:?}");
+    }
+
+    /// A paragraph is drawn from its top left corner, however it is aligned.
+    #[test]
+    fn an_aligned_paragraph_changes_where_it_is_drawn() {
+        use crate::core::text::{Ellipsis, LineHeight, Shaping, Wrapping};
+        use crate::core::{Color, Font, Pixels, Text as Content};
+        use crate::graphics::text::Paragraph;
+
+        for align_x in [Alignment::Left, Alignment::Center, Alignment::Right] {
+            for align_y in [
+                alignment::Vertical::Top,
+                alignment::Vertical::Center,
+                alignment::Vertical::Bottom,
+            ] {
+                let paragraph = Paragraph::with_text(Content {
+                    content: "$262.83",
+                    bounds: Size::new(200.0, 60.0),
+                    size: Pixels(40.0),
+                    line_height: LineHeight::default(),
+                    font: Font::DEFAULT,
+                    align_x,
+                    align_y,
+                    shaping: Shaping::default(),
+                    wrapping: Wrapping::None,
+                    ellipsis: Ellipsis::default(),
+                    hint_factor: None,
+                    letter_spacing: None,
+                });
+                let position = Point::new(300.0, 300.0);
+                let text = Text::Paragraph {
+                    paragraph: paragraph.downgrade(),
+                    position,
+                    color: Color::BLACK,
+                    clip_bounds: Rectangle::with_size(Size::new(1000.0, 1000.0)),
+                    transformation: Transformation::IDENTITY,
+                };
+
+                let area = area(&text, Transformation::IDENTITY).expect("inside its clip");
+                let drawn = Rectangle::new(position, paragraph.min_bounds());
+
+                assert!(
+                    drawn.is_within(&area),
+                    "{align_x:?} {align_y:?}: {area:?} around {drawn:?}"
+                );
+            }
+        }
     }
 
     #[test]
