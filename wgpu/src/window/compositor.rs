@@ -1354,6 +1354,8 @@ impl graphics::Compositor for Compositor {
         // An outdated or lost surface is configured again at the size it has.
         if result.is_err() {
             surface.configured = None;
+            // It may have been drawn and never submitted.
+            renderer.forget_frame();
         }
 
         result
@@ -1391,7 +1393,9 @@ fn surface_configuration(
         }
         // Frames are then drawn apart and copied in, redrawing only what changed. Not on
         // phones, whose tiled GPUs pay for every copy of the frame and draw small windows.
-        if !cfg!(target_os = "android") && caps.usages.contains(wgpu::TextureUsages::COPY_DST) {
+        if !cfg!(any(target_os = "android", target_os = "ios"))
+            && caps.usages.contains(wgpu::TextureUsages::COPY_DST)
+        {
             usage |= wgpu::TextureUsages::COPY_DST;
         }
     }
