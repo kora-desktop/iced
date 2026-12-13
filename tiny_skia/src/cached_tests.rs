@@ -646,3 +646,221 @@ fn glass_at_rest_is_captured_again() {
     let gone = frame(&mut renderer, 1.0, |r| r.draw_cached(KEY, page(), 1.0));
     assert_eq!(pixel(&gone, 70, 65), [0, 0, 255, 255]);
 }
+
+/// A frame drawn only where it changed.
+fn part(renderer: &mut Renderer, scale_factor: f32, draw: impl FnOnce(&mut Renderer)) -> Vec<u8> {
+    frame(renderer, scale_factor, draw)
+}
+
+/// A frame drawn whole.
+fn whole(renderer: &mut Renderer, scale_factor: f32, draw: impl FnOnce(&mut Renderer)) -> Vec<u8> {
+    renderer.shot = None;
+    frame(renderer, scale_factor, draw)
+}
+
+/// Lines whose glyphs reach past the box of the text, above, below or beside it.
+fn overflowing() -> Vec<Paragraph> {
+    let italic = Font {
+        style: crate::core::font::Style::Italic,
+        ..Font::DEFAULT
+    };
+    [
+        ("Ågjpq", Font::DEFAULT, 0.4),
+        ("fWjf", italic, 0.5),
+        ("A\u{302}\u{301}\u{30a}g\u{323}\u{324}", Font::DEFAULT, 0.6),
+        ("g🎉j", Font::DEFAULT, 0.4),
+    ]
+    .into_iter()
+    .map(|(content, font, line_height)| {
+        Paragraph::with_text(text::Text {
+            font,
+            size: Pixels(22.0),
+            line_height: text::LineHeight::Relative(line_height),
+            shaping: text::Shaping::Advanced,
+            ..line(content)
+        })
+    })
+    .collect()
+}
+
+fn overflow(renderer: &mut Renderer, paragraph: &Paragraph) {
+    renderer.fill_paragraph(paragraph, Point::new(40.0, 42.0), Color::BLACK, page());
+}
+
+#[test]
+fn glyphs_past_the_box_of_their_text_move_with_the_layer() {
+    for (index, paragraph) in overflowing().iter().enumerate() {
+        let bounds = Rectangle::new(Point::new(40.0, 42.0), paragraph.min_bounds());
+        let drawn = frame(&mut renderer(), 1.0, |r| overflow(r, paragraph));
+        let past = (0..HEIGHT)
+            .flat_map(|y| (0..WIDTH).map(move |x| (x, y)))
+            .filter(|(x, y)| {
+                !bounds
+                    .expand(1.0)
+                    .contains(Point::new(*x as f32, *y as f32))
+            })
+            .any(|(x, y)| pixel(&drawn, x, y)[0] < 128);
+        assert!(past, "text {index} reaches past its box");
+
+        for scale_factor in [1.0, 1.25, 2.0] {
+            let mut partial = renderer();
+            let mut full = renderer();
+            for step in [0, 1, 2, 4, 4, 1] {
+                let at = step as f32;
+                let by = Transformation::translate(at * 4.0, at * 3.0)
+                    * Transformation::scale(1.0 + (step % 2) as f32 * 0.15);
+                let draw = |renderer: &mut Renderer| {
+                    backdrop(renderer);
+                    renderer.with_transformation(by, |renderer| {
+                        if renderer.is_cached(KEY) {
+                            renderer.draw_cached(KEY, page(), 1.0);
+                        } else {
+                            renderer.with_cached_draw(KEY, page(), |r| overflow(r, paragraph));
+                        }
+                    });
+                };
+                assert_same(
+                    &part(&mut partial, scale_factor, draw),
+                    &whole(&mut full, scale_factor, draw),
+                    &format!("text {index}, step {step} at {scale_factor}"),
+                );
+            }
+        }
+
+        // The capture holds all of it.
+        let mut captured = renderer();
+        let live = frame(&mut captured, 1.0, |r| {
+            r.with_cached_draw(KEY, page(), |r| overflow(r, paragraph));
+        });
+        let placed = frame(&mut captured, 1.0, |r| r.draw_cached(KEY, page(), 1.0));
+        let furthest = live.iter().zip(&placed).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(
+            furthest.is_some_and(|by| by <= 2),
+            "text {index}: {furthest:?} apart"
+        );
+    }
+}
+
+/// Captured on its own each time, with other text in boxes of the same size.
+#[test]
+fn layers_and_text_that_swap_show_the_new_ones() {
+    let editor = |content: &str| {
+        let mut editor = Editor::with_text(content);
+        editor.update(
+            Size::new(60.0, 20.0),
+            Font::DEFAULT,
+            Pixels(16.0),
+            text::LineHeight::default(),
+            text::Wrapping::default(),
+            None,
+            &mut text::highlighter::PlainText,
+        );
+        editor
+    };
+    let editors = [editor("first"), editor("other")];
+    let places = [Point::new(24.0, 20.0), Point::new(24.0, 50.0)];
+
+    let mut partial = renderer();
+    let mut full = renderer();
+    let mut seen = Vec::new();
+    for step in 0..6 {
+        let draw = |renderer: &mut Renderer| {
+            backdrop(renderer);
+            renderer.with_transformation(Transformation::scale(0.8), |renderer| {
+                renderer.with_cached_draw(KEY, page(), |renderer| {
+                    for (index, editor) in editors.iter().enumerate() {
+                        let at = places[(index + step) % 2];
+                        renderer.fill_editor(editor, at, Color::BLACK, page());
+                    }
+                });
+            });
+        };
+        let pixels = part(&mut partial, 1.0, draw);
+        assert_same(
+            &pixels,
+            &whole(&mut full, 1.0, draw),
+            &format!("editors, step {step}"),
+        );
+        seen.push(pixels);
+    }
+    assert!(seen[0] != seen[1], "the text swaps places");
+
+    let layers = |renderer: &mut Renderer, step: usize| {
+        backdrop(renderer);
+        for index in 0..2 {
+            let key = KEY + index as u64;
+            let color = [Color::BLACK, Color::WHITE][index];
+            let by = Transformation::translate(((index + step) % 2) as f32 * 70.0 - 20.0, 0.0)
+                * Transformation::scale(0.7);
+            renderer.with_transformation(by, |renderer| {
+                if renderer.is_cached(key) {
+                    renderer.draw_cached(key, page(), 1.0);
+                } else {
+                    renderer.with_cached_draw(key, page(), |r| fill(r, page(), 8.0, color));
+                }
+            });
+        }
+    };
+    for step in 0..6 {
+        assert_same(
+            &part(&mut partial, 1.0, |r| layers(r, step)),
+            &whole(&mut full, 1.0, |r| layers(r, step)),
+            &format!("layers, step {step}"),
+        );
+    }
+}
+
+#[test]
+fn a_frame_after_one_that_was_never_drawn_is_whole() {
+    for undrawn in [0, 1, 4] {
+        let mut partial = renderer();
+        let mut full = renderer();
+        for step in 0..8 {
+            if step == undrawn {
+                partial.reset(rectangle(0.0, 0.0, WIDTH as f32, HEIGHT as f32));
+                moving(&mut partial, step + 1);
+            }
+            assert_same(
+                &part(&mut partial, 1.0, |r| moving(r, step)),
+                &whole(&mut full, 1.0, |r| moving(r, step)),
+                &format!("step {step}, after the frame at {undrawn} was not drawn"),
+            );
+        }
+    }
+}
+
+/// A page turned by a group around its capture.
+#[cfg(feature = "css")]
+#[test]
+fn a_turned_layer_leaves_no_trail() {
+    use crate::core::renderer::Group;
+    use crate::core::{Matrix, Radians};
+
+    let paragraph = &overflowing()[1];
+    let mut partial = renderer();
+    let mut full = renderer();
+    for step in 0..6 {
+        let draw = |renderer: &mut Renderer| {
+            backdrop(renderer);
+            let group = Group {
+                transform: Matrix::rotate(Radians(step as f32 * 0.3)),
+                ..Group::default()
+            };
+            renderer.with_group(page(), &group, |renderer| {
+                if renderer.is_cached(KEY) {
+                    renderer.draw_cached(KEY, page(), 1.0);
+                } else {
+                    renderer.with_cached_draw(KEY, page(), |renderer| {
+                        content(renderer);
+                        overflow(renderer, paragraph);
+                    });
+                }
+            });
+        };
+        assert_same(
+            &part(&mut partial, 1.0, draw),
+            &whole(&mut full, 1.0, draw),
+            &format!("step {step}"),
+        );
+    }
+}
