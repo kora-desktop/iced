@@ -6,6 +6,7 @@ use iced_widget::core::animation::SmoothScroll;
 use iced_widget::core::keyboard::{self, Modifiers};
 use iced_widget::core::mouse::ScrollDelta::{self, Lines, Pixels};
 use iced_widget::core::renderer::Headless;
+use iced_widget::core::time::Duration;
 use iced_widget::core::{Element, Event, Font, Length, Point, Size, Theme, Vector, mouse};
 use iced_widget::scrollable::{Direction, Scrollbar};
 use iced_widget::text_editor::{Action, Content, TextEditor};
@@ -42,6 +43,8 @@ struct Page {
     cursor: Point,
     cache: Cache,
     renderer: Renderer,
+    /// How far the page goes on under its fields.
+    below: u32,
 }
 
 impl Page {
@@ -60,6 +63,7 @@ impl Page {
             cursor: EDITOR,
             cache: Cache::default(),
             renderer,
+            below: 2000,
         };
         // The first event finds the text laid out.
         page.rest();
@@ -74,7 +78,7 @@ impl Page {
                     .height(100)
                     .on_action(Message::Edit),
                 text_input("", "words").on_input(|_| Message::Typed),
-                space::vertical().height(2000),
+                space::vertical().height(self.below),
             ]
             .width(2000),
         )
@@ -133,8 +137,8 @@ impl Page {
 
     /// Scrolls the text to its end, and ends that scroll.
     fn scroll_to_the_end(&mut self) {
-        for _ in 0..40 {
-            let _ = self.wheel(DOWN);
+        for _ in 0..60 {
+            assert_eq!(self.wheel(DOWN), Vector::ZERO);
         }
         self.rest();
     }
@@ -195,15 +199,70 @@ fn an_editor_scrolled_to_an_end_leaves_the_wheel_to_the_page() {
 }
 
 #[test]
-fn the_rest_of_a_swipe_that_ran_out_of_text_does_not_move_the_page() {
-    let mut page = Page::new(&LONG);
+fn the_rest_of_a_scroll_that_ran_out_of_text_does_not_move_the_page() {
+    for (down, up) in [(DOWN, UP), (SWIPE_DOWN, SWIPE_UP)] {
+        let mut page = Page::new(&LONG);
+        page.scroll_to_the_end();
+        let at_the_end = page.lines;
 
-    for _ in 0..40 {
+        // Back into the text and past its end again.
+        assert_eq!(page.wheel(up), Vector::ZERO);
+        assert!(page.lines < at_the_end, "{up:?}");
+        for _ in 0..20 {
+            assert_eq!(page.wheel(down), Vector::ZERO, "{down:?}");
+        }
+
+        std::thread::sleep(mouse::ScrollLatch::PAUSE + Duration::from_millis(20));
+        assert!(page.wheel(down).y > 0.0, "{down:?} after a pause");
+    }
+}
+
+#[test]
+fn a_touchpads_momentum_past_the_text_does_not_move_the_page() {
+    let mut page = Page::new(&LONG);
+    page.send(Event::Mouse(mouse::Event::ScrollStarted));
+    for _ in 0..60 {
         assert_eq!(page.wheel(SWIPE_DOWN), Vector::ZERO);
     }
+    std::thread::sleep(mouse::ScrollLatch::PAUSE + Duration::from_millis(20));
+    assert_eq!(page.wheel(SWIPE_DOWN), Vector::ZERO);
 
-    page.rest();
+    // The next swipe need not wait.
+    page.send(Event::Mouse(mouse::Event::ScrollEnded));
+    page.send(Event::Mouse(mouse::Event::ScrollStarted));
     assert!(page.wheel(SWIPE_DOWN).y > 0.0);
+}
+
+#[test]
+fn a_page_at_its_end_leaves_the_next_scroll_to_the_text() {
+    for down in [DOWN, SWIPE_DOWN] {
+        let mut page = Page::new(&LONG);
+        page.below = 200;
+        page.cursor = ABOVE;
+        assert!(page.wheel(down).y > 0.0, "{down:?}");
+        while page.wheel(down).y > 0.0 {}
+
+        // The editor slid under the pointer.
+        assert!(page.offset.y > 100.0 && page.offset.y < 200.0);
+        assert_eq!(page.lines, 0, "{down:?}");
+
+        page.rest();
+        assert_eq!(page.wheel(down), Vector::ZERO);
+        assert!(page.lines > 0, "{down:?}");
+    }
+}
+
+#[test]
+fn a_swipe_that_drifts_sideways_stays_with_the_page() {
+    let mut page = Page::new(&LONG);
+    page.cursor = ABOVE;
+    while page.offset.y < 120.0 {
+        assert!(page.wheel(SWIPE_DOWN).y > 0.0);
+    }
+
+    let moved = page.wheel(Pixels { x: -6.0, y: -4.0 });
+    assert_eq!((moved.x, moved.y), (6.0, 4.0));
+    assert_eq!(page.lines, 0);
 }
 
 #[test]
