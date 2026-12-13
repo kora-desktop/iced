@@ -244,19 +244,23 @@ fn draw_layers(
     };
     let size = Size::new(pixels.width(), pixels.height());
 
-    for &damage_bounds in damage {
-        // Whole pixels: the background below is cleared without anti-aliasing, so a
-        // pixel the damage only partly covers would keep last frame's colour under the
-        // new drawing.
-        let damage_bounds = damage_bounds * scale_factor;
-        let (left, top) = (damage_bounds.x.floor(), damage_bounds.y.floor());
-        let damage_bounds = Rectangle::new(
+    // Whole pixels: the background below is cleared without anti-aliasing, so a pixel the
+    // damage only partly covers would keep last frame's colour under the new drawing.
+    let whole_pixels = |damage: Rectangle| {
+        let damage = damage * scale_factor;
+        let (left, top) = (damage.x.floor(), damage.y.floor());
+        Rectangle::new(
             Point::new(left, top),
             Size::new(
-                (damage_bounds.x + damage_bounds.width).ceil() - left,
-                (damage_bounds.y + damage_bounds.height).ceil() - top,
+                (damage.x + damage.width).ceil() - left,
+                (damage.y + damage.height).ceil() - top,
             ),
-        );
+        )
+    };
+    let whole = whole_pixels(full[0]);
+
+    for &damage_bounds in damage {
+        let damage_bounds = whole_pixels(damage_bounds);
 
         let path = tiny_skia::PathBuilder::from_rect(
             tiny_skia::Rect::from_xywh(
@@ -369,6 +373,7 @@ fn draw_layers(
                     pixels,
                     &mut clip_mask,
                     damage_bounds,
+                    whole,
                     scale_factor,
                 ),
                 Some(group) if group.warp.is_some() => {
@@ -398,12 +403,19 @@ fn draw_layers(
                 Some(group) => {
                     if open.iter().all(|group| group.area.is_some()) {
                         let canvas = canvases.get_mut(open.len() - 1);
+                        // A picture is always drawn whole.
+                        let whole = if open.iter().any(|group| group.region.picture().is_some()) {
+                            group.damage
+                        } else {
+                            whole
+                        };
                         draw_layer(
                             engine,
                             layer,
                             &mut canvas.pixmap.as_mut(),
                             &mut Clip::new(&mut canvas.mask, &mut canvas.held),
                             group.damage,
+                            whole,
                             scale_factor,
                         );
                     }
@@ -481,13 +493,15 @@ fn draw_layers(
     }
 }
 
-/// Draws one layer onto `pixels`, within the damaged bounds.
+/// Draws one layer onto `pixels`, within the damaged bounds; `whole` is what they are in a
+/// full redraw.
 fn draw_layer(
     engine: &mut Engine,
     layer: &Layer,
     pixels: &mut tiny_skia::PixmapMut<'_>,
     clip: &mut Clip<'_>,
     damage_bounds: Rectangle,
+    whole: Rectangle,
     scale_factor: f32,
 ) {
     let frame = Rectangle::with_size(Size::new(pixels.width() as f32, pixels.height() as f32));
@@ -547,6 +561,13 @@ fn draw_layer(
         );
     }
 
+    let damage = whole
+        .intersection(&physical_bounds)
+        .map(|whole| clip::Damage {
+            part: damage_bounds,
+            whole,
+        });
+
     if !layer.quads.is_empty() || !layer.panels().is_empty() {
         let render_span = debug::render(debug::Primitive::Quad);
         let mut panels = layer.panels().iter().peekable();
@@ -571,6 +592,7 @@ fn draw_layer(
                 rounded_clip.is_some(),
                 None,
                 crate::core::css::Only::new(layer.is_css(index)),
+                damage,
             );
         }
         for (_, panel, snap) in panels {
