@@ -3,6 +3,112 @@ use crate::core::Rectangle;
 use crate::core::border::Radius;
 use crate::engine::rounded_rectangle;
 
+/// What cuts a frame that is drawn only in part.
+#[derive(Debug, Clone, Copy)]
+pub struct Damage {
+    /// The part that is drawn, in whole physical pixels.
+    pub part: Rectangle,
+    /// What would clip the content if all of the frame was drawn.
+    pub whole: Rectangle,
+}
+
+impl Damage {
+    /// Runs `draw`, which draws only in `areas`, and puts back what it drew outside the part.
+    ///
+    /// tiny-skia rounds colours differently through a mask, so this is how a shape that a
+    /// full redraw draws without one gets the same pixels.
+    pub fn cut(
+        &self,
+        saved: &mut Saved,
+        pixels: &mut tiny_skia::PixmapMut<'_>,
+        areas: &[Rectangle],
+        draw: impl FnOnce(&mut tiny_skia::PixmapMut<'_>),
+    ) {
+        if !areas
+            .iter()
+            .any(|area| area.expand(1.0).intersects(&self.part))
+        {
+            return;
+        }
+        let (width, height) = (pixels.width() as usize, pixels.height() as usize);
+        let column = |x: f32| (x.max(0.0) as usize).min(width);
+        let row = |y: f32| (y.max(0.0) as usize).min(height);
+        let part = Area {
+            left: column(self.part.x),
+            top: row(self.part.y),
+            right: column(self.part.x + self.part.width),
+            bottom: row(self.part.y + self.part.height),
+        };
+
+        saved.runs.clear();
+        for area in areas {
+            // One more pixel around them for the anti-aliased edge.
+            let (left, right) = (
+                column(area.x.floor() - 1.0),
+                column((area.x + area.width).ceil() + 1.0),
+            );
+            let bottom = row((area.y + area.height).ceil() + 1.0);
+            for y in row(area.y.floor() - 1.0)..bottom {
+                let sides = if (part.top..part.bottom).contains(&y) {
+                    [(left, right.min(part.left)), (left.max(part.right), right)]
+                } else {
+                    [(left, right), (0, 0)]
+                };
+                for (from, to) in sides {
+                    if from < to {
+                        saved
+                            .runs
+                            .push((y * width + from) * 4..(y * width + to) * 4);
+                    }
+                }
+            }
+        }
+
+        let size = saved.runs.iter().map(ExactSizeIterator::len).sum();
+        saved.most = saved.most.max(size);
+        saved.bytes.clear();
+        saved.bytes.reserve_exact(size);
+        for run in &saved.runs {
+            saved
+                .bytes
+                .extend_from_slice(&pixels.data_mut()[run.clone()]);
+        }
+
+        draw(pixels);
+
+        let mut bytes = saved.bytes.as_slice();
+        for run in &saved.runs {
+            let (row, rest) = bytes.split_at(run.len());
+            pixels.data_mut()[run.clone()].copy_from_slice(row);
+            bytes = rest;
+        }
+    }
+}
+
+/// The pixels [`Damage::cut`] puts back, in memory kept between frames: a new buffer for
+/// most of a 4K frame costs more than drawing the box.
+#[derive(Debug, Default)]
+pub struct Saved {
+    bytes: Vec<u8>,
+    runs: Vec<std::ops::Range<usize>>,
+    /// The most bytes saved at once in this frame, and in the one before.
+    most: usize,
+    before: usize,
+}
+
+impl Saved {
+    /// Ends a frame, and gives back memory the last two frames had little use for.
+    pub fn trim(&mut self) {
+        let needed = self.most.max(self.before);
+        if self.bytes.capacity() > needed * 2 {
+            self.bytes.clear();
+            self.bytes.shrink_to(needed);
+            self.runs = Vec::new();
+        }
+        self.before = std::mem::take(&mut self.most);
+    }
+}
+
 /// What a clip mask holds, kept next to it from frame to frame.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Held {
@@ -175,6 +281,44 @@ impl<'a> Clip<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_pixels_keep_their_memory_until_frames_need_less() {
+        let frame = |saved: &mut Saved, size: u32| {
+            let mut pixmap = tiny_skia::Pixmap::new(size, size).expect("Create pixmap");
+            let whole = Rectangle::with_size(crate::core::Size::new(size as f32, size as f32));
+            let damage = Damage {
+                part: Rectangle {
+                    width: 4.0,
+                    ..whole
+                },
+                whole,
+            };
+            damage.cut(saved, &mut pixmap.as_mut(), &[whole], |pixels| {
+                pixels.data_mut().fill(255);
+            });
+            saved.trim();
+            let left = pixmap.data().chunks(4).filter(|pixel| pixel[3] == 255);
+            assert_eq!(left.count(), 4 * size as usize, "only the part is drawn");
+        };
+        let mut saved = Saved::default();
+        frame(&mut saved, 400);
+        let large = saved.bytes.capacity();
+        assert!(large >= 396 * 400 * 4);
+        frame(&mut saved, 400);
+        assert_eq!(saved.bytes.capacity(), large);
+
+        for _ in 0..3 {
+            frame(&mut saved, 100);
+        }
+        assert!(saved.bytes.capacity() <= 2 * 100 * 100 * 4);
+
+        // Frames that save nothing.
+        for _ in 0..3 {
+            saved.trim();
+        }
+        assert_eq!(saved.bytes.capacity(), 0);
+    }
 
     fn rebuilt(width: u32, height: u32, build: impl FnOnce(&mut Clip<'_>)) -> Vec<u8> {
         let mut mask = tiny_skia::Mask::new(width, height).unwrap();
