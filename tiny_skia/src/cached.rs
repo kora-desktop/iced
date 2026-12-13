@@ -15,12 +15,14 @@ use crate::layer::{Item, Layer, Stack};
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 /// Captured content, placed on a frame.
 #[derive(Debug, Clone)]
 pub struct Cached {
-    pub content: Arc<Content>,
+    /// Held by the [`Store`] while a frame draws it. The layers of past frames, kept to
+    /// compare the next with, do not keep its pixels.
+    pub content: Weak<Content>,
     /// Where the captured bounds land, in logical pixels of the frame.
     pub target: Rectangle,
     pub opacity: f32,
@@ -35,7 +37,7 @@ impl Cached {
 
 impl PartialEq for Cached {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.content, &other.content)
+        Weak::ptr_eq(&self.content, &other.content)
             && self.target == other.target
             && self.opacity == other.opacity
     }
@@ -58,16 +60,17 @@ enum State {
 struct Recorded {
     layers: Vec<Layer>,
     groups: Groups,
-    /// Text is recorded by weak references; this keeps what they point at.
-    _text: Vec<Pinned>,
+    /// Text and captures are recorded by weak references; this keeps what they point at.
+    _pinned: Vec<Pinned>,
 }
 
-/// Text kept alive for a capture, which may be drawn after its widget is gone.
+/// What is kept alive for a capture, which may be drawn after its widget is gone.
 #[allow(dead_code)]
 enum Pinned {
     Paragraph(Paragraph),
     Editor(Editor),
     Buffer(Arc<Buffer>),
+    Cached(Arc<Content>),
 }
 
 impl Pinned {
@@ -101,10 +104,14 @@ impl fmt::Debug for Content {
 impl Content {
     /// Captures what `layers` draw in `bounds`.
     fn new(bounds: Rectangle, layers: Vec<Layer>, groups: Groups) -> Self {
-        let text = layers
+        let pinned = layers
             .iter()
-            .flat_map(|layer| layer.text.iter().flat_map(Item::as_slice))
-            .filter_map(Pinned::new)
+            .flat_map(|layer| {
+                let text = layer.text.iter().flat_map(Item::as_slice);
+                let cached = layer.cached.iter();
+                text.filter_map(Pinned::new)
+                    .chain(cached.filter_map(|cached| cached.content.upgrade().map(Pinned::Cached)))
+            })
             .collect();
 
         Self {
@@ -112,7 +119,7 @@ impl Content {
             state: Mutex::new(State::Recorded(Box::new(Recorded {
                 layers,
                 groups,
-                _text: text,
+                _pinned: pinned,
             }))),
         }
     }
@@ -135,8 +142,9 @@ pub fn rasterize(engine: &mut Engine, layers: &[Layer], scale_factor: f32) {
     for layer in layers {
         if let Some(cached) = &layer.cached
             && layer.bounds.intersects(&cached.area())
+            && let Some(content) = cached.content.upgrade()
         {
-            cached.content.rasterize(engine, scale_factor);
+            content.rasterize(engine, scale_factor);
         }
     }
 }
@@ -195,11 +203,10 @@ pub fn draw(
     clip: Rectangle,
     mask: Option<&tiny_skia::Mask>,
 ) {
-    let state = cached
-        .content
-        .state
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let Some(content) = cached.content.upgrade() else {
+        return;
+    };
+    let state = content.state.lock().unwrap_or_else(PoisonError::into_inner);
     let State::Drawn(picture) = &*state else {
         return;
     };
@@ -207,7 +214,7 @@ pub fn draw(
     let land = cached::land(
         picture.area,
         picture.scale_factor,
-        cached.content.bounds,
+        content.bounds,
         cached.target,
         scale_factor,
     );
@@ -371,6 +378,8 @@ fn over(target: &mut [u8], color: [u32; 4]) {
 #[derive(Debug, Default)]
 pub struct Store {
     kept: HashMap<u64, Kept>,
+    /// What this frame drew before it captured something else under the same key.
+    replaced: Vec<Arc<Content>>,
     open: Vec<Open>,
     live: cached::Live,
 }
@@ -378,7 +387,7 @@ pub struct Store {
 #[derive(Debug)]
 struct Kept {
     content: Arc<Content>,
-    /// Whether this frame captured or drew it.
+    /// Whether this frame captured, drew or kept it.
     used: bool,
 }
 
@@ -386,10 +395,9 @@ struct Kept {
 #[derive(Debug)]
 pub struct Open {
     pub key: u64,
-    /// As given, under the transformation it was started in.
-    pub bounds: Rectangle,
     /// Where the bounds land on the frame.
     pub target: Rectangle,
+    pub take: Take,
     pub record: Record,
     /// Whether the content blurs what is under it.
     pub blurs: bool,
@@ -405,7 +413,7 @@ pub enum Record {
         area: Rectangle,
         clip: (Rectangle, Option<Radius>),
     },
-    /// Drawn apart from the frame, whole and unscaled, then placed on it as a capture is.
+    /// Drawn apart from the frame, whole and unscaled.
     Apart { area: Rectangle, frame: Frame },
     /// Only drawn on the frame.
     Live,
@@ -428,16 +436,15 @@ impl Store {
     /// Ends the capture started last, and says whether its content is on the frame.
     pub fn end(&mut self) -> Option<(Open, bool)> {
         let open = self.open.pop()?;
-        self.live.record(open.key, open.target, open.blurs);
+        let drawn = self.live.end(open.key, open.target, open.take, open.blurs);
         if matches!(open.record, Record::Live) {
             let _ = self.get(open.key);
         }
-        let drawn = !(open.blurs && matches!(open.record, Record::Apart { .. }));
         Some((open, drawn))
     }
 
     /// How to take the content of `key`; see [`cached::Live::take`].
-    pub fn take(&self, key: u64, target: Rectangle, apart: Option<Transformation>) -> Take {
+    pub fn take(&mut self, key: u64, target: Rectangle, apart: Option<Transformation>) -> Take {
         self.live.take(key, target, apart)
     }
 
@@ -450,28 +457,44 @@ impl Store {
 
     pub fn keep(&mut self, key: u64, bounds: Rectangle, layers: Vec<Layer>, groups: Groups) {
         let content = Arc::new(Content::new(bounds, layers, groups));
-        let _ = self.kept.insert(
-            key,
-            Kept {
-                content,
-                used: true,
-            },
-        );
+        let kept = Kept {
+            content,
+            used: true,
+        };
+        if let Some(replaced) = self.kept.insert(key, kept)
+            && replaced.used
+        {
+            self.replaced.push(replaced.content);
+        }
+    }
+
+    /// Keeps the capture of `key`, if there is one, for another frame.
+    pub fn keep_alive(&mut self, key: u64) {
+        if let Some(kept) = self.kept.get_mut(&key) {
+            kept.used = true;
+        }
+        self.live.keep(key);
     }
 
     pub fn contains(&self, key: u64) -> bool {
         self.kept.contains_key(&key) && !self.live.contains(key)
     }
 
-    pub fn get(&mut self, key: u64) -> Option<Arc<Content>> {
+    pub fn get(&mut self, key: u64) -> Option<Weak<Content>> {
         let kept = self.kept.get_mut(&key)?;
         kept.used = true;
-        Some(kept.content.clone())
+        Some(Arc::downgrade(&kept.content))
+    }
+
+    /// Frees what the frame, now complete, did not use. No other may follow it for long.
+    pub fn trim(&mut self) {
+        self.kept.retain(|_, kept| kept.used);
     }
 
     /// Starts a new frame, and frees what the last one did not use.
     pub fn next_frame(&mut self) {
         self.open.clear();
+        self.replaced.clear();
         self.live.next_frame();
         self.kept
             .retain(|_, kept| std::mem::replace(&mut kept.used, false));

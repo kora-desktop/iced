@@ -88,7 +88,7 @@ pub fn reach(target: Rectangle) -> Rectangle {
 pub enum Take {
     /// Drawn on the frame, and captured as it is there.
     Placed,
-    /// Captured on its own under this transformation, then placed on the frame.
+    /// Only captured, on its own under this transformation. It is drawn again for the frame.
     Apart(Transformation),
     /// Only drawn on the frame.
     Live,
@@ -100,6 +100,8 @@ pub enum Take {
 #[derive(Debug, Default)]
 pub struct Live {
     contents: HashMap<u64, Content>,
+    /// The content captured last, when the frame still needs it.
+    again: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -110,6 +112,8 @@ struct Content {
     blurs: bool,
     /// Whether it was drawn since the frame started.
     drawn: bool,
+    /// Whether the next frame needs to know of it, though this one did not draw it.
+    kept: bool,
 }
 
 impl Live {
@@ -120,19 +124,24 @@ impl Live {
 
     /// How to take the content of `key`, which lands on `target`. `apart` is the
     /// transformation to capture it on its own under, where the frame does not show it whole.
-    pub fn take(&self, key: u64, target: Rectangle, apart: Option<Transformation>) -> Take {
+    pub fn take(&mut self, key: u64, target: Rectangle, apart: Option<Transformation>) -> Take {
+        let again = self.again.take() == Some(key);
         match (apart, self.contents.get(&key)) {
             (None, _) => Take::Placed,
-            (Some(apart), None) => Take::Apart(apart),
-            (Some(_), Some(content)) if content.target != target => Take::Live,
-            (Some(apart), Some(content)) if !content.blurs && !content.drawn => Take::Apart(apart),
-            (Some(_), Some(_)) => Take::Placed,
+            (Some(_), _) if again => Take::Live,
+            (Some(_), Some(content)) if content.drawn || content.target != target => Take::Live,
+            (Some(apart), _) => Take::Apart(apart),
         }
     }
 
-    /// Records that the content of `key` was drawn on `target`, and whether it blurred what
-    /// was under it.
-    pub fn record(&mut self, key: u64, target: Rectangle, blurs: bool) {
+    /// Ends the content of `key`, taken as `take` on `target`, and returns whether the frame
+    /// shows it. When it does not, the content has to be drawn again.
+    pub fn end(&mut self, key: u64, target: Rectangle, take: Take, blurs: bool) -> bool {
+        if matches!(take, Take::Apart(_)) {
+            self.again = Some(key);
+            return false;
+        }
+
         let moved = self
             .contents
             .get(&key)
@@ -144,17 +153,28 @@ impl Live {
                     target,
                     blurs,
                     drawn: true,
+                    kept: false,
                 },
             );
         } else {
             let _ = self.contents.remove(&key);
         }
+        true
     }
 
-    /// Starts a frame, and forgets the content that the last one did not draw.
+    /// Remembers the content of `key` for another frame.
+    pub fn keep(&mut self, key: u64) {
+        if let Some(content) = self.contents.get_mut(&key) {
+            content.kept = true;
+        }
+    }
+
+    /// Starts a frame, and forgets the content that the last one neither drew nor kept.
     pub fn next_frame(&mut self) {
-        self.contents
-            .retain(|_, content| std::mem::take(&mut content.drawn));
+        self.again = None;
+        self.contents.retain(|_, content| {
+            std::mem::take(&mut content.drawn) | std::mem::take(&mut content.kept)
+        });
     }
 }
 
@@ -222,38 +242,60 @@ mod tests {
     }
 
     #[test]
+    fn content_captured_apart_is_drawn_again_on_the_frame() {
+        let alone = Some(Transformation::IDENTITY);
+        let apart = Take::Apart(Transformation::IDENTITY);
+        let mut live = Live::default();
+
+        assert_eq!(live.take(1, page(), None), Take::Placed);
+        assert!(live.end(1, page(), Take::Placed, false));
+
+        for _ in 0..2 {
+            assert_eq!(live.take(1, page(), alone), apart);
+            assert!(!live.end(1, page(), apart, false));
+            assert_eq!(live.take(1, page(), alone), Take::Live);
+            assert!(live.end(1, page(), Take::Live, false));
+            assert!(!live.contains(1));
+        }
+
+        // The frame ended before it was drawn again.
+        assert!(!live.end(1, page(), apart, false));
+        live.next_frame();
+        assert_eq!(live.take(1, page(), alone), apart);
+    }
+
+    #[test]
     fn content_that_blurs_is_live_until_it_rests_without() {
         let at = |x: f32| page() + crate::core::Vector::new(x, 0.0);
         let alone = Some(Transformation::IDENTITY);
         let apart = Take::Apart(Transformation::IDENTITY);
         let mut live = Live::default();
-        assert_eq!(live.take(1, at(0.0), None), Take::Placed);
-        assert_eq!(live.take(1, at(0.0), alone), apart);
 
-        live.record(1, at(0.0), true);
-        assert_eq!(live.take(1, at(0.0), alone), Take::Placed, "drawn again");
-        live.record(1, at(0.0), true);
+        assert!(live.end(1, at(0.0), Take::Live, true));
         live.next_frame();
-        assert_eq!(live.take(1, at(0.0), alone), Take::Placed, "at rest");
+        assert_eq!(live.take(1, at(0.0), alone), apart, "at rest");
+        assert!(live.contains(1));
         assert_eq!(live.take(1, at(5.0), alone), Take::Live, "moves");
 
         // The blur ends on the way.
-        live.record(1, at(5.0), false);
+        assert!(live.end(1, at(5.0), Take::Live, false));
         live.next_frame();
         assert_eq!(live.take(1, at(9.0), alone), Take::Live);
-        live.record(1, at(9.0), false);
+        assert!(live.end(1, at(9.0), Take::Live, false));
         live.next_frame();
         assert!(live.contains(1));
         assert_eq!(live.take(1, at(9.0), alone), apart, "rests");
 
-        live.record(1, at(9.0), false);
+        assert!(live.end(1, at(9.0), Take::Live, false));
         assert!(!live.contains(1));
     }
 
     #[test]
-    fn content_no_frame_draws_is_forgotten() {
+    fn content_no_frame_draws_or_keeps_is_forgotten() {
         let mut live = Live::default();
-        live.record(1, page(), true);
+        assert!(live.end(1, page(), Take::Live, true));
+        live.next_frame();
+        live.keep(1);
         live.next_frame();
         assert!(live.contains(1));
         live.next_frame();
