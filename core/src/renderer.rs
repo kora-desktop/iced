@@ -486,14 +486,22 @@ pub trait Renderer {
     /// Starts recording a cached draw region.
     ///
     /// All primitives drawn until [`end_cached_draw`](Self::end_cached_draw) is called
-    /// will be rendered normally AND captured to a persistent offscreen texture keyed
-    /// by `key`. The cached texture can later be replayed via [`draw_cached`](Self::draw_cached)
-    /// without re-executing draw calls.
+    /// are drawn as usual AND captured under `key`. [`draw_cached`](Self::draw_cached)
+    /// then draws the capture again, moved, scaled, clipped or faded, without running
+    /// the draw calls.
     ///
-    /// This is used for crossfade transitions: on each non-transitioning frame the
-    /// content is rendered + cached. When a transition starts, the cached texture
-    /// represents the "old" page and can be composited at decreasing opacity while
-    /// the new page fades in.
+    /// This is for content that moves or fades as one: draw it like this in the frame the
+    /// motion starts, and with [`draw_cached`](Self::draw_cached) in the frames after.
+    ///
+    /// The capture is the whole of `bounds`, even where the current layer or the window
+    /// cuts it, so a page can be captured while it is still outside the window. It is at
+    /// least as sharp as `bounds` drawn unscaled, unless they are larger than the window and
+    /// shrunk to fit it. What reaches outside `bounds`, such as a shadow, is not captured:
+    /// widen `bounds` to hold it, or draw it on its own.
+    ///
+    /// A backdrop blur reads what is under the content, which a capture does not hold. So
+    /// content with one is drawn live for as long as it moves, and is not
+    /// [cached](Self::is_cached).
     ///
     /// # Arguments
     /// * `key` - Stable identifier for this cached surface (unique per widget instance)
@@ -502,33 +510,64 @@ pub trait Renderer {
 
     /// Ends recording the current cached draw region.
     ///
-    /// The captured layers are rendered to the persistent texture identified by the
-    /// key provided to [`start_cached_draw`](Self::start_cached_draw), and then
-    /// composited to the main render target at full opacity.
-    fn end_cached_draw(&mut self) {}
+    /// Returns `false` when the content is not on the frame: the frame does not show it whole
+    /// and unscaled, so it was only captured. Draw it once more between
+    /// [`start_cached_draw`](Self::start_cached_draw) and this, which then returns `true`.
+    fn end_cached_draw(&mut self) -> bool {
+        true
+    }
 
     /// Draws content while caching it for later replay.
     ///
     /// Convenience wrapper around [`start_cached_draw`](Self::start_cached_draw)
-    /// and [`end_cached_draw`](Self::end_cached_draw).
-    fn with_cached_draw(&mut self, key: u64, bounds: Rectangle, f: impl FnOnce(&mut Self)) {
+    /// and [`end_cached_draw`](Self::end_cached_draw), which calls `f` again if needed.
+    fn with_cached_draw(&mut self, key: u64, bounds: Rectangle, f: impl Fn(&mut Self)) {
         self.start_cached_draw(key, bounds);
         f(self);
-        self.end_cached_draw();
+        if !self.end_cached_draw() {
+            self.start_cached_draw(key, bounds);
+            f(self);
+            let _ = self.end_cached_draw();
+        }
     }
 
-    /// Composites a previously cached texture at the given opacity.
+    /// Whether [`draw_cached`](Self::draw_cached) draws the content of `key` as it was.
     ///
-    /// Draws the content that was captured by a previous
-    /// [`start_cached_draw`](Self::start_cached_draw)/[`end_cached_draw`](Self::end_cached_draw)
-    /// pair with the same `key`. The cached texture is composited with the given opacity
-    /// (0.0 = transparent, 1.0 = fully opaque).
+    /// When this is `false`, draw the content with
+    /// [`with_cached_draw`](Self::with_cached_draw). It always is for a renderer that
+    /// cannot capture, and stays so for content with a backdrop blur while it moves, so the
+    /// content does not switch between live and captured on the way. A capture that a frame
+    /// neither draws, takes again nor [keeps](Self::keep_cached) may be freed.
+    fn is_cached(&self, _key: u64) -> bool {
+        false
+    }
+
+    /// Keeps the capture of `key` for another frame without drawing it.
     ///
-    /// Returns silently if no cached content exists for the given key.
+    /// A capture is freed after a frame that has no use for it. Call this in each frame that
+    /// draws its content plainly and may still need the capture later, such as a page at
+    /// rest that was captured ahead of the transition it leaves with. Does nothing if `key`
+    /// was never captured.
+    fn keep_cached(&mut self, _key: u64) {}
+
+    /// Draws the content captured under `key` as one picture.
+    ///
+    /// The captured bounds land on `bounds`, under the current transformation and cut by
+    /// the current layer, rounded corners included. So this moves a captured page:
+    ///
+    /// ```ignore
+    /// renderer.with_translation(offset, |renderer| {
+    ///     renderer.draw_cached(key, bounds, 1.0);
+    /// });
+    /// ```
+    ///
+    /// Draws nothing if `key` was never captured. If it was, but
+    /// [`is_cached`](Self::is_cached) is `false`, the picture lacks a backdrop blur: use it
+    /// only for content that is gone and cannot be drawn any more.
     ///
     /// # Arguments
     /// * `key` - The identifier used in the corresponding `start_cached_draw` call
-    /// * `bounds` - The logical bounds at which to composite the cached content
+    /// * `bounds` - The logical bounds the captured bounds land on
     /// * `opacity` - Opacity for compositing (0.0 to 1.0)
     fn draw_cached(&mut self, _key: u64, _bounds: Rectangle, _opacity: f32) {}
 

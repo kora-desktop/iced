@@ -5,9 +5,11 @@ mod button;
 mod cursor;
 mod event;
 mod interaction;
+mod latch;
 
 pub use button::Button;
 pub use click::Click;
 pub use cursor::Cursor;
 pub use event::{Event, ScrollDelta};
 pub use interaction::Interaction;
+pub use latch::ScrollLatch;
