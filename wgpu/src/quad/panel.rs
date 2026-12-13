@@ -1,4 +1,5 @@
 use crate::Buffer;
+use crate::compile::InTurn as _;
 use crate::core::renderer::{self, SideStyle as Style};
 use crate::graphics::color;
 use crate::graphics::panel::{Mark, Shape};
@@ -164,7 +165,7 @@ impl Pipeline {
         let shader = crate::shader::QUAD_PANEL.create(device, "iced_wgpu.quad.panel.shader");
 
         Self(
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            device.build_pipeline_in_turn(&wgpu::RenderPipelineDescriptor {
                 label: Some("iced_wgpu.quad.panel.pipeline"),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState {

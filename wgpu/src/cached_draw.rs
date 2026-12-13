@@ -15,6 +15,7 @@
 //! 4. During render: layers in the region are rendered to both the main target
 //!    AND the persistent texture. The texture persists for use by `draw_cached()`.
 
+use crate::compile::InTurn as _;
 use crate::core::{Rectangle, Size};
 use crate::graphics::Viewport;
 use crate::graphics::stretch::Stretch;
@@ -133,7 +134,7 @@ impl Pipeline {
 
         let shader = crate::shader::CACHED_DRAW.create(device, "iced_wgpu.cached_draw.shader");
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = device.build_pipeline_in_turn(&wgpu::RenderPipelineDescriptor {
             label: Some("iced_wgpu.cached_draw.pipeline"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {

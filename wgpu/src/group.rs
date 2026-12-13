@@ -4,6 +4,7 @@
 //! and composited at its opacity, or through its stretch. A group with a
 //! [`Picture`] (see [`crate::graphics::group`]) is drawn in the corner of a
 //! texture no larger than the picture, and composited through its matrix.
+use crate::compile::InTurn as _;
 use crate::core::renderer::{Blend, Tile};
 use crate::core::{Matrix, Rectangle, Size, Transformation};
 use crate::filter::Filters;
@@ -710,7 +711,7 @@ impl Pipeline {
         let shader = crate::shader::GROUP.create(device, "iced_wgpu.group.shader");
 
         let pipeline = |vertex, fragment, blend| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            device.build_pipeline_in_turn(&wgpu::RenderPipelineDescriptor {
                 label: Some("iced_wgpu.group.pipeline"),
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState {

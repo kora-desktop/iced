@@ -37,6 +37,7 @@ pub mod geometry;
 
 mod buffer;
 mod color;
+mod compile;
 #[cfg(feature = "css")]
 mod direct;
 #[cfg(not(feature = "css"))]

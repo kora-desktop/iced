@@ -6,6 +6,7 @@
 //! The implementation uses a two-pass Gaussian blur (horizontal + vertical)
 //! for efficient O(n) blur instead of O(n²).
 
+use crate::compile::InTurn as _;
 use crate::core::{Rectangle, Size};
 use crate::graphics::Viewport;
 use wgpu::util::DeviceExt;
@@ -524,7 +525,7 @@ impl Pipeline {
 
         let shader = crate::shader::BLUR.create(device, "iced_wgpu.blur.shader");
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = device.build_pipeline_in_turn(&wgpu::RenderPipelineDescriptor {
             label: Some("iced_wgpu.blur.pipeline"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
@@ -558,7 +559,7 @@ impl Pipeline {
         // Blend: src * 0 + dst * (1 - src_alpha)
         // This erases the target content within the SDF-clipped region,
         // so the subsequent blur pass can write without sharp content bleeding through.
-        let pipeline_erase = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline_erase = device.build_pipeline_in_turn(&wgpu::RenderPipelineDescriptor {
             label: Some("iced_wgpu.blur.pipeline_erase"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
@@ -604,7 +605,7 @@ impl Pipeline {
         // blur draw pass (blurred * fade * sdf). The sum gives a perfect crossfade
         // without the alpha deficit that premultiplied blending causes on
         // semi-transparent content.
-        let pipeline_additive = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline_additive = device.build_pipeline_in_turn(&wgpu::RenderPipelineDescriptor {
             label: Some("iced_wgpu.blur.pipeline_additive"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {

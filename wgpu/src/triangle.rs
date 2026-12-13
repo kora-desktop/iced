@@ -864,6 +864,7 @@ impl Uniforms {
 
 mod solid {
     use crate::Buffer;
+    use crate::compile::InTurn as _;
     use crate::graphics::Antialiasing;
     use crate::graphics::mesh;
     use crate::triangle;
@@ -947,7 +948,7 @@ mod solid {
             let shader =
                 crate::shader::TRIANGLE_SOLID.create(device, "iced_wgpu.triangle.solid.shader");
 
-            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            let pipeline = device.build_pipeline_in_turn(&wgpu::RenderPipelineDescriptor {
                 label: Some("iced_wgpu::triangle::solid pipeline"),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState {
@@ -988,6 +989,7 @@ mod solid {
 
 mod gradient {
     use crate::Buffer;
+    use crate::compile::InTurn as _;
     use crate::graphics::Antialiasing;
     use crate::graphics::mesh;
     use crate::triangle;
@@ -1101,7 +1103,7 @@ mod gradient {
             let shader = crate::shader::TRIANGLE_GRADIENT
                 .create(device, "iced_wgpu.triangle.gradient.shader");
 
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            device.build_pipeline_in_turn(&wgpu::RenderPipelineDescriptor {
                 label: Some("iced_wgpu.triangle.gradient.pipeline"),
                 layout: Some(&self.layout),
                 vertex: wgpu::VertexState {

@@ -1,4 +1,5 @@
 use crate::Buffer;
+use crate::compile::InTurn as _;
 use crate::graphics::gradient;
 use crate::quad::{self, Quad};
 
@@ -154,7 +155,7 @@ impl Pipeline {
         // On the web this is the WebGL variant, with fewer inter-stage varyings (see build.rs).
         let shader = shader.create(device, "iced_wgpu.quad.gradient.shader");
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = device.build_pipeline_in_turn(&wgpu::RenderPipelineDescriptor {
             label: Some("iced_wgpu.quad.gradient.pipeline"),
             layout: Some(&layout),
             vertex: wgpu::VertexState {

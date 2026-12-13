@@ -11,6 +11,7 @@ mod raster;
 mod vector;
 
 use crate::Buffer;
+use crate::compile::InTurn as _;
 use crate::core::border;
 use crate::core::image::FilterMethod;
 use crate::core::{Rectangle, Size, Transformation};
@@ -101,7 +102,7 @@ impl Pipeline {
 
         let shader = crate::shader::IMAGE.create(device, "iced_wgpu image shader");
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = device.build_pipeline_in_turn(&wgpu::RenderPipelineDescriptor {
             label: Some("iced_wgpu::image pipeline"),
             layout: Some(&layout),
             vertex: wgpu::VertexState {

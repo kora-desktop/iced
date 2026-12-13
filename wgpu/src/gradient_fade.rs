@@ -10,6 +10,7 @@
 //! 4. During rendering, layers within gradient fade regions are rendered to an offscreen
 //!    texture, then composited back with gradient alpha
 
+use crate::compile::InTurn as _;
 use crate::core::{Rectangle, Size};
 use crate::graphics::Viewport;
 use wgpu::util::DeviceExt;
@@ -173,7 +174,7 @@ impl Pipeline {
 
         let shader = crate::shader::GRADIENT_FADE.create(device, "iced_wgpu.gradient_fade.shader");
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = device.build_pipeline_in_turn(&wgpu::RenderPipelineDescriptor {
             label: Some("iced_wgpu.gradient_fade.pipeline"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {

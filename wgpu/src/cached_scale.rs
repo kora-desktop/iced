@@ -13,6 +13,7 @@
 //! 4. During rendering, layers in the region are rendered to an offscreen texture
 //!    then composited back as a scaled quad with bilinear filtering
 
+use crate::compile::InTurn as _;
 use crate::core::{Rectangle, Size};
 use crate::graphics::Viewport;
 use wgpu::util::DeviceExt;
@@ -142,7 +143,7 @@ impl Pipeline {
 
         let shader = crate::shader::CACHED_SCALE.create(device, "iced_wgpu.cached_scale.shader");
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = device.build_pipeline_in_turn(&wgpu::RenderPipelineDescriptor {
             label: Some("iced_wgpu.cached_scale.pipeline"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
@@ -172,7 +173,7 @@ impl Pipeline {
             cache: crate::pipeline_cache::get(device).as_ref(),
         });
 
-        let blur_pass = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let blur_pass = device.build_pipeline_in_turn(&wgpu::RenderPipelineDescriptor {
             label: Some("iced_wgpu.cached_scale.blur_pass_pipeline"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {

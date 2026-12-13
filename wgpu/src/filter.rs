@@ -1,4 +1,5 @@
 //! The filters of a group (see [`crate::graphics::filter`]).
+use crate::compile::InTurn as _;
 use crate::core::{Rectangle, Size};
 use crate::graphics::filter::Step;
 use crate::graphics::{self, color};
@@ -84,7 +85,7 @@ impl Pipeline {
 
         let shader = crate::shader::FILTER.create(device, "iced_wgpu.filter.shader");
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = device.build_pipeline_in_turn(&wgpu::RenderPipelineDescriptor {
             label: Some("iced_wgpu.filter.pipeline"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {

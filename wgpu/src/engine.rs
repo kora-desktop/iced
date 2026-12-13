@@ -1,6 +1,7 @@
 use crate::blur;
 use crate::cached_draw;
 use crate::cached_scale;
+use crate::compile;
 use crate::debug::trace;
 use crate::filter;
 use crate::gradient_fade;
@@ -50,6 +51,7 @@ impl Engine {
 
         let health = Health::watch(&device);
         health.set_backend(adapter.get_info().backend);
+        compile::watch(&adapter.get_info());
 
         #[cfg(any(feature = "image", feature = "svg"))]
         let image = {
@@ -67,15 +69,14 @@ impl Engine {
 
         let lazy = Arc::new(Lazy::default());
 
-        // The lazy pipelines a first frame is likely to draw with build alongside the others.
+        // The lazy pipelines a first frame is likely to draw with build alongside the others. Where
+        // builds take turns they would only hold up the engine: `warm_up` builds them after it.
         #[cfg(target_os = "android")]
         let early = || {
-            let names = pipeline_cache::first_frame().unwrap_or_else(|| {
-                vec![
-                    String::from(pipeline_cache::CACHED_DRAW),
-                    String::from(pipeline_cache::BLUR),
-                ]
-            });
+            if compile::in_turn() {
+                return;
+            }
+            let names = pipeline_cache::first_frame().unwrap_or_else(likely_first);
             pipeline_cache::ahead(|| {
                 for name in names {
                     lazy.build(&name, &device, format);
@@ -97,7 +98,7 @@ impl Engine {
                         both(
                             || {
                                 trace::with("text pipeline", || {
-                                    text::Pipeline::new(&device, &queue, format)
+                                    compile::alone(|| text::Pipeline::new(&device, &queue, format))
                                 })
                             },
                             || {
@@ -191,7 +192,7 @@ impl Engine {
     /// Builds, ahead of the first window's first frame, the image cache its renderer takes
     /// and the lazy pipelines the last launch's first frame drew with, in that order; then,
     /// once a frame is presented, every other lazy pipeline. With no launch recorded, every
-    /// lazy pipeline is built at once.
+    /// lazy pipeline is built at once, or the likeliest first where builds take turns.
     ///
     /// On GL these compile on a context of their own, so frames and uploads go on meanwhile.
     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -210,7 +211,8 @@ impl Engine {
 
         // One save at the end, not one per pipeline built after the first frame.
         let saving = pipeline_cache::hold_saves();
-        let first_frame = pipeline_cache::first_frame();
+        let first_frame =
+            pipeline_cache::first_frame().or_else(|| compile::in_turn().then(likely_first));
         let recorded = first_frame.is_some();
 
         pipeline_cache::ahead(|| {
@@ -420,10 +422,23 @@ fn build<'a, T>(
     })
 }
 
-/// Runs `a` and `b` at once on Android, where wgpu compiles each pipeline on a GL context of
-/// its own: a phone's driver takes hundreds of milliseconds for some.
+/// The lazy pipelines a first frame most likely draws with, until a launch recorded its own.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn likely_first() -> Vec<String> {
+    vec![
+        String::from(pipeline_cache::CACHED_DRAW),
+        String::from(pipeline_cache::BLUR),
+    ]
+}
+
+/// Runs `a` and `b` at once on Android with GL, where wgpu compiles each pipeline on a context
+/// of its own: a phone's driver takes hundreds of milliseconds for some. Where builds take
+/// turns, runs `a`, then `b`.
 #[cfg(target_os = "android")]
 fn both<A: Send, B: Send>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B + Send) -> (A, B) {
+    if compile::in_turn() {
+        return (a(), b());
+    }
     std::thread::scope(|scope| {
         let b = scope.spawn(b);
         let a = a();

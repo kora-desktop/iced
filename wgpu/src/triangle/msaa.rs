@@ -1,3 +1,4 @@
+use crate::compile::InTurn as _;
 use crate::core::{Size, Transformation};
 use crate::graphics;
 
@@ -77,7 +78,7 @@ impl Pipeline {
 
         let shader = crate::shader::BLIT.create(device, "iced_wgpu triangle blit_shader");
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = device.build_pipeline_in_turn(&wgpu::RenderPipelineDescriptor {
             label: Some("iced_wgpu::triangle::msaa pipeline"),
             layout: Some(&layout),
             vertex: wgpu::VertexState {

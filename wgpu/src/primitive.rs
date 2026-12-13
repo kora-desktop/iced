@@ -1,4 +1,5 @@
 //! Draw custom primitives.
+use crate::compile;
 use crate::core::{self, Rectangle};
 use crate::graphics::Viewport;
 use crate::graphics::futures::{MaybeSend, MaybeSync};
@@ -117,7 +118,7 @@ impl<P: Primitive> Stored for BlackBox<P> {
         viewport: &Viewport,
     ) {
         if !storage.has::<P>() {
-            storage.store::<P, _>(P::Pipeline::new(device, queue, format));
+            storage.store::<P, _>(compile::alone(|| P::Pipeline::new(device, queue, format)));
         }
 
         let renderer = storage
@@ -126,8 +127,11 @@ impl<P: Primitive> Stored for BlackBox<P> {
             .downcast_mut::<P::Pipeline>()
             .expect("renderer should have the proper type");
 
-        self.primitive
-            .prepare(renderer, device, queue, bounds, viewport);
+        // It may build pipelines too, such as the programs of a WebGL canvas.
+        compile::alone(|| {
+            self.primitive
+                .prepare(renderer, device, queue, bounds, viewport);
+        });
     }
 
     fn draw(&self, storage: &Storage, render_pass: &mut wgpu::RenderPass<'_>) -> bool {

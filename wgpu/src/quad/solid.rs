@@ -1,4 +1,5 @@
 use crate::Buffer;
+use crate::compile::InTurn as _;
 use crate::core::Rectangle;
 use crate::graphics::{Shell, color};
 use crate::quad::{self, Quad};
@@ -385,7 +386,7 @@ fn build_with(
         target.blend = None;
     }
 
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    device.build_pipeline_in_turn(&wgpu::RenderPipelineDescriptor {
         label: Some("iced_wgpu.quad.solid.pipeline"),
         layout: Some(layout),
         vertex: wgpu::VertexState {
