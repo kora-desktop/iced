@@ -45,6 +45,8 @@ struct Page {
     renderer: Renderer,
     /// How far the page goes on under its fields.
     below: u32,
+    /// Whether the page scrolls sideways too.
+    is_sideways: bool,
 }
 
 impl Page {
@@ -64,6 +66,7 @@ impl Page {
             cache: Cache::default(),
             renderer,
             below: 2000,
+            is_sideways: true,
         };
         // The first event finds the text laid out.
         page.rest();
@@ -82,9 +85,13 @@ impl Page {
             ]
             .width(2000),
         )
-        .direction(Direction::Both {
-            vertical: Scrollbar::default(),
-            horizontal: Scrollbar::default(),
+        .direction(if self.is_sideways {
+            Direction::Both {
+                vertical: Scrollbar::default(),
+                horizontal: Scrollbar::default(),
+            }
+        } else {
+            Direction::Vertical(Scrollbar::default())
         })
         .width(Length::Fill)
         .height(Length::Fill)
@@ -263,6 +270,28 @@ fn a_swipe_that_drifts_sideways_stays_with_the_page() {
     let moved = page.wheel(Pixels { x: -6.0, y: -4.0 });
     assert_eq!((moved.x, moved.y), (6.0, 4.0));
     assert_eq!(page.lines, 0);
+}
+
+#[test]
+fn a_swipe_down_at_a_slant_scrolls_what_a_straight_one_does() {
+    // 49 degrees off, over a page that only scrolls down.
+    let slanted = Pixels { x: -46.0, y: -40.0 };
+    for swipe in [SWIPE_DOWN, slanted] {
+        let mut page = Page::new(&LONG);
+        page.is_sideways = false;
+        page.cursor = ABOVE;
+
+        // The editor is under the pointer once the page moved 100px.
+        for _ in 0..4 {
+            assert_eq!(page.wheel(swipe), Vector::new(0.0, 40.0), "{swipe:?}");
+        }
+        assert_eq!(page.lines, 0);
+
+        // Begun over it, the editor has the swipe.
+        page.rest();
+        assert_eq!(page.wheel(swipe), Vector::ZERO, "{swipe:?}");
+        assert!(page.lines > 0, "{swipe:?}");
+    }
 }
 
 #[test]
