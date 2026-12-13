@@ -157,8 +157,16 @@ where
         delegate!(self, renderer, renderer.start_cached_draw(key, bounds));
     }
 
-    fn end_cached_draw(&mut self) {
-        delegate!(self, renderer, renderer.end_cached_draw());
+    fn end_cached_draw(&mut self) -> bool {
+        delegate!(self, renderer, renderer.end_cached_draw())
+    }
+
+    fn is_cached(&self, key: u64) -> bool {
+        delegate!(self, renderer, renderer.is_cached(key))
+    }
+
+    fn keep_cached(&mut self, key: u64) {
+        delegate!(self, renderer, renderer.keep_cached(key));
     }
 
     fn draw_cached(&mut self, key: u64, bounds: Rectangle, opacity: f32) {

@@ -548,6 +548,31 @@ impl Groups {
                 .any(|open| matches!(open, Open::Composite { .. } | Open::Picture { .. }))
     }
 
+    /// The closed groups whose layers are all in `layers`, with their indices
+    /// counted from its start, to draw those layers again on their own.
+    pub fn within(&self, layers: std::ops::Range<usize>) -> Self {
+        let mut within = Self::new();
+        within.regions = self
+            .regions
+            .iter()
+            .filter(|region| region.start >= layers.start && region.end <= layers.end)
+            .map(|region| Region {
+                start: region.start - layers.start,
+                end: region.end - layers.start,
+                ..*region
+            })
+            .collect();
+        if within
+            .regions
+            .iter()
+            .any(|region| region.picture().is_some())
+            && let Some(pictures) = within.pictures.get_mut()
+        {
+            pictures.all = self.pictures().to_vec();
+        }
+        within
+    }
+
     /// Forgets every group, for a new frame.
     pub fn clear(&mut self) {
         self.open.clear();
