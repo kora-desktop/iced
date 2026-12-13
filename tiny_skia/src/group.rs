@@ -5,6 +5,8 @@ use crate::core::renderer::Blend;
 use crate::core::{Point, Rectangle, Size, Transformation};
 use crate::graphics::group::{Homography, Picture, inside};
 
+use std::ops::Range;
+
 /// A pixmap a group draws into, and the mask that clips its layers.
 #[derive(Debug)]
 pub struct Canvas {
@@ -159,6 +161,23 @@ pub fn composite(
     };
     let target = target.data_mut();
 
+    if let Some(at) = aligned
+        && picture.blend == Blend::Normal
+        && outline.is_none()
+    {
+        put(
+            target,
+            width,
+            columns,
+            rows,
+            &source,
+            at,
+            picture.opacity,
+            mask,
+        );
+        return;
+    }
+
     for y in rows {
         for x in columns.clone() {
             let at = y * width + x;
@@ -172,10 +191,13 @@ pub fn composite(
             if picture.blend == Blend::Mask {
                 // Outside a rounded clip, nothing is masked.
                 let color = sampler.sample(&source, x, y);
+                if color[3] >= 255.0 && picture.opacity >= 1.0 {
+                    continue;
+                }
                 let covered = mask.map_or(1.0, |mask| f32::from(mask[at]) / 255.0);
                 let keep = 1.0 - covered * (1.0 - color[3] / 255.0 * picture.opacity);
                 for value in &mut target[at * 4..at * 4 + 4] {
-                    *value = (f32::from(*value) * keep).round() as u8;
+                    *value = crate::filter::round(f32::from(*value) * keep) as u8;
                 }
                 continue;
             }
@@ -192,6 +214,55 @@ pub fn composite(
                     mode => blend(target, color, mode),
                 }
             }
+        }
+    }
+}
+
+/// Puts a picture whose corner lands at `left` and `top` over the pixels in `columns` and
+/// `rows`, where `mask` lets it through.
+fn put(
+    target: &mut [u8],
+    width: usize,
+    columns: Range<usize>,
+    rows: Range<usize>,
+    source: &Source<'_>,
+    (left, top): (i32, i32),
+    opacity: f32,
+    mask: Option<&[u8]>,
+) {
+    let within = |range: Range<usize>, from: i32, length: i32| {
+        let start = range.start.max(from.max(0) as usize);
+        let end = range.end.min((from + length).max(0) as usize);
+        start..end.max(start)
+    };
+    let columns = within(columns, left, source.width);
+    if columns.is_empty() {
+        return;
+    }
+
+    for y in within(rows, top, source.height) {
+        let from =
+            (y as i32 - top) as usize * source.stride + (columns.start as i32 - left) as usize;
+        let at = y * width + columns.start;
+        let pixels = source.data[from * 4..][..columns.len() * 4].chunks_exact(4);
+        let target = target[at * 4..][..columns.len() * 4].chunks_exact_mut(4);
+
+        for (x, (pixel, out)) in pixels.zip(target).enumerate() {
+            let opacity = match mask {
+                Some(mask) => opacity * (f32::from(mask[at + x]) / 255.0),
+                None => opacity,
+            };
+            if pixel[3] == 0 || opacity <= 0.0 {
+                continue;
+            }
+            if pixel[3] == 255 && opacity == 1.0 {
+                out.copy_from_slice(pixel);
+                continue;
+            }
+            over(
+                out,
+                [pixel[0], pixel[1], pixel[2], pixel[3]].map(|c| f32::from(c) * opacity),
+            );
         }
     }
 }
@@ -305,7 +376,7 @@ impl Source<'_> {
 fn over(target: &mut [u8], color: [f32; 4]) {
     let keep = 1.0 - color[3] / 255.0;
     for (out, value) in target.iter_mut().zip(color) {
-        *out = (value + f32::from(*out) * keep).round().min(255.0) as u8;
+        *out = crate::filter::round(value + f32::from(*out) * keep).min(255.0) as u8;
     }
 }
 
