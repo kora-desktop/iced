@@ -488,7 +488,9 @@ impl State {
                 by: (at.x as i32 - extent.x as i32, at.y as i32 - extent.y as i32),
             };
             let _ = self.drawn.insert(batch.as_ptr() as usize, Some(drawn));
-            plans.resize_with(page + 2, Vec::new);
+            if plans.len() < page + 2 {
+                plans.resize_with(page + 2, Vec::new);
+            }
             plans[page + 1].push((start, batch, bounds, drawn));
         }
 
