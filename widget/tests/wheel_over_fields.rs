@@ -237,12 +237,13 @@ fn a_touchpads_momentum_past_the_text_does_not_move_the_page() {
 fn a_page_at_its_end_leaves_the_next_scroll_to_the_text() {
     for down in [DOWN, SWIPE_DOWN] {
         let mut page = Page::new(&LONG);
-        page.below = 100;
+        page.below = 200;
         page.cursor = ABOVE;
         assert!(page.wheel(down).y > 0.0, "{down:?}");
+        while page.wheel(down).y > 0.0 {}
 
-        page.cursor = EDITOR;
-        assert_eq!(page.wheel(down), Vector::ZERO);
+        // The editor slid under the pointer.
+        assert!(page.offset.y > 100.0 && page.offset.y < 200.0);
         assert_eq!(page.lines, 0, "{down:?}");
 
         page.rest();
@@ -255,8 +256,9 @@ fn a_page_at_its_end_leaves_the_next_scroll_to_the_text() {
 fn a_swipe_that_drifts_sideways_stays_with_the_page() {
     let mut page = Page::new(&LONG);
     page.cursor = ABOVE;
-    assert!(page.wheel(SWIPE_DOWN).y > 0.0);
-    page.cursor = EDITOR;
+    while page.offset.y < 120.0 {
+        assert!(page.wheel(SWIPE_DOWN).y > 0.0);
+    }
 
     let moved = page.wheel(Pixels { x: -6.0, y: -4.0 });
     assert_eq!((moved.x, moved.y), (6.0, 4.0));
