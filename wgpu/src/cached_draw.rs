@@ -13,13 +13,15 @@ use crate::graphics::cached::{self, Live, Take};
 use crate::graphics::stretch::Stretch;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use wgpu::util::DeviceExt;
 
 /// Captured content, placed on a frame.
 #[derive(Debug, Clone)]
 pub struct Cached {
-    pub content: Arc<Content>,
+    /// Held by the [`State`] while a frame draws it. What is kept of past frames, to compare
+    /// the next with, does not keep its texture.
+    pub content: Weak<Content>,
     /// Where the captured bounds land, in logical pixels of the frame.
     pub target: Rectangle,
     pub opacity: f32,
@@ -34,7 +36,7 @@ impl Cached {
 
 impl PartialEq for Cached {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.content, &other.content)
+        Weak::ptr_eq(&self.content, &other.content)
             && self.target == other.target
             && self.opacity == other.opacity
     }
@@ -331,16 +333,17 @@ impl Pipeline {
         clip: &crate::quad::Clip,
         viewport: &Viewport,
     ) -> Option<Placed> {
-        let picture = cached.content.picture().clone()?;
+        let content = cached.content.upgrade()?;
+        let picture = content.picture().clone()?;
         if !picture.drawn {
             return None;
         }
-        let pixels = cached::pixels(cached.content.area, picture.scale_factor)
+        let pixels = cached::pixels(content.area, picture.scale_factor)
             .intersection(&Rectangle::<f32>::from(Rectangle::with_size(picture.size)))?;
         let land = cached::land(
             pixels,
             picture.scale_factor,
-            cached.content.area,
+            content.area,
             cached.target,
             viewport.scale_factor(),
         );
@@ -448,8 +451,6 @@ impl Capture {
 #[derive(Debug)]
 pub struct Open {
     pub key: u64,
-    /// The bounds to place a capture taken apart at, in the lengths of its place.
-    pub bounds: Rectangle,
     /// The captured bounds, in logical pixels of the texture.
     pub area: Rectangle,
     pub start_layer: usize,
@@ -473,13 +474,15 @@ pub struct State {
     captures: Vec<Capture>,
     open: Vec<Open>,
     kept: HashMap<u64, Kept>,
+    /// What this frame drew before it captured something else under the same key.
+    replaced: Vec<Arc<Content>>,
     live: Live,
 }
 
 #[derive(Debug)]
 struct Kept {
     content: Arc<Content>,
-    /// Whether this frame captured or drew it.
+    /// Whether this frame captured, drew or kept it.
     used: bool,
 }
 
@@ -502,16 +505,15 @@ impl State {
     /// Ends the capture started last, and says whether its content is on the frame.
     pub fn end(&mut self) -> Option<(Open, bool)> {
         let open = self.open.pop()?;
-        self.live.record(open.key, open.target, open.blurs);
+        let drawn = self.live.end(open.key, open.target, open.take, open.blurs);
         if open.take == Take::Live {
             let _ = self.get(open.key);
         }
-        let drawn = !(open.blurs && open.is_apart());
         Some((open, drawn))
     }
 
     /// How to take the content of `key`; see [`Live::take`].
-    pub fn take(&self, key: u64, target: Rectangle, apart: Option<Transformation>) -> Take {
+    pub fn take(&mut self, key: u64, target: Rectangle, apart: Option<Transformation>) -> Take {
         self.live.take(key, target, apart)
     }
 
@@ -524,10 +526,12 @@ impl State {
 
     /// Keeps the layers from the start of `open` up to `end_layer` under its key.
     pub fn keep(&mut self, open: &Open, end_layer: usize) {
+        let replaced = self.kept.remove(&open.key);
+        if let Some(kept) = replaced.as_ref().filter(|kept| kept.used) {
+            self.replaced.push(Arc::clone(&kept.content));
+        }
         // A texture that nothing draws any more is drawn over.
-        let picture = self
-            .kept
-            .remove(&open.key)
+        let picture = replaced
             .and_then(|kept| Arc::try_unwrap(kept.content).ok())
             .and_then(|content| {
                 content
@@ -564,10 +568,23 @@ impl State {
     }
 
     /// The capture of `key`, to place on this frame.
-    pub fn get(&mut self, key: u64) -> Option<Arc<Content>> {
+    pub fn get(&mut self, key: u64) -> Option<Weak<Content>> {
         let kept = self.kept.get_mut(&key)?;
         kept.used = true;
-        Some(Arc::clone(&kept.content))
+        Some(Arc::downgrade(&kept.content))
+    }
+
+    /// Keeps the capture of `key`, if there is one, for another frame.
+    pub fn keep_alive(&mut self, key: u64) {
+        if let Some(kept) = self.kept.get_mut(&key) {
+            kept.used = true;
+        }
+        self.live.keep(key);
+    }
+
+    /// Frees the captures that the frame, now complete, does not use.
+    pub fn trim(&mut self) {
+        self.kept.retain(|_, kept| kept.used);
     }
 
     /// Whether a capture starts in the layers `start..=end`.
@@ -597,6 +614,7 @@ impl State {
     /// Starts a frame, and frees the captures that the last one neither took nor drew.
     pub fn next_frame(&mut self) {
         self.open.clear();
+        self.replaced.clear();
         self.live.next_frame();
         // One whose frame was never drawn holds nothing.
         for capture in self.captures.drain(..) {

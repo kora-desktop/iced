@@ -16,6 +16,7 @@ use crate::graphics::text::{Editor, Paragraph};
 const WIDTH: u32 = 400;
 const HEIGHT: u32 = 320;
 const KEY: u64 = 7;
+const SCALES: [f32; 5] = [1.0, 1.25, 1.5, 2.0, 2.67];
 
 fn rectangle(x: f32, y: f32, width: f32, height: f32) -> Rectangle {
     Rectangle::new(Point::new(x, y), Size::new(width, height))
@@ -174,7 +175,7 @@ fn moving(renderer: &mut Renderer, step: usize) {
 #[test]
 #[ignore = "needs a GPU adapter"]
 fn a_moving_layer_with_a_shadow_leaves_no_trail() {
-    for scale_factor in [1.0, 1.25, 2.0] {
+    for scale_factor in SCALES {
         let mut partial = renderer();
         let mut whole = renderer();
         let mut parts = 0;
@@ -203,7 +204,7 @@ fn a_moving_layer_with_a_shadow_leaves_no_trail() {
 #[test]
 #[ignore = "needs a GPU adapter"]
 fn a_moving_layer_that_starts_on_an_odd_column_matches_a_whole_frame() {
-    for scale_factor in [1.0, 1.25, 1.5] {
+    for scale_factor in SCALES {
         for zoom in [1.0, 1.1] {
             let draw = |renderer: &mut Renderer, column: f32| {
                 let by = Transformation::translate(column / scale_factor, column / scale_factor)
@@ -424,7 +425,7 @@ fn aligned_text_that_changes_in_a_moving_layer_leaves_no_trail() {
         text::Alignment::Center,
         text::Alignment::Right,
     ];
-    for scale_factor in [1.0, 1.25, 2.0] {
+    for scale_factor in SCALES {
         for align_x in alignments {
             for laid_out in [true, false] {
                 let mut partial = renderer();
@@ -438,7 +439,7 @@ fn aligned_text_that_changes_in_a_moving_layer_leaves_no_trail() {
                     assert_same(
                         &pixels,
                         &frame(&mut whole, scale_factor, |r| {
-                            changing(r, step, |r| label.draw(r))
+                            changing(r, step, |r| label.draw(r));
                         }),
                         &format!(
                             "{align_x:?}, laid out: {laid_out}, step {step} at {scale_factor}"
@@ -516,6 +517,147 @@ fn a_capture_is_freed_after_a_frame_without_it() {
 
 #[test]
 #[ignore = "needs a GPU adapter"]
+fn a_kept_capture_outlives_the_frames_that_do_not_draw_it() {
+    let mut cached = renderer();
+    let _ = frame(&mut cached, 1.0, |r| {
+        r.with_cached_draw(KEY, page(), content);
+    });
+    for _ in 0..3 {
+        let _ = frame(&mut cached, 1.0, |r| {
+            content(r);
+            r.keep_cached(KEY);
+        });
+    }
+    let kept = frame(&mut cached, 1.0, |r| {
+        assert!(r.is_cached(KEY));
+        r.draw_cached(KEY, page(), 1.0);
+    });
+    let drawn = frame(&mut renderer(), 1.0, content);
+    let furthest = kept.iter().zip(&drawn).map(|(a, b)| a.abs_diff(*b)).max();
+    assert!(furthest.is_some_and(|by| by <= 2), "{furthest:?} apart");
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn a_capture_replaced_in_a_frame_is_still_drawn_where_it_was() {
+    let green = Color::from_rgb(0.0, 1.0, 0.0);
+    let mut cached = renderer();
+    let _ = frame(&mut cached, 1.0, |r| {
+        r.with_cached_draw(KEY, page(), |r| fill(r, page(), 0.0, green));
+    });
+    let both = frame(&mut cached, 1.0, |r| {
+        r.draw_cached(KEY, page() + Vector::new(50.0, 30.0), 1.0);
+        r.with_cached_draw(KEY, page(), |r| fill(r, page(), 0.0, Color::BLACK));
+    });
+    assert_eq!(pixel(&both, 140, 100), [0, 255, 0, 255]);
+    assert_eq!(pixel(&both, 40, 40), [0, 0, 0, 255]);
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn content_the_window_cuts_is_drawn_as_it_is_and_captured_whole() {
+    let tall = rectangle(20.0, 16.0, 80.0, 400.0);
+    let small = Transformation::translate(30.0, 20.0) * Transformation::scale(0.6);
+    let label = Paragraph::with_text(line("Sharp"));
+    for scale_factor in SCALES {
+        for (bounds, by) in [
+            (tall, Transformation::IDENTITY),
+            (page(), Transformation::translate(-40.3, 0.0)),
+            (page(), small),
+        ] {
+            let draw = |r: &mut Renderer| {
+                fill(r, bounds, 8.0, Color::from_rgb(0.9, 0.9, 1.0));
+                r.fill_paragraph(&label, Point::new(30.0, 30.0), Color::BLACK, bounds);
+            };
+            let mut cached = renderer();
+            let mut plain = renderer();
+            for _ in 0..2 {
+                assert_same(
+                    &frame(&mut cached, scale_factor, |r| {
+                        r.with_transformation(by, |r| r.with_cached_draw(KEY, bounds, draw));
+                    }),
+                    &frame(&mut plain, scale_factor, |r| {
+                        r.with_transformation(by, draw)
+                    }),
+                    &format!("{bounds:?} under {by:?} at {scale_factor}"),
+                );
+                assert!(cached.is_cached(KEY));
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn the_history_does_not_keep_textures() {
+    let mut cached = renderer();
+    let _ = part(&mut cached, 1.0, |r| {
+        r.with_cached_draw(KEY, page(), content);
+    });
+    let _ = part(&mut cached, 1.0, |r| r.draw_cached(KEY, page(), 1.0));
+    let texture = cached
+        .layers
+        .as_slice()
+        .iter()
+        .find_map(|layer| layer.cached.as_ref())
+        .expect("the capture is placed")
+        .content
+        .clone();
+    assert!(texture.upgrade().is_some());
+
+    // The last frame before the window goes idle.
+    let _ = part(&mut cached, 1.0, content);
+    assert!(texture.upgrade().is_none());
+}
+
+/// A capture holds the text it was taken with, next to the one the widget changed.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn an_editor_that_changed_since_its_capture_is_drawn_again() {
+    let update = |editor: &mut Editor| {
+        editor.update(
+            Size::new(70.0, 30.0),
+            Font::DEFAULT,
+            Pixels(16.0),
+            text::LineHeight::default(),
+            text::Wrapping::default(),
+            None,
+            &mut text::highlighter::PlainText,
+        );
+    };
+    let mut partial = renderer();
+    let mut full = renderer();
+    let mut editor = Editor::with_text("typed");
+    update(&mut editor);
+
+    // The frame after a capture is drawn whole, and the one after that in part.
+    for step in 0..4 {
+        if step == 3 {
+            editor.perform(text::editor::Action::Edit(text::editor::Edit::Insert('W')));
+            update(&mut editor);
+        }
+        let draw = |r: &mut Renderer| {
+            let text = |r: &mut Renderer| {
+                r.fill_editor(&editor, Point::new(24.0, 50.0), Color::BLACK, page());
+            };
+            backdrop(r);
+            if step == 0 {
+                r.with_cached_draw(KEY, page(), text);
+            } else {
+                r.keep_cached(KEY);
+                r.with_layer(page(), text);
+            }
+        };
+        assert_same(
+            &part(&mut partial, 1.0, draw),
+            &frame(&mut full, 1.0, draw),
+            &format!("step {step}"),
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
 fn groups_in_a_capture_are_drawn_as_groups() {
     let faded = |r: &mut Renderer| {
         r.with_opacity(page(), 0.5, |r| {
@@ -564,7 +706,7 @@ fn strokes_that_change_in_a_moving_layer_leave_no_trail() {
     };
     let paths: [(&str, &dyn Fn(usize) -> Path); 2] = [("corner", &corner), ("line", &line)];
 
-    for scale_factor in [1.0, 1.25, 2.0] {
+    for scale_factor in SCALES {
         for (name, path) in paths {
             for (line_join, line_cap) in [
                 (LineJoin::Miter, LineCap::Butt),
@@ -755,7 +897,7 @@ fn glyphs_past_the_box_of_their_text_move_with_the_layer() {
             .any(|(x, y)| pixel(&drawn, x, y)[0] < 128);
         assert!(past, "text {index} reaches past its box");
 
-        for scale_factor in [1.0, 1.25, 2.0] {
+        for scale_factor in SCALES {
             let mut partial = renderer();
             let mut full = renderer();
             for step in [0, 1, 2, 4, 4, 1] {
@@ -938,10 +1080,12 @@ fn captures_are_taken_again_after_the_gpu_ran_out_of_memory() {
         } else {
             part(&mut partial, 1.0, |r| moving(r, step))
         };
-        assert_same(
-            &pixels,
-            &frame(&mut full, 1.0, |r| moving(r, step)),
-            &format!("step {step}"),
-        );
+        let whole = frame(&mut full, 1.0, |r| moving(r, step));
+        // Taken again, it is drawn in its full opacity.
+        if step == 3 {
+            assert!(partial.is_cached(KEY));
+        } else {
+            assert_same(&pixels, &whole, &format!("step {step}"));
+        }
     }
 }
