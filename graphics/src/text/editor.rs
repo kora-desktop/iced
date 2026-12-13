@@ -64,12 +64,27 @@ impl Editor {
             .expect("Editor should always be initialized")
     }
 
-    fn with_internal_mut<T>(&mut self, f: impl FnOnce(&mut Internal) -> T) -> T {
+    /// Takes the contents to change them. A renderer that holds on to them for a cached
+    /// layer keeps what it captured.
+    fn take_internal(&mut self) -> Internal {
         let editor = self.0.take().expect("Editor should always be initialized");
 
-        // TODO: Handle multiple strong references somehow
-        let mut internal =
-            Arc::try_unwrap(editor).expect("Editor cannot have multiple strong references");
+        Arc::try_unwrap(editor).unwrap_or_else(|shared| Internal {
+            editor: shared.editor.clone(),
+            selection: RwLock::default(),
+            font: shared.font,
+            letter_spacing_px: shared.letter_spacing_px,
+            letter_spacing: shared.letter_spacing,
+            bounds: shared.bounds,
+            topmost_line_changed: shared.topmost_line_changed,
+            hint: shared.hint,
+            hint_factor: shared.hint_factor,
+            version: shared.version,
+        })
+    }
+
+    fn with_internal_mut<T>(&mut self, f: impl FnOnce(&mut Internal) -> T) -> T {
+        let mut internal = self.take_internal();
 
         // Clear cursor cache
         let _ = internal
@@ -845,10 +860,7 @@ impl editor::Editor for Editor {
             return;
         }
 
-        let editor = self.0.take().expect("Editor should always be initialized");
-
-        let mut internal =
-            Arc::try_unwrap(editor).expect("Editor cannot have multiple strong references");
+        let mut internal = self.take_internal();
 
         let mut font_system = text::font_system().write().expect("Write font system");
 

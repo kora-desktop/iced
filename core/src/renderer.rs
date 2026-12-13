@@ -486,14 +486,18 @@ pub trait Renderer {
     /// Starts recording a cached draw region.
     ///
     /// All primitives drawn until [`end_cached_draw`](Self::end_cached_draw) is called
-    /// will be rendered normally AND captured to a persistent offscreen texture keyed
-    /// by `key`. The cached texture can later be replayed via [`draw_cached`](Self::draw_cached)
-    /// without re-executing draw calls.
+    /// are drawn as usual AND captured under `key`. [`draw_cached`](Self::draw_cached)
+    /// then draws the capture again, moved, scaled, clipped or faded, without running
+    /// the draw calls.
     ///
-    /// This is used for crossfade transitions: on each non-transitioning frame the
-    /// content is rendered + cached. When a transition starts, the cached texture
-    /// represents the "old" page and can be composited at decreasing opacity while
-    /// the new page fades in.
+    /// This is for content that moves or fades as one: draw it like this in the frame the
+    /// motion starts, and with [`draw_cached`](Self::draw_cached) in the frames after.
+    ///
+    /// The capture is the whole of `bounds`, even where the current layer or the window
+    /// cuts it, so a page can be captured while it is still outside the window. It is at
+    /// least as sharp as `bounds` drawn unscaled, unless they are larger than the window and
+    /// shrunk to fit it. What reaches outside `bounds`, such as a
+    /// shadow, is not captured: widen `bounds` to hold it, or draw it on its own.
     ///
     /// # Arguments
     /// * `key` - Stable identifier for this cached surface (unique per widget instance)
@@ -501,10 +505,6 @@ pub trait Renderer {
     fn start_cached_draw(&mut self, _key: u64, _bounds: Rectangle) {}
 
     /// Ends recording the current cached draw region.
-    ///
-    /// The captured layers are rendered to the persistent texture identified by the
-    /// key provided to [`start_cached_draw`](Self::start_cached_draw), and then
-    /// composited to the main render target at full opacity.
     fn end_cached_draw(&mut self) {}
 
     /// Draws content while caching it for later replay.
@@ -517,18 +517,31 @@ pub trait Renderer {
         self.end_cached_draw();
     }
 
-    /// Composites a previously cached texture at the given opacity.
+    /// Whether [`draw_cached`](Self::draw_cached) has content to draw for `key`.
     ///
-    /// Draws the content that was captured by a previous
-    /// [`start_cached_draw`](Self::start_cached_draw)/[`end_cached_draw`](Self::end_cached_draw)
-    /// pair with the same `key`. The cached texture is composited with the given opacity
-    /// (0.0 = transparent, 1.0 = fully opaque).
+    /// When this is `false`, draw the content with
+    /// [`with_cached_draw`](Self::with_cached_draw). It always is for a renderer that
+    /// cannot capture. A capture that a frame neither draws nor takes again may be freed.
+    fn is_cached(&self, _key: u64) -> bool {
+        false
+    }
+
+    /// Draws the content captured under `key` as one picture.
     ///
-    /// Returns silently if no cached content exists for the given key.
+    /// The captured bounds land on `bounds`, under the current transformation and cut by
+    /// the current layer, rounded corners included. So this moves a captured page:
+    ///
+    /// ```ignore
+    /// renderer.with_translation(offset, |renderer| {
+    ///     renderer.draw_cached(key, bounds, 1.0);
+    /// });
+    /// ```
+    ///
+    /// Draws nothing if [`is_cached`](Self::is_cached) is `false`.
     ///
     /// # Arguments
     /// * `key` - The identifier used in the corresponding `start_cached_draw` call
-    /// * `bounds` - The logical bounds at which to composite the cached content
+    /// * `bounds` - The logical bounds the captured bounds land on
     /// * `opacity` - Opacity for compositing (0.0 to 1.0)
     fn draw_cached(&mut self, _key: u64, _bounds: Rectangle, _opacity: f32) {}
 
