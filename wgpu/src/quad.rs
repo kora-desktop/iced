@@ -718,6 +718,37 @@ fn area(quad: &Quad) -> Rectangle {
     at.expand(1.0)
 }
 
+/// A quad of a [`Batch`].
+#[derive(Clone, Copy)]
+enum Drawn<'a> {
+    Solid(&'a Solid),
+    Gradient(Kind, &'a Gradient),
+    Panel(&'a (Panel, bool)),
+}
+
+impl Drawn<'_> {
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Solid(a), Self::Solid(b)) => bytemuck::bytes_of(*a) == bytemuck::bytes_of(*b),
+            (Self::Gradient(kind_a, a), Self::Gradient(kind_b, b)) => {
+                kind_a == kind_b
+                    && a.gradient == b.gradient
+                    && bytemuck::bytes_of(&a.quad) == bytemuck::bytes_of(&b.quad)
+            }
+            (Self::Panel(a), Self::Panel(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    fn area(&self) -> Rectangle {
+        match self {
+            Self::Solid(solid) => area(&solid.quad),
+            Self::Gradient(_, gradient) => area(&gradient.quad),
+            Self::Panel((panel, _)) => panel.bounds.expand(1.0),
+        }
+    }
+}
+
 /// A group of [`Quad`]s rendered together.
 #[derive(Default, Debug, Clone)]
 pub struct Batch {
@@ -872,28 +903,30 @@ impl Batch {
     /// Adds where the quads that differ between `previous` and `current` draw, in the
     /// layer's lengths, to `damage`.
     pub fn damage(previous: &Self, current: &Self, damage: &mut Vec<Rectangle>) {
-        if previous.order != current.order {
-            damage.extend(previous.areas().chain(current.areas()));
-            return;
-        }
+        crate::graphics::damage::changes(
+            &previous.drawn().collect::<Vec<_>>(),
+            &current.drawn().collect::<Vec<_>>(),
+            Drawn::same,
+            |drawn| damage.push(drawn.area()),
+        );
+    }
 
-        for (a, b) in previous.solids.iter().zip(&current.solids) {
-            if bytemuck::bytes_of(a) != bytemuck::bytes_of(b) {
-                damage.extend([area(&a.quad), area(&b.quad)]);
-            }
-        }
-        for (a, b) in previous.gradients.iter().zip(&current.gradients) {
-            if a.gradient != b.gradient
-                || bytemuck::bytes_of(&a.quad) != bytemuck::bytes_of(&b.quad)
-            {
-                damage.extend([area(&a.quad), area(&b.quad)]);
-            }
-        }
-        if let (Some(a), Some(b)) = (previous.panels.get(), current.panels.get()) {
-            for ((a, _), (b, _)) in a.iter().zip(b).filter(|(a, b)| a != b) {
-                damage.extend([a.bounds.expand(1.0), b.bounds.expand(1.0)]);
-            }
-        }
+    /// Each quad, in the order they are drawn.
+    fn drawn(&self) -> impl Iterator<Item = Drawn<'_>> {
+        let mut solids = self.solids.iter();
+        let mut gradients = self.gradients.iter();
+        let mut panels = self.panels.get().into_iter().flatten();
+
+        self.order
+            .iter()
+            .flat_map(|&(kind, count)| std::iter::repeat_n(kind, count))
+            .filter_map(move |kind| match kind {
+                Kind::Solid => solids.next().map(Drawn::Solid),
+                Kind::Gradient | Kind::CssGradient => gradients
+                    .next()
+                    .map(|gradient| Drawn::Gradient(kind, gradient)),
+                Kind::Panel => panels.next().map(Drawn::Panel),
+            })
     }
 
     /// Where each quad can draw, in the layer's lengths.
