@@ -179,7 +179,7 @@ impl Found {
         let touches = |other: &Rectangle| other.expand(1.0).intersects(&area);
         let near = self.0.iter().rposition(touches);
 
-        match near.or((self.0.len() == MOST).then(|| MOST - 1)) {
+        match near.or((self.0.len() == MOST).then_some(MOST - 1)) {
             Some(index) => self.0[index] = self.0[index].union(&area),
             None => self.0.push(area),
         }

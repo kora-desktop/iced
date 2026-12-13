@@ -8,6 +8,7 @@ use crate::graphics::mesh::{self, Mesh};
 
 use rustc_hash::FxHashMap;
 use std::collections::hash_map;
+use std::ops::Range;
 use std::sync::{Arc, Weak};
 
 const INITIAL_INDEX_COUNT: usize = 1_000;
@@ -137,6 +138,7 @@ impl Storage {
         belt: &mut wgpu::util::StagingBelt,
         solid: &solid::Pipeline,
         gradient: &gradient::Pipeline,
+        staged: &mut Staged,
         cache: &mesh::Cache,
         new_transformation: Transformation,
     ) {
@@ -148,15 +150,11 @@ impl Storage {
                     && (upload.version != cache.version()
                         || upload.transformation != new_transformation)
                 {
-                    upload.layer.prepare(
-                        device,
-                        encoder,
-                        belt,
-                        solid,
-                        gradient,
-                        cache.batch(),
-                        new_transformation,
-                    );
+                    upload.layer.draws.clear();
+                    staged.stage(&mut upload.layer.draws, cache.batch(), new_transformation);
+                    upload
+                        .layer
+                        .upload(device, encoder, belt, solid, gradient, staged);
 
                     upload.batch = cache.downgrade();
                     upload.version = cache.version();
@@ -166,15 +164,8 @@ impl Storage {
             hash_map::Entry::Vacant(entry) => {
                 let mut layer = Layer::new(device, solid, gradient);
 
-                layer.prepare(
-                    device,
-                    encoder,
-                    belt,
-                    solid,
-                    gradient,
-                    cache.batch(),
-                    new_transformation,
-                );
+                staged.stage(&mut layer.draws, cache.batch(), new_transformation);
+                layer.upload(device, encoder, belt, solid, gradient, staged);
 
                 let _ = entry.insert(Upload {
                     layer,
@@ -207,10 +198,15 @@ pub struct Pipeline {
 
 pub struct State {
     msaa: Option<msaa::State>,
-    layers: Vec<Layer>,
-    prepare_layer: usize,
+    /// The meshes recorded for this frame, all in the same buffers.
+    fresh: Option<Layer>,
+    /// The meshes of this frame not sent to the device yet.
+    staged: Staged,
+    /// The first mesh of each group in `fresh`.
+    groups: Vec<usize>,
+    cached: Staged,
     storage: Storage,
-    /// The first prepared layer of each batch this frame, by the address of its items.
+    /// The first prepared group of each batch this frame, by the address of its items.
     starts: FxHashMap<usize, usize>,
     /// Where each batch drawn ahead is this frame, if it draws at all.
     drawn: FxHashMap<usize, Option<Drawn>>,
@@ -235,8 +231,10 @@ impl State {
                 .msaa
                 .as_ref()
                 .map(|pipeline| msaa::State::new(device, pipeline)),
-            layers: Vec::new(),
-            prepare_layer: 0,
+            fresh: None,
+            staged: Staged::default(),
+            groups: Vec::new(),
+            cached: Staged::default(),
             storage: Storage::new(),
             starts: FxHashMap::default(),
             drawn: FxHashMap::default(),
@@ -270,7 +268,7 @@ impl State {
 
         let _ = self
             .starts
-            .insert(items.as_ptr() as usize, self.prepare_layer);
+            .insert(items.as_ptr() as usize, self.groups.len());
 
         for item in items {
             match item {
@@ -278,23 +276,13 @@ impl State {
                     transformation,
                     meshes,
                 } => {
-                    if self.layers.len() <= self.prepare_layer {
-                        self.layers
-                            .push(Layer::new(device, &pipeline.solid, &pipeline.gradient));
-                    }
+                    let fresh = self.fresh.get_or_insert_with(|| {
+                        Layer::new(device, &pipeline.solid, &pipeline.gradient)
+                    });
 
-                    let layer = &mut self.layers[self.prepare_layer];
-                    layer.prepare(
-                        device,
-                        encoder,
-                        belt,
-                        &pipeline.solid,
-                        &pipeline.gradient,
-                        meshes,
-                        projection * *transformation,
-                    );
-
-                    self.prepare_layer += 1;
+                    self.groups.push(fresh.draws.len());
+                    self.staged
+                        .stage(&mut fresh.draws, meshes, projection * *transformation);
                 }
                 Item::Cached {
                     transformation,
@@ -306,11 +294,32 @@ impl State {
                         belt,
                         &pipeline.solid,
                         &pipeline.gradient,
+                        &mut self.cached,
                         cache,
                         projection * *transformation,
                     );
                 }
             }
+        }
+    }
+
+    /// Sends the meshes recorded for this frame to the device, once every batch is prepared.
+    pub fn upload(
+        &mut self,
+        pipeline: &Pipeline,
+        device: &wgpu::Device,
+        belt: &mut wgpu::util::StagingBelt,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        if let Some(fresh) = &mut self.fresh {
+            fresh.upload(
+                device,
+                encoder,
+                belt,
+                &pipeline.solid,
+                &pipeline.gradient,
+                &mut self.staged,
+            );
         }
     }
 
@@ -493,10 +502,10 @@ impl State {
                         1.0,
                     );
                 }
-                for (layer, meshes, transformation) in
+                for (prepared, meshes, transformation) in
                     self.items(start, batch, screen_transformation)
                 {
-                    layer.render(
+                    prepared.render(
                         &pipeline.solid,
                         &pipeline.gradient,
                         meshes,
@@ -551,7 +560,7 @@ impl State {
     }
 
     /// Draws a batch inside `render_pass`, which draws on `target`, when it was
-    /// drawn ahead or needs no MSAA. Returns how many prepared layers it used, or
+    /// drawn ahead or needs no MSAA. Returns how many prepared groups it used, or
     /// `None` when it needs `render`.
     pub fn render_in_pass(
         &self,
@@ -588,11 +597,11 @@ impl State {
                     size.height as f32,
                 )));
 
-                for (layer, meshes, transformation) in bounds
+                for (prepared, meshes, transformation) in bounds
                     .into_iter()
                     .flat_map(|_| self.items(start, batch, screen_transformation))
                 {
-                    layer.render(
+                    prepared.render(
                         &pipeline.solid,
                         &pipeline.gradient,
                         meshes,
@@ -610,22 +619,27 @@ impl State {
         Some(groups(batch))
     }
 
-    /// The prepared layers and meshes of a batch.
+    /// The meshes of a batch, and where each item's are.
     fn items<'a>(
         &'a self,
         start: usize,
         batch: &'a Batch,
         screen_transformation: Transformation,
-    ) -> impl Iterator<Item = (&'a Layer, &'a [Mesh], Transformation)> + 'a {
-        let mut layer = start;
+    ) -> impl Iterator<Item = (Prepared<'a>, &'a [Mesh], Transformation)> + 'a {
+        let mut group = start;
 
         batch.iter().filter_map(move |item| match item {
             Item::Group {
                 transformation,
                 meshes,
             } => {
-                let prepared = &self.layers[layer];
-                layer += 1;
+                let layer = self.fresh.as_ref()?;
+                let start = self.groups[group];
+                let prepared = Prepared {
+                    layer,
+                    draws: &layer.draws[start..start + meshes.len()],
+                };
+                group += 1;
 
                 Some((
                     prepared,
@@ -640,7 +654,10 @@ impl State {
                 let upload = self.storage.get(cache)?;
 
                 Some((
-                    &upload.layer,
+                    Prepared {
+                        layer: &upload.layer,
+                        draws: &upload.layer.draws,
+                    },
                     cache.batch(),
                     screen_transformation * *transformation,
                 ))
@@ -659,15 +676,15 @@ impl State {
         size: Size<u32>,
     ) -> Option<Rectangle<u32>> {
         self.items(start, batch, screen_transformation)
-            .flat_map(|(layer, meshes, transformation)| {
+            .flat_map(|(prepared, meshes, transformation)| {
                 meshes
                     .iter()
-                    .zip(&layer.reach)
-                    .filter_map(move |(mesh, reach)| {
+                    .zip(prepared.draws)
+                    .filter_map(move |(mesh, draw)| {
                         let clip = bounds
                             .intersection(&(mesh.clip_bounds() * transformation))
                             .and_then(Rectangle::snap)?;
-                        intersection(&clip, &on_pixels((*reach)?, size)?)
+                        intersection(&clip, &on_pixels(draw.reach?, size)?)
                     })
             })
             .reduce(|a, b| union(&a, &b))
@@ -676,7 +693,11 @@ impl State {
     pub fn trim(&mut self) {
         self.storage.trim();
 
-        self.prepare_layer = 0;
+        self.groups.clear();
+        self.staged.clear();
+        if let Some(fresh) = &mut self.fresh {
+            fresh.draws.clear();
+        }
         self.starts.clear();
         self.drawn.clear();
         self.ahead = false;
@@ -703,7 +724,7 @@ impl Pipeline {
     }
 }
 
-/// How many prepared layers a batch uses.
+/// How many prepared groups a batch uses.
 pub(crate) fn groups(batch: &Batch) -> usize {
     batch
         .iter()
@@ -771,7 +792,7 @@ fn render<'a>(
     solid: &solid::Pipeline,
     gradient: &gradient::Pipeline,
     bounds: Rectangle,
-    group: impl Iterator<Item = (&'a Layer, &'a [Mesh], Transformation)>,
+    group: impl Iterator<Item = (Prepared<'a>, &'a [Mesh], Transformation)>,
 ) {
     {
         let mut render_pass = if let Some((_state, pipeline, page)) = msaa {
@@ -799,8 +820,8 @@ fn render<'a>(
             render_pass.set_viewport(0.0, 0.0, frame.width as f32, frame.height as f32, 0.0, 1.0);
         }
 
-        for (layer, meshes, transformation) in group {
-            layer.render(
+        for (prepared, meshes, transformation) in group {
+            prepared.render(
                 solid,
                 gradient,
                 meshes,
@@ -817,13 +838,117 @@ fn render<'a>(
     }
 }
 
+/// Meshes on the device, in buffers of their own.
 #[derive(Debug)]
 pub struct Layer {
     index_buffer: Buffer<u32>,
     solid: solid::Layer,
     gradient: gradient::Layer,
-    /// Around the triangles of each mesh, in clip space.
-    reach: Vec<Option<[f32; 4]>>,
+    draws: Vec<Draw>,
+}
+
+/// Where a mesh is in the buffers of its [`Layer`].
+#[derive(Debug)]
+struct Draw {
+    indices: Range<u32>,
+    /// Where its uniforms start, in bytes.
+    uniforms: u32,
+    /// Around its triangles, in clip space.
+    reach: Option<[f32; 4]>,
+}
+
+/// Some of the meshes of a [`Layer`].
+#[derive(Debug, Clone, Copy)]
+struct Prepared<'a> {
+    layer: &'a Layer,
+    draws: &'a [Draw],
+}
+
+/// What goes into the buffers of a [`Layer`], gathered so that each is written once: a canvas may
+/// hold hundreds of small batches.
+#[derive(Debug, Default)]
+struct Staged {
+    indices: Vec<u32>,
+    solids: Vec<mesh::SolidVertex2D>,
+    solid_uniforms: Vec<Uniforms>,
+    gradients: Vec<mesh::GradientVertex2D>,
+    gradient_uniforms: Vec<Uniforms>,
+}
+
+impl Staged {
+    fn clear(&mut self) {
+        self.indices.clear();
+        self.solids.clear();
+        self.solid_uniforms.clear();
+        self.gradients.clear();
+        self.gradient_uniforms.clear();
+    }
+
+    /// Adds `meshes`, and where each one goes to `draws`.
+    fn stage(&mut self, draws: &mut Vec<Draw>, meshes: &[Mesh], transformation: Transformation) {
+        for mesh in meshes {
+            let clip_bounds = mesh.clip_bounds() * transformation;
+            let snap_distance = clip_bounds
+                .snap()
+                .map(|snapped_bounds| {
+                    Point::new(snapped_bounds.x as f32, snapped_bounds.y as f32)
+                        - clip_bounds.position()
+                })
+                // An endless clip has no corner to put on the grid.
+                .filter(|distance| distance.x.is_finite() && distance.y.is_finite())
+                .unwrap_or(Vector::ZERO);
+
+            let transform = transformation
+                * mesh.transformation()
+                * Transformation::translate(snap_distance.x, snap_distance.y);
+
+            let (first_vertex, uniforms, reach) = match mesh {
+                Mesh::Solid { buffers, .. } => {
+                    let first = self.solids.len();
+                    self.solids.extend_from_slice(&buffers.vertices);
+
+                    (
+                        first,
+                        &mut self.solid_uniforms,
+                        reach(buffers.vertices.iter().map(|v| v.position), transform),
+                    )
+                }
+                Mesh::Gradient { buffers, .. } => {
+                    let first = self.gradients.len();
+                    self.gradients.extend_from_slice(&buffers.vertices);
+
+                    (
+                        first,
+                        &mut self.gradient_uniforms,
+                        reach(buffers.vertices.iter().map(|v| v.position), transform),
+                    )
+                }
+            };
+
+            // Most meshes of a canvas are placed alike.
+            let transform = Uniforms::new(transform);
+            if uniforms
+                .last()
+                .is_none_or(|last| last.transform != transform.transform)
+            {
+                uniforms.push(transform);
+            }
+            let uniforms = (uniforms.len() - 1) * std::mem::size_of::<Uniforms>();
+
+            let first_index = self.indices.len() as u32;
+            self.indices.extend(
+                mesh.indices()
+                    .iter()
+                    .map(|index| index + first_vertex as u32),
+            );
+
+            draws.push(Draw {
+                indices: first_index..self.indices.len() as u32,
+                uniforms: uniforms as u32,
+                reach,
+            });
+        }
+    }
 }
 
 /// Around `points` once `transformation` maps them to clip space, where y goes up.
@@ -854,40 +979,41 @@ impl Layer {
             ),
             solid: solid::Layer::new(device, &solid.constants_layout),
             gradient: gradient::Layer::new(device, &gradient.constants_layout),
-            reach: Vec::new(),
+            draws: Vec::new(),
         }
     }
 
-    fn prepare(
+    /// Writes what is `staged`, and empties it.
+    fn upload(
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         belt: &mut wgpu::util::StagingBelt,
         solid: &solid::Pipeline,
         gradient: &gradient::Pipeline,
-        meshes: &[Mesh],
-        transformation: Transformation,
+        staged: &mut Staged,
     ) {
-        // Count the total amount of vertices & indices we need to handle
-        let count = mesh::attribute_count_of(meshes);
-
-        // Then we ensure the current attribute buffers are big enough, resizing if necessary.
-        // We are not currently using the return value of these functions as we have no system in
-        // place to calculate mesh diff, or to know whether or not that would be more performant for
-        // the majority of use cases. Therefore we will write GPU data every frame (for now).
-        let _ = self.index_buffer.resize(device, count.indices);
-        let _ = self.solid.vertices.resize(device, count.solid_vertices);
+        let _ = self.index_buffer.resize(device, staged.indices.len());
+        let _ = self.solid.vertices.resize(device, staged.solids.len());
         let _ = self
             .gradient
             .vertices
-            .resize(device, count.gradient_vertices);
+            .resize(device, staged.gradients.len());
 
-        if self.solid.uniforms.resize(device, count.solids) {
+        if self
+            .solid
+            .uniforms
+            .resize(device, staged.solid_uniforms.len())
+        {
             self.solid.constants =
                 solid::Layer::bind_group(device, &self.solid.uniforms.raw, &solid.constants_layout);
         }
 
-        if self.gradient.uniforms.resize(device, count.gradients) {
+        if self
+            .gradient
+            .uniforms
+            .resize(device, staged.gradient_uniforms.len())
+        {
             self.gradient.constants = gradient::Layer::bind_group(
                 device,
                 &self.gradient.uniforms.raw,
@@ -895,77 +1021,39 @@ impl Layer {
             );
         }
 
-        let mut solid_vertex_offset = 0;
-        let mut solid_uniform_offset = 0;
-        let mut gradient_vertex_offset = 0;
-        let mut gradient_uniform_offset = 0;
-        let mut index_offset = 0;
-        self.reach.clear();
+        write(&mut self.index_buffer, encoder, belt, &staged.indices);
+        write(&mut self.solid.vertices, encoder, belt, &staged.solids);
+        write(
+            &mut self.solid.uniforms,
+            encoder,
+            belt,
+            &staged.solid_uniforms,
+        );
+        write(&mut self.gradient.vertices, encoder, belt, &staged.gradients);
+        write(
+            &mut self.gradient.uniforms,
+            encoder,
+            belt,
+            &staged.gradient_uniforms,
+        );
 
-        for mesh in meshes {
-            let clip_bounds = mesh.clip_bounds() * transformation;
-            let snap_distance = clip_bounds
-                .snap()
-                .map(|snapped_bounds| {
-                    Point::new(snapped_bounds.x as f32, snapped_bounds.y as f32)
-                        - clip_bounds.position()
-                })
-                // An endless clip has no corner to put on the grid.
-                .filter(|distance| distance.x.is_finite() && distance.y.is_finite())
-                .unwrap_or(Vector::ZERO);
-
-            let transform = transformation
-                * mesh.transformation()
-                * Transformation::translate(snap_distance.x, snap_distance.y);
-            let uniforms = Uniforms::new(transform);
-            self.reach.push(match mesh {
-                Mesh::Solid { buffers, .. } => {
-                    reach(buffers.vertices.iter().map(|v| v.position), transform)
-                }
-                Mesh::Gradient { buffers, .. } => {
-                    reach(buffers.vertices.iter().map(|v| v.position), transform)
-                }
-            });
-
-            let indices = mesh.indices();
-
-            index_offset += self
-                .index_buffer
-                .write(encoder, belt, index_offset, indices);
-
-            match mesh {
-                Mesh::Solid { buffers, .. } => {
-                    solid_vertex_offset += self.solid.vertices.write(
-                        encoder,
-                        belt,
-                        solid_vertex_offset,
-                        &buffers.vertices,
-                    );
-
-                    solid_uniform_offset +=
-                        self.solid
-                            .uniforms
-                            .write(encoder, belt, solid_uniform_offset, &[uniforms]);
-                }
-                Mesh::Gradient { buffers, .. } => {
-                    gradient_vertex_offset += self.gradient.vertices.write(
-                        encoder,
-                        belt,
-                        gradient_vertex_offset,
-                        &buffers.vertices,
-                    );
-
-                    gradient_uniform_offset += self.gradient.uniforms.write(
-                        encoder,
-                        belt,
-                        gradient_uniform_offset,
-                        &[uniforms],
-                    );
-                }
-            }
-        }
+        staged.clear();
     }
+}
 
+/// Writes `contents` at the start of `buffer`, if there is any.
+fn write<T: bytemuck::Pod>(
+    buffer: &mut Buffer<T>,
+    encoder: &mut wgpu::CommandEncoder,
+    belt: &mut wgpu::util::StagingBelt,
+    contents: &[T],
+) {
+    if !contents.is_empty() {
+        let _ = buffer.write(encoder, belt, 0, contents);
+    }
+}
+
+impl Prepared<'_> {
     fn render(
         &self,
         solid: &solid::Pipeline,
@@ -976,14 +1064,11 @@ impl Layer {
         moved: Option<(Rectangle<u32>, (i32, i32))>,
         render_pass: &mut wgpu::RenderPass<'_>,
     ) {
-        let mut num_solids = 0;
-        let mut num_gradients = 0;
-        let mut solid_offset = 0;
-        let mut gradient_offset = 0;
-        let mut index_offset = 0;
-        let mut last_is_solid = None;
+        let layer = self.layer;
+        // Whether the pipeline in use is the one of solid meshes, and its uniforms.
+        let mut bound: Option<(bool, u32)> = None;
 
-        for mesh in meshes {
+        for (mesh, draw) in meshes.iter().zip(self.draws) {
             let Some(clip_bounds) = bounds
                 .intersection(&(mesh.clip_bounds() * transformation))
                 .and_then(Rectangle::snap)
@@ -999,17 +1084,6 @@ impl Layer {
                     None => Some(clip),
                 })
             else {
-                match mesh {
-                    Mesh::Solid { buffers, .. } => {
-                        solid_offset += buffers.vertices.len();
-                        num_solids += 1;
-                    }
-                    Mesh::Gradient { buffers, .. } => {
-                        gradient_offset += buffers.vertices.len();
-                        num_gradients += 1;
-                    }
-                }
-                index_offset += mesh.indices().len();
                 continue;
             };
 
@@ -1020,64 +1094,31 @@ impl Layer {
                 clip_bounds.height,
             );
 
-            match mesh {
-                Mesh::Solid { buffers, .. } => {
-                    if !last_is_solid.unwrap_or(false) {
-                        render_pass.set_pipeline(&solid.pipeline);
-
-                        last_is_solid = Some(true);
-                    }
-
-                    render_pass.set_bind_group(
-                        0,
-                        &self.solid.constants,
-                        &[(num_solids * std::mem::size_of::<Uniforms>()) as u32],
-                    );
-
-                    render_pass.set_vertex_buffer(
-                        0,
-                        self.solid
-                            .vertices
-                            .range(solid_offset, solid_offset + buffers.vertices.len()),
-                    );
-
-                    num_solids += 1;
-                    solid_offset += buffers.vertices.len();
+            let is_solid = matches!(mesh, Mesh::Solid { .. });
+            if bound.is_none() {
+                render_pass
+                    .set_index_buffer(layer.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            }
+            if bound.is_none_or(|(solids, _)| solids != is_solid) {
+                if is_solid {
+                    render_pass.set_pipeline(&solid.pipeline);
+                    render_pass.set_vertex_buffer(0, layer.solid.vertices.slice(..));
+                } else {
+                    render_pass.set_pipeline(gradient.pipeline());
+                    render_pass.set_vertex_buffer(0, layer.gradient.vertices.slice(..));
                 }
-                Mesh::Gradient { buffers, .. } => {
-                    if last_is_solid.unwrap_or(true) {
-                        render_pass.set_pipeline(gradient.pipeline());
+            }
+            if bound != Some((is_solid, draw.uniforms)) {
+                let constants = if is_solid {
+                    &layer.solid.constants
+                } else {
+                    &layer.gradient.constants
+                };
+                render_pass.set_bind_group(0, constants, &[draw.uniforms]);
+            }
+            bound = Some((is_solid, draw.uniforms));
 
-                        last_is_solid = Some(false);
-                    }
-
-                    render_pass.set_bind_group(
-                        0,
-                        &self.gradient.constants,
-                        &[(num_gradients * std::mem::size_of::<Uniforms>()) as u32],
-                    );
-
-                    render_pass.set_vertex_buffer(
-                        0,
-                        self.gradient
-                            .vertices
-                            .range(gradient_offset, gradient_offset + buffers.vertices.len()),
-                    );
-
-                    num_gradients += 1;
-                    gradient_offset += buffers.vertices.len();
-                }
-            };
-
-            render_pass.set_index_buffer(
-                self.index_buffer
-                    .range(index_offset, index_offset + mesh.indices().len()),
-                wgpu::IndexFormat::Uint32,
-            );
-
-            render_pass.draw_indexed(0..mesh.indices().len() as u32, 0, 0..1);
-
-            index_offset += mesh.indices().len();
+            render_pass.draw_indexed(draw.indices.clone(), 0, 0..1);
         }
     }
 }

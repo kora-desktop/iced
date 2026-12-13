@@ -105,13 +105,6 @@ impl<T: bytemuck::Pod> Buffer<T> {
     pub fn slice(&self, bounds: impl RangeBounds<wgpu::BufferAddress>) -> wgpu::BufferSlice<'_> {
         self.raw.slice(bounds)
     }
-
-    pub fn range(&self, start: usize, end: usize) -> wgpu::BufferSlice<'_> {
-        self.slice(
-            start as u64 * std::mem::size_of::<T>() as u64
-                ..end as u64 * std::mem::size_of::<T>() as u64,
-        )
-    }
 }
 
 fn next_copy_size<T>(amount: usize) -> u64 {

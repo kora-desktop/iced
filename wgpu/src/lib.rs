@@ -1155,6 +1155,13 @@ impl Renderer {
                 prepare_span.finish();
             }
         }
+
+        self.triangle.upload(
+            &self.engine.triangle_pipeline,
+            &self.engine.device,
+            &mut self.staging_belt,
+            encoder,
+        );
     }
 
     /// The parts of this frame, drawn into the kept texture `target`, that differ from the
