@@ -298,3 +298,81 @@ fn a_new_size_or_background_draws_everything() {
         "the new background is drawn everywhere"
     );
 }
+
+/// A stroke reaches past its path, by half its width and further at corners and square ends: one
+/// that changes leaves nothing of the last one behind.
+#[cfg(feature = "geometry")]
+#[test]
+fn strokes_that_change_match_a_full_redraw() {
+    use crate::core::{Degrees, Radians};
+    use crate::graphics::geometry::frame::Backend as _;
+    use crate::graphics::geometry::path::{Arc, Path};
+    use crate::graphics::geometry::{LineCap, LineJoin, Renderer as _, Stroke};
+
+    let ring = |step: usize| {
+        Path::new(|path| {
+            path.arc(Arc {
+                center: Point::new(48.0, 32.0),
+                radius: 18.0,
+                start_angle: Radians::from(Degrees(0.0)),
+                end_angle: Radians::from(Degrees(300.0 - 70.0 * step as f32)),
+            });
+        })
+    };
+    let corner = |step: usize| {
+        Path::new(|path| {
+            path.move_to(Point::new(30.0, 24.0));
+            path.line_to(Point::new(56.0 - 5.0 * step as f32, 32.0));
+            path.line_to(Point::new(30.0, 40.0));
+        })
+    };
+    let line = |step: usize| {
+        Path::line(
+            Point::new(30.0, 20.0),
+            Point::new(60.0 - 8.0 * step as f32, 44.0),
+        )
+    };
+    let paths: [(&str, &dyn Fn(usize) -> Path); 3] =
+        [("ring", &ring), ("corner", &corner), ("line", &line)];
+    let mut wrong = Vec::new();
+
+    for (name, path) in paths {
+        for line_join in [LineJoin::Miter, LineJoin::Round, LineJoin::Bevel] {
+            for line_cap in [LineCap::Butt, LineCap::Square, LineCap::Round] {
+                let mut damaged = Renderer::new(Font::DEFAULT, Pixels(16.0));
+                for step in 0..4 {
+                    let draw = |renderer: &mut Renderer| {
+                        renderer.reset(screen());
+                        let mut frame = renderer.new_frame(screen());
+                        frame.stroke(
+                            &path(step),
+                            Stroke {
+                                width: 10.0,
+                                line_join,
+                                line_cap,
+                                ..Stroke::default()
+                            },
+                        );
+                        renderer.draw_geometry(frame.into_geometry());
+                        renderer.screenshot(Size::new(WIDTH, HEIGHT), 1.0, Color::WHITE)
+                    };
+                    let expected = draw(&mut Renderer::new(Font::DEFAULT, Pixels(16.0)));
+                    let drawn = draw(&mut damaged);
+                    let apart = expected
+                        .iter()
+                        .zip(&drawn)
+                        .map(|(a, b)| a.abs_diff(*b))
+                        .max()
+                        .unwrap_or_default();
+                    if apart > 0 {
+                        wrong.push(format!(
+                            "{name} {line_join:?} {line_cap:?} step {step}: {apart} levels"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
