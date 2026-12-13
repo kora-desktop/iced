@@ -376,6 +376,21 @@ fn content_after_a_capture_or_a_fade_keeps_its_order() {
     assert!(faded[0] == 255 && faded[1] == faded[2], "{faded:?}");
 }
 
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn a_capture_drawn_fully_clear_is_there_when_it_fades_in() {
+    let mut cached = renderer();
+    let _ = frame(&mut cached, 1.0, |r| {
+        r.with_cached_draw(KEY, page(), |r| fill(r, page(), Color::BLACK));
+    });
+    for _ in 0..3 {
+        let clear = frame(&mut cached, 1.0, |r| r.draw_cached(KEY, page(), 0.0));
+        assert_eq!(pixel(&clear, 60, 45), [255; 4]);
+    }
+    let shown = frame(&mut cached, 1.0, |r| r.draw_cached(KEY, page(), 1.0));
+    assert_eq!(pixel(&shown, 60, 45), [0, 0, 0, 255]);
+}
+
 /// Small cards on the window of a phone.
 #[test]
 #[ignore = "needs a GPU adapter"]

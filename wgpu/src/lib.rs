@@ -4192,12 +4192,12 @@ impl core::Renderer for Renderer {
     }
 
     fn draw_cached(&mut self, key: u64, bounds: Rectangle, opacity: f32) {
-        if opacity <= 0.0 {
-            return;
-        }
         let Some(content) = self.cached_draw_state.get(key) else {
             return;
         };
+        if opacity <= 0.0 {
+            return;
+        }
         self.groups.fill_picture();
         self.layers.split_in_place();
         let (layer, transformation) = self.layers.current_mut();
