@@ -160,13 +160,9 @@ fn blurred_shapes_leave_nothing_for_the_next_frame() {
         for (step, canvases) in [2, 1, 0, 0, 2, 2, 0, 1, 0, 0].into_iter().enumerate() {
             // One that never drew another frame.
             let mut whole = renderer();
-            let apart = differs(
-                &mut kept,
-                &mut whole,
-                &viewport(scale),
-                Color::WHITE,
-                |r| glints(r, step, canvases),
-            );
+            let apart = differs(&mut kept, &mut whole, &viewport(scale), Color::WHITE, |r| {
+                glints(r, step, canvases);
+            });
             assert!(apart.is_none(), "{step} at {scale}: {apart:?}");
         }
     }
