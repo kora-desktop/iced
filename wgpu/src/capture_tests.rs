@@ -337,7 +337,7 @@ fn small_captures_take_small_textures() {
             let bounds = rectangle(10.0, 10.0 + card as f32 * 42.0, 180.0, 36.0);
             draw(&mut cached, card, bounds);
         }
-        let _ = cached.render_offscreen(&viewport, Color::WHITE);
+        cached.render_offscreen(&viewport, Color::WHITE);
         cached.cached_draw_state.held()
     };
     let frame = 1080 * 2400;
