@@ -589,6 +589,11 @@ impl State {
         &self.captures
     }
 
+    /// Forgets every capture: its texture may hold nothing after the device ran out of memory.
+    pub fn release(&mut self) {
+        self.kept.clear();
+    }
+
     /// Starts a frame, and frees the captures that the last one neither took nor drew.
     pub fn next_frame(&mut self) {
         self.open.clear();
