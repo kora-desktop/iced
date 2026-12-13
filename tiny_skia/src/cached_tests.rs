@@ -1,7 +1,7 @@
 //! Captured content drawn again where it has moved: the same pixels as drawing the content
 //! there, and no trail left behind when only the damage is drawn.
 use crate::core::border::Radius;
-use crate::core::renderer::{Headless as _, Quad};
+use crate::core::renderer::{BackdropFilter, Headless as _, Quad};
 use crate::core::text::{self, Editor as _, Paragraph as _, Renderer as _};
 use crate::core::{
     Border, Color, Font, Pixels, Point, Rectangle, Renderer as _, Shadow, Size, Transformation,
@@ -354,9 +354,9 @@ impl Label {
     }
 }
 
-/// Captured twice in a row with other digits, in place and moved, then drawn from the
+/// Content that changes each step: captured twice in a row, in place and moved, then drawn from the
 /// capture, further on and larger.
-fn counting(renderer: &mut Renderer, label: &Label, step: usize) {
+fn changing(renderer: &mut Renderer, step: usize, draw: impl Fn(&mut Renderer)) {
     let moves = (step / 3 + usize::from(step % 6 != 1 && !step.is_multiple_of(3))) as f32;
     let by = Transformation::translate(moves * 3.5, moves * 2.5)
         * Transformation::scale([1.0, 1.0, 1.1, 1.1, 1.2, 1.3, 0.8, 0.8, 0.9][step % 9]);
@@ -364,7 +364,7 @@ fn counting(renderer: &mut Renderer, label: &Label, step: usize) {
     backdrop(renderer);
     renderer.with_transformation(by, |renderer| {
         if step % 3 < 2 {
-            renderer.with_cached_draw(KEY, page(), |renderer| label.draw(renderer));
+            renderer.with_cached_draw(KEY, page(), &draw);
         } else {
             renderer.draw_cached(KEY, page(), 1.0);
         }
@@ -388,8 +388,12 @@ fn aligned_text_that_changes_in_a_moving_layer_leaves_no_trail() {
                     let label = Label::new(step, align_x, laid_out);
                     whole.shot = None;
                     assert_same(
-                        &frame(&mut partial, scale_factor, |r| counting(r, &label, step)),
-                        &frame(&mut whole, scale_factor, |r| counting(r, &label, step)),
+                        &frame(&mut partial, scale_factor, |r| {
+                            changing(r, step, |r| label.draw(r))
+                        }),
+                        &frame(&mut whole, scale_factor, |r| {
+                            changing(r, step, |r| label.draw(r))
+                        }),
                         &format!(
                             "{align_x:?}, laid out: {laid_out}, step {step} at {scale_factor}"
                         ),
@@ -478,4 +482,163 @@ fn groups_in_a_capture_are_drawn_as_groups() {
     });
     let furthest = again.iter().zip(&plain).map(|(a, b)| a.abs_diff(*b)).max();
     assert!(furthest.is_some_and(|by| by <= 2), "{furthest:?} apart");
+}
+
+/// Strokes reach past their path, by half their width and further at square ends and corners.
+#[cfg(feature = "geometry")]
+#[test]
+fn strokes_that_change_in_a_moving_layer_leave_no_trail() {
+    use crate::graphics::geometry::frame::Backend as _;
+    use crate::graphics::geometry::{LineCap, LineJoin, Path, Renderer as _, Stroke};
+
+    // A corner of about 34 degrees, and a slanted line.
+    let corner = |step: usize| {
+        Path::new(|path| {
+            path.move_to(Point::new(36.0, 32.0));
+            path.line_to(Point::new(64.0 - (step % 3) as f32 * 6.0, 40.0));
+            path.line_to(Point::new(36.0, 48.0));
+        })
+    };
+    let line = |step: usize| {
+        Path::line(
+            Point::new(36.0, 30.0),
+            Point::new(80.0 - (step % 3) as f32 * 9.0, 60.0),
+        )
+    };
+    let paths: [(&str, &dyn Fn(usize) -> Path); 2] = [("corner", &corner), ("line", &line)];
+
+    for scale_factor in [1.0, 1.25, 2.0] {
+        for (name, path) in paths {
+            for (line_join, line_cap) in [
+                (LineJoin::Miter, LineCap::Butt),
+                (LineJoin::Miter, LineCap::Square),
+                (LineJoin::Round, LineCap::Round),
+                (LineJoin::Bevel, LineCap::Square),
+            ] {
+                let mut partial = renderer();
+                let mut whole = renderer();
+                for step in 0..12 {
+                    let draw = |renderer: &mut Renderer| {
+                        let mut frame = renderer.new_frame(page());
+                        let stroke = Stroke {
+                            width: 10.0,
+                            line_join,
+                            line_cap,
+                            ..Stroke::default()
+                        };
+                        frame.stroke(&path(step), stroke);
+                        renderer.draw_geometry(frame.into_geometry());
+                    };
+                    whole.shot = None;
+                    assert_same(
+                        &frame(&mut partial, scale_factor, |r| changing(r, step, draw)),
+                        &frame(&mut whole, scale_factor, |r| changing(r, step, draw)),
+                        &format!(
+                            "{name}, {line_join:?}, {line_cap:?}, step {step} at {scale_factor}"
+                        ),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A see-through page with a glass header, or the same without the glass.
+fn panel(renderer: &mut Renderer, blurs: bool) {
+    fill(
+        renderer,
+        rectangle(20.0, 40.0, 80.0, 40.0),
+        0.0,
+        Color::from_rgba(0.9, 0.9, 1.0, 0.6),
+    );
+    let header = rectangle(24.0, 20.0, 70.0, 30.0);
+    if blurs {
+        renderer.draw_backdrop_filter(BackdropFilter {
+            bounds: header,
+            radius: 6.0,
+            border_radius: [0.0; 4],
+            fade_direction: 0,
+            fade_start: 1.0,
+            fade_end: 1.0,
+            saturation: 1.0,
+            software: true,
+            snap: true,
+        });
+    }
+    renderer.start_post_blur_layer(header);
+    fill(
+        renderer,
+        rectangle(30.0, 26.0, 20.0, 10.0),
+        0.0,
+        Color::from_rgb(0.8, 0.1, 0.1),
+    );
+    renderer.end_post_blur_layer();
+}
+
+/// A transition: content comes in from outside the window, small, and comes to rest.
+fn glide(renderer: &mut Renderer, step: usize, draw: impl FnOnce(&mut Renderer)) {
+    let left = 6.0 - step.min(6) as f32;
+    let by = Transformation::translate(left * -9.0, left * 2.0)
+        * Transformation::scale(1.0 - left * 0.05);
+    backdrop(renderer);
+    renderer.with_transformation(by, |renderer| renderer.with_layer(page(), draw));
+}
+
+/// Returns whether it was drawn from a capture.
+fn gliding(renderer: &mut Renderer, step: usize, blurs: bool) -> bool {
+    let captured = renderer.is_cached(KEY);
+    glide(renderer, step, |renderer| {
+        if captured {
+            renderer.draw_cached(KEY, page(), 1.0);
+        } else {
+            renderer.with_cached_draw(KEY, page(), |renderer| panel(renderer, blurs));
+        }
+    });
+    captured
+}
+
+#[test]
+fn glass_is_live_for_the_whole_transition_and_the_rest_is_captured() {
+    for blurs in [true, false] {
+        let mut partial = renderer();
+        let mut live = renderer();
+        // In, at rest, and out again.
+        for (index, step) in [0, 1, 2, 3, 4, 5, 6, 6, 6, 5, 3, 1].into_iter().enumerate() {
+            let mut captured = false;
+            let pixels = frame(&mut partial, 1.0, |r| captured = gliding(r, step, blurs));
+            live.shot = None;
+            let live = frame(&mut live, 1.0, |r| glide(r, step, |r| panel(r, blurs)));
+
+            assert_eq!(captured, !blurs && index > 0, "step {step}, glass {blurs}");
+            if blurs {
+                assert_same(&pixels, &live, &format!("glass, step {step}"));
+            }
+        }
+    }
+}
+
+/// What was left behind is drawn as it was at rest, not as it came in.
+#[test]
+fn glass_at_rest_is_captured_again() {
+    let mut renderer = renderer();
+    let mut glass = |step: usize, color: Color| {
+        let _ = frame(&mut renderer, 1.0, |r| {
+            glide(r, step, |r| {
+                r.with_cached_draw(KEY, page(), |r| {
+                    panel(r, true);
+                    fill(r, rectangle(60.0, 60.0, 20.0, 10.0), 0.0, color);
+                });
+            });
+        });
+    };
+    let (red, blue) = (
+        Color::from_rgb(1.0, 0.0, 0.0),
+        Color::from_rgb(0.0, 0.0, 1.0),
+    );
+    glass(0, red);
+    glass(6, red);
+    glass(6, blue);
+
+    let gone = frame(&mut renderer, 1.0, |r| r.draw_cached(KEY, page(), 1.0));
+    assert_eq!(pixel(&gone, 70, 65), [0, 0, 255, 255]);
 }

@@ -2,6 +2,8 @@
 //! renderer (see [`Renderer::draw_cached`](crate::core::Renderer::draw_cached)).
 use crate::core::{Point, Rectangle, Size, Transformation};
 
+use std::collections::HashMap;
+
 /// How to capture `bounds`, drawn under `transformation` on a `frame`.
 ///
 /// `None` when they are captured where they are drawn. Content that is drawn smaller than
@@ -81,6 +83,81 @@ pub fn reach(target: Rectangle) -> Rectangle {
     target.expand(2.0)
 }
 
+/// How content between `start_cached_draw` and `end_cached_draw` is drawn and captured.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Take {
+    /// Drawn on the frame, and captured as it is there.
+    Placed,
+    /// Captured on its own under this transformation, then placed on the frame.
+    Apart(Transformation),
+    /// Only drawn on the frame.
+    Live,
+}
+
+/// The content that is drawn live while it moves, because it blurs what is under it.
+///
+/// It stays live until it rests without a blur, so it never switches on the way.
+#[derive(Debug, Default)]
+pub struct Live {
+    contents: HashMap<u64, Content>,
+}
+
+#[derive(Debug)]
+struct Content {
+    /// Where it was drawn last.
+    target: Rectangle,
+    /// Whether it blurred what was under it there.
+    blurs: bool,
+    /// Whether it was drawn since the frame started.
+    drawn: bool,
+}
+
+impl Live {
+    /// Whether the content of `key` was live when it was drawn last.
+    pub fn contains(&self, key: u64) -> bool {
+        self.contents.contains_key(&key)
+    }
+
+    /// How to take the content of `key`, which lands on `target`. `apart` is the
+    /// transformation to capture it on its own under, where the frame does not show it whole.
+    pub fn take(&self, key: u64, target: Rectangle, apart: Option<Transformation>) -> Take {
+        match (apart, self.contents.get(&key)) {
+            (None, _) => Take::Placed,
+            (Some(apart), None) => Take::Apart(apart),
+            (Some(_), Some(content)) if content.target != target => Take::Live,
+            (Some(apart), Some(content)) if !content.blurs && !content.drawn => Take::Apart(apart),
+            (Some(_), Some(_)) => Take::Placed,
+        }
+    }
+
+    /// Records that the content of `key` was drawn on `target`, and whether it blurred what
+    /// was under it.
+    pub fn record(&mut self, key: u64, target: Rectangle, blurs: bool) {
+        let moved = self
+            .contents
+            .get(&key)
+            .is_some_and(|content| content.target != target || content.drawn);
+        if blurs || moved {
+            let _ = self.contents.insert(
+                key,
+                Content {
+                    target,
+                    blurs,
+                    drawn: true,
+                },
+            );
+        } else {
+            let _ = self.contents.remove(&key);
+        }
+    }
+
+    /// Starts a frame, and forgets the content that the last one did not draw.
+    pub fn next_frame(&mut self) {
+        self.contents
+            .retain(|_, content| std::mem::take(&mut content.drawn));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,5 +219,44 @@ mod tests {
         let grown = Rectangle::new(bounds.position(), bounds.size() * 1.5);
         let grown = land(pixels, 2.0, bounds, grown, 2.0);
         assert!((grown.width - pixels.width * 1.5).abs() < 1.0e-2);
+    }
+
+    #[test]
+    fn content_that_blurs_is_live_until_it_rests_without() {
+        let at = |x: f32| page() + crate::core::Vector::new(x, 0.0);
+        let alone = Some(Transformation::IDENTITY);
+        let apart = Take::Apart(Transformation::IDENTITY);
+        let mut live = Live::default();
+        assert_eq!(live.take(1, at(0.0), None), Take::Placed);
+        assert_eq!(live.take(1, at(0.0), alone), apart);
+
+        live.record(1, at(0.0), true);
+        assert_eq!(live.take(1, at(0.0), alone), Take::Placed, "drawn again");
+        live.record(1, at(0.0), true);
+        live.next_frame();
+        assert_eq!(live.take(1, at(0.0), alone), Take::Placed, "at rest");
+        assert_eq!(live.take(1, at(5.0), alone), Take::Live, "moves");
+
+        // The blur ends on the way.
+        live.record(1, at(5.0), false);
+        live.next_frame();
+        assert_eq!(live.take(1, at(9.0), alone), Take::Live);
+        live.record(1, at(9.0), false);
+        live.next_frame();
+        assert!(live.contains(1));
+        assert_eq!(live.take(1, at(9.0), alone), apart, "rests");
+
+        live.record(1, at(9.0), false);
+        assert!(!live.contains(1));
+    }
+
+    #[test]
+    fn content_no_frame_draws_is_forgotten() {
+        let mut live = Live::default();
+        live.record(1, page(), true);
+        live.next_frame();
+        assert!(live.contains(1));
+        live.next_frame();
+        assert!(!live.contains(1));
     }
 }
