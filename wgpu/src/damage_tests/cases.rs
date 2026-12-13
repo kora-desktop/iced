@@ -732,3 +732,75 @@ fn a_picture_that_arrives_late_is_drawn() {
     let gone = window.present(&mut kept, &v, Color::WHITE, false).unwrap();
     assert!(gone.iter().all(|byte| *byte == 255), "and it goes");
 }
+
+/// Frames drawn while a thread still builds the pipelines they are the first to need, as after
+/// a window's first frame: each waits for its own and is drawn whole or in part as any other.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn frames_match_while_the_pipelines_are_built() {
+    let scene = |r: &mut Renderer, step: usize| {
+        fill(r, all(), Color::WHITE);
+        fill(r, rect(20.0, 20.0, 60.0, 40.0), Color::BLACK);
+
+        let card = Quad {
+            bounds: rect(120.0 + step as f32, 60.0, 90.0, 60.0),
+            border: Border::default().rounded(8.0),
+            shadow: Shadow {
+                color: Color::BLACK,
+                blur_radius: 12.0,
+                ..Shadow::default()
+            },
+            ..Quad::default()
+        };
+        if step > 0 {
+            r.fill_quad(card, Color::from_rgb(0.2, 0.5, 0.9));
+        }
+        if step > 1 {
+            r.fill_quad(
+                Quad {
+                    bounds: rect(300.0, 60.0, 80.0, 60.0 + step as f32),
+                    ..Quad::default()
+                },
+                crate::core::gradient::Linear::new(0.7)
+                    .add_stop(0.0, Color::BLACK)
+                    .add_stop(1.0, Color::WHITE),
+            );
+        }
+        // Drawn whole, and so is the one after it.
+        if step == 3 {
+            r.with_opacity(all(), 0.5, |r| r.fill_quad(card, Color::BLACK));
+        }
+    };
+    let (viewport, background) = at(1.0)(0);
+    let mut whole = renderer();
+
+    for _ in 0..4 {
+        let mut kept = renderer();
+        let mut warming = None;
+
+        for step in 0..7 {
+            let apart = differs(&mut kept, &mut whole, &viewport, background, |r| {
+                scene(r, step);
+            });
+            assert!(
+                apart.is_none(),
+                "step {step}: {}",
+                apart.unwrap_or_default()
+            );
+            assert_eq!(
+                kept.drawn_region.is_some(),
+                ![0, 3, 4].contains(&step),
+                "step {step}"
+            );
+
+            if step == 0 {
+                warming = kept.engine.presented();
+                assert!(warming.is_some() || cfg!(any(target_os = "android", target_os = "ios")));
+            }
+        }
+        if let Some(warming) = warming {
+            warming.join().expect("the pipelines build");
+        }
+    }
+}
