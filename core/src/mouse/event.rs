@@ -40,6 +40,15 @@ pub enum Event {
         /// The scroll movement.
         delta: ScrollDelta,
     },
+
+    /// A touchpad began to scroll; the [`Event::WheelScrolled`] that follow are one
+    /// gesture.
+    ///
+    /// Only Wayland and macOS tell. A wheel or a pointing stick never does.
+    ScrollStarted,
+
+    /// The touchpad's scroll is over, its momentum included.
+    ScrollEnded,
 }
 
 /// A scroll movement.

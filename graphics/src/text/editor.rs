@@ -31,6 +31,8 @@ struct Internal {
     hint: bool,
     hint_factor: f32,
     version: text::Version,
+    /// Whether nothing changed since `update` laid it out.
+    settled: bool,
 }
 
 impl Editor {
@@ -64,12 +66,28 @@ impl Editor {
             .expect("Editor should always be initialized")
     }
 
-    fn with_internal_mut<T>(&mut self, f: impl FnOnce(&mut Internal) -> T) -> T {
+    /// Takes the contents to change them. A renderer that holds on to them for a cached
+    /// layer keeps what it captured.
+    fn take_internal(&mut self) -> Internal {
         let editor = self.0.take().expect("Editor should always be initialized");
 
-        // TODO: Handle multiple strong references somehow
-        let mut internal =
-            Arc::try_unwrap(editor).expect("Editor cannot have multiple strong references");
+        Arc::try_unwrap(editor).unwrap_or_else(|shared| Internal {
+            editor: shared.editor.clone(),
+            selection: RwLock::default(),
+            font: shared.font,
+            letter_spacing_px: shared.letter_spacing_px,
+            letter_spacing: shared.letter_spacing,
+            bounds: shared.bounds,
+            topmost_line_changed: shared.topmost_line_changed,
+            hint: shared.hint,
+            hint_factor: shared.hint_factor,
+            version: shared.version,
+            settled: shared.settled,
+        })
+    }
+
+    fn with_internal_mut<T>(&mut self, f: impl FnOnce(&mut Internal) -> T) -> T {
+        let mut internal = self.take_internal();
 
         // Clear cursor cache
         let _ = internal
@@ -78,6 +96,7 @@ impl Editor {
             .expect("Write to cursor cache")
             .take();
 
+        internal.settled = false;
         let result = f(&mut internal);
 
         self.0 = Some(Arc::new(internal));
@@ -99,6 +118,29 @@ fn max_scroll(buffer: &cosmic_text::Buffer) -> Option<f32> {
     }
 
     Some((content - buffer.size().1.unwrap_or(0.0)).max(0.0))
+}
+
+/// How far down `buffer` is scrolled, and the furthest it can be, in buffer pixels.
+///
+/// A line not laid out yet counts as one line of the buffer's height, so the
+/// furthest can be short of the real one, never of the text laid out so far.
+fn scroll_extent(buffer: &cosmic_text::Buffer) -> (f32, f32) {
+    let heights = buffer.lines.iter().map(|line| {
+        if line.layout_opt().is_some() {
+            line_layout_height(buffer, line)
+        } else {
+            buffer.metrics().line_height
+        }
+    });
+
+    let scroll = buffer.scroll();
+    let above: f32 = heights.clone().take(scroll.line).sum();
+    let content: f32 = heights.sum();
+
+    (
+        above + scroll.vertical,
+        (content - buffer.size().1.unwrap_or(0.0)).max(0.0),
+    )
 }
 
 impl editor::Editor for Editor {
@@ -361,6 +403,19 @@ impl editor::Editor for Editor {
         }
     }
 
+    fn can_scroll(&self, lines: f32) -> bool {
+        // Less than a pixel is rounding, not text out of view.
+        const VISIBLE: f32 = 1.0;
+
+        let (offset, max) = scroll_extent(self.buffer());
+
+        if lines < 0.0 {
+            offset >= VISIBLE
+        } else {
+            lines > 0.0 && max - offset >= VISIBLE
+        }
+    }
+
     fn perform(&mut self, action: Action) {
         let mut font_system = text::font_system().write().expect("Write font system");
 
@@ -593,24 +648,10 @@ impl editor::Editor for Editor {
                 Action::Scroll { lines } => {
                     let buffer = buffer_from_editor(editor);
                     let line_height = buffer.metrics().line_height;
-                    let buffer_height = buffer.size().1.unwrap_or(0.0);
-
-                    // Calculate total content height; a line not laid out yet
-                    // counts one line of the buffer's height.
-                    let total_content_height: f32 = buffer
-                        .lines
-                        .iter()
-                        .map(|line| {
-                            if line.layout_opt().is_some() {
-                                line_layout_height(buffer, line)
-                            } else {
-                                line_height
-                            }
-                        })
-                        .sum();
-
-                    // Calculate maximum scroll offset
-                    let max_scroll = (total_content_height - buffer_height).max(0.0);
+                    let (offset, max_scroll) = scroll_extent(buffer);
+                    // `vertical` counts from the top of `scroll.line`, so the lines
+                    // above that one are below zero.
+                    let above = offset - buffer.scroll().vertical;
 
                     editor.action(
                         font_system.raw(),
@@ -622,7 +663,7 @@ impl editor::Editor for Editor {
                     // Clamp scroll to valid bounds (cosmic_text doesn't do this)
                     let buffer_mut = buffer_mut_from_editor(editor);
                     let mut scroll_after = buffer_mut.scroll();
-                    let clamped_vertical = scroll_after.vertical.clamp(0.0, max_scroll);
+                    let clamped_vertical = scroll_after.vertical.clamp(-above, max_scroll);
 
                     if (scroll_after.vertical - clamped_vertical).abs() > 0.001 {
                         scroll_after.vertical = clamped_vertical;
@@ -728,9 +769,13 @@ impl editor::Editor for Editor {
     }
 
     fn set_letter_spacing(&mut self, new_letter_spacing: Option<Pixels>) {
-        self.with_internal_mut(|internal| {
-            internal.letter_spacing_px = new_letter_spacing.map(|spacing| spacing.0);
-        });
+        let new_letter_spacing = new_letter_spacing.map(|spacing| spacing.0);
+
+        if new_letter_spacing != self.internal().letter_spacing_px {
+            self.with_internal_mut(|internal| {
+                internal.letter_spacing_px = new_letter_spacing;
+            });
+        }
     }
 
     fn update(
@@ -743,6 +788,20 @@ impl editor::Editor for Editor {
         new_hint_factor: Option<f32>,
         new_highlighter: &mut impl Highlighter,
     ) {
+        // Changing the contents gives them a new identity, which draws them again, and
+        // copies them while a capture holds them.
+        let is_laid_out = self.internal().is_laid_out(
+            new_bounds,
+            new_font,
+            new_size,
+            new_line_height,
+            new_wrapping,
+            text::hint_factor(new_size, new_hint_factor),
+        );
+        if is_laid_out {
+            return;
+        }
+
         self.with_internal_mut(|internal| {
             let mut font_system = text::font_system().write().expect("Write font system");
 
@@ -780,6 +839,7 @@ impl editor::Editor for Editor {
             }
 
             internal.editor.shape_as_needed(font_system.raw(), false);
+            internal.settled = true;
 
             // Clamp the scroll offset to the content, the way `Action::Scroll`
             // above already does.
@@ -802,6 +862,7 @@ impl editor::Editor for Editor {
                 {
                     scroll.vertical = max;
                     buffer.set_scroll(scroll);
+                    internal.settled = false;
                 }
             }
         });
@@ -845,10 +906,8 @@ impl editor::Editor for Editor {
             return;
         }
 
-        let editor = self.0.take().expect("Editor should always be initialized");
-
-        let mut internal =
-            Arc::try_unwrap(editor).expect("Editor cannot have multiple strong references");
+        let mut internal = self.take_internal();
+        internal.settled = false;
 
         let mut font_system = text::font_system().write().expect("Write font system");
 
@@ -1057,7 +1116,43 @@ impl Default for Internal {
             hint: false,
             hint_factor: 1.0,
             version: text::Version::default(),
+            settled: false,
         }
+    }
+}
+
+impl Internal {
+    /// Whether `update` has nothing to do for these values.
+    fn is_laid_out(
+        &self,
+        bounds: Size,
+        font: Font,
+        size: Pixels,
+        line_height: LineHeight,
+        wrapping: Wrapping,
+        hint_factor: Option<f32>,
+    ) -> bool {
+        let buffer = buffer_from_editor(&self.editor);
+        let metrics = buffer.metrics();
+        let letter_spacing = self
+            .letter_spacing_px
+            .filter(|_| size.0 > 0.0)
+            .map(|spacing| spacing / size.0);
+
+        self.settled
+            && self.topmost_line_changed.is_none()
+            && self.bounds == bounds
+            && self.font == font
+            && self.letter_spacing == letter_spacing
+            && self.hint.then_some(self.hint_factor) == hint_factor
+            && metrics.font_size == size.0 * self.hint_factor
+            && metrics.line_height == line_height.to_absolute(size).0 * self.hint_factor
+            && buffer.wrap() == text::to_wrap(wrapping)
+            && text::font_system()
+                .read()
+                .expect("Read font system")
+                .version()
+                == self.version
     }
 }
 
@@ -1087,10 +1182,9 @@ impl Weak {
 
 impl PartialEq for Weak {
     fn eq(&self, other: &Self) -> bool {
-        match (self.raw.upgrade(), other.raw.upgrade()) {
-            (Some(p1), Some(p2)) => p1 == p2,
-            _ => false,
-        }
+        // Contents that change get a new allocation, so one that a capture still holds is
+        // not the one drawn now.
+        self.raw.strong_count() > 0 && sync::Weak::ptr_eq(&self.raw, &other.raw)
     }
 }
 
@@ -1414,6 +1508,62 @@ mod tests {
 
     fn scroll(editor: &Editor) -> f32 {
         editor.buffer().scroll().vertical
+    }
+
+    #[test]
+    fn weak_references_to_contents_that_changed_differ() {
+        let bounds = Size::new(NARROW, 4.0 * LINE_HEIGHT);
+        let mut editor = Editor::with_text(SENTENCE);
+        update(&mut editor, bounds, &mut PlainText);
+
+        let captured = editor.downgrade();
+        let _held = captured.upgrade().expect("alive");
+        assert_eq!(captured, editor.downgrade());
+
+        // Nothing is copied while nothing changes.
+        editor.set_letter_spacing(None);
+        update(&mut editor, bounds, &mut PlainText);
+        assert_eq!(captured, editor.downgrade());
+
+        editor.perform(Action::Edit(Edit::Insert('x')));
+        update(&mut editor, bounds, &mut PlainText);
+        assert_ne!(captured, editor.downgrade());
+    }
+
+    #[test]
+    fn a_settled_editor_is_laid_out_again_for_other_values() {
+        let mut editor = Editor::with_text(SENTENCE);
+        update(
+            &mut editor,
+            Size::new(WIDE, 10.0 * LINE_HEIGHT),
+            &mut PlainText,
+        );
+        update(
+            &mut editor,
+            Size::new(WIDE, 10.0 * LINE_HEIGHT),
+            &mut PlainText,
+        );
+        let one_line = editor.min_bounds();
+
+        update(
+            &mut editor,
+            Size::new(NARROW, 10.0 * LINE_HEIGHT),
+            &mut PlainText,
+        );
+        assert!(editor.min_bounds().height > one_line.height);
+
+        update(
+            &mut editor,
+            Size::new(WIDE, 10.0 * LINE_HEIGHT),
+            &mut PlainText,
+        );
+        editor.set_letter_spacing(Some(Pixels(4.0)));
+        update(
+            &mut editor,
+            Size::new(WIDE, 10.0 * LINE_HEIGHT),
+            &mut PlainText,
+        );
+        assert!(editor.min_bounds().width > one_line.width);
     }
 
     fn visual_lines(editor: &mut Editor, width: f32) -> usize {
@@ -1852,6 +2002,53 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_scroll_up_brings_back_the_lines_above() {
+        let mut editor = Editor::with_text(&"line\n".repeat(100));
+        let mut highlighter = PlainText::new(&());
+        let viewport = Size::new(NARROW, LINE_HEIGHT * 5.0);
+        let mut scroll = |lines| {
+            editor.perform(Action::Scroll { lines });
+            update(&mut editor, viewport, &mut highlighter);
+            editor.buffer().scroll().line
+        };
+
+        let _ = scroll(0);
+        assert_eq!([scroll(8), scroll(-4), scroll(-40)], [8, 4, 0]);
+        // The last of the 101 lines is at the bottom.
+        assert_eq!([scroll(200), scroll(-1)], [96, 95]);
+    }
+
+    #[test]
+    fn text_can_scroll_only_toward_what_is_out_of_view() {
+        let mut highlighter = PlainText::new(&());
+        let viewport = Size::new(NARROW, LINE_HEIGHT * 2.0);
+        let ways = |editor: &Editor| [editor.can_scroll(-0.1), editor.can_scroll(0.1)];
+
+        for fits in ["", "line", "line\nline"] {
+            let mut editor = Editor::with_text(fits);
+            update(&mut editor, viewport, &mut highlighter);
+            assert_eq!(ways(&editor), [false, false], "{fits:?}");
+        }
+
+        // Lines, and one line that wraps.
+        for text in ["line\n".repeat(50), SENTENCE.to_owned()] {
+            let mut editor = Editor::with_text(&text);
+            update(&mut editor, viewport, &mut highlighter);
+            assert_eq!(ways(&editor), [false, true]);
+            assert!(!editor.can_scroll(0.0));
+
+            editor.perform(Action::Scroll { lines: 1 });
+            update(&mut editor, viewport, &mut highlighter);
+            assert_eq!(ways(&editor), [true, true]);
+
+            editor.perform(Action::Scroll { lines: 100 });
+            assert_eq!(ways(&editor), [true, false], "before the next layout");
+            update(&mut editor, viewport, &mut highlighter);
+            assert_eq!(ways(&editor), [true, false]);
         }
     }
 }
