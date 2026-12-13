@@ -120,7 +120,7 @@ use crate::core::renderer;
 use crate::core::{
     Background, Color, Font, Pixels, Point, Rectangle, Size, Transformation, Vector,
 };
-use crate::graphics::cached;
+use crate::graphics::cached::{self, Take};
 use crate::graphics::mesh;
 use crate::graphics::text::{Editor, Paragraph};
 use crate::graphics::{Shell, Viewport};
@@ -4070,41 +4070,52 @@ impl core::Renderer for Renderer {
             cut,
         );
 
+        let target = bounds * transformation;
+        let take = self.cached_draw_state.take(key, target, apart);
+
         // A clip of its own gives the content its own layers.
         let start_layer = self.layers.active_count();
-        if let Some(apart) = apart {
-            let area = (bounds * apart).expand(1.0);
-            let size = Size::new(area.x + area.width, area.y + area.height);
+        let area = if let Take::Apart(apart) = take {
+            let area = bounds * apart;
+            let held = area.expand(1.0);
+            let size = Size::new(held.x + held.width, held.y + held.height);
             let _ = self.layers.push_picture(size, apart);
+            area
         } else {
             self.start_layer(bounds);
-        }
+            target
+        };
 
         self.cached_draw_state.start(cached_draw::Open {
             key,
             bounds,
-            area: bounds * apart.unwrap_or(transformation),
+            area,
             start_layer,
-            apart: apart.is_some(),
+            target,
+            take,
+            blurs: false,
         });
     }
 
-    fn end_cached_draw(&mut self) {
-        let Some(open) = self.cached_draw_state.end() else {
-            return;
+    fn end_cached_draw(&mut self) -> bool {
+        let Some((open, drawn)) = self.cached_draw_state.end() else {
+            return true;
         };
-        if open.apart {
+        if let Take::Apart(_) = open.take {
             let _ = self.layers.pop_picture();
         } else {
             self.end_layer();
         }
         self.layers.flush();
-        self.cached_draw_state
-            .keep(&open, self.layers.active_count());
-
-        if open.apart {
+        if open.take != Take::Live {
+            self.cached_draw_state
+                .keep(&open, self.layers.active_count());
+        }
+        if drawn && matches!(open.take, Take::Apart(_)) {
             self.draw_cached(open.key, open.bounds, 1.0);
         }
+
+        drawn
     }
 
     fn is_cached(&self, key: u64) -> bool {
@@ -4159,7 +4170,7 @@ impl core::Renderer for Renderer {
             filter.saturation,
         );
 
-        if filter.snap && !self.groups.in_picture() {
+        if filter.snap && !self.groups.in_picture() && !self.cached_draw_state.is_apart() {
             self.blur_state.snap_last();
         }
     }
@@ -4174,8 +4185,12 @@ impl core::Renderer for Renderer {
         fade_end: f32,
         saturation: f32,
     ) {
-        // What is drawn apart from the frame has nothing under it to blur.
-        if self.groups.in_picture() || self.cached_draw_state.is_apart() {
+        if self.groups.in_picture() {
+            return;
+        }
+        self.cached_draw_state.blurs();
+        // What is drawn apart from the frame has nothing under it to blur: it is drawn again.
+        if self.cached_draw_state.is_apart() {
             return;
         }
 
