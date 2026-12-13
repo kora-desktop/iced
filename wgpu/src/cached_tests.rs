@@ -198,6 +198,47 @@ fn a_moving_layer_with_a_shadow_leaves_no_trail() {
     }
 }
 
+/// A GPU shades pixels two by two: a part that starts on an odd column can draw its edge a
+/// level off.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn a_moving_layer_that_starts_on_an_odd_column_matches_a_whole_frame() {
+    for scale_factor in [1.0, 1.25, 1.5] {
+        for zoom in [1.0, 1.1] {
+            let draw = |renderer: &mut Renderer, column: f32| {
+                let by = Transformation::translate(column / scale_factor, column / scale_factor)
+                    * Transformation::scale(zoom)
+                    * Transformation::translate(-page().x, -page().y);
+                backdrop(renderer);
+                renderer.with_transformation(by, |renderer| {
+                    if renderer.is_cached(KEY) {
+                        renderer.draw_cached(KEY, page(), 0.7);
+                    } else {
+                        renderer.with_cached_draw(KEY, page(), content);
+                    }
+                });
+            };
+            let mut partial = renderer();
+            let mut whole = renderer();
+            let mut parts = 0;
+
+            for column in [41.0, 43.0, 49.0, 50.0, 51.0, 41.0] {
+                start(&mut partial, scale_factor);
+                draw(&mut partial, column);
+                let pixels = partial.screenshot_kept(&viewport(scale_factor), Color::WHITE);
+                parts += usize::from(partial.drawn_region.is_some());
+
+                assert_same(
+                    &pixels,
+                    &frame(&mut whole, scale_factor, |r| draw(r, column)),
+                    &format!("column {column} at {scale_factor}, zoomed {zoom}"),
+                );
+            }
+            assert!(parts >= 4, "{parts} frames drawn in part at {scale_factor}");
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs a GPU adapter"]
 fn a_moving_layer_is_drawn_in_the_frames_own_pass() {
