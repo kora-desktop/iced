@@ -577,7 +577,7 @@ fn content_the_window_cuts_is_drawn_as_it_is_and_captured_whole() {
                         r.with_transformation(by, |r| r.with_cached_draw(KEY, bounds, draw));
                     }),
                     &frame(&mut plain, scale_factor, |r| {
-                        r.with_transformation(by, draw)
+                        r.with_transformation(by, draw);
                     }),
                     &format!("{bounds:?} under {by:?} at {scale_factor}"),
                 );
