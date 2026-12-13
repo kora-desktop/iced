@@ -7,9 +7,9 @@
 //! A placed capture is in a [`Layer`](crate::Layer), so it is cut, ordered and compared with
 //! the last frame like everything else there.
 
-use crate::core::{Rectangle, Size};
+use crate::core::{Rectangle, Size, Transformation};
 use crate::graphics::Viewport;
-use crate::graphics::cached;
+use crate::graphics::cached::{self, Live, Take};
 use crate::graphics::stretch::Stretch;
 
 use std::collections::HashMap;
@@ -453,7 +453,17 @@ pub struct Open {
     /// The captured bounds, in logical pixels of the texture.
     pub area: Rectangle,
     pub start_layer: usize,
-    pub apart: bool,
+    /// Where the bounds land on the frame.
+    pub target: Rectangle,
+    pub take: Take,
+    /// Whether the content blurs what is under it.
+    pub blurs: bool,
+}
+
+impl Open {
+    fn is_apart(&self) -> bool {
+        matches!(self.take, Take::Apart(_))
+    }
 }
 
 /// The captures of a renderer.
@@ -463,6 +473,7 @@ pub struct State {
     captures: Vec<Capture>,
     open: Vec<Open>,
     kept: HashMap<u64, Kept>,
+    live: Live,
 }
 
 #[derive(Debug)]
@@ -481,15 +492,34 @@ impl State {
 
     /// Whether what is drawn now only goes into a texture.
     pub fn is_apart(&self) -> bool {
-        self.open.iter().any(|open| open.apart)
+        self.open.iter().any(Open::is_apart)
     }
 
     pub fn start(&mut self, open: Open) {
         self.open.push(open);
     }
 
-    pub fn end(&mut self) -> Option<Open> {
-        self.open.pop()
+    /// Ends the capture started last, and says whether its content is on the frame.
+    pub fn end(&mut self) -> Option<(Open, bool)> {
+        let open = self.open.pop()?;
+        self.live.record(open.key, open.target, open.blurs);
+        if open.take == Take::Live {
+            let _ = self.get(open.key);
+        }
+        let drawn = !(open.blurs && open.is_apart());
+        Some((open, drawn))
+    }
+
+    /// How to take the content of `key`; see [`Live::take`].
+    pub fn take(&self, key: u64, target: Rectangle, apart: Option<Transformation>) -> Take {
+        self.live.take(key, target, apart)
+    }
+
+    /// Notes that what is drawn now blurs what is under it.
+    pub fn blurs(&mut self) {
+        for open in &mut self.open {
+            open.blurs = true;
+        }
     }
 
     /// Keeps the layers from the start of `open` up to `end_layer` under its key.
@@ -518,7 +548,7 @@ impl State {
             content: Arc::clone(&content),
             start_layer: open.start_layer,
             end_layer,
-            apart: open.apart,
+            apart: open.is_apart(),
         });
         let _ = self.kept.insert(
             open.key,
@@ -530,7 +560,7 @@ impl State {
     }
 
     pub fn contains(&self, key: u64) -> bool {
-        self.kept.contains_key(&key)
+        self.kept.contains_key(&key) && !self.live.contains(key)
     }
 
     /// The capture of `key`, to place on this frame.
@@ -562,6 +592,7 @@ impl State {
     /// Starts a frame, and frees the captures that the last one neither took nor drew.
     pub fn next_frame(&mut self) {
         self.open.clear();
+        self.live.next_frame();
         // One whose frame was never drawn holds nothing.
         for capture in self.captures.drain(..) {
             if !capture.content.is_drawn()
@@ -609,9 +640,11 @@ mod tests {
             bounds: Rectangle::with_size(Size::new(10.0, 10.0)),
             area: Rectangle::with_size(Size::new(10.0, 10.0)),
             start_layer: 1,
-            apart: false,
+            target: Rectangle::with_size(Size::new(10.0, 10.0)),
+            take: Take::Placed,
+            blurs: false,
         });
-        let open = state.end().expect("a capture is open");
+        let (open, _) = state.end().expect("a capture is open");
         state.keep(&open, 2);
     }
 
