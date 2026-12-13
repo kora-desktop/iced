@@ -778,21 +778,30 @@ mod meshes {
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn shapes_over_one_another_share_msaa_pages() {
-        for scale in [1, 2] {
-            let draw = |behind| {
-                let mut renderer = renderer(false);
-                renderer.triangle.behind = behind;
-                renderer.triangle.passes = 0;
-                pile(&mut renderer);
-                let (_, pixels) = frame(&mut renderer, scale);
-                (renderer.triangle.passes, pixels)
-            };
-            let (passes, ahead) = draw(false);
-            let (each, behind) = draw(true);
+        // A frame with a group in it is never drawn in part, so shapes may move on the pages.
+        for (group, most) in [(false, 14), (true, 5)] {
+            for scale in [1, 2] {
+                let draw = |behind| {
+                    let mut renderer = renderer(false);
+                    renderer.triangle.behind = behind;
+                    renderer.triangle.passes = 0;
+                    pile(&mut renderer);
+                    if group {
+                        let corner = Rectangle::with_size(Size::new(8.0, 8.0));
+                        renderer.with_opacity(corner, 0.5, |renderer| {
+                            quad(renderer, corner, 0.0, Color::WHITE);
+                        });
+                    }
+                    let (_, pixels) = frame(&mut renderer, scale);
+                    (renderer.triangle.passes, pixels)
+                };
+                let (passes, ahead) = draw(false);
+                let (each, behind) = draw(true);
 
-            assert!(passes <= 5, "{passes} passes at {scale}");
-            assert_eq!(each, 24);
-            assert_eq!(ahead, behind, "scale {scale}");
+                assert!(passes <= most, "{passes} passes at {scale}");
+                assert_eq!(each, 24);
+                assert_eq!(ahead, behind, "scale {scale}");
+            }
         }
     }
 
