@@ -293,20 +293,16 @@ fn mark_post_blur_layers(
     rendered[content.start_layer.min(end)..end].fill(true);
 }
 
-/// The clear color for `color`, as a target of `format` stores it. Some drivers blend the first
-/// quads over an sRGB clear with the color they were given, one step from a ground drawn in it.
-fn stored(color: graphics::color::Packed, format: wgpu::TextureFormat) -> wgpu::Color {
+/// An opaque `color` as an 8-bit sRGB target stores it. A GPU rounds a color between two levels
+/// one way when it clears to it and the other when it draws it.
+fn stored(color: graphics::color::Packed) -> graphics::color::Packed {
     let [r, g, b, a] = color.components();
-    let mut clear = [r * a, g * a, b * a, a];
-
-    if format.is_srgb() {
-        let [r, g, b, a] = clear;
-        let [r, g, b, a] = Color::from_linear_rgba(r, g, b, a).into_rgba8();
-        clear = Color::from_rgba8(r, g, b, f32::from(a) / 255.0).into_linear();
+    if !graphics::color::GAMMA_CORRECTION || a < 1.0 {
+        return color;
     }
-    let [r, g, b, a] = clear.map(f64::from);
+    let [r, g, b, _] = Color::from_linear_rgba(r, g, b, 1.0).into_rgba8();
 
-    wgpu::Color { r, g, b, a }
+    graphics::color::pack(Color::from_rgba8(r, g, b, 1.0))
 }
 
 impl Renderer {
@@ -1222,6 +1218,12 @@ impl Renderer {
             .map(|shot| shot.reach.map(|reach| reach * scale_factor))
             .collect();
         self.history = Some(damage::History { key, layers: shots });
+        if parts.is_some()
+            && let Some(first) = self.layers.as_mut_slice().first_mut()
+        {
+            let frame = Rectangle::from(Rectangle::with_size(viewport.physical_size()));
+            first.quads.store_ground(scale_factor, frame);
+        }
         if let Some(color) = underlay.filter(|_| parts.is_some())
             && let Some(first) = self.layers.as_mut_slice().first_mut()
         {
@@ -1654,9 +1656,16 @@ impl Renderer {
                             .or(clear_color.map(graphics::color::pack))
                             .filter(|_| self.region.is_none())
                         {
-                            Some(background_color) => {
-                                wgpu::LoadOp::Clear(stored(background_color, self.engine.format))
-                            }
+                            Some(background_color) => wgpu::LoadOp::Clear({
+                                let [r, g, b, a] = stored(background_color).components();
+
+                                wgpu::Color {
+                                    r: f64::from(r * a),
+                                    g: f64::from(g * a),
+                                    b: f64::from(b * a),
+                                    a: f64::from(a),
+                                }
+                            }),
                             None => wgpu::LoadOp::Load,
                         },
                         store: wgpu::StoreOp::Store,
