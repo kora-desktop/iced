@@ -599,7 +599,7 @@ pub(crate) fn begin_pass<'a>(
 }
 
 /// The size of a picture in whole pixels.
-fn physical_size(picture: &Picture, scale_factor: f32) -> Size<u32> {
+pub(crate) fn physical_size(picture: &Picture, scale_factor: f32) -> Size<u32> {
     // The size is a whole number of pixels already, but for rounding.
     let pixels = |length: f32| (length * scale_factor - 1.0e-2).ceil().max(1.0) as u32;
 

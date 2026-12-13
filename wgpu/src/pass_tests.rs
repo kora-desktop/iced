@@ -739,4 +739,127 @@ mod meshes {
         assert_eq!(pixels(false, 2).0, 2);
         assert_eq!(pixels(true, 2).0, 5);
     }
+
+    /// A canvas with many shapes over one another, each on a layer of its own.
+    fn pile(renderer: &mut Renderer) {
+        quad(renderer, screen(), 0.0, Color::from_rgb(0.1, 0.1, 0.12));
+        for index in 0..24 {
+            let bounds = Rectangle::new(
+                [
+                    2.0 + (index % 6) as f32 * 7.0,
+                    4.0 + (index / 6) as f32 * 9.0,
+                ]
+                .into(),
+                Size::new(20.0, 24.0),
+            );
+            // The clip is the whole canvas, as a canvas leaves it.
+            renderer.with_layer(screen(), |renderer| {
+                // Under the shape and over the one before, so the layers stay apart.
+                quad(
+                    renderer,
+                    Rectangle::new(bounds.center(), Size::new(3.0, 3.0)),
+                    0.0,
+                    Color::WHITE,
+                );
+                wedge(renderer, bounds, shade(index));
+            });
+        }
+    }
+
+    fn shade(index: usize) -> Color {
+        Color::from_rgba(
+            0.2 + (index % 4) as f32 * 0.25,
+            0.9 - (index % 5) as f32 * 0.15,
+            0.3 + (index % 3) as f32 * 0.3,
+            0.6,
+        )
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn shapes_over_one_another_share_msaa_pages() {
+        for scale in [1, 2] {
+            let draw = |behind| {
+                let mut renderer = renderer(false);
+                renderer.triangle.behind = behind;
+                renderer.triangle.passes = 0;
+                pile(&mut renderer);
+                let (_, pixels) = frame(&mut renderer, scale);
+                (renderer.triangle.passes, pixels)
+            };
+            let (passes, ahead) = draw(false);
+            let (each, behind) = draw(true);
+
+            assert!(passes <= 5, "{passes} passes at {scale}");
+            assert_eq!(each, 24);
+            assert_eq!(ahead, behind, "scale {scale}");
+        }
+    }
+
+    /// The pile again, every shape blurred on its own, as a canvas's filter does.
+    #[cfg(feature = "css")]
+    fn blurred_pile(renderer: &mut Renderer) {
+        use crate::core::renderer::{Filter, Group};
+
+        quad(renderer, screen(), 0.0, Color::from_rgb(0.1, 0.1, 0.12));
+        for index in 0..24 {
+            let bounds = Rectangle::new(
+                [
+                    2.0 + (index % 6) as f32 * 7.0,
+                    4.0 + (index / 6) as f32 * 9.0,
+                ]
+                .into(),
+                Size::new(12.0, 12.0),
+            );
+            let group = Group {
+                filters: vec![Filter::Blur(if index % 2 == 0 { 1.0 } else { 0.5 })],
+                ..Group::default()
+            };
+            renderer.with_group(bounds, &group, |renderer| {
+                wedge(renderer, bounds, shade(index));
+            });
+            // Between them, a shape that is not blurred keeps its place.
+            if index == 12 {
+                renderer.with_layer(screen(), |renderer| {
+                    wedge(renderer, bounds, Color::WHITE);
+                });
+            }
+        }
+    }
+
+    #[cfg(feature = "css")]
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn blurred_shapes_are_blurred_together() {
+        for scale in [1, 2] {
+            let (passes, apart) = against_kept(blurred_pile, scale);
+
+            // The frame, and for each of the two blurs its shapes and the two ways it spreads.
+            assert!(passes <= 13, "{passes} passes at {scale}");
+            assert!(apart <= 1, "{apart} apart at {scale}");
+        }
+    }
+
+    #[cfg(feature = "css")]
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn blurred_shapes_in_a_group_stay_in_it() {
+        use crate::core::renderer::{Blend, Group};
+
+        let scene = |renderer: &mut Renderer| {
+            quad(renderer, screen(), 0.0, Color::from_rgb(0.2, 0.5, 0.4));
+            let bounds = Rectangle::new([3.0, 5.0].into(), Size::new(50.0, 60.0));
+            let group = Group {
+                opacity: 0.5,
+                blend: Blend::Multiply,
+                ..Group::default()
+            };
+            renderer.with_group(bounds, &group, blurred_pile);
+        };
+        for scale in [1, 2] {
+            let (_, apart) = against_kept(scene, scale);
+
+            assert!(apart <= 1, "{apart} apart at {scale}");
+        }
+    }
 }

@@ -390,6 +390,11 @@ impl Layer {
     pub fn draw_text_group(&mut self, text: Vec<Text>, transformation: Transformation) {
         self.flush_text();
 
+        // A drawing of shapes alone.
+        if text.is_empty() {
+            return;
+        }
+
         self.text.push(text::Item::Group {
             text,
             transformation,

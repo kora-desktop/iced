@@ -13,6 +13,83 @@ use std::sync::Weak;
 const INITIAL_INDEX_COUNT: usize = 1_000;
 const INITIAL_VERTEX_COUNT: usize = 1_000;
 
+/// The most MSAA pages of the size of the frame drawn ahead after the main one.
+const MAX_EXTRA: usize = 4;
+
+/// How many frames an MSAA page outlives its last use.
+const KEPT: usize = 4;
+
+/// Where a batch drawn ahead is.
+#[derive(Debug, Clone, Copy)]
+struct Drawn {
+    page: msaa::Page,
+    /// The pixels it covers on the target.
+    extent: Rectangle<u32>,
+    /// How far they are moved on the page.
+    by: (i32, i32),
+}
+
+/// Finds room on pages of `size` for pixels that overlap on the target: row after row, each as
+/// tall as the first thing in it.
+#[derive(Debug)]
+pub(crate) struct Shelves {
+    size: Size<u32>,
+    /// How far apart things are.
+    gap: u32,
+    most: usize,
+    pages: Vec<Size<u32>>,
+    at: Point<u32>,
+    row: u32,
+}
+
+impl Shelves {
+    pub fn new(size: Size<u32>, gap: u32, most: usize) -> Self {
+        Self {
+            size,
+            gap,
+            most,
+            pages: Vec::new(),
+            at: Point::new(0, 0),
+            row: 0,
+        }
+    }
+
+    /// How much of each page is taken.
+    pub fn pages(&self) -> &[Size<u32>] {
+        &self.pages
+    }
+
+    /// The page and the corner something of `size` goes to. Things take the least room when the
+    /// tallest come first.
+    pub fn place(&mut self, size: Size<u32>) -> Option<(usize, Point<u32>)> {
+        if size.width > self.size.width || size.height > self.size.height {
+            return None;
+        }
+        if !self.pages.is_empty() && self.at.x + size.width > self.size.width {
+            self.at = Point::new(0, self.at.y + self.row + self.gap);
+            self.row = 0;
+        }
+        if self.pages.is_empty() || self.at.y + size.height > self.size.height {
+            if self.pages.len() == self.most {
+                return None;
+            }
+            self.pages.push(Size::new(0, 0));
+            self.at = Point::new(0, 0);
+            self.row = 0;
+        }
+
+        let page = self.pages.len() - 1;
+        let at = self.at;
+        let taken = &mut self.pages[page];
+        taken.width = taken.width.max(at.x + size.width);
+        taken.height = taken.height.max(at.y + size.height);
+        self.at.x += size.width + self.gap;
+        self.row = self.row.max(size.height);
+
+        Some((page, at))
+    }
+}
+
 pub type Batch = Vec<Item>;
 
 #[derive(Debug)]
@@ -135,10 +212,14 @@ pub struct State {
     storage: Storage,
     /// The first prepared layer of each batch this frame, by the address of its items.
     starts: FxHashMap<usize, usize>,
-    /// The pixels each batch drawn ahead covers on the main MSAA targets this frame.
-    drawn: FxHashMap<usize, Option<Rectangle<u32>>>,
+    /// Where each batch drawn ahead is this frame, if it draws at all.
+    drawn: FxHashMap<usize, Option<Drawn>>,
     /// Whether the main MSAA targets hold this frame's batches drawn ahead.
     ahead: bool,
+    /// The size of the frame.
+    frame: Size<u32>,
+    /// How many MSAA pages each of the last frames needed after the main one.
+    extra: [usize; KEPT],
     /// Turns drawing ahead off, to compare against the pass per batch.
     #[cfg(test)]
     pub(crate) behind: bool,
@@ -160,6 +241,8 @@ impl State {
             starts: FxHashMap::default(),
             drawn: FxHashMap::default(),
             ahead: false,
+            frame: Size::new(0, 0),
+            extra: [0; KEPT],
             #[cfg(test)]
             behind: false,
             #[cfg(test)]
@@ -177,6 +260,7 @@ impl State {
         scale: Transformation,
         target_size: Size<u32>,
     ) {
+        self.frame = target_size;
         let projection =
             if let Some((state, pipeline)) = self.msaa.as_mut().zip(pipeline.msaa.as_ref()) {
                 state.prepare(device, encoder, belt, pipeline, target_size) * scale
@@ -260,10 +344,32 @@ impl State {
             state.spare(pipeline);
         }
 
+        let size = target.texture().size();
+        let whole = Rectangle {
+            x: 0,
+            y: 0,
+            width: size.width,
+            height: size.height,
+        };
+        let extent = match msaa {
+            Some((_, pipeline)) => {
+                let Some(extent) = self
+                    .extent(start, batch, bounds, screen_transformation, pipeline.size())
+                    .and_then(|extent| intersection(&extent, &whole))
+                else {
+                    return groups(batch);
+                };
+                extent
+            }
+            None => whole,
+        };
+
         render(
             encoder,
             target,
+            self.frame,
             msaa.map(|(state, pipeline)| (state, pipeline, page)),
+            extent,
             &pipeline.solid,
             &pipeline.gradient,
             bounds,
@@ -274,12 +380,14 @@ impl State {
     }
 
     /// Draws, in one MSAA pass ahead of the frame, every batch that overlaps no
-    /// batch before it. `render_in_pass` then composites each one inside the
-    /// frame's pass, where `render` would end that pass for a full-target MSAA
-    /// pass and blit per batch.
+    /// batch before it, and the others side by side on a few more pages of that
+    /// size. `render_in_pass` then composites each one inside the frame's pass,
+    /// where `render` would end that pass for a full-target MSAA pass and blit
+    /// per batch.
     pub fn prerender<'b>(
         &mut self,
         pipeline: &Pipeline,
+        device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         batches: impl IntoIterator<Item = (&'b Batch, Rectangle)>,
         screen_transformation: Transformation,
@@ -292,11 +400,18 @@ impl State {
             return;
         }
 
-        let Some(msaa) = pipeline.msaa.as_ref().filter(|_| self.msaa.is_some()) else {
+        let Some((frame, msaa)) = self
+            .msaa
+            .as_ref()
+            .map(msaa::State::frame)
+            .zip(pipeline.msaa.as_ref())
+        else {
             return;
         };
 
+        let size = msaa.size();
         let mut plan = Vec::new();
+        let mut covered = Vec::new();
         let mut taken: Vec<Rectangle<u32>> = Vec::new();
 
         for (batch, bounds) in batches {
@@ -310,44 +425,129 @@ impl State {
                 continue;
             }
 
-            match self.extent(start, batch, bounds, screen_transformation) {
+            match self.extent(start, batch, bounds, screen_transformation, size) {
                 None => {
                     let _ = self.drawn.insert(key, None);
                 }
                 Some(extent) if !taken.iter().any(|other| overlaps(other, &extent)) => {
                     taken.push(extent);
-                    let _ = self.drawn.insert(key, Some(extent));
-                    plan.push((start, batch, bounds));
+                    let drawn = Drawn {
+                        page: msaa::Page::Main,
+                        extent,
+                        by: (0, 0),
+                    };
+                    let _ = self.drawn.insert(key, Some(drawn));
+                    plan.push((start, batch, bounds, drawn));
                 }
-                Some(_) => {}
+                Some(extent) => covered.push((start, batch, bounds, extent)),
             }
         }
 
+        // Nothing on the main page: nothing overlaps it either.
         if plan.is_empty() {
             return;
         }
 
-        #[cfg(test)]
-        {
-            self.passes += 1;
+        covered.sort_by_key(|(.., extent)| std::cmp::Reverse(extent.height));
+        let mut shelves = Shelves::new(frame, 0, MAX_EXTRA);
+        let mut plans = vec![plan];
+        for (start, batch, bounds, extent) in covered {
+            // What finds no room is drawn where it comes.
+            let Some((page, at)) = shelves.place(Size::new(extent.width, extent.height)) else {
+                continue;
+            };
+            let drawn = Drawn {
+                page: msaa::Page::Extra(page),
+                extent,
+                by: (at.x as i32 - extent.x as i32, at.y as i32 - extent.y as i32),
+            };
+            let _ = self.drawn.insert(batch.as_ptr() as usize, Some(drawn));
+            plans.resize_with(page + 2, Vec::new);
+            plans[page + 1].push((start, batch, bounds, drawn));
         }
 
-        let mut render_pass = msaa.render_pass(encoder, msaa::Page::Main, wgpu::StoreOp::Discard);
+        self.extra.rotate_right(1);
+        self.extra[0] = plans.len() - 1;
+        msaa.extra(device, self.extra.iter().copied().max().unwrap_or(0));
 
-        for (start, batch, bounds) in plan {
-            for (layer, meshes, transformation) in self.items(start, batch, screen_transformation) {
-                layer.render(
-                    &pipeline.solid,
-                    &pipeline.gradient,
-                    meshes,
-                    bounds,
-                    transformation,
-                    &mut render_pass,
-                );
+        for plan in plans {
+            let Some((.., Drawn { page, .. })) = plan.first() else {
+                continue;
+            };
+
+            #[cfg(test)]
+            {
+                self.passes += 1;
+            }
+
+            let mut render_pass = msaa.render_pass(encoder, *page, wgpu::StoreOp::Discard);
+
+            for (start, batch, bounds, drawn) in plan {
+                if drawn.by != (0, 0) {
+                    render_pass.set_viewport(
+                        drawn.by.0 as f32,
+                        drawn.by.1 as f32,
+                        size.width as f32,
+                        size.height as f32,
+                        0.0,
+                        1.0,
+                    );
+                }
+                for (layer, meshes, transformation) in
+                    self.items(start, batch, screen_transformation)
+                {
+                    layer.render(
+                        &pipeline.solid,
+                        &pipeline.gradient,
+                        meshes,
+                        bounds,
+                        transformation,
+                        Some((drawn.extent, drawn.by)),
+                        &mut render_pass,
+                    );
+                }
             }
         }
 
         self.ahead = true;
+    }
+
+    /// Whether a batch was drawn ahead.
+    pub fn is_ahead(&self, batch: &Batch) -> bool {
+        self.drawn.contains_key(&(batch.as_ptr() as usize))
+    }
+
+    /// Draws what a batch drawn ahead has in `within`, moved `by` pixels.
+    pub fn render_moved(
+        &self,
+        pipeline: &Pipeline,
+        render_pass: &mut wgpu::RenderPass<'_>,
+        batch: &Batch,
+        within: Size<u32>,
+        by: Point<u32>,
+    ) {
+        let Some((state, msaa)) = self.msaa.as_ref().zip(pipeline.msaa.as_ref()) else {
+            return;
+        };
+        let Some(Some(drawn)) = self.drawn.get(&(batch.as_ptr() as usize)) else {
+            return;
+        };
+        let within = Rectangle {
+            x: 0,
+            y: 0,
+            width: within.width,
+            height: within.height,
+        };
+        if let Some(extent) = intersection(&drawn.extent, &within) {
+            render_pass.set_scissor_rect(
+                extent.x + by.x,
+                extent.y + by.y,
+                extent.width,
+                extent.height,
+            );
+            let by = (by.x as i32 - drawn.by.0, by.y as i32 - drawn.by.1);
+            state.blit(msaa, render_pass, drawn.page, by);
+        }
     }
 
     /// Draws a batch inside `render_pass`, which draws on `target`, when it was
@@ -373,11 +573,13 @@ impl State {
 
         match self.msaa.as_ref().zip(pipeline.msaa.as_ref()) {
             Some((state, msaa)) => {
-                let extent = *self.drawn.get(&(batch.as_ptr() as usize))?;
+                let drawn = *self.drawn.get(&(batch.as_ptr() as usize))?;
 
-                if let Some(extent) = extent.and_then(|extent| intersection(&extent, &whole)) {
+                if let Some(drawn) = drawn
+                    && let Some(extent) = intersection(&drawn.extent, &whole)
+                {
                     render_pass.set_scissor_rect(extent.x, extent.y, extent.width, extent.height);
-                    state.blit(msaa, render_pass, msaa::Page::Main);
+                    state.blit(msaa, render_pass, drawn.page, (-drawn.by.0, -drawn.by.1));
                 }
             }
             None => {
@@ -396,6 +598,7 @@ impl State {
                         meshes,
                         bounds.unwrap_or(Rectangle::INFINITE),
                         transformation,
+                        None,
                         render_pass,
                     );
                 }
@@ -445,21 +648,27 @@ impl State {
         })
     }
 
-    /// The pixels a batch draws on, as `Layer::render` clips its meshes.
+    /// The pixels a batch draws on, as `Layer::render` clips its meshes to
+    /// their layer and their triangles reach, on targets of `size`.
     fn extent(
         &self,
         start: usize,
         batch: &Batch,
         bounds: Rectangle,
         screen_transformation: Transformation,
+        size: Size<u32>,
     ) -> Option<Rectangle<u32>> {
         self.items(start, batch, screen_transformation)
-            .flat_map(|(_, meshes, transformation)| {
-                meshes.iter().filter_map(move |mesh| {
-                    bounds
-                        .intersection(&(mesh.clip_bounds() * transformation))
-                        .and_then(Rectangle::snap)
-                })
+            .flat_map(|(layer, meshes, transformation)| {
+                meshes
+                    .iter()
+                    .zip(&layer.reach)
+                    .filter_map(move |(mesh, reach)| {
+                        let clip = bounds
+                            .intersection(&(mesh.clip_bounds() * transformation))
+                            .and_then(Rectangle::snap)?;
+                        intersection(&clip, &on_pixels((*reach)?, size)?)
+                    })
             })
             .reduce(|a, b| union(&a, &b))
     }
@@ -499,7 +708,7 @@ impl Pipeline {
 }
 
 /// How many prepared layers a batch uses.
-fn groups(batch: &Batch) -> usize {
+pub(crate) fn groups(batch: &Batch) -> usize {
     batch
         .iter()
         .filter(|item| matches!(item, Item::Group { .. }))
@@ -524,6 +733,27 @@ fn intersection(a: &Rectangle<u32>, b: &Rectangle<u32>) -> Option<Rectangle<u32>
     })
 }
 
+/// Every pixel a box in clip space touches, on targets of `size`.
+fn on_pixels([left, top, right, bottom]: [f32; 4], size: Size<u32>) -> Option<Rectangle<u32>> {
+    // A pixel more on each side covers how the device rounds.
+    let along = |from: f32, to: f32, length: u32| {
+        let pixels = |at: f32| (at + 1.0) / 2.0 * length as f32;
+        let first = (pixels(from).floor() - 1.0).clamp(0.0, length as f32) as u32;
+        let last = (pixels(to).ceil() + 1.0).clamp(0.0, length as f32) as u32;
+
+        (last > first).then(|| (first, last - first))
+    };
+    let (x, width) = along(left, right, size.width)?;
+    let (y, height) = along(-bottom, -top, size.height)?;
+
+    Some(Rectangle {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
 fn union(a: &Rectangle<u32>, b: &Rectangle<u32>) -> Rectangle<u32> {
     let x = a.x.min(b.x);
     let y = a.y.min(b.y);
@@ -539,7 +769,9 @@ fn union(a: &Rectangle<u32>, b: &Rectangle<u32>) -> Rectangle<u32> {
 fn render<'a>(
     encoder: &mut wgpu::CommandEncoder,
     target: &wgpu::TextureView,
+    frame: Size<u32>,
     msaa: Option<(&msaa::State, &msaa::Pipeline, msaa::Page)>,
+    extent: Rectangle<u32>,
     solid: &solid::Pipeline,
     gradient: &gradient::Pipeline,
     bounds: Rectangle,
@@ -566,6 +798,10 @@ fn render<'a>(
                 multiview_mask: None,
             })
         };
+        // The target may be smaller than the frame, whose top left corner it is.
+        if msaa.is_none() {
+            render_pass.set_viewport(0.0, 0.0, frame.width as f32, frame.height as f32, 0.0, 1.0);
+        }
 
         for (layer, meshes, transformation) in group {
             layer.render(
@@ -574,13 +810,14 @@ fn render<'a>(
                 meshes,
                 bounds,
                 transformation,
+                None,
                 &mut render_pass,
             );
         }
     }
 
     if let Some((state, pipeline, page)) = msaa {
-        state.render(pipeline, encoder, target, page);
+        state.render(pipeline, encoder, target, page, extent);
     }
 }
 
@@ -589,6 +826,25 @@ pub struct Layer {
     index_buffer: Buffer<u32>,
     solid: solid::Layer,
     gradient: gradient::Layer,
+    /// Around the triangles of each mesh, in clip space.
+    reach: Vec<Option<[f32; 4]>>,
+}
+
+/// Around `points` once `transformation` maps them to clip space, where y goes up.
+fn reach(
+    points: impl Iterator<Item = [f32; 2]>,
+    transformation: Transformation,
+) -> Option<[f32; 4]> {
+    let around = points.fold(None, |around: Option<[f32; 4]>, [x, y]| {
+        let [left, top, right, bottom] = around.unwrap_or([x, y, x, y]);
+
+        Some([left.min(x), top.min(y), right.max(x), bottom.max(y)])
+    });
+    let [left, top, right, bottom] = around?;
+    let a = Point::new(left, top) * transformation;
+    let b = Point::new(right, bottom) * transformation;
+
+    Some([a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y)])
 }
 
 impl Layer {
@@ -602,6 +858,7 @@ impl Layer {
             ),
             solid: solid::Layer::new(device, &solid.constants_layout),
             gradient: gradient::Layer::new(device, &gradient.constants_layout),
+            reach: Vec::new(),
         }
     }
 
@@ -647,6 +904,7 @@ impl Layer {
         let mut gradient_vertex_offset = 0;
         let mut gradient_uniform_offset = 0;
         let mut index_offset = 0;
+        self.reach.clear();
 
         for mesh in meshes {
             let clip_bounds = mesh.clip_bounds() * transformation;
@@ -656,13 +914,22 @@ impl Layer {
                     Point::new(snapped_bounds.x as f32, snapped_bounds.y as f32)
                         - clip_bounds.position()
                 })
+                // An endless clip has no corner to put on the grid.
+                .filter(|distance| distance.x.is_finite() && distance.y.is_finite())
                 .unwrap_or(Vector::ZERO);
 
-            let uniforms = Uniforms::new(
-                transformation
-                    * mesh.transformation()
-                    * Transformation::translate(snap_distance.x, snap_distance.y),
-            );
+            let transform = transformation
+                * mesh.transformation()
+                * Transformation::translate(snap_distance.x, snap_distance.y);
+            let uniforms = Uniforms::new(transform);
+            self.reach.push(match mesh {
+                Mesh::Solid { buffers, .. } => {
+                    reach(buffers.vertices.iter().map(|v| v.position), transform)
+                }
+                Mesh::Gradient { buffers, .. } => {
+                    reach(buffers.vertices.iter().map(|v| v.position), transform)
+                }
+            });
 
             let indices = mesh.indices();
 
@@ -710,6 +977,7 @@ impl Layer {
         meshes: &[Mesh],
         bounds: Rectangle,
         transformation: Transformation,
+        moved: Option<(Rectangle<u32>, (i32, i32))>,
         render_pass: &mut wgpu::RenderPass<'_>,
     ) {
         let mut num_solids = 0;
@@ -723,6 +991,17 @@ impl Layer {
             let Some(clip_bounds) = bounds
                 .intersection(&(mesh.clip_bounds() * transformation))
                 .and_then(Rectangle::snap)
+                .and_then(|clip| match moved {
+                    Some((extent, by)) => {
+                        let clip = intersection(&clip, &extent)?;
+                        Some(Rectangle {
+                            x: (clip.x as i32 + by.0) as u32,
+                            y: (clip.y as i32 + by.1) as u32,
+                            ..clip
+                        })
+                    }
+                    None => Some(clip),
+                })
             else {
                 match mesh {
                     Mesh::Solid { buffers, .. } => {
@@ -1146,5 +1425,66 @@ mod gradient {
                 cache: crate::pipeline_cache::get(device).as_ref(),
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod shelf_tests {
+    use super::*;
+
+    #[test]
+    fn nothing_on_a_page_overlaps() {
+        let size = Size::new(100, 60);
+        let mut shelves = Shelves::new(size, 2, 2);
+        let mut placed: Vec<(usize, Rectangle<u32>)> = Vec::new();
+
+        for (width, height) in [(40, 30), (40, 28), (40, 20), (100, 20), (10, 10), (90, 9)] {
+            let Some((page, at)) = shelves.place(Size::new(width, height)) else {
+                continue;
+            };
+            let taken = Rectangle {
+                x: at.x,
+                y: at.y,
+                width,
+                height,
+            };
+            assert!(at.x + width <= size.width && at.y + height <= size.height);
+            assert!(
+                placed
+                    .iter()
+                    .all(|(other, there)| *other != page || !overlaps(there, &taken))
+            );
+            placed.push((page, taken));
+        }
+
+        assert_eq!(placed.len(), 6);
+        assert_eq!(shelves.pages().len(), 2);
+    }
+
+    #[test]
+    fn what_is_too_large_finds_no_room() {
+        let mut shelves = Shelves::new(Size::new(100, 60), 0, 1);
+
+        assert_eq!(shelves.place(Size::new(101, 10)), None);
+        assert!(shelves.place(Size::new(100, 60)).is_some());
+        assert_eq!(shelves.place(Size::new(1, 1)), None);
+    }
+
+    #[test]
+    fn a_mesh_reaches_the_pixels_around_its_triangles() {
+        let size = Size::new(200, 100);
+        let projection = Transformation::orthographic(200, 100);
+        let reach = reach([[10.0, 20.0], [30.0, 25.5]].into_iter(), projection);
+
+        assert_eq!(
+            on_pixels(reach.expect("two points"), size),
+            Some(Rectangle {
+                x: 9,
+                y: 18,
+                width: 22,
+                height: 9,
+            })
+        );
+        assert_eq!(super::reach(std::iter::empty(), projection), None);
     }
 }

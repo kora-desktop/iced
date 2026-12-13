@@ -19,6 +19,7 @@ const SHADERS: &[(&str, &[&str])] = &[
     ("GRADIENT_FADE", &["gradient_fade.wgsl"]),
     ("FILTER", &["filter.wgsl"]),
     ("GROUP", &["group.wgsl"]),
+    ("SHEET", &["sheet.wgsl"]),
     ("IMAGE", &["vertex.wgsl", "color.wgsl", "image.wgsl"]),
     (
         "QUAD_SOLID",
