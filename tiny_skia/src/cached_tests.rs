@@ -572,7 +572,10 @@ fn an_editor_that_changed_since_its_capture_is_drawn_again() {
     editor.perform(text::editor::Action::Edit(text::editor::Edit::Insert('W')));
     update(&mut editor);
 
-    let _ = frame(&mut partial, 1.0, |r| draw(r, &editor));
+    let _ = frame(&mut partial, 1.0, |r| {
+        r.keep_cached(KEY);
+        draw(r, &editor);
+    });
     let shown = before
         .iter()
         .flat_map(|layer| layer.text.iter().flat_map(crate::layer::Item::as_slice));
@@ -610,12 +613,8 @@ fn groups_in_a_capture_are_drawn_as_groups() {
 }
 
 /// Strokes reach past their path, by half their width and further at square ends and corners.
-///
-/// Fails until <https://github.com/kora-desktop/iced/pull/276>, which counts that as changed:
-/// drop the `should_panic` then.
 #[cfg(feature = "geometry")]
 #[test]
-#[should_panic(expected = "pixels differ")]
 fn strokes_that_change_in_a_moving_layer_leave_no_trail() {
     use crate::graphics::geometry::frame::Backend as _;
     use crate::graphics::geometry::{LineCap, LineJoin, Path, Renderer as _, Stroke};
