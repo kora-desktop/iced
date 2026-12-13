@@ -162,6 +162,7 @@ pub fn through(path: &tiny_skia::Path, map: &Homography) -> Option<tiny_skia::Pa
 /// with perspective.
 pub fn drawable(layer: &Layer, flat: bool) -> bool {
     layer.backdrop.is_none()
+        && layer.cached.is_none()
         && layer.primitives.is_empty()
         && layer.images.is_empty()
         && layer.text.is_empty()
@@ -373,6 +374,7 @@ pub fn draw_layer(
                             true,
                             Some(flat),
                             css,
+                            None,
                         );
                         let mut pieces = clip.clone();
                         pieces.intersect_path(
@@ -423,6 +425,7 @@ pub fn draw_layer(
                     true,
                     Some(flat),
                     css,
+                    None,
                 );
             }
             None if matches!(background, Background::Color(_))
@@ -739,6 +742,7 @@ fn cached_corners(
             false,
             None,
             css,
+            None,
         );
         // Past its outer sides, as far as any smoothing reaches.
         let past = 4.0 / fine;
@@ -1012,6 +1016,7 @@ fn drawn_upright(
         false,
         None,
         css,
+        None,
     );
     Some((picture, x, y))
 }

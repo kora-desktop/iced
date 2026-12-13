@@ -904,6 +904,8 @@ pub struct State<Highlighter: text::Highlighter> {
     drag: drag::Gesture,
     touch: touch_selection::Touch,
     partial_scroll: f32,
+    latch: mouse::ScrollLatch,
+    keyboard_modifiers: keyboard::Modifiers,
     last_theme: RefCell<Option<String>>,
     highlighter: RefCell<Highlighter>,
     highlighter_settings: Highlighter::Settings,
@@ -983,6 +985,8 @@ where
             drag: drag::Gesture::default(),
             touch: touch_selection::Touch::default(),
             partial_scroll: 0.0,
+            latch: mouse::ScrollLatch::default(),
+            keyboard_modifiers: keyboard::Modifiers::default(),
             last_theme: RefCell::default(),
             highlighter: RefCell::new(Highlighter::new(&self.highlighter_settings)),
             highlighter_settings: self.highlighter_settings.clone(),
@@ -1093,6 +1097,8 @@ where
             }
         }
 
+        state.latch.hear(event);
+
         let is_redraw = matches!(event, Event::Window(window::Event::RedrawRequested(_now)),);
 
         match event {
@@ -1130,6 +1136,9 @@ where
                 if let Some(at) = state.touch.wake(*now) {
                     shell.request_redraw_at(at);
                 }
+            }
+            Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
+                state.keyboard_modifiers = *modifiers;
             }
             // Typing hides the handles and the menu.
             Event::Keyboard(keyboard::Event::KeyPressed { .. })
@@ -1214,10 +1223,30 @@ where
                 Update::Release => {
                     state.drag_click = None;
                 }
-                Update::Scroll(lines) => {
-                    let bounds = self.content.0.borrow().editor.bounds();
+                Update::Scroll(turned) => {
+                    let bounds = layout.bounds();
+                    let lines = turned.y;
+                    let can_scroll = {
+                        let editor = &self.content.0.borrow().editor;
 
-                    if bounds.height >= i32::MAX as f32 {
+                        editor.bounds().height < i32::MAX as f32 && editor.can_scroll(lines)
+                    };
+
+                    if !state.latch.holds(cursor, bounds, Instant::now()) {
+                        if !cursor.is_over(bounds)
+                            || shell.is_event_captured()
+                            || !state.latch.begins(turned, [false, can_scroll])
+                        {
+                            return;
+                        }
+
+                        state.latch.take();
+                    }
+
+                    // The rest of a scroll that ran out of text does not move the page.
+                    shell.capture_event();
+
+                    if !can_scroll {
                         return;
                     }
 
@@ -1227,7 +1256,6 @@ where
                     shell.publish(on_edit(Action::Scroll {
                         lines: lines as i32,
                     }));
-                    shell.capture_event();
                 }
                 Update::InputMethod(update) => match update {
                     Ime::Toggle(is_open) => {
@@ -1922,7 +1950,8 @@ enum Update<Message> {
     Click(mouse::Click),
     Drag(Point),
     Release,
-    Scroll(f32),
+    /// The lines the wheel turned by, sideways and down.
+    Scroll(Vector),
     InputMethod(Ime),
     Binding(Binding<Message>),
 }
@@ -1988,14 +2017,19 @@ impl<Message> Update<Message> {
                     }
                     _ => None,
                 },
-                mouse::Event::WheelScrolled { delta } if cursor.is_over(bounds) => {
-                    Some(Update::Scroll(match delta {
-                        // A high-resolution wheel sends fractions of a notch;
-                        // `partial_scroll` carries what they add up to.
-                        mouse::ScrollDelta::Lines { y, .. } => -y * 4.0,
-                        mouse::ScrollDelta::Pixels { y, .. } => -y / 4.0,
-                    }))
-                }
+                mouse::Event::WheelScrolled { delta } => Some(Update::Scroll(match *delta {
+                    // A high-resolution wheel sends fractions of a notch;
+                    // `partial_scroll` carries what they add up to.
+                    mouse::ScrollDelta::Lines { x, y } => {
+                        // Shift turns a wheel sideways, which macOS does itself.
+                        let is_sideways =
+                            state.keyboard_modifiers.shift() && !cfg!(target_os = "macos");
+                        let (x, y) = if is_sideways { (y, x) } else { (x, y) };
+
+                        -Vector::new(x, y) * 4.0
+                    }
+                    mouse::ScrollDelta::Pixels { x, y } => -Vector::new(x, y) * 0.25,
+                })),
                 _ => None,
             },
             // A finger acts like the left mouse button, at its own position.
