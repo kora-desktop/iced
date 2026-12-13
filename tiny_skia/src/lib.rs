@@ -182,6 +182,12 @@ impl Renderer {
             background_color,
         );
         self.engine.trim();
+        self.trim_captures();
+    }
+
+    /// Frees the captures that the frame, now complete, did not use.
+    pub(crate) fn trim_captures(&mut self) {
+        self.cached.trim();
     }
 }
 
@@ -1041,7 +1047,8 @@ impl core::Renderer for Renderer {
 
         let target = bounds * transformation;
         let apart = graphics::cached::apart(bounds, transformation, frame, scale_factor, false);
-        let record = match self.cached.take(key, target, apart) {
+        let take = self.cached.take(key, target, apart);
+        let record = match take {
             Take::Placed => {
                 let (layer, _) = self.layers.current_mut();
                 let clip = (layer.bounds, layer.bounds_radius);
@@ -1072,8 +1079,8 @@ impl core::Renderer for Renderer {
         };
         self.cached.start(cached::Open {
             key,
-            bounds,
             target,
+            take,
             record,
             blurs: false,
         });
@@ -1083,13 +1090,8 @@ impl core::Renderer for Renderer {
         let Some((open, drawn)) = self.cached.end() else {
             return true;
         };
-        let cached::Open {
-            key,
-            bounds,
-            record,
-            ..
-        } = open;
-        match record {
+        let key = open.key;
+        match open.record {
             cached::Record::Placed { start, area, clip } => {
                 self.split_layer();
                 let drawn = start..self.layers.active_count() - 1;
@@ -1114,9 +1116,6 @@ impl core::Renderer for Renderer {
                 layers.flush();
                 self.cached
                     .keep(key, area, layers.as_slice().to_vec(), groups);
-                if drawn {
-                    self.draw_cached(key, bounds, 1.0);
-                }
             }
             cached::Record::Live => {}
         }
@@ -1126,6 +1125,10 @@ impl core::Renderer for Renderer {
 
     fn is_cached(&self, key: u64) -> bool {
         self.cached.contains(key)
+    }
+
+    fn keep_cached(&mut self, key: u64) {
+        self.cached.keep_alive(key);
     }
 
     fn draw_cached(&mut self, key: u64, bounds: Rectangle, opacity: f32) {

@@ -433,6 +433,7 @@ impl Renderer {
         // Writes to the queue now would go out with the frame in flight.
         self.engine.raster.wait();
         self.group_pool.trim();
+        self.cached_draw_state.trim();
 
         if std::mem::take(&mut self.recall_belt) {
             self.staging_belt.recall();
@@ -4076,20 +4077,23 @@ impl core::Renderer for Renderer {
 
         // A clip of its own gives the content its own layers.
         let start_layer = self.layers.active_count();
-        let area = if let Take::Apart(apart) = take {
-            let area = bounds * apart;
-            let held = area.expand(1.0);
-            let size = Size::new(held.x + held.width, held.y + held.height);
-            let _ = self.layers.push_picture(size, apart);
-            area
-        } else {
-            self.start_layer(bounds);
-            target
+        let area = match take {
+            Take::Placed => {
+                self.start_layer(bounds);
+                target
+            }
+            Take::Apart(apart) => {
+                let area = bounds * apart;
+                let held = area.expand(1.0);
+                let size = Size::new(held.x + held.width, held.y + held.height);
+                let _ = self.layers.push_picture(size, apart);
+                area
+            }
+            Take::Live => target,
         };
 
         self.cached_draw_state.start(cached_draw::Open {
             key,
-            bounds,
             area,
             start_layer,
             target,
@@ -4102,25 +4106,26 @@ impl core::Renderer for Renderer {
         let Some((open, drawn)) = self.cached_draw_state.end() else {
             return true;
         };
-        if let Take::Apart(_) = open.take {
-            let _ = self.layers.pop_picture();
-        } else {
-            self.end_layer();
+        match open.take {
+            Take::Placed => self.end_layer(),
+            Take::Apart(_) => {
+                let _ = self.layers.pop_picture();
+            }
+            Take::Live => return drawn,
         }
         self.layers.flush();
-        if open.take != Take::Live {
-            self.cached_draw_state
-                .keep(&open, self.layers.active_count());
-        }
-        if drawn && matches!(open.take, Take::Apart(_)) {
-            self.draw_cached(open.key, open.bounds, 1.0);
-        }
+        self.cached_draw_state
+            .keep(&open, self.layers.active_count());
 
         drawn
     }
 
     fn is_cached(&self, key: u64) -> bool {
         self.cached_draw_state.contains(key)
+    }
+
+    fn keep_cached(&mut self, key: u64) {
+        self.cached_draw_state.keep_alive(key);
     }
 
     fn draw_cached(&mut self, key: u64, bounds: Rectangle, opacity: f32) {

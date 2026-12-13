@@ -510,8 +510,8 @@ pub trait Renderer {
 
     /// Ends recording the current cached draw region.
     ///
-    /// Returns `false` when the content is not on the frame: it was only captured, and then
-    /// turned out to need what is under it. Draw it once more between
+    /// Returns `false` when the content is not on the frame: the frame does not show it whole
+    /// and unscaled, so it was only captured. Draw it once more between
     /// [`start_cached_draw`](Self::start_cached_draw) and this, which then returns `true`.
     fn end_cached_draw(&mut self) -> bool {
         true
@@ -537,10 +537,18 @@ pub trait Renderer {
     /// [`with_cached_draw`](Self::with_cached_draw). It always is for a renderer that
     /// cannot capture, and stays so for content with a backdrop blur while it moves, so the
     /// content does not switch between live and captured on the way. A capture that a frame
-    /// neither draws nor takes again may be freed.
+    /// neither draws, takes again nor [keeps](Self::keep_cached) may be freed.
     fn is_cached(&self, _key: u64) -> bool {
         false
     }
+
+    /// Keeps the capture of `key` for another frame without drawing it.
+    ///
+    /// A capture is freed after a frame that has no use for it. Call this in each frame that
+    /// draws its content plainly and may still need the capture later, such as a page at
+    /// rest that was captured ahead of the transition it leaves with. Does nothing if `key`
+    /// was never captured.
+    fn keep_cached(&mut self, _key: u64) {}
 
     /// Draws the content captured under `key` as one picture.
     ///

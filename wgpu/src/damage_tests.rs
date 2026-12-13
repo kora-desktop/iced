@@ -560,9 +560,12 @@ fn a_moving_cached_layer_leaves_nothing_behind() {
         Color::WHITE,
     );
 
-    assert!(partial(&regions[1]) && partial(&regions[8]), "{regions:?}");
-    // Its texture is not compared, so frames with it, and the one after, are drawn whole.
-    assert_eq!(regions[2..8], [None; 6]);
+    // The frame that takes the capture is drawn whole, and so is the one after.
+    assert_eq!(regions[2..4], [None; 2]);
+    assert!(
+        partial(&regions[1]) && regions[4..].iter().all(partial),
+        "{regions:?}"
+    );
 }
 
 #[test]
