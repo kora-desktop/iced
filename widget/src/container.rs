@@ -20,6 +20,7 @@
 //! }
 //! ```
 use crate::core::alignment::{self, Alignment};
+use crate::core::animation::transition::{self, Eased, Motion};
 use crate::core::border::{self, Border};
 use crate::core::gradient::{self, Gradient};
 use crate::core::layout;
@@ -30,8 +31,8 @@ use crate::core::theme;
 use crate::core::widget::tree::{self, Tree};
 use crate::core::widget::{self, Operation};
 use crate::core::{
-    self, Background, Color, Element, Event, Layout, Length, Padding, Pixels, Rectangle, Shadow,
-    Shell, Size, Theme, Vector, Widget, color,
+    self, Background, Color, Element, Event, Layout, Length, Padding, Pixels, Point, Rectangle,
+    Shadow, Shell, Size, Theme, Vector, Widget, color,
 };
 
 /// A widget that aligns its contents inside of its boundaries.
@@ -71,6 +72,7 @@ where
     clip: bool,
     content: Element<'a, Message, Theme, Renderer>,
     class: Theme::Class<'a>,
+    motion: Motion,
 }
 
 impl<'a, Message, Theme, Renderer> Container<'a, Message, Theme, Renderer>
@@ -94,6 +96,7 @@ where
             vertical_alignment: alignment::Vertical::Top,
             clip: false,
             class: Theme::default(),
+            motion: Motion::default(),
             content,
         }
     }
@@ -206,11 +209,62 @@ where
         self
     }
 
+    /// Sets how the [`Container`] eases from one look to the next, such as a card that the
+    /// app paints as hovered or selected.
+    ///
+    /// By default it takes [`transition`]'s timings once an event loop draws it.
+    #[must_use]
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = motion;
+        self
+    }
+
     /// Sets the style class of the [`Container`].
     #[must_use]
     pub fn class(mut self, class: impl Into<Theme::Class<'a>>) -> Self {
         self.class = class.into();
         self
+    }
+}
+
+impl<Message, Theme, Renderer> Container<'_, Message, Theme, Renderer>
+where
+    Theme: Catalog,
+    Renderer: core::Renderer,
+{
+    /// What to paint now, on its way to the look its style asks for.
+    fn look(&self, tree: &Tree, theme: &Theme, origin: Point) -> Style {
+        tree.state.downcast_ref::<State>().eased.look(
+            theme.style(&self.class),
+            (),
+            origin,
+            self.motion,
+        )
+    }
+}
+
+/// The state of a [`Container`]: only the look it is leaving.
+#[derive(Default)]
+struct State {
+    eased: Eased<Style>,
+}
+
+impl transition::Look for Style {
+    // A container has no status: the app picks its look, hovered or selected, by itself.
+    type Status = ();
+
+    fn between(from: &Self, to: &Self, amount: f32, fill: f32) -> Self {
+        if from.border_only != to.border_only {
+            return *to;
+        }
+
+        Self {
+            text_color: Color::lerp_maybe(from.text_color, to.text_color, fill),
+            background: Background::lerp_maybe(from.background, to.background, fill),
+            border: from.border.lerp(to.border, amount),
+            shadow: from.shadow.lerp(to.shadow, amount),
+            ..*to
+        }
     }
 }
 
@@ -221,19 +275,19 @@ where
     Renderer: core::Renderer,
 {
     fn tag(&self) -> tree::Tag {
-        self.content.as_widget().tag()
+        tree::Tag::of::<State>()
     }
 
     fn state(&self) -> tree::State {
-        self.content.as_widget().state()
+        tree::State::new(State::default())
     }
 
     fn children(&self) -> Vec<Tree> {
-        self.content.as_widget().children()
+        vec![Tree::new(&self.content)]
     }
 
     fn diff(&self, tree: &mut Tree) {
-        self.content.as_widget().diff(tree);
+        tree.diff_children(std::slice::from_ref(&self.content));
     }
 
     fn size(&self) -> Size<Length> {
@@ -258,7 +312,11 @@ where
             self.padding,
             self.horizontal_alignment,
             self.vertical_alignment,
-            |limits| self.content.as_widget_mut().layout(tree, renderer, limits),
+            |limits| {
+                self.content
+                    .as_widget_mut()
+                    .layout(&mut tree.children[0], renderer, limits)
+            },
         )
     }
 
@@ -272,7 +330,7 @@ where
         operation.container(self.id.as_ref(), layout.bounds());
         operation.traverse(&mut |operation| {
             self.content.as_widget_mut().operate(
-                tree,
+                &mut tree.children[0],
                 layout.children().next().unwrap(),
                 renderer,
                 operation,
@@ -291,7 +349,7 @@ where
         viewport: &Rectangle,
     ) {
         self.content.as_widget_mut().update(
-            tree,
+            &mut tree.children[0],
             event,
             layout.children().next().unwrap(),
             cursor,
@@ -310,7 +368,7 @@ where
         renderer: &Renderer,
     ) -> mouse::Interaction {
         self.content.as_widget().mouse_interaction(
-            tree,
+            &tree.children[0],
             layout.children().next().unwrap(),
             cursor,
             viewport,
@@ -329,13 +387,13 @@ where
         viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
-        let style = theme.style(&self.class);
+        let style = self.look(tree, theme, bounds.position());
 
         if let Some(clipped_viewport) = bounds.intersection(viewport) {
             draw_background(renderer, &style, bounds);
 
             self.content.as_widget().draw(
-                tree,
+                &tree.children[0],
                 renderer,
                 theme,
                 &renderer::Style {
@@ -361,7 +419,7 @@ where
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
         self.content.as_widget_mut().overlay(
-            tree,
+            &mut tree.children[0],
             layout.children().next().unwrap(),
             renderer,
             viewport,
@@ -655,5 +713,82 @@ fn style(pair: theme::palette::Pair) -> Style {
         text_color: Some(pair.text),
         border: border::rounded(2),
         ..Style::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::Space;
+    use crate::core::time::{Duration, Instant};
+
+    use std::cell::Cell;
+
+    thread_local! {
+        static NOW: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+
+    fn held() -> Instant {
+        NOW.get().expect("the clock is held")
+    }
+
+    fn advance(milliseconds: u64) {
+        NOW.set(Some(held() + Duration::from_millis(milliseconds)));
+    }
+
+    /// A card the app paints as selected or not, as a row or a card of a list is.
+    fn card(selected: bool) -> Container<'static, (), Theme, ()> {
+        Container::new(Space::new()).style(move |_| Style {
+            background: selected.then(|| Color::WHITE.into()),
+            ..Style::default()
+        })
+    }
+
+    fn alpha(card: &Container<'_, (), Theme, ()>, tree: &Tree) -> f32 {
+        match card.look(tree, &Theme::Dark, Point::ORIGIN).background {
+            Some(Background::Color(color)) => color.a,
+            _ => 0.0,
+        }
+    }
+
+    /// The card's fill before it is selected, 40 ms into it, and a second later, and whether it
+    /// then still asks for frames.
+    fn selected_over_time() -> ([f32; 3], bool) {
+        NOW.set(Some(Instant::now()));
+        transition::set_clock(held);
+
+        let rest = card(false);
+        let mut tree = Tree::new(&rest as &dyn Widget<(), Theme, ()>);
+        let _ = alpha(&rest, &tree);
+        advance(1000);
+
+        let selected = card(true);
+        tree.diff(&selected as &dyn Widget<(), Theme, ()>);
+        let first = alpha(&selected, &tree);
+        advance(40);
+        let halfway = alpha(&selected, &tree);
+        advance(1000);
+        let _ = transition::take_frame_request();
+        let last = alpha(&selected, &tree);
+
+        ([first, halfway, last], transition::take_frame_request())
+    }
+
+    #[test]
+    fn a_card_the_app_selects_eases_and_then_rests() {
+        transition::enable(true);
+        let ([first, halfway, last], asks) = selected_over_time();
+        transition::enable(false);
+
+        assert_eq!(first, 0.0);
+        assert!(halfway > 0.0 && halfway < 1.0, "{halfway}");
+        assert_eq!(last, 1.0);
+        assert!(!asks, "a settled card asks for nothing");
+    }
+
+    #[test]
+    fn a_card_steps_without_an_event_loop() {
+        assert_eq!(selected_over_time(), ([1.0; 3], false));
     }
 }

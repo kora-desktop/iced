@@ -624,3 +624,49 @@ pub fn default(theme: &Theme, status: Status) -> Style {
         },
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn its_dot_grows_in() {
+        use crate::core::Point;
+        use crate::core::time::{Duration, Instant};
+        use std::cell::Cell;
+
+        thread_local! {
+            static NOW: Cell<Option<Instant>> = const { Cell::new(None) };
+        }
+
+        fn held() -> Instant {
+            NOW.get().expect("the clock is held")
+        }
+
+        NOW.set(Some(Instant::now()));
+        transition::set_clock(held);
+        transition::enable(true);
+
+        let mut radio = Radio::<bool, Theme, ()>::new("", true, None, |on| on);
+        radio.last_status = Some(Status::Active { is_selected: false });
+        let tree = Tree::new(&radio as &dyn Widget<bool, Theme, ()>);
+        let mark = |radio: &Radio<'_, bool, Theme, ()>| {
+            radio.look(&tree, &Theme::Dark, Point::ORIGIN).mark
+        };
+        assert_eq!(mark(&radio), 0.0);
+
+        radio.is_selected = true;
+        radio.last_status = Some(Status::Active { is_selected: true });
+        assert_eq!(mark(&radio), 0.0);
+        NOW.set(Some(held() + Duration::from_millis(40)));
+        let halfway = mark(&radio);
+        NOW.set(Some(held() + Duration::from_secs(1)));
+        let _ = transition::take_frame_request();
+        let settled = mark(&radio);
+        transition::enable(false);
+
+        assert!(halfway > 0.0 && halfway < 1.0, "{halfway}");
+        assert_eq!(settled, 1.0);
+        assert!(!transition::take_frame_request());
+    }
+}

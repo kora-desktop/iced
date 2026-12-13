@@ -169,9 +169,9 @@ impl<S: Look> Look for Marked<S> {
 pub type Source = fn(Change) -> Option<Transition>;
 
 static SOURCE: RwLock<Source> = RwLock::new(built_in);
-static CLOCK: RwLock<fn() -> Instant> = RwLock::new(Instant::now);
 
 thread_local! {
+    static CLOCK: Cell<fn() -> Instant> = const { Cell::new(Instant::now) };
     static ENABLED: Cell<bool> = const { Cell::new(false) };
     static FRAME_REQUESTED: Cell<bool> = const { Cell::new(false) };
 }
@@ -198,20 +198,14 @@ pub fn set_default(source: Source) {
     }
 }
 
-/// Sets the clock transitions run on, so a test can hold it.
+/// Sets the clock transitions run on, on this thread, so a test can hold it.
 pub fn set_clock(clock: fn() -> Instant) {
-    if let Ok(mut current) = CLOCK.write() {
-        *current = clock;
-    }
+    CLOCK.set(clock);
 }
 
 /// The time on the clock transitions run on.
 pub fn now() -> Instant {
-    let clock = CLOCK
-        .read()
-        .map_or(Instant::now as fn() -> Instant, |clock| *clock);
-
-    clock()
+    CLOCK.get()()
 }
 
 /// Turns the default transitions on, or off, for the widgets drawn on this thread.

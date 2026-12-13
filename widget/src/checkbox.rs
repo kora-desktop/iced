@@ -774,3 +774,49 @@ fn styled(
         text_color: None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn its_tick_fades_in() {
+        use crate::core::Point;
+        use crate::core::time::{Duration, Instant};
+        use std::cell::Cell;
+
+        thread_local! {
+            static NOW: Cell<Option<Instant>> = const { Cell::new(None) };
+        }
+
+        fn held() -> Instant {
+            NOW.get().expect("the clock is held")
+        }
+
+        NOW.set(Some(Instant::now()));
+        transition::set_clock(held);
+        transition::enable(true);
+
+        let mut checkbox = Checkbox::<bool, Theme, ()>::new(false);
+        checkbox.last_status = Some(Status::Active { is_checked: false });
+        let tree = Tree::new(&checkbox as &dyn Widget<bool, Theme, ()>);
+        let mark = |checkbox: &Checkbox<'_, bool, Theme, ()>| {
+            checkbox.look(&tree, &Theme::Dark, Point::ORIGIN).mark
+        };
+        assert_eq!(mark(&checkbox), 0.0);
+
+        checkbox.is_checked = true;
+        checkbox.last_status = Some(Status::Active { is_checked: true });
+        assert_eq!(mark(&checkbox), 0.0);
+        NOW.set(Some(held() + Duration::from_millis(40)));
+        let halfway = mark(&checkbox);
+        NOW.set(Some(held() + Duration::from_secs(1)));
+        let _ = transition::take_frame_request();
+        let settled = mark(&checkbox);
+        transition::enable(false);
+
+        assert!(halfway > 0.0 && halfway < 1.0, "{halfway}");
+        assert_eq!(settled, 1.0);
+        assert!(!transition::take_frame_request());
+    }
+}
