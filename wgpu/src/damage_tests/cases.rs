@@ -743,29 +743,37 @@ fn frames_match_while_the_pipelines_are_built() {
         fill(r, all(), Color::WHITE);
         fill(r, rect(20.0, 20.0, 60.0, 40.0), Color::BLACK);
 
+        // Plain at first, so a later frame is the first to need each pipeline.
         let card = Quad {
             bounds: rect(120.0 + step as f32, 60.0, 90.0, 60.0),
-            border: Border::default().rounded(8.0),
-            shadow: Shadow {
-                color: Color::BLACK,
-                blur_radius: 12.0,
-                ..Shadow::default()
-            },
             ..Quad::default()
         };
-        if step > 0 {
-            r.fill_quad(card, Color::from_rgb(0.2, 0.5, 0.9));
-        }
-        if step > 1 {
-            r.fill_quad(
-                Quad {
-                    bounds: rect(300.0, 60.0, 80.0, 60.0 + step as f32),
-                    ..Quad::default()
+        let card = match step {
+            0 => card,
+            _ => Quad {
+                border: Border::default().rounded(8.0),
+                shadow: Shadow {
+                    color: Color::BLACK,
+                    blur_radius: 12.0,
+                    ..Shadow::default()
                 },
-                crate::core::gradient::Linear::new(0.7)
-                    .add_stop(0.0, Color::BLACK)
-                    .add_stop(1.0, Color::WHITE),
-            );
+                ..card
+            },
+        };
+        r.fill_quad(card, Color::from_rgb(0.2, 0.5, 0.9));
+
+        if step > 1 {
+            r.with_layer(rect(300.0, 50.0, 80.0, 100.0), |r| {
+                r.fill_quad(
+                    Quad {
+                        bounds: rect(300.0, 60.0, 80.0, 60.0 + step as f32),
+                        ..Quad::default()
+                    },
+                    crate::core::gradient::Linear::new(0.7)
+                        .add_stop(0.0, Color::BLACK)
+                        .add_stop(1.0, Color::WHITE),
+                );
+            });
         }
         // Drawn whole, and so is the one after it.
         if step == 3 {
