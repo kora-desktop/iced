@@ -89,6 +89,7 @@ impl Damage {
 
 /// What cuts the pictures of a layer, in physical pixels.
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(feature = "svg"), allow(dead_code))]
 pub struct LayerClip {
     /// The bounds of the layer, and the radius of its corners if they are rounded.
     pub bounds: Rectangle,
