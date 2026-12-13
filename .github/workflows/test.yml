@@ -31,6 +31,9 @@ jobs:
         --lib --test css --test group
         --features iced_tiny_skia/x11${{ matrix.css && ',iced_widget/css' || '' }}
         -- --include-ignored
+    - name: Test what assistive tools and tests read
+      if: ${{ !matrix.css }}
+      run: cargo test -p iced_accessibility -p iced_selector --lib
     - name: Test the wgpu renderer
       run: >-
         cargo test -p iced_wgpu --lib
