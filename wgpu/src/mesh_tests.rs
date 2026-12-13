@@ -95,6 +95,7 @@ fn red_of(gradient: gradient::Gradient) -> impl Fn(u32, u32) -> i32 {
 const RED: Color = Color::from_rgb(1.0, 0.0, 0.0);
 
 #[track_caller]
+/// Gradients are dithered, by up to four levels of a dark color on an sRGB target.
 fn assert_near(red: i32, expected: i32) {
     assert!((red - expected).abs() <= 4, "{red} is not near {expected}");
 }
@@ -117,8 +118,8 @@ fn a_radial_gradient_is_round() {
         assert_near(red(15, 10), 112);
         assert_near(red(10, 12), 127);
     }
-    assert_eq!(red(0, 0), 0);
-    assert_eq!(red(10, 18), 0);
+    assert_near(red(0, 0), 0);
+    assert_near(red(10, 18), 0);
 }
 
 #[test]
