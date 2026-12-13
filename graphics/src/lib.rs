@@ -13,6 +13,7 @@ mod settings;
 mod viewport;
 
 pub mod cache;
+pub mod cached;
 pub mod color;
 pub mod compositor;
 pub mod damage;

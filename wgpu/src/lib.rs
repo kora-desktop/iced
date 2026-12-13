@@ -93,6 +93,8 @@ mod opacity_tests;
 mod pass_tests;
 #[cfg(test)]
 mod text_clip_tests;
+#[cfg(test)]
+mod warm_tests;
 
 use buffer::Buffer;
 
@@ -3655,12 +3657,13 @@ impl core::Renderer for Renderer {
         self.start_layer(bounds);
     }
 
-    fn end_cached_draw(&mut self) {
+    fn end_cached_draw(&mut self) -> bool {
         // Pop the clip layer we pushed in start_cached_draw
         self.end_layer();
         self.layers.flush();
         let layer_count = self.layers.active_count();
         self.cached_draw_state.end(layer_count);
+        true
     }
 
     fn draw_cached(&mut self, key: u64, bounds: Rectangle, opacity: f32) {
