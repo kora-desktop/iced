@@ -214,6 +214,8 @@ pub struct State {
     ahead: bool,
     /// The size of the frame.
     frame: Size<u32>,
+    /// What of the frame is drawn, when not all of it is.
+    region: Option<Rectangle<u32>>,
     /// How many MSAA pages each of the last frames needed after the main one.
     extra: [usize; KEPT],
     /// Turns drawing ahead off, to compare against the pass per batch.
@@ -240,6 +242,7 @@ impl State {
             drawn: FxHashMap::default(),
             ahead: false,
             frame: Size::new(0, 0),
+            region: None,
             extra: [0; KEPT],
             #[cfg(test)]
             behind: false,
@@ -360,11 +363,19 @@ impl State {
             width: size.width,
             height: size.height,
         };
+        // As in `prerender`, the region clips what is composited alone.
+        let bounds = match msaa {
+            Some(_) => {
+                Rectangle::with_size(Size::new(self.frame.width as f32, self.frame.height as f32))
+            }
+            None => bounds,
+        };
         let extent = match msaa {
             Some((_, pipeline)) => {
                 let Some(extent) = self
                     .extent(start, batch, bounds, screen_transformation, pipeline.size())
                     .and_then(|extent| intersection(&extent, &whole))
+                    .and_then(|extent| self.within(extent))
                 else {
                     return groups(batch);
                 };
@@ -391,7 +402,10 @@ impl State {
     /// Draws, in one MSAA pass ahead of the frame, every batch that overlaps no
     /// batch before it, and the others on a few more pages of that size: side by
     /// side if the frame `moves` them, else each in its place. Edges may round
-    /// differently once moved, so a frame that may be drawn in part moves nothing. `render_in_pass` then composites each one inside the frame's pass,
+    /// differently once moved, so a frame that may be drawn in part moves nothing.
+    ///
+    /// In a frame drawn in part, only what reaches `region` is drawn, but whole:
+    /// some drivers round the edges of a triangle the scissor cuts differently. `render_in_pass` then composites each one inside the frame's pass,
     /// where `render` would end that pass for a full-target MSAA pass and blit
     /// per batch.
     pub fn prerender<'b>(
@@ -401,8 +415,10 @@ impl State {
         encoder: &mut wgpu::CommandEncoder,
         batches: impl IntoIterator<Item = (&'b Batch, Rectangle)>,
         screen_transformation: Transformation,
+        region: Option<Rectangle<u32>>,
         moves: bool,
     ) {
+        self.region = region;
         self.drawn.clear();
         self.ahead = false;
 
@@ -436,7 +452,10 @@ impl State {
                 continue;
             }
 
-            match self.extent(start, batch, bounds, screen_transformation, size) {
+            let extent = self
+                .extent(start, batch, bounds, screen_transformation, size)
+                .filter(|extent| region.is_none_or(|region| overlaps(&region, extent)));
+            match extent {
                 None => {
                     let _ = self.drawn.insert(key, None);
                 }
@@ -540,6 +559,12 @@ impl State {
         self.ahead = true;
     }
 
+    /// The part of `extent` that is drawn this frame.
+    fn within(&self, extent: Rectangle<u32>) -> Option<Rectangle<u32>> {
+        self.region
+            .map_or(Some(extent), |region| intersection(&extent, &region))
+    }
+
     /// Whether a batch was drawn ahead.
     pub fn is_ahead(&self, batch: &Batch) -> bool {
         self.drawn.contains_key(&(batch.as_ptr() as usize))
@@ -604,7 +629,8 @@ impl State {
                 let drawn = *self.drawn.get(&(batch.as_ptr() as usize))?;
 
                 if let Some(drawn) = drawn
-                    && let Some(extent) = intersection(&drawn.extent, &whole)
+                    && let Some(extent) =
+                        intersection(&drawn.extent, &whole).and_then(|extent| self.within(extent))
                 {
                     render_pass.set_scissor_rect(extent.x, extent.y, extent.width, extent.height);
                     state.blit(msaa, render_pass, drawn.page, (-drawn.by.0, -drawn.by.1));

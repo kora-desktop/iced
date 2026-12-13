@@ -1743,6 +1743,7 @@ impl Renderer {
         let mut composites_applied = vec![false; cached_draw_composites.len()];
 
         let layer_count = self.layers.as_slice().len();
+        let whole = Rectangle::<f32>::from(Rectangle::with_size(viewport.physical_size()));
 
         self.triangle.prerender(
             &self.engine.triangle_pipeline,
@@ -1751,9 +1752,10 @@ impl Renderer {
             self.layers.as_slice().iter().filter_map(|layer| {
                 (!layer.triangles.is_empty())
                     .then_some(&layer.triangles)
-                    .zip(physical_bounds.intersection(&(layer.bounds * scale_factor)))
+                    .zip(whole.intersection(&(layer.bounds * scale_factor)))
             }),
             scale,
+            self.region.and_then(Rectangle::snap),
             !self.plain,
         );
 
