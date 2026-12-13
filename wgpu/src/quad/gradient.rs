@@ -529,7 +529,13 @@ mod tests {
             [pixels[i], pixels[i + 1], pixels[i + 2]]
         };
 
-        assert_eq!(at(60, 20), [255, 0, 0], "the first gradient");
+        // It is dithered, by up to four levels of a dark color on an sRGB target.
+        let [r, g, b] = at(60, 20);
+        assert!(
+            r >= 251 && g <= 4 && b <= 4,
+            "the first gradient: {:?}",
+            at(60, 20)
+        );
         assert_eq!(at(42, 60), [255, 255, 0], "the second gradient's border");
         // Opposite corners inside the border, at either end of the second gradient: one bluer
         // and one greener, whichever way it runs.
