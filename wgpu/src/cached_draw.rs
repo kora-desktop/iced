@@ -13,6 +13,7 @@ use crate::core::{Rectangle, Size, Transformation, Vector};
 use crate::graphics::Viewport;
 use crate::graphics::cached::{self, Live, Take};
 use crate::graphics::stretch::Stretch;
+use crate::graphics::text;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -540,6 +541,22 @@ struct Kept {
     pixels: u64,
     /// Whether an image it was drawn without has arrived.
     stale: bool,
+    /// The fonts its text is drawn in.
+    fonts: text::Version,
+}
+
+impl Kept {
+    /// Whether taking it again now would give the same picture.
+    fn is_current(&self) -> bool {
+        !self.stale && self.fonts == fonts()
+    }
+}
+
+fn fonts() -> text::Version {
+    text::font_system()
+        .read()
+        .expect("Read font system")
+        .version()
 }
 
 /// How many times the pixels of the frame all captures can take together.
@@ -746,6 +763,7 @@ impl State {
                 drawn_at: self.now,
                 pixels: open.pixels,
                 stale: false,
+                fonts: fonts(),
             },
         );
     }
@@ -794,7 +812,7 @@ impl State {
     }
 
     pub fn contains(&self, key: u64) -> bool {
-        self.kept.get(&key).is_some_and(|kept| !kept.stale) && !self.live.contains(key)
+        self.kept.get(&key).is_some_and(Kept::is_current) && !self.live.contains(key)
     }
 
     /// The capture of `key`, to place on this frame.
@@ -806,14 +824,14 @@ impl State {
         Some(Arc::downgrade(&kept.content))
     }
 
-    /// Keeps the capture of `key` for another frame. `false` when there is none, or it lacks
-    /// an image that has arrived since.
+    /// Keeps the capture of `key` for another frame. `false` when there is none, or an image
+    /// it lacks or a font has arrived since.
     pub fn keep_alive(&mut self, key: u64) -> bool {
         self.ask(key);
         self.live.keep(key);
         self.kept.get_mut(&key).is_some_and(|kept| {
             kept.used = true;
-            !kept.stale
+            kept.is_current()
         })
     }
 

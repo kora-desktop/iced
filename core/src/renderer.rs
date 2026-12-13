@@ -537,8 +537,8 @@ pub trait Renderer {
     /// [`with_cached_draw`](Self::with_cached_draw). It always is for a renderer that
     /// cannot capture, and stays so for content with a backdrop blur while it moves, so the
     /// content does not switch between live and captured on the way. It is `false` too once an
-    /// image that a capture was drawn without has arrived, and while there is no memory for
-    /// the capture. A capture that a frame neither draws, takes again nor
+    /// image that a capture was drawn without or a font has arrived, and while there is no
+    /// memory for the capture. A capture that a frame neither draws, takes again nor
     /// [keeps](Self::keep_cached) may be freed.
     fn is_cached(&self, _key: u64) -> bool {
         false
@@ -550,8 +550,8 @@ pub trait Renderer {
     /// draws its content plainly and may still need the capture later, such as a page at
     /// rest that was captured ahead of the transition it leaves with.
     ///
-    /// Returns `false` when there is no capture to keep, or it lacks an image that has arrived
-    /// since. Draw the content with [`with_cached_draw`](Self::with_cached_draw) then.
+    /// Returns `false` when there is no capture to keep, or an image it lacks or a font has
+    /// arrived since. Draw the content with [`with_cached_draw`](Self::with_cached_draw) then.
     fn keep_cached(&mut self, _key: u64) -> bool {
         false
     }
