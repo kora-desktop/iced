@@ -21,7 +21,7 @@
 //! }
 //! ```
 use crate::alignment;
-use crate::animation::transition::{Eased, Look, Motion};
+use crate::animation::transition::{self, Eased, Key, Look, Motion, Subject};
 use crate::layout;
 use crate::mouse;
 use crate::renderer;
@@ -63,6 +63,7 @@ where
     fragment: text::Fragment<'a>,
     format: Format<Renderer::Font>,
     class: Theme::Class<'a>,
+    key: Option<Key>,
 }
 
 impl<'a, Theme, Renderer> Text<'a, Theme, Renderer>
@@ -76,6 +77,7 @@ where
             fragment: fragment.into_fragment(),
             format: Format::default(),
             class: Theme::default(),
+            key: None,
         }
     }
 
@@ -199,6 +201,16 @@ where
         self
     }
 
+    /// Eases the [`Text`] from one color to the next.
+    ///
+    /// `key` says what the [`Text`] stands for, like the id of the row it names: with another
+    /// key it shows its color at once. An index will not do, see [`Key`].
+    #[must_use]
+    pub fn eased(mut self, key: impl std::hash::Hash) -> Self {
+        self.key = Some(Key::new(key));
+        self
+    }
+
     /// Sets the [`Color`] of the [`Text`].
     pub fn color(self, color: impl Into<Color>) -> Self
     where
@@ -296,12 +308,20 @@ where
         viewport: &Rectangle,
     ) {
         let state = tree.state.downcast_ref::<Tracked<Renderer::Paragraph>>();
-        let style = state.eased.look(
-            theme.style(&self.class),
-            (),
-            layout.position(),
-            Motion::Default,
-        );
+        let resolve = |()| theme.style(&self.class);
+        let key = self
+            .key
+            .or_else(|| transition::key_in_item(self.fragment.as_ref()));
+        let style = if key.is_some() {
+            state.eased.look(
+                (),
+                resolve,
+                Subject::at(layout.position()).keyed(key),
+                Motion::Default,
+            )
+        } else {
+            resolve(())
+        };
 
         draw(
             renderer,

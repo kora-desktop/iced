@@ -45,7 +45,7 @@ use editor::Editor;
 
 use crate::core::alignment;
 use crate::core::animation::Easing;
-use crate::core::animation::transition::{self, Eased, Motion, Transition};
+use crate::core::animation::transition::{self, Eased, Key, Motion, Subject, Transition};
 use crate::core::clipboard;
 use crate::core::input_method;
 use crate::core::keyboard;
@@ -130,6 +130,7 @@ where
     class: Theme::Class<'a>,
     last_status: Option<Status>,
     motion: Motion,
+    key: Option<Key>,
     caret: Option<Color>,
 }
 
@@ -170,6 +171,7 @@ where
             class: Theme::default(),
             last_status: None,
             motion: Motion::default(),
+            key: None,
             caret: None,
         }
     }
@@ -362,14 +364,24 @@ where
         self
     }
 
-    /// Sets how the [`TextInput`] goes from one look to the next when its style changes: hovered,
-    /// focused, restyled by the app.
+    /// Sets how the [`TextInput`] goes from one look to the next when its own status changes:
+    /// hovered, focused or disabled.
     ///
     /// By default it eases over the [process-wide transition](transition::set_default);
     /// [`Motion::Snap`] steps, for a look that must never lag behind what it shows.
     #[must_use]
     pub fn motion(mut self, motion: Motion) -> Self {
         self.motion = motion;
+        self
+    }
+
+    /// Eases the changes the app makes to the look too, such as a selection.
+    ///
+    /// `key` says what the [`TextInput`] stands for, like the id of a row: with another key it
+    /// shows its look at once. An index will not do, see [`Key`](transition::Key).
+    #[must_use]
+    pub fn eased(mut self, key: impl std::hash::Hash) -> Self {
+        self.key = Some(Key::new(key));
         self
     }
 
@@ -579,9 +591,9 @@ where
 
         let status = self.last_status.unwrap_or(Status::Disabled);
         let style = state.eased.look(
-            theme.style(&self.class, status),
             status,
-            bounds.position(),
+            |status| theme.style(&self.class, status),
+            Subject::at(bounds.position()).keyed(self.key),
             self.motion,
         );
 
@@ -2151,8 +2163,10 @@ where
             Status::Active
         };
 
+        let is_easing = state.eased.observe(status, self.motion);
+
         if let Event::Window(window::Event::RedrawRequested(_now)) = event {
-            if state.eased.is_running() {
+            if is_easing {
                 shell.request_redraw();
             }
 
@@ -2161,7 +2175,6 @@ where
             .last_status
             .is_some_and(|last_status| status != last_status)
         {
-            state.eased.note_change();
             shell.request_redraw();
         }
     }
@@ -2687,10 +2700,10 @@ impl transition::Look for Style {
             background: from.background.lerp(to.background, fill),
             border: from.border.lerp(to.border, amount),
             outline: Outline::lerp_maybe(from.outline, to.outline, amount),
-            icon: from.icon.lerp(to.icon, fill),
-            placeholder: from.placeholder.lerp(to.placeholder, fill),
-            value: from.value.lerp(to.value, fill),
-            selection: from.selection.lerp(to.selection, fill),
+            icon: from.icon.lerp_premultiplied(to.icon, fill),
+            placeholder: from.placeholder.lerp_premultiplied(to.placeholder, fill),
+            value: from.value.lerp_premultiplied(to.value, fill),
+            selection: from.selection.lerp_premultiplied(to.selection, fill),
         }
     }
 }

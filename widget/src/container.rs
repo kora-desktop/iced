@@ -20,7 +20,7 @@
 //! }
 //! ```
 use crate::core::alignment::{self, Alignment};
-use crate::core::animation::transition::{self, Eased, Motion};
+use crate::core::animation::transition::{self, Eased, Key, Motion, Subject};
 use crate::core::border::{self, Border};
 use crate::core::gradient::{self, Gradient};
 use crate::core::layout;
@@ -72,7 +72,7 @@ where
     clip: bool,
     content: Element<'a, Message, Theme, Renderer>,
     class: Theme::Class<'a>,
-    motion: Motion,
+    key: Option<Key>,
 }
 
 impl<'a, Message, Theme, Renderer> Container<'a, Message, Theme, Renderer>
@@ -96,7 +96,7 @@ where
             vertical_alignment: alignment::Vertical::Top,
             clip: false,
             class: Theme::default(),
-            motion: Motion::default(),
+            key: None,
             content,
         }
     }
@@ -209,13 +209,18 @@ where
         self
     }
 
-    /// Sets how the [`Container`] eases from one look to the next, such as a card that the
-    /// app paints as hovered or selected.
+    /// Eases the [`Container`] from one look to the next, such as a card the app paints as
+    /// hovered or selected.
     ///
-    /// By default it takes [`transition`]'s timings once an event loop draws it.
+    /// `key` says what the [`Container`] stands for, like the id of the card: with another key
+    /// it shows its look at once. An index will not do, see [`Key`].
+    ///
+    /// An eased [`Container`] has a place of its own in the widget tree, where a plain one
+    /// shares its content's. Call this always or never for the same container: one that starts
+    /// or stops easing resets the state of its content, such as the focus of a text input.
     #[must_use]
-    pub fn motion(mut self, motion: Motion) -> Self {
-        self.motion = motion;
+    pub fn eased(mut self, key: impl std::hash::Hash) -> Self {
+        self.key = Some(Key::new(key));
         self
     }
 
@@ -234,16 +239,39 @@ where
 {
     /// What to paint now, on its way to the look its style asks for.
     fn look(&self, tree: &Tree, theme: &Theme, origin: Point) -> Style {
+        let resolve = |()| theme.style(&self.class);
+
+        if self.key.is_none() {
+            return resolve(());
+        }
+
         tree.state.downcast_ref::<State>().eased.look(
-            theme.style(&self.class),
             (),
-            origin,
-            self.motion,
+            resolve,
+            Subject::at(origin).keyed(self.key),
+            Motion::Default,
         )
     }
 }
 
-/// The state of a [`Container`]: only the look it is leaving.
+/// Where the state of the content is: an eased container keeps it below its own.
+fn content_tree(key: Option<Key>, tree: &Tree) -> &Tree {
+    if key.is_some() {
+        &tree.children[0]
+    } else {
+        tree
+    }
+}
+
+fn content_tree_mut(key: Option<Key>, tree: &mut Tree) -> &mut Tree {
+    if key.is_some() {
+        &mut tree.children[0]
+    } else {
+        tree
+    }
+}
+
+/// The state of an eased [`Container`]: only the look it is leaving.
 #[derive(Default)]
 struct State {
     eased: Eased<Style>,
@@ -275,19 +303,35 @@ where
     Renderer: core::Renderer,
 {
     fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<State>()
+        if self.key.is_some() {
+            tree::Tag::of::<State>()
+        } else {
+            self.content.as_widget().tag()
+        }
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(State::default())
+        if self.key.is_some() {
+            tree::State::new(State::default())
+        } else {
+            self.content.as_widget().state()
+        }
     }
 
     fn children(&self) -> Vec<Tree> {
-        vec![Tree::new(&self.content)]
+        if self.key.is_some() {
+            vec![Tree::new(&self.content)]
+        } else {
+            self.content.as_widget().children()
+        }
     }
 
     fn diff(&self, tree: &mut Tree) {
-        tree.diff_children(std::slice::from_ref(&self.content));
+        if self.key.is_some() {
+            tree.diff_children(std::slice::from_ref(&self.content));
+        } else {
+            self.content.as_widget().diff(tree);
+        }
     }
 
     fn size(&self) -> Size<Length> {
@@ -313,9 +357,11 @@ where
             self.horizontal_alignment,
             self.vertical_alignment,
             |limits| {
-                self.content
-                    .as_widget_mut()
-                    .layout(&mut tree.children[0], renderer, limits)
+                self.content.as_widget_mut().layout(
+                    content_tree_mut(self.key, tree),
+                    renderer,
+                    limits,
+                )
             },
         )
     }
@@ -330,7 +376,7 @@ where
         operation.container(self.id.as_ref(), layout.bounds());
         operation.traverse(&mut |operation| {
             self.content.as_widget_mut().operate(
-                &mut tree.children[0],
+                content_tree_mut(self.key, tree),
                 layout.children().next().unwrap(),
                 renderer,
                 operation,
@@ -349,7 +395,7 @@ where
         viewport: &Rectangle,
     ) {
         self.content.as_widget_mut().update(
-            &mut tree.children[0],
+            content_tree_mut(self.key, tree),
             event,
             layout.children().next().unwrap(),
             cursor,
@@ -368,7 +414,7 @@ where
         renderer: &Renderer,
     ) -> mouse::Interaction {
         self.content.as_widget().mouse_interaction(
-            &tree.children[0],
+            content_tree(self.key, tree),
             layout.children().next().unwrap(),
             cursor,
             viewport,
@@ -392,21 +438,23 @@ where
         if let Some(clipped_viewport) = bounds.intersection(viewport) {
             draw_background(renderer, &style, bounds);
 
-            self.content.as_widget().draw(
-                &tree.children[0],
-                renderer,
-                theme,
-                &renderer::Style {
-                    text_color: style.text_color.unwrap_or(renderer_style.text_color),
-                },
-                layout.children().next().unwrap(),
-                cursor,
-                if self.clip {
-                    &clipped_viewport
-                } else {
-                    viewport
-                },
-            );
+            transition::draw_item(self.key, || {
+                self.content.as_widget().draw(
+                    content_tree(self.key, tree),
+                    renderer,
+                    theme,
+                    &renderer::Style {
+                        text_color: style.text_color.unwrap_or(renderer_style.text_color),
+                    },
+                    layout.children().next().unwrap(),
+                    cursor,
+                    if self.clip {
+                        &clipped_viewport
+                    } else {
+                        viewport
+                    },
+                )
+            });
         }
     }
 
@@ -419,7 +467,7 @@ where
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
         self.content.as_widget_mut().overlay(
-            &mut tree.children[0],
+            content_tree_mut(self.key, tree),
             layout.children().next().unwrap(),
             renderer,
             viewport,
@@ -739,10 +787,12 @@ mod tests {
 
     /// A card the app paints as selected or not, as a row or a card of a list is.
     fn card(selected: bool) -> Container<'static, (), Theme, ()> {
-        Container::new(Space::new()).style(move |_| Style {
-            background: selected.then(|| Color::WHITE.into()),
-            ..Style::default()
-        })
+        Container::new(Space::new())
+            .eased("card")
+            .style(move |_| Style {
+                background: selected.then(|| Color::WHITE.into()),
+                ..Style::default()
+            })
     }
 
     fn alpha(card: &Container<'_, (), Theme, ()>, tree: &Tree) -> f32 {
@@ -777,6 +827,7 @@ mod tests {
 
     #[test]
     fn a_card_the_app_selects_eases_and_then_rests() {
+        transition::set_default(transition::built_in);
         transition::enable(true);
         let ([first, halfway, last], asks) = selected_over_time();
         transition::enable(false);
@@ -790,5 +841,51 @@ mod tests {
     #[test]
     fn a_card_steps_without_an_event_loop() {
         assert_eq!(selected_over_time(), ([1.0; 3], false));
+    }
+
+    /// A field that gains or loses a plain container around it keeps its focus and its text.
+    #[test]
+    fn a_plain_container_shares_the_state_of_its_content() {
+        struct Content;
+
+        impl Widget<(), Theme, ()> for Content {
+            fn tag(&self) -> tree::Tag {
+                tree::Tag::of::<u32>()
+            }
+
+            fn state(&self) -> tree::State {
+                tree::State::new(0_u32)
+            }
+
+            fn size(&self) -> Size<Length> {
+                Size::new(Length::Shrink, Length::Shrink)
+            }
+
+            fn layout(&mut self, _: &mut Tree, (): &(), _: &layout::Limits) -> layout::Node {
+                layout::Node::new(Size::ZERO)
+            }
+
+            fn draw(
+                &self,
+                _: &Tree,
+                (): &mut (),
+                _: &Theme,
+                _: &renderer::Style,
+                _: Layout<'_>,
+                _: mouse::Cursor,
+                _: &Rectangle,
+            ) {
+            }
+        }
+
+        let mut tree = Tree::new(&Content as &dyn Widget<(), Theme, ()>);
+        *tree.state.downcast_mut::<u32>() = 7;
+
+        let wrapped: Container<'_, (), Theme, ()> = Container::new(Element::new(Content));
+        tree.diff(&wrapped as &dyn Widget<(), Theme, ()>);
+        assert_eq!(*tree.state.downcast_ref::<u32>(), 7);
+
+        tree.diff(&Content as &dyn Widget<(), Theme, ()>);
+        assert_eq!(*tree.state.downcast_ref::<u32>(), 7);
     }
 }

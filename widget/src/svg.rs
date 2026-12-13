@@ -15,7 +15,7 @@
 //!     svg("tiger.svg").into()
 //! }
 //! ```
-use crate::core::animation::transition::{self, Eased, Motion};
+use crate::core::animation::transition::{self, Eased, Key, Motion, Subject};
 use crate::core::layout;
 use crate::core::mouse;
 use crate::core::renderer;
@@ -68,6 +68,7 @@ where
     opacity: f32,
     status: Option<Status>,
     motion: Motion,
+    key: Option<Key>,
     rasterize_size: Option<Size>,
 }
 
@@ -87,6 +88,7 @@ where
             opacity: 1.0,
             status: None,
             motion: Motion::default(),
+            key: None,
             rasterize_size: None,
         }
     }
@@ -123,14 +125,24 @@ where
         }
     }
 
-    /// Sets how the [`Svg`] goes from one look to the next when its style changes: hovered,
-    /// focused, restyled by the app.
+    /// Sets how the [`Svg`] goes from one look to the next when its own status changes:
+    /// hovered or not.
     ///
     /// By default it eases over the [process-wide transition](transition::set_default);
     /// [`Motion::Snap`] steps, for a look that must never lag behind what it shows.
     #[must_use]
     pub fn motion(mut self, motion: Motion) -> Self {
         self.motion = motion;
+        self
+    }
+
+    /// Eases the changes the app makes to the look too, such as a selection.
+    ///
+    /// `key` says what the [`Svg`] stands for, like the id of a row: with another key it
+    /// shows its look at once. An index will not do, see [`Key`](transition::Key).
+    #[must_use]
+    pub fn eased(mut self, key: impl std::hash::Hash) -> Self {
+        self.key = Some(Key::new(key));
         self
     }
 
@@ -237,7 +249,7 @@ where
 
     fn update(
         &mut self,
-        _state: &mut Tree,
+        tree: &mut Tree,
         event: &Event,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
@@ -251,7 +263,16 @@ where
             Status::Idle
         };
 
+        let is_easing = tree
+            .state
+            .downcast_ref::<Eased<Style>>()
+            .observe(current_status, self.motion);
+
         if let Event::Window(window::Event::RedrawRequested(_now)) = event {
+            if is_easing {
+                shell.request_redraw();
+            }
+
             self.status = Some(current_status);
         } else if self.status.is_some_and(|status| status != current_status) {
             shell.request_redraw();
@@ -295,10 +316,13 @@ where
         let drawing_bounds = Rectangle::new(position, final_size);
 
         let status = self.status.unwrap_or(Status::Idle);
+        let key = self
+            .key
+            .or_else(|| transition::key_in_item(self.handle.id()));
         let svg_style = tree.state.downcast_ref::<Eased<Style>>().look(
-            theme.style(&self.class, status),
             status,
-            bounds.position(),
+            |status| theme.style(&self.class, status),
+            Subject::at(bounds.position()).keyed(key),
             self.motion,
         );
 
@@ -360,7 +384,7 @@ impl transition::Look for Style {
         // A transparent color means "the artwork's own colors", which have no in-between.
         match (from.color, to.color) {
             (Some(from), Some(to)) if from.a > 0.0 && to.a > 0.0 => Self {
-                color: Some(from.lerp(to, fill)),
+                color: Some(from.lerp_premultiplied(to, fill)),
             },
             _ => *to,
         }

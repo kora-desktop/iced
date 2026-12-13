@@ -95,6 +95,8 @@ where
     /// one field that identifies the underlying xdg_popup from the moment it is
     /// inserted. Destroy against this, not [`Popup::winit_popup_id`].
     pub id: PopupId,
+    /// The frames drawn so far, for the transitions of its widgets.
+    pub frames: crate::core::animation::transition::Frames,
     /// The popup's iced window ID (used for view lookup).
     pub iced_id: window::Id,
     /// Direct parent's ID: a toplevel window, or the popup in `parent_popup`.
@@ -375,6 +377,7 @@ where
         let _ = self.entries.insert(
             id,
             Popup {
+                frames: Default::default(),
                 id,
                 iced_id,
                 parent_id: parent.id,

@@ -83,11 +83,25 @@ impl Shadow {
 
     /// Linearly interpolates between two [`Shadow`]s by the given amount.
     ///
-    /// `inset` has no representable in-between — an inset shadow and an outset one
-    /// are drawn by different branches entirely — so it steps to `other`'s.
-    pub const fn lerp(self, other: Self, amount: f32) -> Self {
+    /// An inset shadow and an outset one have no in-between: the first fades out,
+    /// then the other fades in. One that cannot be seen takes the other's side.
+    pub const fn lerp(mut self, mut other: Self, amount: f32) -> Self {
+        if self.inset != other.inset {
+            if self.color.a <= 0.0 {
+                self.inset = other.inset;
+            } else if other.color.a <= 0.0 {
+                other.inset = self.inset;
+            } else if amount < 0.5 {
+                self.color = self.color.scale_alpha(1.0 - amount * 2.0);
+                return self;
+            } else {
+                other.color = other.color.scale_alpha(amount * 2.0 - 1.0);
+                return other;
+            }
+        }
+
         Self {
-            color: self.color.lerp(other.color, amount),
+            color: self.color.lerp_premultiplied(other.color, amount),
             offset: self.offset.lerp(other.offset, amount),
             blur_radius: self.blur_radius + (other.blur_radius - self.blur_radius) * amount,
             spread_radius: self.spread_radius + (other.spread_radius - self.spread_radius) * amount,
@@ -166,5 +180,30 @@ mod tests {
         // Endpoints stay exact in both directions.
         assert_eq!(Shadow::lerp_stacks(&from, &to, 1.0), to);
         assert_eq!(Shadow::lerp_stacks(&to, &from, 1.0)[1], to[1].transparent());
+    }
+
+    #[test]
+    fn an_outer_shadow_fades_out_before_an_inner_one_fades_in() {
+        let outer = shadow(0.4, 6.0);
+        let inner = Shadow {
+            inset: true,
+            ..shadow(0.2, 10.0)
+        };
+        let at = |amount| {
+            let shadow = outer.lerp(inner, amount);
+            (shadow.inset, (shadow.color.a * 100.0).round())
+        };
+
+        assert_eq!(outer.lerp(inner, 0.0), outer);
+        assert_eq!(at(0.25), (false, 20.0));
+        assert_eq!(at(0.5), (true, 0.0));
+        assert_eq!(at(0.75), (true, 10.0));
+        assert_eq!(outer.lerp(inner, 1.0), inner);
+
+        // From no shadow at all there is nothing to fade out first.
+        let first = Shadow::default().lerp(inner, 0.25);
+        assert!(first.inset && (first.color.a - 0.05).abs() < 1e-6);
+        let last = inner.lerp(Shadow::default(), 0.75);
+        assert!(last.inset && (last.color.a - 0.05).abs() < 1e-6);
     }
 }

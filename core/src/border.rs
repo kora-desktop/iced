@@ -238,7 +238,7 @@ impl Border {
         };
 
         Self {
-            color: self.color.lerp(other.color, amount),
+            color: self.color.lerp_premultiplied(other.color, amount),
             width: lerp(self.width, other.width),
             radius: self.radius.lerp(other.radius, amount),
             sides,
