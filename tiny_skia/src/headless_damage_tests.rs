@@ -558,7 +558,7 @@ fn hairlines_that_change_match_a_full_redraw() {
 
     let mut wrong = Vec::new();
     for scale in [1.0, 1.25, 2.0] {
-        for zoom in [1.0, 0.4] {
+        for zoom in [1.0_f32, 0.4] {
             for width in [0.0, 0.2, 0.5, 1.0, 1.5] {
                 for line_cap in [LineCap::Butt, LineCap::Square, LineCap::Round] {
                     for (name, along) in [
