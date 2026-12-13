@@ -57,7 +57,7 @@
 //! }
 //! ```
 use crate::core::alignment;
-use crate::core::animation::transition::{self, Eased, Motion};
+use crate::core::animation::transition::{self, Eased, Marked, Motion};
 use crate::core::border::{self, Border};
 use crate::core::layout;
 use crate::core::mouse;
@@ -262,6 +262,23 @@ where
         self
     }
 
+    /// What to paint now, on its way to the look its style asks for.
+    fn look(&self, tree: &Tree, theme: &Theme, origin: crate::core::Point) -> Marked<Style> {
+        let status = self.last_status.unwrap_or(Status::Active {
+            is_selected: self.is_selected,
+        });
+
+        tree.state
+            .downcast_ref::<State<Renderer::Paragraph>>()
+            .eased
+            .look(
+                Marked::new(theme.style(&self.class, status), self.is_selected),
+                status,
+                origin,
+                self.motion,
+            )
+    }
+
     /// Sets the style of the [`Radio`] button.
     #[must_use]
     pub fn style(mut self, style: impl Fn(&Theme, Status) -> Style + 'a) -> Self
@@ -428,19 +445,7 @@ where
     ) {
         let mut children = layout.children();
 
-        let status = self.last_status.unwrap_or(Status::Active {
-            is_selected: self.is_selected,
-        });
-        let style = tree
-            .state
-            .downcast_ref::<State<Renderer::Paragraph>>()
-            .eased
-            .look(
-                theme.style(&self.class, status),
-                status,
-                layout.position(),
-                self.motion,
-            );
+        let Marked { style, mark } = self.look(tree, theme, layout.position());
 
         {
             let layout = children.next().unwrap();
@@ -463,14 +468,17 @@ where
                 style.background,
             );
 
-            if self.is_selected {
+            if mark > 0.0 {
+                let dot_size = dot_size * mark;
+                let inset = (size - dot_size) / 2.0;
+
                 renderer.fill_quad(
                     renderer::Quad {
                         bounds: Rectangle {
-                            x: bounds.x + dot_size / 2.0,
-                            y: bounds.y + dot_size / 2.0,
-                            width: bounds.width - dot_size,
-                            height: bounds.height - dot_size,
+                            x: bounds.x + inset,
+                            y: bounds.y + inset,
+                            width: dot_size,
+                            height: dot_size,
                         },
                         border: border::rounded(dot_size / 2.0),
                         ..renderer::Quad::default()
@@ -512,7 +520,7 @@ where
 
 struct State<P: text::Paragraph> {
     label: widget::text::State<P>,
-    eased: Eased<Style>,
+    eased: Eased<Marked<Style>>,
 }
 
 impl<P: text::Paragraph> Default for State<P> {

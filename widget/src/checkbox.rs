@@ -32,7 +32,7 @@
 //! ```
 //! ![Checkbox drawn by `iced_wgpu`](https://github.com/iced-rs/iced/blob/7760618fb112074bc40b148944521f312152012a/docs/images/checkbox.png?raw=true)
 use crate::core::alignment;
-use crate::core::animation::transition::{self, Eased, Motion};
+use crate::core::animation::transition::{self, Eased, Marked, Motion};
 use crate::core::layout;
 use crate::core::mouse;
 use crate::core::renderer;
@@ -247,6 +247,23 @@ where
         self
     }
 
+    /// What to paint now, on its way to the look its style asks for.
+    fn look(&self, tree: &Tree, theme: &Theme, origin: crate::core::Point) -> Marked<Style> {
+        let status = self.last_status.unwrap_or(Status::Disabled {
+            is_checked: self.is_checked,
+        });
+
+        tree.state
+            .downcast_ref::<State<Renderer::Paragraph>>()
+            .eased
+            .look(
+                Marked::new(theme.style(&self.class, status), self.is_checked),
+                status,
+                origin,
+                self.motion,
+            )
+    }
+
     /// Sets the style of the [`Checkbox`].
     #[must_use]
     pub fn style(mut self, style: impl Fn(&Theme, Status) -> Style + 'a) -> Self
@@ -406,19 +423,7 @@ where
     ) {
         let mut children = layout.children();
 
-        let status = self.last_status.unwrap_or(Status::Disabled {
-            is_checked: self.is_checked,
-        });
-        let style = tree
-            .state
-            .downcast_ref::<State<Renderer::Paragraph>>()
-            .eased
-            .look(
-                theme.style(&self.class, status),
-                status,
-                layout.position(),
-                self.motion,
-            );
+        let Marked { style, mark } = self.look(tree, theme, layout.position());
 
         {
             let layout = children.next().unwrap();
@@ -442,7 +447,7 @@ where
             } = &self.icon;
             let size = size.unwrap_or(Pixels(bounds.height * 0.7));
 
-            if self.is_checked {
+            if mark > 0.0 {
                 renderer.fill_text(
                     text::Text {
                         content: code_point.to_string(),
@@ -459,7 +464,7 @@ where
                         letter_spacing: None,
                     },
                     bounds.center(),
-                    style.icon_color,
+                    style.icon_color.scale_alpha(mark),
                     *viewport,
                 );
             }
@@ -541,7 +546,7 @@ pub struct Icon<Font> {
 
 struct State<P: text::Paragraph> {
     label: widget::text::State<P>,
-    eased: Eased<Style>,
+    eased: Eased<Marked<Style>>,
 }
 
 impl<P: text::Paragraph> Default for State<P> {

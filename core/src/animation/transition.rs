@@ -130,6 +130,41 @@ pub trait Look: Copy + PartialEq {
     fn between(from: &Self, to: &Self, amount: f32, fill: f32) -> Self;
 }
 
+/// A [`Look`] and how far in the mark that comes with it is: a toggler's knob, a checkbox's
+/// tick, a radio button's dot.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Marked<S> {
+    /// The style.
+    pub style: S,
+    /// 0 when the mark is off, 1 when it is on.
+    pub mark: f32,
+}
+
+impl<S> Marked<S> {
+    /// The resting look: the mark is there or it is not.
+    pub fn new(style: S, is_on: bool) -> Self {
+        Self {
+            style,
+            mark: if is_on { 1.0 } else { 0.0 },
+        }
+    }
+}
+
+impl<S: Look> Look for Marked<S> {
+    type Status = S::Status;
+
+    fn is_pressed(status: Self::Status) -> bool {
+        S::is_pressed(status)
+    }
+
+    fn between(from: &Self, to: &Self, amount: f32, fill: f32) -> Self {
+        Self {
+            style: S::between(&from.style, &to.style, amount, fill),
+            mark: from.mark + (to.mark - from.mark) * amount,
+        }
+    }
+}
+
 /// Where the default [`Transition`] of each [`Change`] comes from; `None` steps.
 pub type Source = fn(Change) -> Option<Transition>;
 
@@ -265,10 +300,12 @@ struct Running<S> {
 
 impl<S: Look> Running<S> {
     fn progress(&self, now: Instant) -> Option<f32> {
-        let duration = self.transition.duration.mul_f32(self.share);
-        let elapsed = now.saturating_duration_since(self.start);
+        // Not `Duration::mul_f32`: before Rust 1.97 it rounds through `f32`, and 100 ms times 1
+        // is a nanosecond more than 100 ms.
+        let duration = self.transition.duration.as_secs_f64() * f64::from(self.share);
+        let elapsed = now.saturating_duration_since(self.start).as_secs_f64();
 
-        (elapsed < duration).then(|| elapsed.as_secs_f32() / duration.as_secs_f32())
+        (elapsed < duration).then(|| (elapsed / duration) as f32)
     }
 
     fn eased(&self, now: Instant) -> Option<f32> {
@@ -493,6 +530,24 @@ mod tests {
         close(paint(&eased, 1.0, Status::Hovered), 1.0);
         assert!(!take_frame_request(), "a settled widget asks for nothing");
         assert!(!eased.is_running());
+    }
+
+    #[test]
+    fn every_duration_ends_when_it_is_over() {
+        for milliseconds in 1..=1000 {
+            let start = Instant::now();
+            let running = Running {
+                from: Fill(0.0),
+                left: Fill(0.0),
+                start,
+                transition: Transition::new(Duration::from_millis(milliseconds), Easing::Linear),
+                share: 1.0,
+            };
+            let end = start + Duration::from_millis(milliseconds);
+
+            assert!(running.progress(end - Duration::from_micros(1)).is_some());
+            assert_eq!(running.progress(end), None, "{milliseconds} ms");
+        }
     }
 
     #[test]
