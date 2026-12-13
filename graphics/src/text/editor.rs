@@ -33,6 +33,8 @@ struct Internal {
     version: text::Version,
     /// Around everything it draws, once asked for.
     ink: OnceLock<Option<Rectangle>>,
+    /// Whether nothing changed since `update` laid it out.
+    settled: bool,
 }
 
 impl Editor {
@@ -77,12 +79,29 @@ impl Editor {
             .expect("Editor should always be initialized")
     }
 
-    fn with_internal_mut<T>(&mut self, f: impl FnOnce(&mut Internal) -> T) -> T {
+    /// Takes the contents to change them. A renderer that holds on to them for a cached
+    /// layer keeps what it captured.
+    fn take_internal(&mut self) -> Internal {
         let editor = self.0.take().expect("Editor should always be initialized");
 
-        // TODO: Handle multiple strong references somehow
-        let mut internal =
-            Arc::try_unwrap(editor).expect("Editor cannot have multiple strong references");
+        Arc::try_unwrap(editor).unwrap_or_else(|shared| Internal {
+            editor: shared.editor.clone(),
+            selection: RwLock::default(),
+            font: shared.font,
+            letter_spacing_px: shared.letter_spacing_px,
+            letter_spacing: shared.letter_spacing,
+            bounds: shared.bounds,
+            topmost_line_changed: shared.topmost_line_changed,
+            hint: shared.hint,
+            hint_factor: shared.hint_factor,
+            version: shared.version,
+            ink: OnceLock::new(),
+            settled: shared.settled,
+        })
+    }
+
+    fn with_internal_mut<T>(&mut self, f: impl FnOnce(&mut Internal) -> T) -> T {
+        let mut internal = self.take_internal();
 
         // Clear cursor cache
         let _ = internal
@@ -93,6 +112,7 @@ impl Editor {
 
         internal.ink = OnceLock::new();
 
+        internal.settled = false;
         let result = f(&mut internal);
 
         self.0 = Some(Arc::new(internal));
@@ -766,9 +786,13 @@ impl editor::Editor for Editor {
     }
 
     fn set_letter_spacing(&mut self, new_letter_spacing: Option<Pixels>) {
-        self.with_internal_mut(|internal| {
-            internal.letter_spacing_px = new_letter_spacing.map(|spacing| spacing.0);
-        });
+        let new_letter_spacing = new_letter_spacing.map(|spacing| spacing.0);
+
+        if new_letter_spacing != self.internal().letter_spacing_px {
+            self.with_internal_mut(|internal| {
+                internal.letter_spacing_px = new_letter_spacing;
+            });
+        }
     }
 
     fn update(
@@ -781,6 +805,20 @@ impl editor::Editor for Editor {
         new_hint_factor: Option<f32>,
         new_highlighter: &mut impl Highlighter,
     ) {
+        // Changing the contents gives them a new identity, which draws them again, and
+        // copies them while a capture holds them.
+        let is_laid_out = self.internal().is_laid_out(
+            new_bounds,
+            new_font,
+            new_size,
+            new_line_height,
+            new_wrapping,
+            text::hint_factor(new_size, new_hint_factor),
+        );
+        if is_laid_out {
+            return;
+        }
+
         self.with_internal_mut(|internal| {
             let mut font_system = text::font_system().write().expect("Write font system");
 
@@ -818,6 +856,7 @@ impl editor::Editor for Editor {
             }
 
             internal.editor.shape_as_needed(font_system.raw(), false);
+            internal.settled = true;
 
             // Clamp the scroll offset to the content, the way `Action::Scroll`
             // above already does.
@@ -840,6 +879,7 @@ impl editor::Editor for Editor {
                 {
                     scroll.vertical = max;
                     buffer.set_scroll(scroll);
+                    internal.settled = false;
                 }
             }
         });
@@ -883,10 +923,8 @@ impl editor::Editor for Editor {
             return;
         }
 
-        let editor = self.0.take().expect("Editor should always be initialized");
-
-        let mut internal =
-            Arc::try_unwrap(editor).expect("Editor cannot have multiple strong references");
+        let mut internal = self.take_internal();
+        internal.settled = false;
 
         internal.ink = OnceLock::new();
 
@@ -1098,7 +1136,43 @@ impl Default for Internal {
             hint_factor: 1.0,
             version: text::Version::default(),
             ink: OnceLock::new(),
+            settled: false,
         }
+    }
+}
+
+impl Internal {
+    /// Whether `update` has nothing to do for these values.
+    fn is_laid_out(
+        &self,
+        bounds: Size,
+        font: Font,
+        size: Pixels,
+        line_height: LineHeight,
+        wrapping: Wrapping,
+        hint_factor: Option<f32>,
+    ) -> bool {
+        let buffer = buffer_from_editor(&self.editor);
+        let metrics = buffer.metrics();
+        let letter_spacing = self
+            .letter_spacing_px
+            .filter(|_| size.0 > 0.0)
+            .map(|spacing| spacing / size.0);
+
+        self.settled
+            && self.topmost_line_changed.is_none()
+            && self.bounds == bounds
+            && self.font == font
+            && self.letter_spacing == letter_spacing
+            && self.hint.then_some(self.hint_factor) == hint_factor
+            && metrics.font_size == size.0 * self.hint_factor
+            && metrics.line_height == line_height.to_absolute(size).0 * self.hint_factor
+            && buffer.wrap() == text::to_wrap(wrapping)
+            && text::font_system()
+                .read()
+                .expect("Read font system")
+                .version()
+                == self.version
     }
 }
 
@@ -1455,6 +1529,62 @@ mod tests {
 
     fn scroll(editor: &Editor) -> f32 {
         editor.buffer().scroll().vertical
+    }
+
+    #[test]
+    fn weak_references_to_contents_that_changed_differ() {
+        let bounds = Size::new(NARROW, 4.0 * LINE_HEIGHT);
+        let mut editor = Editor::with_text(SENTENCE);
+        update(&mut editor, bounds, &mut PlainText);
+
+        let captured = editor.downgrade();
+        let _held = captured.upgrade().expect("alive");
+        assert_eq!(captured, editor.downgrade());
+
+        // Nothing is copied while nothing changes.
+        editor.set_letter_spacing(None);
+        update(&mut editor, bounds, &mut PlainText);
+        assert_eq!(captured, editor.downgrade());
+
+        editor.perform(Action::Edit(Edit::Insert('x')));
+        update(&mut editor, bounds, &mut PlainText);
+        assert_ne!(captured, editor.downgrade());
+    }
+
+    #[test]
+    fn a_settled_editor_is_laid_out_again_for_other_values() {
+        let mut editor = Editor::with_text(SENTENCE);
+        update(
+            &mut editor,
+            Size::new(WIDE, 10.0 * LINE_HEIGHT),
+            &mut PlainText,
+        );
+        update(
+            &mut editor,
+            Size::new(WIDE, 10.0 * LINE_HEIGHT),
+            &mut PlainText,
+        );
+        let one_line = editor.min_bounds();
+
+        update(
+            &mut editor,
+            Size::new(NARROW, 10.0 * LINE_HEIGHT),
+            &mut PlainText,
+        );
+        assert!(editor.min_bounds().height > one_line.height);
+
+        update(
+            &mut editor,
+            Size::new(WIDE, 10.0 * LINE_HEIGHT),
+            &mut PlainText,
+        );
+        editor.set_letter_spacing(Some(Pixels(4.0)));
+        update(
+            &mut editor,
+            Size::new(WIDE, 10.0 * LINE_HEIGHT),
+            &mut PlainText,
+        );
+        assert!(editor.min_bounds().width > one_line.width);
     }
 
     fn visual_lines(editor: &mut Editor, width: f32) -> usize {

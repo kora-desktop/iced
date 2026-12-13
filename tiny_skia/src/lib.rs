@@ -4,6 +4,7 @@ pub mod window;
 
 mod backdrop;
 mod blend;
+mod cached;
 mod clip;
 mod curve;
 mod engine;
@@ -49,6 +50,7 @@ use crate::core::{
 };
 use crate::engine::Engine;
 use crate::graphics::Viewport;
+use crate::graphics::cached::Take;
 use crate::graphics::compositor;
 use crate::graphics::text::{Editor, Paragraph};
 
@@ -74,6 +76,8 @@ pub struct Renderer {
     css: core::css::Only<usize>,
     /// Lays out only: images are not decoded to measure them.
     layout_only: bool,
+    /// Content captured to be drawn again moved.
+    cached: cached::Store,
     /// The last screenshot's pixels and layers, so the next redraws only what changed.
     shot: Option<window::compositor::Shot>,
 }
@@ -93,6 +97,7 @@ impl Renderer {
             #[cfg(feature = "css")]
             css: core::css::Only::default(),
             layout_only: false,
+            cached: cached::Store::default(),
             shot: None,
         }
     }
@@ -138,6 +143,9 @@ impl Renderer {
             if let Some((_, opacity)) = &mut layer.backdrop {
                 *opacity *= scaled.opacity;
             }
+            if let Some(cached) = &mut layer.cached {
+                cached.opacity *= scaled.opacity;
+            }
         }
     }
 
@@ -160,301 +168,328 @@ impl Renderer {
     ) {
         let scale_factor = viewport.scale_factor();
         self.layers.flush();
-        let mut held = clip::Held::default();
-        let mut clip_mask = Clip::new(clip_mask, &mut held);
+        let layers = self.layers.as_slice();
+        cached::rasterize(&mut self.engine, layers, scale_factor);
+        draw_layers(
+            &mut self.engine,
+            &mut self.canvases,
+            layers,
+            &self.groups,
+            pixels,
+            clip_mask,
+            scale_factor,
+            damage,
+            background_color,
+        );
+        self.engine.trim();
+        self.trim_captures();
+    }
 
-        // A partial redraw can sample last frame's foreground through the blur,
-        // and a stretch samples its content from elsewhere in its bounds.
-        let full = [Rectangle::with_size(viewport.logical_size())];
-        let damage = if self.groups.stretches()
-            || self.layers.iter().any(|layer| layer.backdrop.is_some())
-        {
-            &full[..]
-        } else {
-            damage
-        };
-        let walk = graphics::opacity::Walk::new(self.groups.regions());
-        let pictures = self.groups.pictures();
-        // Without `css` no group is drawn directly.
-        #[cfg(not(feature = "css"))]
-        let direct: Vec<Option<graphics::opacity::Direct>> = Vec::new();
-        #[cfg(feature = "css")]
-        let direct = {
-            let layers = self.layers.as_slice();
-            // A faded group is composited in memory here, which costs little.
-            let found = self.groups.direct(
-                |range, flat| {
-                    layers[range]
-                        .iter()
-                        .all(|layer| warp::drawable(layer, flat))
-                },
-                |_| false,
-            );
-            let mut direct = vec![None; pictures.len()];
-            for (region, found) in self.groups.regions().iter().zip(found) {
-                if let Some(picture) = region.picture() {
-                    direct[picture] = found;
-                }
+    /// Frees the captures that the frame, now complete, did not use.
+    pub(crate) fn trim_captures(&mut self) {
+        self.cached.trim();
+    }
+}
+
+/// Draws `layers` onto `pixels`, within `damage`.
+#[allow(clippy::too_many_arguments)]
+fn draw_layers(
+    engine: &mut Engine,
+    canvases: &mut group::Canvases,
+    layers: &[Layer],
+    groups: &graphics::opacity::Groups,
+    pixels: &mut tiny_skia::PixmapMut<'_>,
+    clip_mask: &mut tiny_skia::Mask,
+    scale_factor: f32,
+    damage: &[Rectangle],
+    background_color: Color,
+) {
+    let mut held = clip::Held::default();
+    let mut clip_mask = Clip::new(clip_mask, &mut held);
+
+    // A partial redraw can sample last frame's foreground through the blur,
+    // and a stretch samples its content from elsewhere in its bounds.
+    let full = [Rectangle::with_size(Size::new(
+        pixels.width() as f32 / scale_factor,
+        pixels.height() as f32 / scale_factor,
+    ))];
+    let damage = if groups.stretches() || layers.iter().any(|layer| layer.backdrop.is_some()) {
+        &full[..]
+    } else {
+        damage
+    };
+    let walk = graphics::opacity::Walk::new(groups.regions());
+    let pictures = groups.pictures();
+    // Without `css` no group is drawn directly.
+    #[cfg(not(feature = "css"))]
+    let direct: Vec<Option<graphics::opacity::Direct>> = Vec::new();
+    #[cfg(feature = "css")]
+    let direct = {
+        // A faded group is composited in memory here, which costs little.
+        let found = groups.direct(
+            |range, flat| {
+                layers[range]
+                    .iter()
+                    .all(|layer| warp::drawable(layer, flat))
+            },
+            |_| false,
+        );
+        let mut direct = vec![None; pictures.len()];
+        for (region, found) in groups.regions().iter().zip(found) {
+            if let Some(picture) = region.picture() {
+                direct[picture] = found;
             }
-            direct
-        };
-        let mut canvases = std::mem::take(&mut self.canvases);
-        let size = Size::new(pixels.width(), pixels.height());
+        }
+        direct
+    };
+    let size = Size::new(pixels.width(), pixels.height());
 
-        // Whole pixels: the background below is cleared without anti-aliasing, so a
-        // pixel the damage only partly covers would keep last frame's colour under the
-        // new drawing.
-        let whole_pixels = |damage: Rectangle| {
-            let damage = damage * scale_factor;
-            let (left, top) = (damage.x.floor(), damage.y.floor());
-            Rectangle::new(
-                Point::new(left, top),
-                Size::new(
-                    (damage.x + damage.width).ceil() - left,
-                    (damage.y + damage.height).ceil() - top,
-                ),
+    // Whole pixels: the background below is cleared without anti-aliasing, so a pixel the
+    // damage only partly covers would keep last frame's colour under the new drawing.
+    let whole_pixels = |damage: Rectangle| {
+        let damage = damage * scale_factor;
+        let (left, top) = (damage.x.floor(), damage.y.floor());
+        Rectangle::new(
+            Point::new(left, top),
+            Size::new(
+                (damage.x + damage.width).ceil() - left,
+                (damage.y + damage.height).ceil() - top,
+            ),
+        )
+    };
+    let whole = whole_pixels(full[0]);
+
+    for &damage_bounds in damage {
+        let damage_bounds = whole_pixels(damage_bounds);
+
+        let path = tiny_skia::PathBuilder::from_rect(
+            tiny_skia::Rect::from_xywh(
+                damage_bounds.x,
+                damage_bounds.y,
+                damage_bounds.width,
+                damage_bounds.height,
             )
-        };
-        let whole = whole_pixels(full[0]);
+            .expect("Create damage rectangle"),
+        );
 
-        for &damage_bounds in damage {
-            let damage_bounds = whole_pixels(damage_bounds);
+        pixels.fill_path(
+            &path,
+            &tiny_skia::Paint {
+                shader: tiny_skia::Shader::SolidColor(engine::into_color(background_color)),
+                anti_alias: false,
+                blend_mode: tiny_skia::BlendMode::Source,
+                ..Default::default()
+            },
+            tiny_skia::FillRule::default(),
+            tiny_skia::Transform::identity(),
+            None,
+        );
 
-            let path = tiny_skia::PathBuilder::from_rect(
-                tiny_skia::Rect::from_xywh(
-                    damage_bounds.x,
-                    damage_bounds.y,
-                    damage_bounds.width,
-                    damage_bounds.height,
-                )
-                .expect("Create damage rectangle"),
-            );
+        let mut open: Vec<OpenGroup> = Vec::new();
 
-            pixels.fill_path(
-                &path,
-                &tiny_skia::Paint {
-                    shader: tiny_skia::Shader::SolidColor(engine::into_color(background_color)),
-                    anti_alias: false,
-                    blend_mode: tiny_skia::BlendMode::Source,
-                    ..Default::default()
-                },
-                tiny_skia::FillRule::default(),
-                tiny_skia::Transform::identity(),
-                None,
-            );
+        for (index, layer) in layers.iter().enumerate() {
+            for region in walk.opening(index) {
+                let depth = open.len();
+                let below = open.last().map_or(damage_bounds, |group| group.damage);
+                let shown = open.iter().all(|group| group.area.is_some());
 
-            let layers = self.layers.as_slice();
-            let mut open: Vec<OpenGroup> = Vec::new();
-
-            for (index, layer) in layers.iter().enumerate() {
-                for region in walk.opening(index) {
-                    let depth = open.len();
-                    let below = open.last().map_or(damage_bounds, |group| group.damage);
-                    let shown = open.iter().all(|group| group.area.is_some());
-
-                    if let Some(found) = region
-                        .picture()
-                        .and_then(|picture| direct.get(picture).copied().flatten())
-                    {
-                        let picture = &pictures[region.picture().unwrap_or_default()];
-                        let outer = open.last().and_then(|group| group.warp.as_ref());
-                        let target = open.iter().rposition(|group| group.warp.is_none());
-                        let size = match target {
-                            Some(target) => {
-                                let pixmap = &canvases.get_mut(target).pixmap;
-                                (pixmap.width(), pixmap.height())
-                            }
-                            None => (pixels.width(), pixels.height()),
-                        };
-                        // Inside another direct picture, the clip is in that
-                        // picture's pixels, which its warp starts from laid out.
-                        let laid = outer.map_or(Transformation::IDENTITY, warp::Warp::layout);
-                        let warp = warp::Warp::new(
-                            graphics::group::Homography::new(found.matrix, scale_factor),
-                            found.layout,
-                            picture.clip * laid * scale_factor,
-                            picture.clip_radius.map(|radius| {
-                                <[f32; 4]>::from(radius * laid.scale_factor() * scale_factor)
-                            }),
-                            outer,
-                            size,
-                        );
-                        open.push(OpenGroup {
-                            region: *region,
-                            area: warp
-                                .is_some()
-                                .then(|| tiny_skia::Rect::from_xywh(0.0, 0.0, 1.0, 1.0))
-                                .flatten(),
-                            damage: below,
-                            warp,
-                        });
-                        continue;
-                    }
-
-                    let (area, damage) = if let Some(picture) = region.picture() {
-                        let picture = &pictures[picture];
-                        let size = group::physical_size(picture, scale_factor, size);
-                        let shows = shown
-                            && (picture.area() * scale_factor)
-                                .expand(1.0)
-                                .intersection(&below)
-                                .is_some();
-                        let whole =
-                            Rectangle::with_size(Size::new(size.width as f32, size.height as f32));
-                        let area = shows
-                            .then(|| {
-                                tiny_skia::Rect::from_xywh(0.0, 0.0, whole.width, whole.height)
-                            })
-                            .flatten();
-                        canvases.at_least(depth, size);
-                        (area, whole)
-                    } else {
-                        canvases.exactly(depth, size);
-                        (
-                            group_area(layers, &walk, pictures, region, scale_factor, below, size),
-                            below,
-                        )
+                if let Some(found) = region
+                    .picture()
+                    .and_then(|picture| direct.get(picture).copied().flatten())
+                {
+                    let picture = &pictures[region.picture().unwrap_or_default()];
+                    let outer = open.last().and_then(|group| group.warp.as_ref());
+                    let target = open.iter().rposition(|group| group.warp.is_none());
+                    let size = match target {
+                        Some(target) => {
+                            let pixmap = &canvases.get_mut(target).pixmap;
+                            (pixmap.width(), pixmap.height())
+                        }
+                        None => (pixels.width(), pixels.height()),
                     };
-
-                    if let Some(area) = area {
-                        clear(&mut canvases.get_mut(depth).pixmap.as_mut(), area);
-                    }
+                    // Inside another direct picture, the clip is in that
+                    // picture's pixels, which its warp starts from laid out.
+                    let laid = outer.map_or(Transformation::IDENTITY, warp::Warp::layout);
+                    let warp = warp::Warp::new(
+                        graphics::group::Homography::new(found.matrix, scale_factor),
+                        found.layout,
+                        picture.clip * laid * scale_factor,
+                        picture.clip_radius.map(|radius| {
+                            <[f32; 4]>::from(radius * laid.scale_factor() * scale_factor)
+                        }),
+                        outer,
+                        size,
+                    );
                     open.push(OpenGroup {
                         region: *region,
-                        area,
-                        damage,
-                        warp: None,
+                        area: warp
+                            .is_some()
+                            .then(|| tiny_skia::Rect::from_xywh(0.0, 0.0, 1.0, 1.0))
+                            .flatten(),
+                        damage: below,
+                        warp,
                     });
+                    continue;
                 }
 
-                match open.last() {
-                    None => draw_layer(
-                        &mut self.engine,
-                        layer,
-                        pixels,
-                        &mut clip_mask,
-                        damage_bounds,
-                        whole,
-                        scale_factor,
-                    ),
-                    Some(group) if group.warp.is_some() => {
-                        if open.iter().all(|group| group.area.is_some())
-                            && let Some(warp) = &group.warp
-                        {
-                            match open.iter().rposition(|group| group.warp.is_none()) {
-                                Some(target) => warp::draw_layer(
-                                    &mut self.engine,
-                                    layer,
-                                    &mut canvases.get_mut(target).pixmap.as_mut(),
-                                    warp,
-                                    group.damage,
-                                    scale_factor,
-                                ),
-                                None => warp::draw_layer(
-                                    &mut self.engine,
-                                    layer,
-                                    pixels,
-                                    warp,
-                                    group.damage,
-                                    scale_factor,
-                                ),
-                            }
-                        }
-                    }
-                    Some(group) => {
-                        if open.iter().all(|group| group.area.is_some()) {
-                            let canvas = canvases.get_mut(open.len() - 1);
-                            // A picture is always drawn whole.
-                            let whole = if open.iter().any(|group| group.region.picture().is_some())
-                            {
-                                group.damage
-                            } else {
-                                whole
-                            };
-                            draw_layer(
-                                &mut self.engine,
+                let (area, damage) = if let Some(picture) = region.picture() {
+                    let picture = &pictures[picture];
+                    let size = group::physical_size(picture, scale_factor, size);
+                    let shows = shown
+                        && (picture.area() * scale_factor)
+                            .expand(1.0)
+                            .intersection(&below)
+                            .is_some();
+                    let whole =
+                        Rectangle::with_size(Size::new(size.width as f32, size.height as f32));
+                    let area = shows
+                        .then(|| tiny_skia::Rect::from_xywh(0.0, 0.0, whole.width, whole.height))
+                        .flatten();
+                    canvases.at_least(depth, size);
+                    (area, whole)
+                } else {
+                    canvases.exactly(depth, size);
+                    (
+                        group_area(layers, &walk, pictures, region, scale_factor, below, size),
+                        below,
+                    )
+                };
+
+                if let Some(area) = area {
+                    clear(&mut canvases.get_mut(depth).pixmap.as_mut(), area);
+                }
+                open.push(OpenGroup {
+                    region: *region,
+                    area,
+                    damage,
+                    warp: None,
+                });
+            }
+
+            match open.last() {
+                None => draw_layer(
+                    engine,
+                    layer,
+                    pixels,
+                    &mut clip_mask,
+                    damage_bounds,
+                    whole,
+                    scale_factor,
+                ),
+                Some(group) if group.warp.is_some() => {
+                    if open.iter().all(|group| group.area.is_some())
+                        && let Some(warp) = &group.warp
+                    {
+                        match open.iter().rposition(|group| group.warp.is_none()) {
+                            Some(target) => warp::draw_layer(
+                                engine,
                                 layer,
-                                &mut canvas.pixmap.as_mut(),
-                                &mut Clip::new(&mut canvas.mask, &mut canvas.held),
+                                &mut canvases.get_mut(target).pixmap.as_mut(),
+                                warp,
                                 group.damage,
-                                whole,
                                 scale_factor,
-                            );
+                            ),
+                            None => warp::draw_layer(
+                                engine,
+                                layer,
+                                pixels,
+                                warp,
+                                group.damage,
+                                scale_factor,
+                            ),
                         }
                     }
                 }
-
-                while let Some(group) = open.last() {
-                    if group.region.end > index + 1 && index + 1 < layers.len() {
-                        break;
-                    }
-                    let Some(group) = open.pop() else {
-                        break;
-                    };
-                    let Some(area) = group.area else {
-                        continue;
-                    };
-                    // Its layers are on the canvas below already.
-                    if group.warp.is_some() {
-                        continue;
-                    }
-                    let below = open.last().map_or(damage_bounds, |group| group.damage);
-                    let outline = group.region.picture().and_then(|_| {
-                        outline(
-                            layers,
-                            &walk,
-                            pictures,
-                            &group.region,
-                            &mut self.engine.text_cache(),
-                        )
-                    });
-                    if let Some(picture) = group.region.picture() {
-                        let picture = &pictures[picture];
-                        filter::apply(
-                            &mut canvases.get_mut(open.len()).pixmap,
-                            group::physical_size(picture, scale_factor, size),
-                            &picture.filters,
-                            scale_factor,
-                            outline.map(|outline| outline * scale_factor),
-                        );
-                    }
-                    let (canvas, target) = canvases.pair(open.len());
-                    let source = canvas.pixmap.as_ref();
-                    let finish =
-                        |target: &mut tiny_skia::PixmapMut<'_>, mask: &mut Clip<'_>| match group
-                            .region
-                            .picture()
-                        {
-                            Some(picture) => group::composite(
-                                target,
-                                mask,
-                                source,
-                                group::physical_size(&pictures[picture], scale_factor, size),
-                                &pictures[picture],
-                                outline,
-                                scale_factor,
-                                below,
-                            ),
-                            None => {
-                                composite_region(target, source, area, &group.region, scale_factor);
-                            }
+                Some(group) => {
+                    if open.iter().all(|group| group.area.is_some()) {
+                        let canvas = canvases.get_mut(open.len() - 1);
+                        // A picture is always drawn whole.
+                        let whole = if open.iter().any(|group| group.region.picture().is_some()) {
+                            group.damage
+                        } else {
+                            whole
                         };
-                    match target {
-                        Some(target) => finish(
-                            &mut target.pixmap.as_mut(),
-                            &mut Clip::new(&mut target.mask, &mut target.held),
-                        ),
-                        None => finish(pixels, &mut clip_mask),
+                        draw_layer(
+                            engine,
+                            layer,
+                            &mut canvas.pixmap.as_mut(),
+                            &mut Clip::new(&mut canvas.mask, &mut canvas.held),
+                            group.damage,
+                            whole,
+                            scale_factor,
+                        );
                     }
                 }
             }
-        }
 
-        if walk.is_empty() {
-            canvases.clear();
+            while let Some(group) = open.last() {
+                if group.region.end > index + 1 && index + 1 < layers.len() {
+                    break;
+                }
+                let Some(group) = open.pop() else {
+                    break;
+                };
+                let Some(area) = group.area else {
+                    continue;
+                };
+                // Its layers are on the canvas below already.
+                if group.warp.is_some() {
+                    continue;
+                }
+                let below = open.last().map_or(damage_bounds, |group| group.damage);
+                let outline = group.region.picture().and_then(|_| {
+                    outline(
+                        layers,
+                        &walk,
+                        pictures,
+                        &group.region,
+                        &mut engine.text_cache(),
+                    )
+                });
+                if let Some(picture) = group.region.picture() {
+                    let picture = &pictures[picture];
+                    filter::apply(
+                        &mut canvases.get_mut(open.len()).pixmap,
+                        group::physical_size(picture, scale_factor, size),
+                        &picture.filters,
+                        scale_factor,
+                        outline.map(|outline| outline * scale_factor),
+                    );
+                }
+                let (canvas, target) = canvases.pair(open.len());
+                let source = canvas.pixmap.as_ref();
+                let finish =
+                    |target: &mut tiny_skia::PixmapMut<'_>, mask: &mut Clip<'_>| match group
+                        .region
+                        .picture()
+                    {
+                        Some(picture) => group::composite(
+                            target,
+                            mask,
+                            source,
+                            group::physical_size(&pictures[picture], scale_factor, size),
+                            &pictures[picture],
+                            outline,
+                            scale_factor,
+                            below,
+                        ),
+                        None => {
+                            composite_region(target, source, area, &group.region, scale_factor);
+                        }
+                    };
+                match target {
+                    Some(target) => finish(
+                        &mut target.pixmap.as_mut(),
+                        &mut Clip::new(&mut target.mask, &mut target.held),
+                    ),
+                    None => finish(pixels, &mut clip_mask),
+                }
+            }
         }
-        self.canvases = canvases;
-        self.engine.trim();
+    }
+
+    if walk.is_empty() {
+        canvases.clear();
     }
 }
 
@@ -484,6 +519,7 @@ fn draw_layer(
     // A layer that draws nothing, or only boxes well inside a plain clip, never reads the
     // mask. Each of a page's many small layers refilled a mask as large as the clip.
     let unread = layer.backdrop.is_none()
+        && (layer.cached.is_none() || rounded_clip.is_none())
         && layer.primitives.is_empty()
         && layer.images.is_empty()
         && layer.text.is_empty()
@@ -512,6 +548,16 @@ fn draw_layer(
             scale_factor,
             layer_bounds,
             clip.mask(),
+        );
+    }
+
+    if let Some(cached) = &layer.cached {
+        cached::draw(
+            pixels,
+            cached,
+            scale_factor,
+            layer_bounds,
+            rounded_clip.is_some().then(|| clip.mask()),
         );
     }
 
@@ -956,6 +1002,7 @@ impl core::Renderer for Renderer {
         self.layers.current_mut().0.backdrop = Some((filter, 1.0));
         self.split_layer();
         self.pending_backdrop = true;
+        self.cached.blurs();
     }
 
     fn draw_backdrop_filters(
@@ -991,6 +1038,7 @@ impl core::Renderer for Renderer {
         layer.backdrop_steps = steps;
         self.split_layer();
         self.pending_backdrop = true;
+        self.cached.blurs();
     }
 
     fn draw_backdrop_blur(
@@ -1021,6 +1069,114 @@ impl core::Renderer for Renderer {
         if self.backdrop_layers.pop().unwrap_or(false) {
             self.split_layer();
         }
+    }
+
+    fn start_cached_draw(&mut self, key: u64, bounds: Rectangle) {
+        let transformation = self.layers.transformation();
+        let frame = self.layers.as_slice()[0].bounds;
+        let scale_factor = self.scale_factor.unwrap_or(1.0);
+
+        let target = bounds * transformation;
+        let apart = graphics::cached::apart(bounds, transformation, frame, scale_factor);
+        let take = self.cached.take(key, target, apart);
+        let record = match take {
+            Take::Placed => {
+                let (layer, _) = self.layers.current_mut();
+                let clip = (layer.bounds, layer.bounds_radius);
+                self.split_layer();
+                cached::Record::Placed {
+                    start: self.layers.active_count() - 1,
+                    area: target,
+                    clip,
+                }
+            }
+            Take::Apart(apart) => {
+                let area = bounds * apart;
+                let mut layers = layer::Stack::new();
+                // The canvas cuts it, on whole pixels.
+                layers.reset(area.expand(1.0));
+                layers.push_transformation(apart);
+                cached::Record::Apart {
+                    area,
+                    frame: cached::Frame {
+                        layers: std::mem::replace(&mut self.layers, layers),
+                        groups: std::mem::take(&mut self.groups),
+                        pending_backdrop: std::mem::take(&mut self.pending_backdrop),
+                        backdrop_layers: std::mem::take(&mut self.backdrop_layers),
+                    },
+                }
+            }
+            Take::Live => cached::Record::Live,
+        };
+        self.cached.start(cached::Open {
+            key,
+            target,
+            take,
+            record,
+            blurs: false,
+        });
+    }
+
+    fn end_cached_draw(&mut self) -> bool {
+        let Some((open, drawn)) = self.cached.end() else {
+            return true;
+        };
+        let key = open.key;
+        match open.record {
+            cached::Record::Placed { start, area, clip } => {
+                self.split_layer();
+                let drawn = start..self.layers.active_count() - 1;
+                if self.layout_only {
+                    return true;
+                }
+                let mut layers = self.layers.as_slice()[drawn.clone()].to_vec();
+                for layer in &mut layers {
+                    if (layer.bounds, layer.bounds_radius) == clip {
+                        layer.bounds = area.expand(1.0);
+                        layer.bounds_radius = None;
+                    }
+                }
+                self.cached
+                    .keep(key, area, layers, self.groups.within(drawn));
+            }
+            cached::Record::Apart { area, frame } => {
+                let mut layers = std::mem::replace(&mut self.layers, frame.layers);
+                let groups = std::mem::replace(&mut self.groups, frame.groups);
+                self.pending_backdrop = frame.pending_backdrop;
+                self.backdrop_layers = frame.backdrop_layers;
+                layers.flush();
+                self.cached
+                    .keep(key, area, layers.as_slice().to_vec(), groups);
+            }
+            cached::Record::Live => {}
+        }
+
+        drawn
+    }
+
+    fn is_cached(&self, key: u64) -> bool {
+        self.cached.contains(key)
+    }
+
+    fn keep_cached(&mut self, key: u64) {
+        self.cached.keep_alive(key);
+    }
+
+    fn draw_cached(&mut self, key: u64, bounds: Rectangle, opacity: f32) {
+        let Some(content) = self.cached.get(key) else {
+            return;
+        };
+        if opacity <= 0.0 {
+            return;
+        }
+        self.split_layer();
+        let (layer, transformation) = self.layers.current_mut();
+        layer.cached = Some(cached::Cached {
+            content,
+            target: bounds * transformation,
+            opacity,
+        });
+        self.split_layer();
     }
 
     fn start_layer(&mut self, bounds: Rectangle) {
@@ -1227,6 +1383,7 @@ impl core::Renderer for Renderer {
 
     fn reset(&mut self, new_bounds: Rectangle) {
         self.layers.reset(new_bounds);
+        self.cached.next_frame();
         self.groups.clear();
         self.pending_backdrop = false;
         self.backdrop_layers.clear();
