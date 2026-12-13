@@ -87,7 +87,7 @@ impl Damage {
     }
 }
 
-/// What cuts the pictures of a layer, in physical pixels.
+/// What cuts the pictures and texts of a layer, in physical pixels.
 #[derive(Debug, Clone, Copy)]
 pub struct LayerClip {
     /// The bounds of the layer, and the radius of its corners if they are rounded.
@@ -99,7 +99,6 @@ pub struct LayerClip {
 
 impl LayerClip {
     /// The part of the layer that is drawn.
-    #[cfg(any(feature = "image", feature = "svg"))]
     pub fn visible(&self) -> Option<Rectangle> {
         self.part.intersection(&self.bounds)
     }
