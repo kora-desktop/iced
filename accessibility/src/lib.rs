@@ -29,7 +29,7 @@ use crate::core::widget::operation::accessible::{
     Accessible, Live as IcedLive, Orientation as IcedOrientation, Role as IcedRole,
     Value as IcedValue,
 };
-use crate::core::widget::operation::{Focusable, Scrollable, TextInput};
+use crate::core::widget::operation::{Focusable, ReadsAccessible, Scrollable, TextInput};
 use crate::core::widget::{self, Operation};
 use crate::core::window;
 use crate::core::{Rectangle, Size, Vector};
@@ -1291,8 +1291,11 @@ impl Operation for TreeBuilder {
         &mut self,
         _id: Option<&widget::Id>,
         _bounds: Rectangle,
-        _state: &mut dyn std::any::Any,
+        state: &mut dyn std::any::Any,
     ) {
+        if let Some(reads) = state.downcast_mut::<ReadsAccessible>() {
+            reads.0 = true;
+        }
     }
 
     fn finish(&self) -> crate::core::widget::operation::Outcome<()> {
@@ -3706,6 +3709,19 @@ mod tests {
         .into_iter()
         .filter(|action| node.supports_action(*action))
         .collect()
+    }
+
+    #[test]
+    fn only_a_tree_asks_a_page_for_its_nodes() {
+        use crate::core::widget::operation::{self, focusable};
+
+        let mut builder = TreeBuilder::new("Test Window");
+        assert!(ReadsAccessible::asked::<()>(&mut builder));
+        assert!(ReadsAccessible::asked::<()>(&mut operation::black_box(
+            &mut builder
+        )));
+        let mut unfocus = focusable::unfocus::<()>();
+        assert!(!ReadsAccessible::asked::<()>(&mut unfocus));
     }
 
     #[test]

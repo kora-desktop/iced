@@ -110,7 +110,9 @@ use iced_core as core;
 
 use crate::core::keyboard::{self, key};
 use crate::core::mouse;
-use crate::core::widget::operation::{Focusable, Hidden, PaintedOffset, Scrollable, TextInput};
+use crate::core::widget::operation::{
+    Focusable, Hidden, PaintedOffset, ReadsAccessible, Scrollable, TextInput,
+};
 use crate::core::widget::{Id, Operation};
 use crate::core::window;
 use crate::core::{Event, Point, Rectangle, Size, SmolStr, Vector};
@@ -2446,6 +2448,8 @@ impl Operation for Collector {
             self.shift = Some(*offset);
         } else if state.is::<Hidden>() {
             self.hide = true;
+        } else if let Some(reads) = state.downcast_mut::<ReadsAccessible>() {
+            reads.0 = true;
         }
     }
 }
