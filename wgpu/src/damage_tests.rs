@@ -523,8 +523,8 @@ fn card(renderer: &mut Renderer, bounds: Rectangle) {
             border: Border::default().rounded(8.0),
             shadow: Shadow {
                 color: Color::from_rgba(0.0, 0.0, 0.0, 0.5),
-                offset: Vector::new(4.0, 10.0),
-                blur_radius: 24.0,
+                offset: Vector::new(4.0, 6.0),
+                blur_radius: 10.0,
                 ..Shadow::default()
             },
             ..Quad::default()
