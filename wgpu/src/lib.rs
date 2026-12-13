@@ -1138,14 +1138,12 @@ impl Renderer {
             .write()
             .expect("Write primitive storage");
         for layer in captured.chain(shown).filter_map(|index| layers.get(index)) {
-            if physical_bounds
-                .intersection(&(layer.bounds * viewport.scale_factor()))
-                .and_then(Rectangle::snap)
-                .is_none()
-            {
-                continue;
-            }
             for instance in &layer.primitives {
+                // One that its layer cuts away is not drawn.
+                let scale_factor = viewport.scale_factor();
+                if shown_of(instance.bounds, layer, physical_bounds, scale_factor).is_none() {
+                    continue;
+                }
                 instance.primitive.prepare(
                     &mut primitive_storage,
                     &self.engine.device,
@@ -3682,10 +3680,7 @@ impl Renderer {
 
                 for instance in &layer.primitives {
                     let bounds = instance.bounds * scale_factor;
-                    let Some(clip) = bounds
-                        .intersection(&Rectangle::<f32>::from(scissor))
-                        .and_then(Rectangle::snap)
-                    else {
+                    let Some(clip) = shown_of(instance.bounds, layer, frame, scale_factor) else {
                         continue;
                     };
                     render_pass.set_viewport(
@@ -3774,6 +3769,22 @@ impl Renderer {
         );
         target.finish(encoder);
     }
+}
+
+/// The pixels of the `frame` that `layer` shows of `bounds`, which are in its logical pixels.
+fn shown_of(
+    bounds: Rectangle,
+    layer: &Layer,
+    frame: Rectangle,
+    scale_factor: f32,
+) -> Option<Rectangle<u32>> {
+    let clip = frame
+        .intersection(&(layer.bounds * scale_factor))
+        .filter(|clip| clip.snap().is_some())?;
+
+    (bounds * scale_factor)
+        .intersection(&clip)
+        .and_then(Rectangle::snap)
 }
 
 /// The rounded clip of a layer in physical pixels, or none for a rectangular one.

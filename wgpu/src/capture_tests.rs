@@ -391,6 +391,35 @@ fn a_capture_drawn_fully_clear_is_there_when_it_fades_in() {
     assert_eq!(pixel(&shown, 60, 45), [0, 0, 0, 255]);
 }
 
+/// Primitives that their layer, or the window, cuts away before one that is shown.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn a_primitive_that_is_cut_away_leaves_the_next_one_in_its_place() {
+    let film = rectangle(40.0, 30.0, 20.0, 20.0);
+    let draw = |r: &mut Renderer| {
+        r.with_layer(page(), |r| {
+            r.draw_primitive(rectangle(300.0, 200.0, 20.0, 20.0), Film);
+            r.draw_primitive(rectangle(-50.0, 30.0, 20.0, 20.0), Film);
+            // Less than a pixel of this one is in the layer.
+            r.draw_primitive(rectangle(99.7, 30.0, 20.0, 20.0), Film);
+            r.draw_primitive(film, Film);
+        });
+    };
+    let check = |pixels: &[u8], what: &str| {
+        assert_eq!(pixel(pixels, 50, 40), [255, 0, 0, 255], "{what}");
+        assert_eq!(pixel(pixels, 30, 40), [255; 4], "{what}");
+    };
+    check(&frame(&mut renderer(), 1.0, draw), "plain");
+
+    let mut cached = renderer();
+    for step in 0..2 {
+        let captured = frame(&mut cached, 1.0, |r| r.with_cached_draw(KEY, page(), draw));
+        check(&captured, &format!("captured, frame {step}"));
+    }
+    let placed = frame(&mut cached, 1.0, |r| r.draw_cached(KEY, page(), 1.0));
+    check(&placed, "from the capture");
+}
+
 /// Small cards on the window of a phone.
 #[test]
 #[ignore = "needs a GPU adapter"]
