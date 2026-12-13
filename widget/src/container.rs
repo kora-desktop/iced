@@ -453,7 +453,7 @@ where
                     } else {
                         viewport
                     },
-                )
+                );
             });
         }
     }
