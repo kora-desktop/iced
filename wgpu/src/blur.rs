@@ -1224,11 +1224,36 @@ impl State {
                 start_layer,
                 end_layer
             );
-            self.post_blur_content.push(PostBlurContent {
-                bounds,
-                start_layer,
-                end_layer: Some(end_layer),
+            self.record_pieces(bounds, start_layer, end_layer);
+        }
+    }
+
+    /// Records the layers `start..end` as post-blur content, in pieces that end where a blur
+    /// starts and leave out what is recorded already. A blur drawn inside other post-blur
+    /// content must see only the part before it, or it blurs its own content too.
+    fn record_pieces(&mut self, bounds: Rectangle, start: usize, end: usize) {
+        let mut cuts = vec![start, end];
+        cuts.extend(self.regions.iter().map(|region| region.layer_index));
+        for content in &self.post_blur_content {
+            cuts.push(content.start_layer);
+            cuts.extend(content.end_layer);
+        }
+        cuts.retain(|cut| (start..=end).contains(cut));
+        cuts.sort_unstable();
+        cuts.dedup();
+
+        for piece in cuts.windows(2) {
+            let recorded = self.post_blur_content.iter().any(|content| {
+                content.start_layer <= piece[0]
+                    && content.end_layer.is_none_or(|end| piece[1] <= end)
             });
+            if !recorded {
+                self.post_blur_content.push(PostBlurContent {
+                    bounds,
+                    start_layer: piece[0],
+                    end_layer: Some(piece[1]),
+                });
+            }
         }
     }
 
@@ -1580,10 +1605,32 @@ impl Default for TextureCache {
 #[cfg(test)]
 mod tests {
     use super::{
-        BackdropBlur, BlurUniforms, PassGeometry, build_level_uniforms, build_uniforms,
+        BackdropBlur, BlurUniforms, PassGeometry, State, build_level_uniforms, build_uniforms,
         clamp_border_radii, level_size, levels, restores,
     };
     use crate::core::{Rectangle, Size};
+
+    #[test]
+    fn content_around_a_nested_blur_is_recorded_in_pieces() {
+        let mut state = State::new();
+        let bounds = Rectangle::default();
+        let blur = BackdropBlur::new(bounds, 8.0);
+
+        state.add_region(blur, 1);
+        state.start_post_blur(bounds, 1);
+        state.add_region(blur, 3);
+        state.start_post_blur(bounds, 3);
+        state.end_post_blur(4);
+        state.end_post_blur(6);
+
+        let mut pieces: Vec<_> = state
+            .take_post_blur_content()
+            .into_iter()
+            .map(|content| (content.start_layer, content.end_layer))
+            .collect();
+        pieces.sort_unstable();
+        assert_eq!(pieces, [(1, Some(3)), (3, Some(4)), (4, Some(6))]);
+    }
 
     fn geometry() -> PassGeometry {
         PassGeometry {
