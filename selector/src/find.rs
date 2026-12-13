@@ -1,6 +1,6 @@
 use crate::Selector;
 use crate::core::widget::operation::accessible::Accessible;
-use crate::core::widget::operation::{Focusable, Outcome, Scrollable, TextInput};
+use crate::core::widget::operation::{Focusable, Outcome, ReadsAccessible, Scrollable, TextInput};
 use crate::core::widget::{Id, Operation};
 use crate::core::{Rectangle, Vector};
 use crate::target::Candidate;
@@ -53,6 +53,10 @@ where
         self.output.is_some()
     }
 
+    fn reads_accessible(&self) -> bool {
+        self.selector.reads_accessible()
+    }
+
     fn finish(&self) -> Self::Output {
         self.output.clone()
     }
@@ -96,6 +100,10 @@ where
         false
     }
 
+    fn reads_accessible(&self) -> bool {
+        self.selector.reads_accessible()
+    }
+
     fn finish(&self) -> Self::Output {
         self.outputs.clone()
     }
@@ -107,6 +115,8 @@ pub trait Strategy {
     fn feed(&mut self, target: Candidate<'_>);
 
     fn is_done(&self) -> bool;
+
+    fn reads_accessible(&self) -> bool;
 
     fn finish(&self) -> Self::Output;
 }
@@ -243,6 +253,10 @@ where
     fn custom(&mut self, id: Option<&Id>, bounds: Rectangle, state: &mut dyn Any) {
         if self.strategy.is_done() {
             return;
+        }
+
+        if let Some(reads) = state.downcast_mut::<ReadsAccessible>() {
+            reads.0 |= self.strategy.reads_accessible();
         }
 
         self.strategy.feed(Candidate::Custom {
