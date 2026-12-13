@@ -1511,40 +1511,37 @@ mod tests {
     #[test]
     fn a_settled_editor_is_laid_out_again_for_other_values() {
         let mut editor = Editor::with_text(SENTENCE);
-        update(&mut editor, Size::new(WIDE, LINE_HEIGHT), &mut PlainText);
-        update(&mut editor, Size::new(WIDE, LINE_HEIGHT), &mut PlainText);
+        update(
+            &mut editor,
+            Size::new(WIDE, 10.0 * LINE_HEIGHT),
+            &mut PlainText,
+        );
+        update(
+            &mut editor,
+            Size::new(WIDE, 10.0 * LINE_HEIGHT),
+            &mut PlainText,
+        );
         let one_line = editor.min_bounds();
 
-        update(&mut editor, Size::new(NARROW, LINE_HEIGHT), &mut PlainText);
+        update(
+            &mut editor,
+            Size::new(NARROW, 10.0 * LINE_HEIGHT),
+            &mut PlainText,
+        );
         assert!(editor.min_bounds().height > one_line.height);
 
-        update(&mut editor, Size::new(WIDE, LINE_HEIGHT), &mut PlainText);
+        update(
+            &mut editor,
+            Size::new(WIDE, 10.0 * LINE_HEIGHT),
+            &mut PlainText,
+        );
         editor.set_letter_spacing(Some(Pixels(4.0)));
-        update(&mut editor, Size::new(WIDE, LINE_HEIGHT), &mut PlainText);
+        update(
+            &mut editor,
+            Size::new(WIDE, 10.0 * LINE_HEIGHT),
+            &mut PlainText,
+        );
         assert!(editor.min_bounds().width > one_line.width);
-    }
-
-    /// What laying out an unchanged long text costs while a capture holds it.
-    #[test]
-    #[ignore = "a measurement"]
-    fn laying_out_a_long_text_that_a_capture_holds() {
-        let bounds = Size::new(800.0, 900.0);
-        let mut editor = Editor::with_text(&format!("{SENTENCE}\n").repeat(20_000));
-        update(&mut editor, bounds, &mut PlainText);
-
-        for copied in [false, true] {
-            let mut spent = std::time::Duration::ZERO;
-            for _ in 0..50 {
-                let _held = editor.downgrade().upgrade();
-                let start = std::time::Instant::now();
-                if copied {
-                    editor.with_internal_mut(|_| ());
-                }
-                update(&mut editor, bounds, &mut PlainText);
-                spent += start.elapsed();
-            }
-            println!("copied {copied}: {:?} a layout", spent / 50);
-        }
     }
 
     fn visual_lines(editor: &mut Editor, width: f32) -> usize {

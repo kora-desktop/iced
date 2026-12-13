@@ -111,8 +111,6 @@ pub struct Live {
 struct Content {
     /// Where it was drawn last.
     target: Rectangle,
-    /// Whether it blurred what was under it there.
-    blurs: bool,
     /// Whether it was drawn since the frame started.
     drawn: bool,
     /// Whether the next frame needs to know of it, though this one did not draw it.
@@ -154,7 +152,6 @@ impl Live {
                 key,
                 Content {
                     target,
-                    blurs,
                     drawn: true,
                     kept: false,
                 },
