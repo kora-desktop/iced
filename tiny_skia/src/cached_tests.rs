@@ -942,8 +942,10 @@ fn a_frame_after_one_that_was_never_drawn_is_whole() {
         let mut full = renderer();
         for step in 0..8 {
             if step == undrawn {
-                partial.reset(rectangle(0.0, 0.0, WIDTH as f32, HEIGHT as f32));
-                moving(&mut partial, step + 1);
+                for renderer in [&mut partial, &mut full] {
+                    renderer.reset(rectangle(0.0, 0.0, WIDTH as f32, HEIGHT as f32));
+                    moving(renderer, step + 1);
+                }
             }
             assert_same(
                 &part(&mut partial, 1.0, |r| moving(r, step)),
