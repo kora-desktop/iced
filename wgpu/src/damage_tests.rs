@@ -9,6 +9,8 @@ use crate::core::{
 };
 use crate::graphics::Viewport;
 
+#[cfg(feature = "geometry")]
+mod canvas;
 mod cases;
 mod random;
 

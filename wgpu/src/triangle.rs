@@ -8,7 +8,7 @@ use crate::graphics::mesh::{self, Mesh};
 
 use rustc_hash::FxHashMap;
 use std::collections::hash_map;
-use std::sync::Weak;
+use std::sync::{Arc, Weak};
 
 const INITIAL_INDEX_COUNT: usize = 1_000;
 const INITIAL_VERTEX_COUNT: usize = 1_000;
@@ -96,7 +96,7 @@ pub type Batch = Vec<Item>;
 pub enum Item {
     Group {
         transformation: Transformation,
-        meshes: Vec<Mesh>,
+        meshes: Arc<[Mesh]>,
     },
     Cached {
         transformation: Transformation,
@@ -629,7 +629,7 @@ impl State {
 
                 Some((
                     prepared,
-                    meshes.as_slice(),
+                    &meshes[..],
                     screen_transformation * *transformation,
                 ))
             }

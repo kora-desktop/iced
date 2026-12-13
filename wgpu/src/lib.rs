@@ -1190,7 +1190,7 @@ impl Renderer {
 
         let parts = previous.as_ref().and_then(|previous| {
             damage::parts(
-                &damage::diff(&previous.layers, &shots),
+                &damage::diff(&previous.layers, &shots, scale_factor),
                 scale_factor,
                 viewport.physical_size(),
             )
@@ -1599,11 +1599,7 @@ impl Renderer {
             let drawn = layers.get(region.start..region.end)?;
             let meshes = !drawn.is_empty()
                 && drawn.iter().all(|layer| {
-                    layer.quads.is_empty()
-                        && layer.overlay_quads.is_empty()
-                        && layer.text.is_empty()
-                        && layer.images.is_empty()
-                        && layer.primitives.is_empty()
+                    layer.holds_meshes_alone()
                         && (layer.triangles.is_empty()
                             || self.triangle.is_ahead(&layer.triangles)
                             || physical_bounds
