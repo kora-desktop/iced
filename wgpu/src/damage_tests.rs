@@ -149,13 +149,24 @@ fn kept_frames_match(
     scale: f32,
     background: Color,
 ) -> Vec<Option<Rectangle>> {
-    let viewport = viewport(scale);
-    let logical = Rectangle::with_size(viewport.logical_size());
+    kept_windows_match(scene, steps, |_| (viewport(scale), background))
+}
+
+/// [`kept_frames_match`], in a window whose size, scale and background `window` tells by step.
+fn kept_windows_match(
+    scene: impl Fn(&mut Renderer, usize),
+    steps: impl IntoIterator<Item = usize>,
+    window: impl Fn(usize) -> (Viewport, Color),
+) -> Vec<Option<Rectangle>> {
     let mut kept = renderer();
     let mut whole = renderer();
     let mut regions = Vec::new();
 
     for step in steps {
+        let (viewport, background) = window(step);
+        let logical = Rectangle::with_size(viewport.logical_size());
+        let width = viewport.physical_width();
+
         kept.reset(logical);
         scene(&mut kept, step);
         let pixels = kept.screenshot_kept(&viewport, background);
@@ -170,7 +181,7 @@ fn kept_frames_match(
             .zip(expected.chunks(4))
             .enumerate()
             .filter(|(_, (a, b))| a != b)
-            .map(|(index, _)| (index as u32 % WIDTH, index as u32 / WIDTH))
+            .map(|(index, _)| (index as u32 % width, index as u32 / width))
             .collect::<Vec<_>>();
         assert!(
             apart.is_empty(),
@@ -207,6 +218,53 @@ fn a_frame_drawn_again_at_a_fractional_scale_matches_one_drawn_whole() {
     let regions = kept_frames_match(page, [0, 1, 2, 3], 1.25, Color::WHITE);
 
     assert!(regions[1..].iter().all(partial), "{regions:?}");
+}
+
+/// A laid-out paragraph draws from its top left corner, however it is aligned.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn an_aligned_paragraph_that_changes_leaves_nothing_behind() {
+    use crate::core::text::Paragraph as _;
+
+    for (align_x, align_y) in [
+        (Alignment::Center, alignment::Vertical::Top),
+        (Alignment::Right, alignment::Vertical::Center),
+        (Alignment::Left, alignment::Vertical::Bottom),
+    ] {
+        // A renderer holds only a weak reference to a paragraph.
+        let alive = std::cell::RefCell::new(Vec::new());
+        let regions = kept_frames_match(
+            |renderer, step| {
+                quad(renderer, screen(), 0.0, Color::WHITE);
+                let paragraph = crate::graphics::text::Paragraph::with_text(Text {
+                    content: ["$262.75", "$262.83", "$491.06"][step],
+                    bounds: Size::new(200.0, 60.0),
+                    size: Pixels(40.0),
+                    line_height: LineHeight::default(),
+                    font: Font::DEFAULT,
+                    align_x,
+                    align_y,
+                    shaping: Shaping::default(),
+                    wrapping: Wrapping::None,
+                    ellipsis: Ellipsis::default(),
+                    hint_factor: None,
+                    letter_spacing: None,
+                });
+                let at = Rectangle::new([150.0, 120.0].into(), Size::new(200.0, 60.0)).anchor(
+                    paragraph.min_bounds(),
+                    align_x,
+                    align_y,
+                );
+                renderer.fill_paragraph(&paragraph, at, Color::BLACK, screen());
+                alive.borrow_mut().push(paragraph);
+            },
+            [0, 1, 2],
+            1.0,
+            Color::WHITE,
+        );
+
+        assert!(regions[1..].iter().all(partial), "{regions:?}");
+    }
 }
 
 #[test]
@@ -455,4 +513,100 @@ fn random_changes_drawn_again_in_part_match_frames_drawn_whole() {
 #[ignore = "needs a GPU adapter"]
 fn random_changes_at_a_fractional_scale_match_frames_drawn_whole() {
     random_frames_match(1.25);
+}
+
+/// A card whose shadow reaches far outside `bounds`.
+fn card(renderer: &mut Renderer, bounds: Rectangle) {
+    renderer.fill_quad(
+        Quad {
+            bounds,
+            border: Border::default().rounded(8.0),
+            shadow: Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, 0.5),
+                offset: Vector::new(4.0, 10.0),
+                blur_radius: 24.0,
+                ..Shadow::default()
+            },
+            ..Quad::default()
+        },
+        Color::from_rgb(0.9, 0.7, 0.4),
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn a_moving_cached_layer_leaves_nothing_behind() {
+    const KEY: u64 = 7;
+    let at = |step: usize| {
+        Rectangle::new(
+            [40.0 + step as f32 * 13.0, 60.0 + step as f32 * 9.0].into(),
+            Size::new(90.0, 60.0),
+        )
+    };
+    let regions = kept_frames_match(
+        |renderer, step| {
+            page(renderer, step);
+            match step {
+                // Drawn as it is, then kept as a texture and moved, then drawn as it is again.
+                2 => renderer.with_cached_draw(KEY, at(2), |renderer| {
+                    renderer.with_layer(screen(), |renderer| card(renderer, at(2)));
+                }),
+                3..=6 => renderer.draw_cached(KEY, at(step), 1.0 - step as f32 * 0.05),
+                _ => renderer.with_layer(screen(), |renderer| card(renderer, at(step))),
+            }
+        },
+        0..11,
+        1.0,
+        Color::WHITE,
+    );
+
+    assert!(partial(&regions[1]) && partial(&regions[8]), "{regions:?}");
+    // Its texture is not compared, so frames with it, and the one after, are drawn whole.
+    assert_eq!(regions[2..8], [None; 6]);
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn effects_and_window_changes_between_kept_frames_leave_nothing_behind() {
+    let popup = Rectangle::new([90.0, 40.0].into(), Size::new(150.0, 110.0));
+    let regions = kept_windows_match(
+        |renderer, step| {
+            page(renderer, step);
+            match step {
+                3 | 4 => {
+                    renderer.draw_backdrop_blur(popup, 12.0, [10.0; 4], 0.0, 1.0);
+                    renderer.with_post_blur_layer(popup, |renderer| {
+                        quad(renderer, popup, 10.0, Color::from_rgba(1.0, 1.0, 1.0, 0.4));
+                    });
+                }
+                6 | 7 => renderer.with_opacity(popup, 0.3 * (step - 5) as f32, |renderer| {
+                    card(renderer, popup);
+                    quad(renderer, popup.shrink(20.0), 4.0, Color::BLACK);
+                }),
+                9 | 10 => renderer.with_layer(screen(), |renderer| card(renderer, popup)),
+                _ => {}
+            }
+        },
+        0..20,
+        |step| {
+            let (size, scale) = match step {
+                12 | 13 => (Size::new(WIDTH + 70, HEIGHT - 40), 1.0),
+                16 | 17 => (Size::new(WIDTH, HEIGHT), 1.5),
+                _ => (Size::new(WIDTH, HEIGHT), 1.0),
+            };
+            let background = if step < 15 {
+                Color::WHITE
+            } else {
+                Color::BLACK
+            };
+            (Viewport::with_physical_size(size, scale), background)
+        },
+    );
+
+    for step in [1, 2, 10, 13, 19] {
+        assert!(partial(&regions[step]), "step {step}: {regions:?}");
+    }
+    for step in [0, 3, 4, 5, 6, 7, 8, 12, 14, 15, 16, 18] {
+        assert_eq!(regions[step], None, "step {step}");
+    }
 }
