@@ -433,3 +433,217 @@ fn a_new_size_or_background_draws_everything() {
         "the new background is drawn everywhere"
     );
 }
+
+/// A stroke reaches past its path, by half its width and further at corners and square ends: one
+/// that changes leaves nothing of the last one behind.
+#[cfg(feature = "geometry")]
+#[test]
+fn strokes_that_change_match_a_full_redraw() {
+    use crate::core::{Degrees, Radians};
+    use crate::graphics::geometry::frame::Backend as _;
+    use crate::graphics::geometry::path::{Arc, Path};
+    use crate::graphics::geometry::{LineCap, LineJoin, Renderer as _, Stroke};
+
+    let ring = |step: usize| {
+        Path::new(|path| {
+            path.arc(Arc {
+                center: Point::new(48.0, 32.0),
+                radius: 18.0,
+                start_angle: Radians::from(Degrees(0.0)),
+                end_angle: Radians::from(Degrees(300.0 - 70.0 * step as f32)),
+            });
+        })
+    };
+    let corner = |step: usize| {
+        Path::new(|path| {
+            path.move_to(Point::new(30.0, 24.0));
+            path.line_to(Point::new(56.0 - 5.0 * step as f32, 32.0));
+            path.line_to(Point::new(30.0, 40.0));
+        })
+    };
+    let line = |step: usize| {
+        Path::line(
+            Point::new(30.0, 20.0),
+            Point::new(60.0 - 8.0 * step as f32, 44.0),
+        )
+    };
+    let paths: [(&str, &dyn Fn(usize) -> Path); 3] =
+        [("ring", &ring), ("corner", &corner), ("line", &line)];
+    let mut wrong = Vec::new();
+
+    for (name, path) in paths {
+        for line_join in [LineJoin::Miter, LineJoin::Round, LineJoin::Bevel] {
+            for line_cap in [LineCap::Butt, LineCap::Square, LineCap::Round] {
+                let mut damaged = Renderer::new(Font::DEFAULT, Pixels(16.0));
+                for step in 0..4 {
+                    let draw = |renderer: &mut Renderer| {
+                        renderer.reset(screen());
+                        let mut frame = renderer.new_frame(screen());
+                        frame.stroke(
+                            &path(step),
+                            Stroke {
+                                width: 10.0,
+                                line_join,
+                                line_cap,
+                                ..Stroke::default()
+                            },
+                        );
+                        renderer.draw_geometry(frame.into_geometry());
+                        renderer.screenshot(Size::new(WIDTH, HEIGHT), 1.0, Color::WHITE)
+                    };
+                    let expected = draw(&mut Renderer::new(Font::DEFAULT, Pixels(16.0)));
+                    let drawn = draw(&mut damaged);
+                    let apart = expected
+                        .iter()
+                        .zip(&drawn)
+                        .map(|(a, b)| a.abs_diff(*b))
+                        .max()
+                        .unwrap_or_default();
+                    if apart > 0 {
+                        wrong.push(format!(
+                            "{name} {line_join:?} {line_cap:?} step {step}: {apart} levels"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Draws `steps` frames into one renderer, each with `draw`, and reports those that differ from
+/// the same frame drawn whole.
+#[cfg(feature = "geometry")]
+fn frames_apart(
+    scale: f32,
+    steps: usize,
+    draw: &dyn Fn(&mut crate::graphics::geometry::Frame<Renderer>, usize),
+) -> Vec<(usize, u8)> {
+    use crate::graphics::geometry::Renderer as _;
+
+    let size = Size::new(
+        (WIDTH as f32 * scale) as u32,
+        (HEIGHT as f32 * scale) as u32,
+    );
+    let shoot = |renderer: &mut Renderer, step: usize| {
+        renderer.reset(screen());
+        let mut frame = crate::graphics::geometry::Frame::new(renderer, screen().size());
+        draw(&mut frame, step);
+        renderer.draw_geometry(frame.into_geometry());
+        renderer.screenshot(size, scale, Color::WHITE)
+    };
+    let mut damaged = Renderer::new(Font::DEFAULT, Pixels(16.0));
+
+    (0..steps)
+        .filter_map(|step| {
+            let expected = shoot(&mut Renderer::new(Font::DEFAULT, Pixels(16.0)), step);
+            let drawn = shoot(&mut damaged, step);
+            let apart = expected
+                .iter()
+                .zip(&drawn)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap_or_default();
+            (apart > 0).then_some((step, apart))
+        })
+        .collect()
+}
+
+/// A line no wider than a pixel is drawn as a hairline, which inks a pixel to each side.
+#[cfg(feature = "geometry")]
+#[test]
+fn hairlines_that_change_match_a_full_redraw() {
+    use crate::graphics::geometry::{LineCap, Path, Stroke};
+
+    let mut wrong = Vec::new();
+    for scale in [1.0, 1.25, 2.0] {
+        for zoom in [1.0_f32, 0.4] {
+            for width in [0.0, 0.2, 0.5, 1.0, 1.5] {
+                for line_cap in [LineCap::Butt, LineCap::Square, LineCap::Round] {
+                    for (name, along) in [
+                        ("level", Vector::new(26.0, 0.0)),
+                        ("upright", Vector::new(0.0, 31.0)),
+                        ("slanted", Vector::new(26.0, 9.3)),
+                        ("steep", Vector::new(7.0, 31.0)),
+                    ] {
+                        let apart = frames_apart(scale, 12, &|frame, step| {
+                            frame.scale(zoom);
+                            let step = step as f32;
+                            let start = Point::new(22.0 + 0.37 * step, 12.0 + 1.13 * step);
+                            frame.stroke(
+                                &Path::line(start, start + along),
+                                Stroke {
+                                    width,
+                                    line_cap,
+                                    ..Stroke::default()
+                                },
+                            );
+                        });
+                        if !apart.is_empty() {
+                            wrong.push(format!(
+                                "{name} {width} wide {line_cap:?} at {scale} x {zoom}: {apart:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(wrong.is_empty(), "{} of 360: {wrong:#?}", wrong.len());
+}
+
+/// A fill thinner than a pixel still inks the pixel it is in.
+#[cfg(feature = "geometry")]
+#[test]
+fn thin_fills_that_change_match_a_full_redraw() {
+    let apart = frames_apart(1.0, 12, &|frame, step| {
+        let step = step as f32;
+        for size in [Size::new(30.0, 0.4), Size::new(0.4, 12.0)] {
+            let top_left = Point::new(20.0 + 1.3 * step, 14.0 + 2.1 * step);
+            frame.fill_rectangle(top_left, size, Color::BLACK);
+        }
+    });
+
+    assert!(apart.is_empty(), "{apart:?}");
+}
+
+/// Something that changes beside a stroke draws the part of the stroke it uncovers again, and no
+/// more.
+#[cfg(feature = "geometry")]
+#[test]
+fn a_stroke_beside_a_change_matches_a_full_redraw() {
+    use crate::graphics::geometry::{Path, Stroke};
+
+    let mut wrong = Vec::new();
+    for width in [0.5, 1.0, 10.0] {
+        for step_size in [1.0, 2.5] {
+            let apart = frames_apart(1.0, 24, &|frame, step| {
+                let corner = Path::new(|path| {
+                    path.move_to(Point::new(26.0, 20.0));
+                    path.line_to(Point::new(52.0, 30.0));
+                    path.line_to(Point::new(26.0, 40.0));
+                });
+                frame.stroke(
+                    &corner,
+                    Stroke {
+                        width,
+                        ..Stroke::default()
+                    },
+                );
+                frame.fill_rectangle(
+                    Point::new(8.0 + step_size * step as f32, 12.0),
+                    Size::new(12.0, 30.0),
+                    Color::from_rgb(0.9, 0.3, 0.2),
+                );
+            });
+            // A stroke cut by the redraw goes through the mask, which rounds it up to two levels off.
+            if apart.iter().any(|(_, levels)| *levels > 2) {
+                wrong.push(format!("{width} wide, {step_size} a step: {apart:?}"));
+            }
+        }
+    }
+
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

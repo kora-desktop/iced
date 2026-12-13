@@ -348,11 +348,10 @@ impl Layer {
         });
 
         let primitives = self.primitives.iter().flat_map(|item| match item {
-            Item::Live(primitive) => vec![primitive.visible_bounds()],
+            Item::Live(primitive) => vec![primitive.ink_bounds(Transformation::IDENTITY)],
             Item::Group(primitives, group_bounds, transformation) => primitives
                 .iter()
-                .map(Primitive::visible_bounds)
-                .map(|bounds| bounds * *transformation)
+                .map(|primitive| primitive.ink_bounds(*transformation))
                 .filter_map(|bounds| bounds.intersection(group_bounds))
                 .collect(),
             Item::Cached(_primitives, bounds, _transformation) => vec![*bounds],
@@ -471,12 +470,11 @@ impl Layer {
             &previous.primitives,
             &current.primitives,
             |item| match item {
-                Item::Live(primitive) => vec![primitive.visible_bounds()],
+                Item::Live(primitive) => vec![primitive.ink_bounds(Transformation::IDENTITY)],
                 Item::Group(primitives, group_bounds, transformation) => primitives
                     .as_slice()
                     .iter()
-                    .map(Primitive::visible_bounds)
-                    .map(|bounds| bounds * *transformation)
+                    .map(|primitive| primitive.ink_bounds(*transformation))
                     .filter_map(|bounds| bounds.intersection(group_bounds))
                     .collect(),
                 Item::Cached(_primitives, bounds, _transformation) => {
