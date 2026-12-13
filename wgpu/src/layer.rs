@@ -372,8 +372,13 @@ impl Layer {
     pub fn draw_mesh_group(&mut self, meshes: Vec<Mesh>, transformation: Transformation) {
         self.flush_meshes();
 
+        // A drawing of text alone.
+        if meshes.is_empty() {
+            return;
+        }
+
         self.triangles.push(triangle::Item::Group {
-            meshes,
+            meshes: meshes.into(),
             transformation,
         });
     }
@@ -422,11 +427,19 @@ impl Layer {
             .push(primitive::Instance::new(bounds, primitive));
     }
 
+    /// Whether it holds meshes or nothing.
+    pub fn holds_meshes_alone(&self) -> bool {
+        use graphics::Layer as _;
+
+        let (first, last) = (self.start(), self.end());
+        first > last || (first, last) == (2, 2)
+    }
+
     fn flush_meshes(&mut self) {
         if !self.pending_meshes.is_empty() {
             self.triangles.push(triangle::Item::Group {
                 transformation: Transformation::IDENTITY,
-                meshes: std::mem::take(&mut self.pending_meshes),
+                meshes: std::mem::take(&mut self.pending_meshes).into(),
             });
         }
     }

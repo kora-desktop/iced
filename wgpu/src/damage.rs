@@ -1,8 +1,12 @@
 //! What changed on the frame since the last one, so that only it is drawn again.
 use crate::core::{Point, Rectangle, Size, Transformation, border};
-use crate::graphics::mesh;
+use crate::graphics::{Mesh, mesh};
 use crate::layer::Layer;
 use crate::{image, quad, text, triangle};
+
+use std::sync::Arc;
+
+mod meshes;
 
 /// A layer as the last frame drew it, kept to compare the next frame's with.
 #[derive(Debug)]
@@ -28,10 +32,15 @@ struct TextShot {
 }
 
 /// Meshes as the last frame drew them.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum MeshShot {
-    /// Meshes recorded anew each frame, which are not compared: where they drew.
-    Fresh(Option<Rectangle>),
+    /// Meshes recorded anew each frame.
+    Fresh {
+        meshes: Arc<[Mesh]>,
+        transformation: Transformation,
+        /// Around all of them.
+        area: Option<Rectangle>,
+    },
     Cached {
         id: mesh::Id,
         version: usize,
@@ -41,18 +50,17 @@ enum MeshShot {
 }
 
 impl MeshShot {
-    fn of(item: &triangle::Item) -> Self {
-        let area = |transformation: Transformation, meshes: &[crate::graphics::Mesh]| {
-            meshes
-                .iter()
-                .map(|mesh| mesh.clip_bounds() * transformation)
-                .reduce(|a, b| a.union(&b))
-        };
+    fn of(item: &triangle::Item, scale_factor: f32) -> Self {
         match item {
             triangle::Item::Group {
                 transformation,
                 meshes,
-            } => Self::Fresh(area(*transformation, meshes)),
+            } => Self::Fresh {
+                meshes: meshes.clone(),
+                transformation: *transformation,
+                area: meshes::areas(meshes, *transformation, scale_factor)
+                    .reduce(|a, b| a.union(&b)),
+            },
             triangle::Item::Cached {
                 transformation,
                 cache,
@@ -60,19 +68,41 @@ impl MeshShot {
                 id: cache.id(),
                 version: cache.version(),
                 transformation: *transformation,
-                area: area(*transformation, cache.batch()),
+                area: cache
+                    .batch()
+                    .iter()
+                    .map(|mesh| mesh.clip_bounds() * *transformation)
+                    .reduce(|a, b| a.union(&b)),
             },
         }
     }
 
     fn area(&self) -> Option<Rectangle> {
         match self {
-            Self::Fresh(area) | Self::Cached { area, .. } => *area,
+            Self::Fresh { area, .. } | Self::Cached { area, .. } => *area,
         }
     }
 
-    fn same(&self, other: &Self) -> bool {
-        match (self, other) {
+    /// Adds where this and the `current` ones draw differently to `damage`.
+    fn damage(&self, current: &Self, scale_factor: f32, damage: &mut Vec<Rectangle>) {
+        match (self, current) {
+            (
+                Self::Fresh {
+                    meshes: before,
+                    transformation: transformation_before,
+                    ..
+                },
+                Self::Fresh {
+                    meshes,
+                    transformation,
+                    ..
+                },
+            ) => meshes::damage(
+                (before, *transformation_before),
+                (meshes, *transformation),
+                scale_factor,
+                damage,
+            ),
             (
                 Self::Cached {
                     id,
@@ -86,10 +116,10 @@ impl MeshShot {
                     transformation: other_transformation,
                     ..
                 },
-            ) => {
-                id == other_id && version == other_version && transformation == other_transformation
-            }
-            _ => false,
+            ) if id == other_id
+                && version == other_version
+                && transformation == other_transformation => {}
+            _ => damage.extend([self, current].into_iter().filter_map(Self::area)),
         }
     }
 }
@@ -121,7 +151,11 @@ impl Shot {
             overlay_quads: layer.overlay_quads.clone(),
             text,
             images: layer.images.iter().filter_map(image_area).collect(),
-            meshes: layer.triangles.iter().map(MeshShot::of).collect(),
+            meshes: layer
+                .triangles
+                .iter()
+                .map(|item| MeshShot::of(item, scale_factor))
+                .collect(),
         };
         shot.reach = shot
             .areas()
@@ -216,11 +250,11 @@ impl TextShot {
 }
 
 /// Where the frame `current` holds differs from the one `previous` did, in logical pixels.
-pub fn diff(previous: &[Shot], current: &[Shot]) -> Vec<Rectangle> {
+pub fn diff(previous: &[Shot], current: &[Shot], scale_factor: f32) -> Vec<Rectangle> {
     let mut damage = Vec::new();
 
     for (previous, current) in previous.iter().zip(current) {
-        layer(previous, current, &mut damage);
+        layer(previous, current, scale_factor, &mut damage);
     }
 
     let (fewer, more) = if previous.len() < current.len() {
@@ -238,7 +272,7 @@ pub fn diff(previous: &[Shot], current: &[Shot]) -> Vec<Rectangle> {
     damage
 }
 
-fn layer(previous: &Shot, current: &Shot, damage: &mut Vec<Rectangle>) {
+fn layer(previous: &Shot, current: &Shot, scale_factor: f32, damage: &mut Vec<Rectangle>) {
     if previous.bounds != current.bounds || previous.radius != current.radius {
         damage.extend(
             [previous, current]
@@ -269,12 +303,9 @@ fn layer(previous: &Shot, current: &Shot, damage: &mut Vec<Rectangle>) {
     changed.extend(&current.images);
 
     for index in 0..previous.meshes.len().max(current.meshes.len()) {
-        let (before, mesh) = (previous.meshes.get(index), current.meshes.get(index));
-        if !before
-            .zip(mesh)
-            .is_some_and(|(before, mesh)| before.same(mesh))
-        {
-            changed.extend(before.into_iter().chain(mesh).filter_map(MeshShot::area));
+        match (previous.meshes.get(index), current.meshes.get(index)) {
+            (Some(before), Some(mesh)) => before.damage(mesh, scale_factor, &mut changed),
+            (before, mesh) => changed.extend(before.or(mesh).and_then(MeshShot::area)),
         }
     }
 
