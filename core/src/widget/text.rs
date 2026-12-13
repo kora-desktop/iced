@@ -205,7 +205,6 @@ where
     ///
     /// `key` says what the [`Text`] stands for, like the id of the row it names: with another
     /// key it shows its color at once. An index will not do, see [`Key`].
-    #[must_use]
     pub fn eased(mut self, key: impl std::hash::Hash) -> Self {
         self.key = Some(Key::new(key));
         self
