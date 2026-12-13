@@ -218,11 +218,7 @@ impl Engine {
                 self.build_lazy(&name);
             }
             if !recorded {
-                trace::with("build other pipelines", || {
-                    for name in pipeline_cache::LAZY {
-                        self.build_lazy(name);
-                    }
-                });
+                self.build_every_lazy();
             }
         });
 
@@ -231,11 +227,7 @@ impl Engine {
         pipeline_cache::record_first_frame();
 
         if recorded {
-            trace::with("build other pipelines", || {
-                for name in pipeline_cache::LAZY {
-                    self.build_lazy(name);
-                }
-            });
+            self.build_every_lazy();
         }
         drop(saving);
         pipeline_cache::save(&self.device);
@@ -244,12 +236,18 @@ impl Engine {
         crate::metal::report("warm-up");
     }
 
+    /// Builds the lazy pipelines that do not exist yet.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn build_every_lazy(&self) {
+        trace::with("build other pipelines", || {
+            for name in pipeline_cache::LAZY {
+                self.build_lazy(name);
+            }
+        });
+    }
+
     /// Builds the lazy pipeline a launch recorded as `name`, unless it exists.
-    #[cfg(any(
-        target_os = "android",
-        target_os = "ios",
-        all(test, target_os = "macos")
-    ))]
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn build_lazy(&self, name: &str) {
         match name {
             pipeline_cache::QUAD_FULL => {
@@ -266,10 +264,32 @@ impl Engine {
         }
     }
 
-    /// Tells [`warm_up`](Self::warm_up) a window presented a frame.
-    pub(crate) fn presented(&self) {
+    /// Notes that a window presented a frame. A phone's `warm_up` waits for it; elsewhere the
+    /// first one starts the returned thread, which builds the lazy pipelines before a page that
+    /// casts a shadow or fades needs them.
+    pub(crate) fn presented(&self) -> Option<std::thread::JoinHandle<()>> {
         pipeline_cache::presented();
-        self.presented.set();
+        let first = self.presented.set();
+
+        if !first || cfg!(any(target_os = "android", target_os = "ios")) {
+            return None;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let engine = self.clone();
+            std::thread::Builder::new()
+                .name(String::from("iced_wgpu warm"))
+                .spawn(move || {
+                    // One save at the end, not one per pipeline.
+                    let saving = pipeline_cache::hold_saves();
+                    engine.build_every_lazy();
+                    drop(saving);
+                    pipeline_cache::save(&engine.device);
+                })
+                .ok()
+        }
+        #[cfg(target_arch = "wasm32")]
+        None
     }
 
     #[cfg(all(
@@ -361,11 +381,7 @@ impl Lazy {
     }
 
     /// Builds the pipeline a launch recorded as `name`, if it is one of these.
-    #[cfg(any(
-        target_os = "android",
-        target_os = "ios",
-        all(test, target_os = "macos")
-    ))]
+    #[cfg(not(target_arch = "wasm32"))]
     fn build(&self, name: &str, device: &wgpu::Device, format: wgpu::TextureFormat) {
         match name {
             pipeline_cache::GRADIENT_FADE => {
@@ -437,12 +453,14 @@ impl Presented {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     const LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
-    fn set(&self) {
+    /// Returns whether this is the first time.
+    fn set(&self) -> bool {
         let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
-        if !*done {
-            *done = true;
+        let first = !std::mem::replace(&mut *done, true);
+        if first {
             self.changed.notify_all();
         }
+        first
     }
 
     #[cfg(any(target_os = "android", target_os = "ios"))]
