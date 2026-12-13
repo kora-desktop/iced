@@ -279,7 +279,13 @@ impl Engine {
             let engine = self.clone();
             std::thread::Builder::new()
                 .name(String::from("iced_wgpu warm"))
-                .spawn(move || engine.build_every_lazy())
+                .spawn(move || {
+                    // One save at the end, not one per pipeline.
+                    let saving = pipeline_cache::hold_saves();
+                    engine.build_every_lazy();
+                    drop(saving);
+                    pipeline_cache::save(&engine.device);
+                })
                 .ok()
         }
         #[cfg(target_arch = "wasm32")]

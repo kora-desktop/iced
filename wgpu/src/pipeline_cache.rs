@@ -154,17 +154,17 @@ pub const LAZY: [&str; 7] = [
 static HELD: AtomicUsize = AtomicUsize::new(0);
 
 /// Holds back the save after each build until dropped, for one save after many builds.
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(not(target_arch = "wasm32"))]
 pub fn hold_saves() -> HeldSaves {
     let _ = HELD.fetch_add(1, Ordering::Relaxed);
     HeldSaves(())
 }
 
 /// Returned by [`hold_saves`].
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(not(target_arch = "wasm32"))]
 pub struct HeldSaves(());
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for HeldSaves {
     fn drop(&mut self) {
         let _ = HELD.fetch_sub(1, Ordering::Relaxed);
