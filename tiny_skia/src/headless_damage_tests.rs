@@ -274,6 +274,141 @@ fn a_damaged_screenshot_matches_a_full_redraw_at_twice_the_scale() {
     damage_matches_a_full_redraw(2.0);
 }
 
+/// How a piece of text reaches the renderer.
+#[derive(Debug, Clone, Copy)]
+enum Given {
+    /// Already laid out, as a text widget gives it.
+    Paragraph,
+    /// Laid out by the renderer, in these bounds.
+    Text(Size),
+    /// On a canvas this wide at most, drawn anew each frame or kept, as a chart's labels are.
+    #[cfg(feature = "geometry")]
+    Canvas { max_width: f32, kept: bool },
+}
+
+const BOX: Rectangle = Rectangle {
+    x: 10.0,
+    y: 12.0,
+    width: 76.0,
+    height: 40.0,
+};
+
+fn draw_label(
+    renderer: &mut Renderer,
+    content: &str,
+    align_x: Alignment,
+    align_y: alignment::Vertical,
+    given: Given,
+) -> Vec<u8> {
+    use crate::core::text::Paragraph as _;
+
+    let text = text::Text {
+        content,
+        bounds: BOX.size(),
+        size: Pixels(18.0),
+        line_height: LineHeight::default(),
+        font: Font::DEFAULT,
+        align_x,
+        align_y,
+        shaping: Shaping::Advanced,
+        wrapping: Wrapping::Word,
+        ellipsis: text::Ellipsis::None,
+        hint_factor: None,
+        letter_spacing: None,
+    };
+    let paragraph = crate::graphics::text::Paragraph::with_text(text);
+    let anchor = BOX.anchor(Size::ZERO, align_x, align_y);
+
+    renderer.reset(screen());
+    match given {
+        Given::Paragraph => {
+            let corner = BOX.anchor(paragraph.min_bounds(), align_x, align_y);
+            renderer.fill_paragraph(&paragraph, corner, Color::BLACK, screen());
+        }
+        Given::Text(bounds) => {
+            let text = text::Text {
+                bounds,
+                ..text.with_content(content.to_owned())
+            };
+            renderer.fill_text(text, anchor, Color::BLACK, screen());
+        }
+        #[cfg(feature = "geometry")]
+        Given::Canvas { max_width, kept } => {
+            use crate::graphics::cache::{Cached as _, Group};
+            use crate::graphics::geometry::frame::Backend as _;
+            use crate::graphics::geometry::{self, Renderer as _};
+
+            let mut frame = renderer.new_frame(screen());
+            frame.fill_text(geometry::Text {
+                content: content.to_owned(),
+                position: anchor,
+                max_width,
+                size: Pixels(18.0),
+                align_x,
+                align_y,
+                ..geometry::Text::default()
+            });
+            let mut geometry = frame.into_geometry();
+            if kept {
+                geometry = crate::Geometry::load(&geometry.cache(Group::unique(), None));
+            }
+            renderer.draw_geometry(geometry);
+        }
+    }
+    renderer.screenshot(Size::new(WIDTH, HEIGHT), 1.0, Color::WHITE)
+}
+
+/// Text hangs off its anchor and a paragraph starts at its top left corner, however either is
+/// aligned: a label that changes leaves nothing of the last one behind.
+#[test]
+fn aligned_text_that_changes_matches_a_full_redraw() {
+    let given = [
+        Given::Paragraph,
+        Given::Text(BOX.size()),
+        Given::Text(Size::INFINITE),
+        #[cfg(feature = "geometry")]
+        Given::Canvas {
+            max_width: f32::INFINITY,
+            kept: false,
+        },
+        #[cfg(feature = "geometry")]
+        Given::Canvas {
+            max_width: BOX.width,
+            kept: true,
+        },
+    ];
+    let mut wrong = Vec::new();
+
+    for given in given {
+        for align_x in [Alignment::Left, Alignment::Center, Alignment::Right] {
+            for align_y in [
+                alignment::Vertical::Top,
+                alignment::Vertical::Center,
+                alignment::Vertical::Bottom,
+            ] {
+                let mut damaged = Renderer::new(Font::DEFAULT, Pixels(16.0));
+                for content in ["$2.75", "$2.83", "$41.06", "$1"] {
+                    let mut fresh = Renderer::new(Font::DEFAULT, Pixels(16.0));
+                    let expected = draw_label(&mut fresh, content, align_x, align_y, given);
+                    let drawn = draw_label(&mut damaged, content, align_x, align_y, given);
+                    let apart = expected
+                        .chunks(4)
+                        .zip(drawn.chunks(4))
+                        .filter(|(a, b)| a != b)
+                        .count();
+                    if apart > 0 {
+                        wrong.push(format!(
+                            "{given:?} {align_x:?} {align_y:?} {content}: {apart} pixels"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn a_new_size_or_background_draws_everything() {
     let scene = [Item::Quad {
