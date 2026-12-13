@@ -1,5 +1,5 @@
 use crate::Primitive;
-use crate::clip::{Clip, Damage, Saved};
+use crate::clip::{Clip, Damage, LayerClip, Saved};
 use crate::core::renderer::Quad;
 use crate::core::{Background, Color, Gradient, Point, Rectangle, Size, Transformation, Vector};
 use crate::gradient;
@@ -745,8 +745,7 @@ impl Engine {
         _transformation: Transformation,
         _pixels: &mut tiny_skia::PixmapMut<'_>,
         _clip: &mut Clip<'_>,
-        _clip_bounds: Rectangle,
-        _force_clip: bool,
+        _layer: &LayerClip,
     ) {
         match image {
             #[cfg(feature = "image")]
@@ -760,7 +759,10 @@ impl Engine {
                 let physical_bounds = (*local_clip_bounds * _transformation).round();
                 let drawn = (*bounds * _transformation).round();
 
-                let Some(clip_bounds) = physical_bounds.intersection(&_clip_bounds) else {
+                let Some(clip_bounds) = _layer
+                    .visible()
+                    .and_then(|visible| visible.intersection(&physical_bounds))
+                else {
                     return;
                 };
 
@@ -801,37 +803,34 @@ impl Engine {
             }
             #[cfg(feature = "svg")]
             Image::Vector { svg, bounds, .. } => {
-                let physical_bounds = *bounds * _transformation;
                 let transform = into_transform(_transformation);
                 let radians = f32::from(svg.rotation);
-                // A turned image reaches past its bounds at the corners.
-                let (sin, cos) = radians.sin_cos();
-                let reach = Vector::new(
-                    (physical_bounds.width * cos.abs() + physical_bounds.height * sin.abs()
-                        - physical_bounds.width)
-                        / 2.0,
-                    (physical_bounds.width * sin.abs() + physical_bounds.height * cos.abs()
-                        - physical_bounds.height)
-                        / 2.0,
-                );
-                let turned_bounds = Rectangle {
-                    x: physical_bounds.x - reach.x,
-                    y: physical_bounds.y - reach.y,
-                    width: physical_bounds.width + reach.x * 2.0,
-                    height: physical_bounds.height + reach.y * 2.0,
-                };
                 // It lands on whole pixels, which may not be those its bounds cover.
                 let drawn = crate::vector::drawn(*bounds, svg.rasterize_size, transform)
                     .rotate(svg.rotation);
 
-                if !_clip_bounds.intersects(&drawn) {
+                let Some(visible) = _layer.visible().filter(|area| area.intersects(&drawn)) else {
                     return;
-                }
+                };
 
-                let clip_mask = (_force_clip
-                    || !turned_bounds.is_within(&_clip_bounds)
-                    || !drawn.is_within(&_clip_bounds))
-                .then_some(_clip.mask());
+                let clip_mask = if !_layer.shows((*bounds * _transformation).rotate(svg.rotation)) {
+                    Some(match _layer.radius {
+                        Some(radius) => _clip.rounded(_layer.bounds, radius, _layer.part),
+                        None => _clip.rectangle(visible),
+                    })
+                } else {
+                    // The layer's edge can be inside its first pixel, which shows whole.
+                    let is_upright = radians == 0.0 && svg.rasterize_size.is_none();
+                    let shown = if is_upright {
+                        _layer.part
+                    } else {
+                        whole_pixels(_layer.bounds)
+                            .intersection(&_layer.part)
+                            .unwrap_or(_layer.part)
+                    };
+
+                    (!drawn.is_within(&shown)).then(|| _clip.rectangle(shown))
+                };
 
                 self.vector_pipeline.draw(
                     &svg.handle,
@@ -931,6 +930,18 @@ pub(crate) fn into_transform(transformation: Transformation) -> tiny_skia::Trans
         sy: transformation.scale_factor(),
         tx: translation.x,
         ty: translation.y,
+    }
+}
+
+/// The whole pixels that `bounds` reaches.
+pub(crate) fn whole_pixels(bounds: Rectangle) -> Rectangle {
+    let (left, top) = (bounds.x.floor(), bounds.y.floor());
+
+    Rectangle {
+        x: left,
+        y: top,
+        width: (bounds.x + bounds.width).ceil() - left,
+        height: (bounds.y + bounds.height).ceil() - top,
     }
 }
 
@@ -2235,8 +2246,11 @@ mod tests {
             Transformation::scale(scale),
             &mut pixmap.as_mut(),
             &mut Clip::new(&mut mask, &mut crate::clip::Held::default()),
-            EVERYTHING,
-            false,
+            &LayerClip {
+                bounds: EVERYTHING,
+                radius: None,
+                part: EVERYTHING,
+            },
         );
         pixmap
     }
