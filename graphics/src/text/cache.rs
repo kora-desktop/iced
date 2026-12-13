@@ -1,10 +1,11 @@
 //! Cache text.
-use crate::core::{Font, Size};
+use crate::core::{Font, Rectangle, Size};
 use crate::text;
 
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use std::collections::hash_map;
 use std::hash::{Hash, Hasher};
+use std::sync::OnceLock;
 
 /// A store of recently used sections of text.
 #[derive(Debug, Default)]
@@ -64,6 +65,7 @@ impl Cache {
             let _ = entry.insert(Entry {
                 buffer,
                 min_bounds: bounds,
+                ink: OnceLock::new(),
             });
 
             for bounds in [
@@ -151,4 +153,12 @@ pub struct Entry {
     pub buffer: cosmic_text::Buffer,
     /// The minimum bounds of the text.
     pub min_bounds: Size,
+    ink: OnceLock<Option<Rectangle>>,
+}
+
+impl Entry {
+    /// Around everything the text draws, in its own units from its top left corner.
+    pub(super) fn ink(&self, font_system: &mut text::FontSystem) -> Option<Rectangle> {
+        *self.ink.get_or_init(|| font_system.ink(&self.buffer))
+    }
 }

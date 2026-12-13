@@ -167,8 +167,6 @@ pub struct Renderer {
     overlay_quad: quad::State,
     triangle: triangle::State,
     text: text::State,
-    /// For each layer, around the glyphs its text draws on the frame, as last prepared.
-    text_reach: Vec<Option<Rectangle>>,
     text_viewport: text::Viewport,
 
     #[cfg(any(feature = "svg", feature = "image"))]
@@ -312,7 +310,6 @@ impl Renderer {
             overlay_quad: quad::State::new(),
             triangle: triangle::State::new(&engine.device, &engine.triangle_pipeline),
             text: text::State::new(),
-            text_reach: Vec::new(),
             text_viewport: engine.text_pipeline.create_viewport(&engine.device),
 
             #[cfg(any(feature = "svg", feature = "image"))]
@@ -376,12 +373,20 @@ impl Renderer {
         self.recall_belt = false;
         self.blur_cache = blur::TextureCache::new();
         self.group_pool = group::Pool::default();
+        self.forget_frame();
+        self.kept = None;
+        self.offscreen = None;
         self.staging_belt =
             wgpu::util::StagingBelt::new(self.engine.device.clone(), buffer::MAX_WRITE_SIZE as u64);
         self.engine.trim();
 
         #[cfg(any(feature = "svg", feature = "image"))]
         self.image_cache.borrow_mut().trim();
+    }
+
+    /// Draws the next frame whole: the last one may not have reached the kept texture.
+    pub(crate) fn forget_frame(&mut self) {
+        self.history = None;
     }
 
     /// Scales each primitive of a group that held a backdrop and so could not
@@ -951,9 +956,6 @@ impl Renderer {
         }
         let physical_bounds = self.region.unwrap_or(physical_bounds);
 
-        self.text_reach.clear();
-        self.text_reach.resize(self.layers.as_slice().len(), None);
-
         for (index, layer) in self.layers.iter().enumerate() {
             let clip_bounds = layer.bounds * scale_factor;
 
@@ -1087,13 +1089,7 @@ impl Renderer {
             if !layer.text.is_empty() {
                 let prepare_span = debug::prepare(debug::Primitive::Text);
 
-                // Text outside of what is drawn again is left out.
-                let cull = self
-                    .region
-                    .and_then(|region| (region * (1.0 / scale_factor)).intersection(&layer.bounds))
-                    .unwrap_or(layer.bounds);
-
-                self.text_reach[index] = self.text.prepare(
+                self.text.prepare(
                     &self.engine.text_pipeline,
                     &self.engine.device,
                     &self.engine.queue,
@@ -1101,8 +1097,8 @@ impl Renderer {
                     encoder,
                     &layer.text,
                     layer.bounds,
-                    cull,
                     Transformation::scale(scale_factor),
+                    self.region,
                 );
 
                 prepare_span.finish();
@@ -1148,9 +1144,20 @@ impl Renderer {
         let previous = self.history.take().filter(|history| history.key == key);
         let layers = self.layers.as_slice();
 
+        let shots: Vec<_> = layers
+            .iter()
+            .enumerate()
+            .map(|(index, layer)| {
+                let before = previous
+                    .as_ref()
+                    .and_then(|previous| previous.layers.get(index));
+                damage::Shot::of(layer, before, &mut self.text, scale_factor)
+            })
+            .collect();
+
         let parts = previous.as_ref().and_then(|previous| {
             damage::parts(
-                &damage::diff(&previous.layers, layers),
+                &damage::diff(&previous.layers, &shots),
                 scale_factor,
                 viewport.physical_size(),
             )
@@ -1192,17 +1199,11 @@ impl Renderer {
             Some(parts)
         });
 
-        self.history = Some(damage::History {
-            key,
-            layers: layers.iter().map(damage::Shot::of).collect(),
-        });
-
-        self.reach = self
-            .history
+        self.reach = shots
             .iter()
-            .flat_map(|history| &history.layers)
             .map(|shot| shot.reach.map(|reach| reach * scale_factor))
             .collect();
+        self.history = Some(damage::History { key, layers: shots });
         if let Some(color) = underlay.filter(|_| parts.is_some())
             && let Some(first) = self.layers.as_mut_slice().first_mut()
         {
@@ -1316,10 +1317,10 @@ impl Renderer {
                 .intersection(&(layer.bounds * scale_factor))
                 .and_then(Rectangle::snap)
         };
-        let text_reach = &self.text_reach;
+        let state = &mut self.text;
         // Where a layer draws on the frame: around its quads' boxes, its glyphs and its
         // pictures, with two pixels more each side for their snapped and smoothed edges.
-        let reach = |(index, layer): (usize, &Layer)| {
+        let mut reach = |layer: &Layer| {
             let clip = layer.bounds * scale_factor;
             // A quad with a shadow, or a panel, says no box.
             let quads = [&layer.quads, &layer.overlay_quads]
@@ -1331,12 +1332,13 @@ impl Renderer {
                 .iter()
                 .filter_map(graphics::Image::visible_bounds)
                 .map(|bounds| Some(bounds * scale_factor));
-            // Prepared text knows where its glyphs land, if they land anywhere.
-            let text = match text_reach.get(index) {
-                _ if layer.text.is_empty() => None,
-                Some(glyphs) => glyphs.map(Some),
-                None => Some(None),
-            };
+            let text: Vec<_> = layer
+                .text
+                .iter()
+                .flat_map(|item| state.inks(item, scale_factor, |_, _| None))
+                .flatten()
+                .map(|ink| Some(ink * scale_factor))
+                .collect();
 
             let drawn =
                 quads
@@ -1368,16 +1370,14 @@ impl Renderer {
             let shown = region.opacity > 0.0 || region.stretch.is_some();
             let extent = layers[region.start..region.end]
                 .iter()
-                .enumerate()
-                .map(|(index, layer)| (region.start + index, layer))
-                .filter(|(_, layer)| {
+                .filter(|layer| {
                     !(layer.quads.is_empty()
                         && layer.overlay_quads.is_empty()
                         && layer.text.is_empty()
                         && layer.images.is_empty())
                 })
-                .filter(|(_, layer)| on_frame(layer).is_some())
-                .filter_map(reach)
+                .filter(|layer| on_frame(layer).is_some())
+                .filter_map(&mut reach)
                 .filter_map(Rectangle::snap)
                 .map(Rectangle::<f32>::from)
                 .reduce(|extent, layer| extent.union(&layer))

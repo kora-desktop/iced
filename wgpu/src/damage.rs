@@ -1,8 +1,6 @@
 //! What changed on the frame since the last one, so that only it is drawn again.
-use crate::core::text::Paragraph as _;
-use crate::core::{Point, Rectangle, Size, Transformation, alignment, border, text::Alignment};
+use crate::core::{Point, Rectangle, Size, Transformation, border};
 use crate::graphics::mesh;
-use crate::graphics::text::Text;
 use crate::layer::Layer;
 use crate::{image, quad, text, triangle};
 
@@ -22,7 +20,7 @@ pub struct Shot {
     pub reach: Option<Rectangle>,
 }
 
-/// A text item and, for each of its texts, where it drew.
+/// A text item and, for each of its texts, where its glyphs are drawn.
 #[derive(Debug)]
 struct TextShot {
     item: text::Item,
@@ -97,48 +95,49 @@ impl MeshShot {
 }
 
 impl Shot {
-    pub fn of(layer: &Layer) -> Self {
-        let mut shot = Self::content(layer);
-        shot.reach = shot
-            .quads
-            .areas()
-            .chain(shot.overlay_quads.areas())
-            .chain(
-                shot.text
-                    .iter()
-                    .flat_map(|text| text.areas.iter().flatten().copied()),
-            )
-            .chain(shot.images.iter().copied())
-            .chain(shot.meshes.iter().filter_map(MeshShot::area))
-            .reduce(|a, b| a.union(&b))
-            .and_then(|reach| reach.intersection(&layer.bounds));
-        shot
-    }
+    /// What `layer` draws at `scale_factor`, its texts measured by `state` where they are not
+    /// those of `previous`.
+    pub fn of(
+        layer: &Layer,
+        previous: Option<&Self>,
+        state: &mut text::State,
+        scale_factor: f32,
+    ) -> Self {
+        let text = layer
+            .text
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let before = previous.and_then(|previous| previous.text.get(index));
+                TextShot::of(item, before, state, scale_factor)
+            })
+            .collect();
 
-    fn content(layer: &Layer) -> Self {
-        Self {
+        let mut shot = Self {
             reach: None,
             bounds: layer.bounds,
             radius: layer.bounds_radius,
             quads: layer.quads.clone(),
             overlay_quads: layer.overlay_quads.clone(),
-            text: layer
-                .text
-                .iter()
-                .map(|item| {
-                    let (transformation, texts) = texts(item);
-                    TextShot {
-                        item: item.clone(),
-                        areas: texts
-                            .iter()
-                            .map(|text| area(text, transformation))
-                            .collect(),
-                    }
-                })
-                .collect(),
+            text,
             images: layer.images.iter().filter_map(image_area).collect(),
             meshes: layer.triangles.iter().map(MeshShot::of).collect(),
-        }
+        };
+        shot.reach = shot
+            .areas()
+            .reduce(|a, b| a.union(&b))
+            .and_then(|reach| reach.intersection(&layer.bounds));
+        shot
+    }
+
+    /// Where each thing it holds draws.
+    fn areas(&self) -> impl Iterator<Item = Rectangle> + '_ {
+        self.quads
+            .areas()
+            .chain(self.overlay_quads.areas())
+            .chain(self.text.iter().flat_map(TextShot::drawn))
+            .chain(self.images.iter().copied())
+            .chain(self.meshes.iter().filter_map(MeshShot::area))
     }
 
     fn is_empty(&self) -> bool {
@@ -150,40 +149,103 @@ impl Shot {
     }
 }
 
-/// Where the frame `current` draws differs from the one `previous` drew, in logical pixels.
-pub fn diff(previous: &[Shot], current: &[Layer]) -> Vec<Rectangle> {
+impl TextShot {
+    fn of(
+        item: &text::Item,
+        before: Option<&Self>,
+        state: &mut text::State,
+        scale_factor: f32,
+    ) -> Self {
+        let before = before.filter(|before| before.item.texts().0 == item.texts().0);
+        let areas = match before {
+            Some(before) if before.same(item) => before.areas.clone(),
+            _ => state.inks(item, scale_factor, |index, text| {
+                let before = before?;
+                (before.item.texts().1.get(index)? == text).then(|| before.areas[index])
+            }),
+        };
+
+        Self {
+            item: item.clone(),
+            areas,
+        }
+    }
+
+    /// Whether `item` is this one, cached and drawn in the same place.
+    fn same(&self, item: &text::Item) -> bool {
+        match (&self.item, item) {
+            (
+                text::Item::Cached {
+                    transformation: before,
+                    cache: cache_before,
+                },
+                text::Item::Cached {
+                    transformation,
+                    cache,
+                },
+            ) => before == transformation && cache_before.same(cache),
+            _ => false,
+        }
+    }
+
+    fn drawn(&self) -> impl Iterator<Item = Rectangle> + '_ {
+        self.areas.iter().flatten().copied()
+    }
+
+    /// Adds where this and the `current` one draw different text to `damage`.
+    fn damage(&self, current: &Self, damage: &mut Vec<Rectangle>) {
+        if self.same(&current.item) {
+            return;
+        }
+
+        let (before, texts_before) = self.item.texts();
+        let (transformation, texts) = current.item.texts();
+
+        for index in 0..texts.len().max(texts_before.len()) {
+            let same = before == transformation
+                && texts_before
+                    .get(index)
+                    .zip(texts.get(index))
+                    .is_some_and(|(before, text)| before == text);
+            if !same {
+                damage.extend(self.areas.get(index).copied().flatten());
+                damage.extend(current.areas.get(index).copied().flatten());
+            }
+        }
+    }
+}
+
+/// Where the frame `current` holds differs from the one `previous` did, in logical pixels.
+pub fn diff(previous: &[Shot], current: &[Shot]) -> Vec<Rectangle> {
     let mut damage = Vec::new();
 
     for (previous, current) in previous.iter().zip(current) {
         layer(previous, current, &mut damage);
     }
 
+    let (fewer, more) = if previous.len() < current.len() {
+        (previous, current)
+    } else {
+        (current, previous)
+    };
     damage.extend(
-        previous
-            .iter()
-            .skip(current.len())
+        more.iter()
+            .skip(fewer.len())
             .filter(|shot| !shot.is_empty())
             .map(|shot| shot.bounds),
-    );
-    damage.extend(
-        current
-            .iter()
-            .skip(previous.len())
-            .filter(|layer| !layer.is_empty())
-            .map(|layer| layer.bounds),
     );
 
     damage
 }
 
-fn layer(previous: &Shot, current: &Layer, damage: &mut Vec<Rectangle>) {
-    if previous.bounds != current.bounds || previous.radius != current.bounds_radius {
-        if !previous.is_empty() {
-            damage.push(previous.bounds);
-        }
-        if !current.is_empty() {
-            damage.push(current.bounds);
-        }
+fn layer(previous: &Shot, current: &Shot, damage: &mut Vec<Rectangle>) {
+    if previous.bounds != current.bounds || previous.radius != current.radius {
+        damage.extend(
+            [previous, current]
+                .into_iter()
+                .filter(|shot| !shot.is_empty())
+                .map(|shot| shot.bounds),
+        );
         return;
     }
 
@@ -196,37 +258,25 @@ fn layer(previous: &Shot, current: &Layer, damage: &mut Vec<Rectangle>) {
         &mut changed,
     );
 
-    for (index, item) in current.text.iter().enumerate() {
-        match previous.text.get(index) {
-            Some(shot) => text_damage(shot, item, &mut changed),
-            None => {
-                let (transformation, texts) = texts(item);
-                changed.extend(texts.iter().filter_map(|text| area(text, transformation)));
-            }
+    for index in 0..previous.text.len().max(current.text.len()) {
+        match (previous.text.get(index), current.text.get(index)) {
+            (Some(before), Some(text)) => before.damage(text, &mut changed),
+            (before, text) => changed.extend(before.or(text).into_iter().flat_map(TextShot::drawn)),
         }
-    }
-    for shot in previous.text.iter().skip(current.text.len()) {
-        changed.extend(shot.areas.iter().flatten());
     }
 
     changed.extend(&previous.images);
-    changed.extend(current.images.iter().filter_map(image_area));
+    changed.extend(&current.images);
 
-    let meshes: Vec<_> = current.triangles.iter().map(MeshShot::of).collect();
-    for (index, mesh) in meshes.iter().enumerate() {
-        match previous.meshes.get(index) {
-            Some(before) if before.same(mesh) => {}
-            Some(before) => changed.extend(before.area().into_iter().chain(mesh.area())),
-            None => changed.extend(mesh.area()),
+    for index in 0..previous.meshes.len().max(current.meshes.len()) {
+        let (before, mesh) = (previous.meshes.get(index), current.meshes.get(index));
+        if !before
+            .zip(mesh)
+            .is_some_and(|(before, mesh)| before.same(mesh))
+        {
+            changed.extend(before.into_iter().chain(mesh).filter_map(MeshShot::area));
         }
     }
-    changed.extend(
-        previous
-            .meshes
-            .iter()
-            .skip(meshes.len())
-            .filter_map(MeshShot::area),
-    );
 
     // Nothing in a layer draws outside of it.
     damage.extend(
@@ -234,143 +284,6 @@ fn layer(previous: &Shot, current: &Layer, damage: &mut Vec<Rectangle>) {
             .into_iter()
             .filter_map(|area| area.intersection(&current.bounds)),
     );
-}
-
-fn text_damage(previous: &TextShot, current: &text::Item, damage: &mut Vec<Rectangle>) {
-    match (&previous.item, current) {
-        (
-            text::Item::Cached {
-                transformation: before,
-                cache: cache_before,
-            },
-            text::Item::Cached {
-                transformation,
-                cache,
-            },
-        ) if before == transformation && cache_before.same(cache) => {}
-        (
-            text::Item::Group {
-                transformation: before,
-                text: texts_before,
-            },
-            text::Item::Group {
-                transformation,
-                text: texts,
-            },
-        ) if before == transformation => {
-            for (index, text) in texts.iter().enumerate() {
-                match texts_before.get(index) {
-                    Some(text_before) if text_before == text => {}
-                    Some(_) => damage.extend(
-                        previous.areas[index]
-                            .into_iter()
-                            .chain(area(text, *transformation)),
-                    ),
-                    None => damage.extend(area(text, *transformation)),
-                }
-            }
-            damage.extend(previous.areas.iter().skip(texts.len()).flatten());
-        }
-        _ => {
-            let (transformation, texts) = texts(current);
-            damage.extend(previous.areas.iter().flatten());
-            damage.extend(texts.iter().filter_map(|text| area(text, transformation)));
-        }
-    }
-}
-
-fn texts(item: &text::Item) -> (Transformation, &[Text]) {
-    match item {
-        text::Item::Group {
-            transformation,
-            text,
-        } => (*transformation, text),
-        text::Item::Cached {
-            transformation,
-            cache,
-        } => (*transformation, cache.text()),
-    }
-}
-
-/// Where a text can draw glyphs: its box, wherever its alignment puts it, and around it
-/// what glyphs reach past their advance (italics, accents), inside its clip.
-fn area(text: &Text, item: Transformation) -> Option<Rectangle> {
-    let (at, clip, transformation) = match text {
-        Text::Paragraph {
-            paragraph,
-            position,
-            clip_bounds,
-            transformation,
-            ..
-        } => {
-            // Its position is its top left corner, however it is aligned. A line of a wider
-            // box can be anywhere in it, right-to-left text too.
-            let size = paragraph.upgrade().map_or(paragraph.min_bounds, |strong| {
-                let bounds = strong.bounds();
-                Size::new(
-                    finite_max(bounds.width, paragraph.min_bounds.width),
-                    finite_max(bounds.height, paragraph.min_bounds.height),
-                )
-            });
-            (
-                Rectangle::new(*position, size),
-                *clip_bounds,
-                *transformation,
-            )
-        }
-        Text::Editor {
-            editor,
-            position,
-            clip_bounds,
-            transformation,
-            ..
-        } => (
-            Rectangle::new(*position, editor.bounds),
-            *clip_bounds,
-            *transformation,
-        ),
-        Text::Cached {
-            bounds,
-            align_x,
-            align_y,
-            clip_bounds,
-            ..
-        } => (
-            aligned(bounds.position(), bounds.size(), *align_x, *align_y),
-            *clip_bounds,
-            Transformation::IDENTITY,
-        ),
-        Text::Raw { raw, .. } => (raw.clip_bounds, raw.clip_bounds, Transformation::IDENTITY),
-    };
-
-    let reach = (at.height.min(200.0) * 0.25).max(2.0);
-
-    at.expand(reach)
-        .intersection(&clip)
-        .map(|area| area * transformation * item)
-}
-
-fn finite_max(a: f32, b: f32) -> f32 {
-    if a.is_finite() { a.max(b) } else { b }
-}
-
-fn aligned(
-    position: Point,
-    size: Size,
-    align_x: Alignment,
-    align_y: alignment::Vertical,
-) -> Rectangle {
-    let x = match align_x {
-        Alignment::Default | Alignment::Left | Alignment::Justified => position.x,
-        Alignment::Center => position.x - size.width / 2.0,
-        Alignment::Right => position.x - size.width,
-    };
-    let y = match align_y {
-        alignment::Vertical::Top => position.y,
-        alignment::Vertical::Center => position.y - size.height / 2.0,
-        alignment::Vertical::Bottom => position.y - size.height,
-    };
-    Rectangle::new(Point::new(x, y), size)
 }
 
 fn image_area(image: &image::Image) -> Option<Rectangle> {
@@ -511,53 +424,6 @@ mod tests {
             ] {
                 assert_eq!(start % 2.0, 0.0, "{part:?}");
                 assert!(end % 2.0 == 0.0 || end == edge, "{part:?}");
-            }
-        }
-    }
-
-    /// A paragraph is drawn from its top left corner, however it is aligned.
-    #[test]
-    fn an_aligned_paragraph_changes_where_it_is_drawn() {
-        use crate::core::text::{Ellipsis, LineHeight, Shaping, Wrapping};
-        use crate::core::{Color, Font, Pixels, Text as Content};
-        use crate::graphics::text::Paragraph;
-
-        for align_x in [Alignment::Left, Alignment::Center, Alignment::Right] {
-            for align_y in [
-                alignment::Vertical::Top,
-                alignment::Vertical::Center,
-                alignment::Vertical::Bottom,
-            ] {
-                let paragraph = Paragraph::with_text(Content {
-                    content: "$262.83",
-                    bounds: Size::new(200.0, 60.0),
-                    size: Pixels(40.0),
-                    line_height: LineHeight::default(),
-                    font: Font::DEFAULT,
-                    align_x,
-                    align_y,
-                    shaping: Shaping::default(),
-                    wrapping: Wrapping::None,
-                    ellipsis: Ellipsis::default(),
-                    hint_factor: None,
-                    letter_spacing: None,
-                });
-                let position = Point::new(300.0, 300.0);
-                let text = Text::Paragraph {
-                    paragraph: paragraph.downgrade(),
-                    position,
-                    color: Color::BLACK,
-                    clip_bounds: Rectangle::with_size(Size::new(1000.0, 1000.0)),
-                    transformation: Transformation::IDENTITY,
-                };
-
-                let area = area(&text, Transformation::IDENTITY).expect("inside its clip");
-                let drawn = Rectangle::new(position, paragraph.min_bounds());
-
-                assert!(
-                    drawn.is_within(&area),
-                    "{align_x:?} {align_y:?}: {area:?} around {drawn:?}"
-                );
             }
         }
     }
