@@ -649,22 +649,10 @@ where
 
         let last_offsets = (state.offset_x, state.offset_y);
 
-        if let Some(last_scrolled) = state.last_scrolled {
-            let clear_transaction = match event {
-                Event::Mouse(
-                    mouse::Event::ButtonPressed(_)
-                    | mouse::Event::ButtonReleased(_)
-                    | mouse::Event::CursorLeft,
-                ) => true,
-                Event::Mouse(mouse::Event::CursorMoved { .. }) => {
-                    last_scrolled.elapsed() > Duration::from_millis(100)
-                }
-                _ => last_scrolled.elapsed() > Duration::from_millis(1500),
-            };
-
-            if clear_transaction {
-                state.last_scrolled = None;
-            }
+        if let Some(last_scrolled) = state.last_scrolled
+            && ends_transaction(event, last_scrolled)
+        {
+            state.last_scrolled = None;
         }
 
         let mut update = || {
@@ -1584,6 +1572,22 @@ where
         text_input: Scrollable<'a, Message, Theme, Renderer>,
     ) -> Element<'a, Message, Theme, Renderer> {
         Element::new(text_input)
+    }
+}
+
+/// Whether `event` ends the scroll that last moved at `last_scrolled`. Until then
+/// the wheel stays with the widget that scrolled, whatever slides under the cursor.
+pub(crate) fn ends_transaction(event: &Event, last_scrolled: Instant) -> bool {
+    match event {
+        Event::Mouse(
+            mouse::Event::ButtonPressed(_)
+            | mouse::Event::ButtonReleased(_)
+            | mouse::Event::CursorLeft,
+        ) => true,
+        Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+            last_scrolled.elapsed() > Duration::from_millis(100)
+        }
+        _ => last_scrolled.elapsed() > Duration::from_millis(1500),
     }
 }
 

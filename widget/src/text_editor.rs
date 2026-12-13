@@ -904,6 +904,9 @@ pub struct State<Highlighter: text::Highlighter> {
     drag: drag::Gesture,
     touch: touch_selection::Touch,
     partial_scroll: f32,
+    /// When the wheel last scrolled the text. Set, the editor keeps the wheel.
+    last_scrolled: Option<Instant>,
+    keyboard_modifiers: keyboard::Modifiers,
     last_theme: RefCell<Option<String>>,
     highlighter: RefCell<Highlighter>,
     highlighter_settings: Highlighter::Settings,
@@ -983,6 +986,8 @@ where
             drag: drag::Gesture::default(),
             touch: touch_selection::Touch::default(),
             partial_scroll: 0.0,
+            last_scrolled: None,
+            keyboard_modifiers: keyboard::Modifiers::default(),
             last_theme: RefCell::default(),
             highlighter: RefCell::new(Highlighter::new(&self.highlighter_settings)),
             highlighter_settings: self.highlighter_settings.clone(),
@@ -1093,6 +1098,12 @@ where
             }
         }
 
+        if let Some(last_scrolled) = state.last_scrolled
+            && crate::scrollable::ends_transaction(event, last_scrolled)
+        {
+            state.last_scrolled = None;
+        }
+
         let is_redraw = matches!(event, Event::Window(window::Event::RedrawRequested(_now)),);
 
         match event {
@@ -1130,6 +1141,9 @@ where
                 if let Some(at) = state.touch.wake(*now) {
                     shell.request_redraw_at(at);
                 }
+            }
+            Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
+                state.keyboard_modifiers = *modifiers;
             }
             // Typing hides the handles and the menu.
             Event::Keyboard(keyboard::Event::KeyPressed { .. })
@@ -1215,11 +1229,22 @@ where
                     state.drag_click = None;
                 }
                 Update::Scroll(lines) => {
-                    let bounds = self.content.0.borrow().editor.bounds();
+                    let can_scroll = {
+                        let editor = &self.content.0.borrow().editor;
 
-                    if bounds.height >= i32::MAX as f32 {
+                        editor.bounds().height < i32::MAX as f32 && editor.can_scroll(lines)
+                    };
+
+                    if !can_scroll {
+                        // The rest of a scroll that ran out of text does not move the page.
+                        if state.last_scrolled.is_some() {
+                            shell.capture_event();
+                        }
+
                         return;
                     }
+
+                    state.last_scrolled = Some(Instant::now());
 
                     let lines = lines + state.partial_scroll;
                     state.partial_scroll = lines.fract();
@@ -1992,7 +2017,13 @@ impl<Message> Update<Message> {
                     Some(Update::Scroll(match delta {
                         // A high-resolution wheel sends fractions of a notch;
                         // `partial_scroll` carries what they add up to.
-                        mouse::ScrollDelta::Lines { y, .. } => -y * 4.0,
+                        mouse::ScrollDelta::Lines { x, y } => {
+                            // Shift turns a wheel sideways, which macOS does itself.
+                            let is_sideways =
+                                state.keyboard_modifiers.shift() && !cfg!(target_os = "macos");
+
+                            -(if is_sideways { x } else { y }) * 4.0
+                        }
                         mouse::ScrollDelta::Pixels { y, .. } => -y / 4.0,
                     }))
                 }
