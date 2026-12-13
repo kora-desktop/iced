@@ -319,7 +319,8 @@ fn area(text: &Text, item: Transformation) -> Option<Rectangle> {
             transformation,
             ..
         } => {
-            // A line of a wider box can be aligned anywhere in it, right-to-left text too.
+            // Its position is its top left corner, however it is aligned. A line of a wider
+            // box can be anywhere in it, right-to-left text too.
             let size = paragraph.upgrade().map_or(paragraph.min_bounds, |strong| {
                 let bounds = strong.bounds();
                 Size::new(
@@ -328,7 +329,7 @@ fn area(text: &Text, item: Transformation) -> Option<Rectangle> {
                 )
             });
             (
-                aligned(*position, size, paragraph.align_x, paragraph.align_y),
+                Rectangle::new(*position, size),
                 *clip_bounds,
                 *transformation,
             )
@@ -395,7 +396,7 @@ fn image_area(image: &image::Image) -> Option<Rectangle> {
 /// The most parts a frame is drawn again in; past it, their union is.
 const MAX_PARTS: usize = 64;
 
-/// Where to draw a frame again, in physical pixels: rectangles out to whole pixels that do
+/// Where to draw a frame again, in physical pixels: rectangles out to even pixels that do
 /// not overlap, so nothing is drawn twice; none when nothing changed. `None` when they
 /// cover most of the frame, and drawing all of it costs as much.
 pub fn parts(damage: &[Rectangle], scale_factor: f32, size: Size<u32>) -> Option<Vec<Rectangle>> {
@@ -418,7 +419,7 @@ pub fn parts(damage: &[Rectangle], scale_factor: f32, size: Size<u32>) -> Option
         frame,
     )
     .into_iter()
-    .filter_map(out_whole)
+    .filter_map(|area| out_even(area, &frame))
     .collect();
 
     if parts.len() > MAX_PARTS {
@@ -440,16 +441,20 @@ pub fn parts(damage: &[Rectangle], scale_factor: f32, size: Size<u32>) -> Option
     (area <= frame.area() / 2.0).then_some(parts)
 }
 
-fn out_whole(area: Rectangle) -> Option<Rectangle> {
-    let left = area.x.floor();
-    let top = area.y.floor();
-    let area = Rectangle {
+/// `area` out to even pixels, inside `frame`. A GPU shades pixels two by two, and one whose
+/// neighbours are cut off can round differently from the same pixel in a whole frame.
+fn out_even(area: Rectangle, frame: &Rectangle) -> Option<Rectangle> {
+    let left = (area.x / 2.0).floor() * 2.0;
+    let top = (area.y / 2.0).floor() * 2.0;
+
+    Rectangle {
         x: left,
         y: top,
-        width: (area.x + area.width).ceil() - left,
-        height: (area.y + area.height).ceil() - top,
-    };
-    (area.width >= 1.0 && area.height >= 1.0).then_some(area)
+        width: ((area.x + area.width) / 2.0).ceil() * 2.0 - left,
+        height: ((area.y + area.height) / 2.0).ceil() * 2.0 - top,
+    }
+    .intersection(frame)
+    .filter(|area| area.width >= 1.0 && area.height >= 1.0)
 }
 
 fn overlapping(parts: &[Rectangle]) -> Option<(usize, usize)> {
@@ -499,6 +504,78 @@ mod tests {
         let union = union(&parts);
         assert!(union.x <= 15.0 && union.y <= 15.0, "{union:?}");
         assert!(union.x + union.width >= 315.0, "{union:?}");
+    }
+
+    /// A part that cut a block of two by two pixels drew its edge a level off on AMD.
+    #[test]
+    fn parts_start_and_end_on_even_pixels_or_the_edge_of_the_frame() {
+        let size = Size::new(401, 301);
+
+        for odd in [
+            Rectangle::new(Point::new(41.0, 19.0), Size::new(98.0, 14.0)),
+            Rectangle::new(Point::new(380.5, 280.5), Size::new(20.5, 20.5)),
+        ] {
+            let parts = parts(&[odd], 1.0, size).expect("small damage is drawn in parts");
+            let [part] = parts[..] else {
+                panic!("one part: {parts:?}");
+            };
+
+            assert!(odd.is_within(&part), "{odd:?} in {part:?}");
+            for (start, end, edge) in [
+                (part.x, part.x + part.width, 401.0),
+                (part.y, part.y + part.height, 301.0),
+            ] {
+                assert_eq!(start % 2.0, 0.0, "{part:?}");
+                assert!(end % 2.0 == 0.0 || end == edge, "{part:?}");
+            }
+        }
+    }
+
+    /// A paragraph is drawn from its top left corner, however it is aligned.
+    #[test]
+    fn an_aligned_paragraph_changes_where_it_is_drawn() {
+        use crate::core::text::{Ellipsis, LineHeight, Shaping, Wrapping};
+        use crate::core::{Color, Font, Pixels, Text as Content};
+        use crate::graphics::text::Paragraph;
+
+        for align_x in [Alignment::Left, Alignment::Center, Alignment::Right] {
+            for align_y in [
+                alignment::Vertical::Top,
+                alignment::Vertical::Center,
+                alignment::Vertical::Bottom,
+            ] {
+                let paragraph = Paragraph::with_text(Content {
+                    content: "$262.83",
+                    bounds: Size::new(200.0, 60.0),
+                    size: Pixels(40.0),
+                    line_height: LineHeight::default(),
+                    font: Font::DEFAULT,
+                    align_x,
+                    align_y,
+                    shaping: Shaping::default(),
+                    wrapping: Wrapping::None,
+                    ellipsis: Ellipsis::default(),
+                    hint_factor: None,
+                    letter_spacing: None,
+                });
+                let position = Point::new(300.0, 300.0);
+                let text = Text::Paragraph {
+                    paragraph: paragraph.downgrade(),
+                    position,
+                    color: Color::BLACK,
+                    clip_bounds: Rectangle::with_size(Size::new(1000.0, 1000.0)),
+                    transformation: Transformation::IDENTITY,
+                };
+
+                let area = area(&text, Transformation::IDENTITY).expect("inside its clip");
+                let drawn = Rectangle::new(position, paragraph.min_bounds());
+
+                assert!(
+                    drawn.is_within(&area),
+                    "{align_x:?} {align_y:?}: {area:?} around {drawn:?}"
+                );
+            }
+        }
     }
 
     #[test]
