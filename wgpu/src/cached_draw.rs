@@ -660,7 +660,6 @@ mod tests {
     fn capture(state: &mut State, key: u64) {
         state.start(Open {
             key,
-            bounds: Rectangle::with_size(Size::new(10.0, 10.0)),
             area: Rectangle::with_size(Size::new(10.0, 10.0)),
             start_layer: 1,
             target: Rectangle::with_size(Size::new(10.0, 10.0)),

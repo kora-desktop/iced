@@ -4106,6 +4106,8 @@ impl core::Renderer for Renderer {
         let Some((open, drawn)) = self.cached_draw_state.end() else {
             return true;
         };
+        // Closing the capture can open a layer for what comes after it.
+        let end = self.layers.active_count();
         match open.take {
             Take::Placed => self.end_layer(),
             Take::Apart(_) => {
@@ -4114,8 +4116,7 @@ impl core::Renderer for Renderer {
             Take::Live => return drawn,
         }
         self.layers.flush();
-        self.cached_draw_state
-            .keep(&open, self.layers.active_count());
+        self.cached_draw_state.keep(&open, end);
 
         drawn
     }
