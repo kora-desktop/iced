@@ -1809,8 +1809,9 @@ async fn run_instance<P>(
                             window.surface_errors.reset_outdated();
                         }
 
-                        let redraw_event =
-                            core::Event::Window(window::Event::RedrawRequested(Instant::now()));
+                        let redraw_event = core::Event::Window(window::Event::RedrawRequested(
+                            window.frame_time(),
+                        ));
 
                         let cursor = window.state.cursor();
 

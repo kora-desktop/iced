@@ -113,9 +113,24 @@ impl Text {
                 .map(|bounds| bounds * *transformation),
             Text::Cached {
                 bounds,
+                align_x,
+                align_y,
                 clip_bounds,
                 ..
-            } => bounds.intersection(clip_bounds),
+            } => {
+                // Its position is the anchor it is aligned on, not its top left corner.
+                let x = match align_x {
+                    Alignment::Default | Alignment::Left | Alignment::Justified => bounds.x,
+                    Alignment::Center => bounds.x - bounds.width / 2.0,
+                    Alignment::Right => bounds.x - bounds.width,
+                };
+                let y = match align_y {
+                    alignment::Vertical::Top => bounds.y,
+                    alignment::Vertical::Center => bounds.y - bounds.height / 2.0,
+                    alignment::Vertical::Bottom => bounds.y - bounds.height,
+                };
+                Rectangle::new(Point::new(x, y), bounds.size()).intersection(clip_bounds)
+            }
             Text::Raw { raw, .. } => Some(raw.clip_bounds),
         }
     }
