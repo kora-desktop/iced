@@ -323,6 +323,59 @@ fn content_is_ordered_the_same_while_it_is_captured() {
     assert_eq!(pixel(&covered, 58, 38), [0, 0, 0, 255]);
 }
 
+/// What is drawn after a capture or a fade is ordered as it is without them.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn content_after_a_capture_or_a_fade_keeps_its_order() {
+    let corner = rectangle(200.0, 200.0, 20.0, 20.0);
+    let card = |r: &mut Renderer| {
+        fill(r, corner, Color::BLACK);
+        fill(r, corner.shrink(4.0), Color::WHITE);
+    };
+    let after = |r: &mut Renderer| {
+        r.with_layer(rectangle(50.0, 30.0, 30.0, 30.0), |r| {
+            fill(r, page(), Color::from_rgb(1.0, 0.0, 0.0));
+        });
+        fill(
+            r,
+            rectangle(60.0, 40.0, 35.0, 35.0),
+            Color::from_rgb(0.0, 0.0, 1.0),
+        );
+    };
+    let plain = frame(&mut renderer(), 1.0, |r| {
+        card(r);
+        after(r);
+    });
+    assert_eq!(pixel(&plain, 70, 50), [255, 0, 0, 255]);
+    assert_eq!(pixel(&plain, 90, 70), [0, 0, 255, 255]);
+
+    let mut cached = renderer();
+    let _ = frame(&mut cached, 1.0, |r| r.with_cached_draw(KEY, corner, card));
+    let placed = frame(&mut cached, 1.0, |r| {
+        r.draw_cached(KEY, corner, 1.0);
+        after(r);
+    });
+    assert_same(&placed, &plain, "after a capture");
+
+    let faded = frame(&mut renderer(), 1.0, |r| {
+        r.with_opacity(corner, 0.5, card);
+        after(r);
+    });
+    let shown = |pixels: &[u8]| pixels[..pixels.len() / 2].to_vec();
+    assert_ne!(pixel(&faded, 201, 201), pixel(&plain, 201, 201));
+    assert_same(&shown(&faded), &shown(&plain), "after a fade");
+
+    let within = |opacity: f32| {
+        frame(&mut renderer(), 1.0, |r| {
+            r.with_opacity(page(), opacity, after);
+        })
+    };
+    let (whole, faded) = (within(1.0), within(0.5));
+    assert_eq!(pixel(&whole, 70, 50), [255, 0, 0, 255]);
+    let faded = pixel(&faded, 70, 50);
+    assert!(faded[0] == 255 && faded[1] == faded[2], "{faded:?}");
+}
+
 /// Small cards on the window of a phone.
 #[test]
 #[ignore = "needs a GPU adapter"]
