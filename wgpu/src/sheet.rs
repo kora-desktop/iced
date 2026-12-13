@@ -18,6 +18,10 @@ use wgpu::util::DeviceExt;
 /// The most textures of the size of the frame a frame draws such pictures on.
 const MAX_SHEETS: usize = 4;
 
+/// The widest blur shared, as a standard deviation in pixels. Wider ones need so much room between
+/// them that little is gained.
+const MAX_SIGMA: f32 = 16.0;
+
 /// A picture that shares its texture.
 #[derive(Debug, Clone, Copy)]
 pub struct Entry {
@@ -45,7 +49,7 @@ pub struct Plan {
 pub fn shares(picture: &Picture, scale_factor: f32) -> Option<(i32, i32)> {
     let blurs = !picture.filters.is_empty()
         && picture.filters.iter().all(|step| {
-            matches!(step, Step::Blur(sigma) if sigma * scale_factor <= crate::filter::MAX_SIGMA)
+            matches!(step, Step::Blur(sigma) if sigma * scale_factor <= MAX_SIGMA)
         });
 
     (blurs
@@ -71,16 +75,23 @@ fn clear_of_corners(picture: &Picture) -> bool {
         || most <= 0.0
 }
 
-/// How far a blur spreads what it draws, in pixels.
-fn reach(filters: &[Step], scale_factor: f32) -> u32 {
-    filters
-        .iter()
-        .map(|step| match step {
-            Step::Blur(sigma) => (3.0 * sigma * scale_factor).ceil() as u32,
-            Step::Color(_) | Step::Shadow { .. } => 0,
-        })
-        .max()
-        .unwrap_or(0)
+/// How far blurs spread what they draw, and the grid that keeps each picture's corner on whole
+/// pixels while its sheet is halved, both in pixels.
+fn spread(filters: &[Step], scale_factor: f32) -> (u32, u32) {
+    filters.iter().fold((0, 1), |(reach, grid), step| {
+        let Step::Blur(sigma) = step else {
+            return (reach, grid);
+        };
+        let sigma = sigma * scale_factor;
+        let (halvings, _) = crate::filter::shrink(sigma);
+        // Halving and doubling back take in a pixel more at each size.
+        let resized = if halvings > 0 { 2 << halvings } else { 0 };
+
+        (
+            reach + (3.0 * sigma).ceil() as u32 + resized,
+            grid.max(1 << halvings),
+        )
+    })
 }
 
 impl Plan {
@@ -103,16 +114,27 @@ impl Plan {
             }
         }
 
+        // The textures go to the blurs most pictures share.
+        alike.sort_by_key(|(_, items)| std::cmp::Reverse(items.len()));
+
         let mut plan = Self::default();
         for (filters, mut items) in alike {
             items.sort_by_key(|(_, size, _)| std::cmp::Reverse(size.height));
+            let (reach, grid) = spread(filters, scale_factor);
 
             let first = plan.sheets.len();
             // Between two pictures there is room for what each one's blur takes in.
-            let mut shelves =
-                Shelves::new(frame, reach(filters, scale_factor) + 1, MAX_SHEETS - first);
+            let mut shelves = Shelves::new(
+                frame,
+                (reach + 1).next_multiple_of(grid),
+                MAX_SHEETS - first,
+            );
             for (region, size, landing) in items {
-                if let Some((page, at)) = shelves.place(size) {
+                let room = Size::new(
+                    size.width.next_multiple_of(grid).min(frame.width),
+                    size.height.next_multiple_of(grid).min(frame.height),
+                );
+                if let Some((page, at)) = shelves.place(room) {
                     plan.entries.push(Entry {
                         region,
                         size,

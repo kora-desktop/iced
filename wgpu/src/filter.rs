@@ -7,7 +7,7 @@ use crate::group::{Compositor, Pool, Target};
 use wgpu::util::DeviceExt;
 
 /// The largest standard deviation blurred at full size, in pixels.
-pub const MAX_SIGMA: f32 = 4.0;
+const MAX_SIGMA: f32 = 4.0;
 
 #[derive(Debug, Clone, Copy, Default, bytemuck::Zeroable, bytemuck::Pod)]
 #[repr(C)]
@@ -125,6 +125,24 @@ pub struct Filters<'a, 'b> {
     pub encoder: &'a mut wgpu::CommandEncoder,
 }
 
+/// How many times a picture is halved before it is blurred by `sigma` pixels, and by how much it
+/// is blurred then.
+pub fn shrink(sigma: f32) -> (u32, f32) {
+    let mut halvings = 0;
+    let mut scale = 1.0;
+    let mut left = sigma;
+    while left > MAX_SIGMA && halvings < 7 {
+        halvings += 1;
+        scale *= 2.0;
+
+        // Shrinking and enlarging blur a little themselves.
+        let resized = (scale * scale - 1.0) / 12.0 + scale * scale / 6.0;
+        left = ((sigma * sigma - resized).max(0.01)).sqrt() / scale;
+    }
+
+    (halvings, left)
+}
+
 impl Filters<'_, '_> {
     /// Runs `steps` on the top left corner of a target, around whose
     /// `content` a sharp shadow is cut (see [`graphics::filter::shadow_box`]).
@@ -206,19 +224,14 @@ impl Filters<'_, '_> {
             return source;
         }
 
+        let (halvings, left) = shrink(sigma);
+        let scale = (1u32 << halvings) as f32;
         let mut sizes = vec![size];
-        let mut scale = 1.0;
-        let mut left = sigma;
-        while left > MAX_SIGMA && sizes.len() < 8 {
+        for _ in 0..halvings {
             let last = sizes[sizes.len() - 1];
             let half = Size::new(last.width.div_ceil(2), last.height.div_ceil(2));
             source = self.replace(source, last, half, copy(2.0));
             sizes.push(half);
-            scale *= 2.0;
-
-            // Shrinking and enlarging blur a little themselves.
-            let resized = (scale * scale - 1.0) / 12.0 + scale * scale / 6.0;
-            left = ((sigma * sigma - resized).max(0.01)).sqrt() / scale;
         }
 
         let small = sizes[sizes.len() - 1];

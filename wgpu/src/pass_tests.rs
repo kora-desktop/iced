@@ -799,6 +799,11 @@ mod meshes {
     /// The pile again, every shape blurred on its own, as a canvas's filter does.
     #[cfg(feature = "css")]
     fn blurred_pile(renderer: &mut Renderer) {
+        blurs(renderer, [1.0, 0.5]);
+    }
+
+    #[cfg(feature = "css")]
+    fn blurs(renderer: &mut Renderer, sigmas: [f32; 2]) {
         use crate::core::renderer::{Filter, Group};
 
         quad(renderer, screen(), 0.0, Color::from_rgb(0.1, 0.1, 0.12));
@@ -812,7 +817,7 @@ mod meshes {
                 Size::new(12.0, 12.0),
             );
             let group = Group {
-                filters: vec![Filter::Blur(if index % 2 == 0 { 1.0 } else { 0.5 })],
+                filters: vec![Filter::Blur(sigmas[index % 2])],
                 ..Group::default()
             };
             renderer.with_group(bounds, &group, |renderer| {
@@ -837,6 +842,26 @@ mod meshes {
             // The frame, and for each of the two blurs its shapes and the two ways it spreads.
             assert!(passes <= 13, "{passes} passes at {scale}");
             assert!(apart <= 1, "{apart} apart at {scale}");
+        }
+    }
+
+    /// Blurs halved first share a texture too, each on the pixels it is halved on alone.
+    #[cfg(feature = "css")]
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn wide_blurs_are_blurred_together() {
+        for (sigmas, scale) in [([4.2, 2.5], 1), ([2.2, 3.1], 2), ([5.0, 4.0], 2)] {
+            let scene = |renderer: &mut Renderer| blurs(renderer, sigmas);
+            let (passes, apart) = against_kept(scene, scale);
+            let (alone, _) = {
+                let mut renderer = renderer(true);
+                renderer.reset(screen());
+                scene(&mut renderer);
+                frame(&mut renderer, scale)
+            };
+
+            assert!(passes * 2 < alone, "{passes} passes of {alone} at {scale}");
+            assert!(apart <= 1, "{apart} apart for {sigmas:?} at {scale}");
         }
     }
 
