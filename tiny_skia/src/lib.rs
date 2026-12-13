@@ -1587,6 +1587,10 @@ mod opacity_tests;
 mod headless_damage_tests;
 
 #[cfg(test)]
+#[path = "easing_damage_tests.rs"]
+mod easing_damage_tests;
+
+#[cfg(test)]
 #[path = "text_clip_tests.rs"]
 mod text_clip_tests;
 

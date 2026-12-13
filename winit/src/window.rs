@@ -6,6 +6,7 @@ pub use crate::core::window::{Event, Id, RedrawRequest, Settings};
 
 use crate::conversion;
 use crate::core::alignment;
+use crate::core::animation::transition;
 use crate::core::input_method;
 use crate::core::mouse;
 use crate::core::renderer;
@@ -100,6 +101,7 @@ where
                 raw: window,
                 state,
                 exit_on_close_request,
+                frames: transition::Frames::default(),
                 surface: Some(surface),
                 surface_version,
                 surface_errors: SurfaceErrors::default(),
@@ -203,6 +205,8 @@ where
     pub raw: Arc<winit::window::Window>,
     pub state: State<P>,
     pub exit_on_close_request: bool,
+    /// The frames drawn so far, for the transitions of its widgets.
+    pub frames: transition::Frames,
     pub mouse_interaction: mouse::Interaction,
     /// `None` while the app is suspended: Android destroys the native window then.
     pub surface: Option<C::Surface>,

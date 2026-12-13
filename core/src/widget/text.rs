@@ -21,6 +21,7 @@
 //! }
 //! ```
 use crate::alignment;
+use crate::animation::transition::{self, Eased, Key, Look, Motion, Subject};
 use crate::layout;
 use crate::mouse;
 use crate::renderer;
@@ -62,6 +63,7 @@ where
     fragment: text::Fragment<'a>,
     format: Format<Renderer::Font>,
     class: Theme::Class<'a>,
+    key: Option<Key>,
 }
 
 impl<'a, Theme, Renderer> Text<'a, Theme, Renderer>
@@ -75,6 +77,7 @@ where
             fragment: fragment.into_fragment(),
             format: Format::default(),
             class: Theme::default(),
+            key: None,
         }
     }
 
@@ -198,6 +201,15 @@ where
         self
     }
 
+    /// Eases the [`Text`] from one color to the next.
+    ///
+    /// `key` says what the [`Text`] stands for, like the id of the row it names: with another
+    /// key it shows its color at once. An index will not do, see [`Key`].
+    pub fn eased(mut self, key: impl std::hash::Hash) -> Self {
+        self.key = Some(Key::new(key));
+        self
+    }
+
     /// Sets the [`Color`] of the [`Text`].
     pub fn color(self, color: impl Into<Color>) -> Self
     where
@@ -224,6 +236,22 @@ where
     }
 }
 
+/// What a [`Text`] keeps in the tree: its paragraph and the color on its way to the next.
+struct Tracked<P: Paragraph> {
+    plain: State<P>,
+    eased: Eased<Style>,
+}
+
+impl Look for Style {
+    type Status = ();
+
+    fn between(from: &Self, to: &Self, _amount: f32, fill: f32) -> Self {
+        Self {
+            color: Color::lerp_maybe(from.color, to.color, fill),
+        }
+    }
+}
+
 /// The internal state of a [`Text`] widget.
 pub type State<P> = paragraph::Plain<P>;
 
@@ -233,11 +261,14 @@ where
     Renderer: text::Renderer,
 {
     fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<State<Renderer::Paragraph>>()
+        tree::Tag::of::<Tracked<Renderer::Paragraph>>()
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(paragraph::Plain::<Renderer::Paragraph>::default())
+        tree::State::new(Tracked::<Renderer::Paragraph> {
+            plain: State::default(),
+            eased: Eased::default(),
+        })
     }
 
     fn size(&self) -> Size<Length> {
@@ -254,7 +285,10 @@ where
         limits: &layout::Limits,
     ) -> layout::Node {
         layout(
-            tree.state.downcast_mut::<State<Renderer::Paragraph>>(),
+            &mut tree
+                .state
+                .downcast_mut::<Tracked<Renderer::Paragraph>>()
+                .plain,
             renderer,
             limits,
             &self.fragment,
@@ -272,14 +306,28 @@ where
         _cursor_position: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        let state = tree.state.downcast_ref::<State<Renderer::Paragraph>>();
-        let style = theme.style(&self.class);
+        let state = tree.state.downcast_ref::<Tracked<Renderer::Paragraph>>();
+        let mut style = theme.style(&self.class);
+
+        // Without a color of its own there is nothing to ease, and nothing to pay for.
+        if style.color.is_some()
+            && let Some(key) = self
+                .key
+                .or_else(|| transition::key_in_item(self.fragment.as_ref()))
+        {
+            style = state.eased.look(
+                (),
+                |()| style,
+                Subject::at(layout.position()).keyed(Some(key)),
+                Motion::Default,
+            );
+        }
 
         draw(
             renderer,
             defaults,
             layout.bounds(),
-            state.raw(),
+            state.plain.raw(),
             style,
             viewport,
         );
