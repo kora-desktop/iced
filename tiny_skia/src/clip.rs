@@ -3,6 +3,78 @@ use crate::core::Rectangle;
 use crate::core::border::Radius;
 use crate::engine::rounded_rectangle;
 
+/// What cuts a frame that is drawn only in part.
+#[derive(Debug, Clone, Copy)]
+pub struct Damage {
+    /// The part that is drawn, in whole physical pixels.
+    pub part: Rectangle,
+    /// What would clip the content if all of the frame was drawn.
+    pub whole: Rectangle,
+}
+
+impl Damage {
+    /// Runs `draw`, which draws only in `areas`, and puts back what it drew outside the part.
+    ///
+    /// tiny-skia rounds colours differently through a mask, so this is how a shape that a
+    /// full redraw draws without one gets the same pixels.
+    pub fn cut(
+        &self,
+        pixels: &mut tiny_skia::PixmapMut<'_>,
+        areas: &[Rectangle],
+        draw: impl FnOnce(&mut tiny_skia::PixmapMut<'_>),
+    ) {
+        if !areas
+            .iter()
+            .any(|area| area.expand(1.0).intersects(&self.part))
+        {
+            return;
+        }
+        let (width, height) = (pixels.width() as usize, pixels.height() as usize);
+        let column = |x: f32| (x.max(0.0) as usize).min(width);
+        let row = |y: f32| (y.max(0.0) as usize).min(height);
+        let part = Area {
+            left: column(self.part.x),
+            top: row(self.part.y),
+            right: column(self.part.x + self.part.width),
+            bottom: row(self.part.y + self.part.height),
+        };
+
+        let mut runs = Vec::new();
+        let mut kept = Vec::new();
+        for area in areas {
+            // One more pixel around them for the anti-aliased edge.
+            let (left, right) = (
+                column(area.x.floor() - 1.0),
+                column((area.x + area.width).ceil() + 1.0),
+            );
+            let bottom = row((area.y + area.height).ceil() + 1.0);
+            for y in row(area.y.floor() - 1.0)..bottom {
+                let sides = if (part.top..part.bottom).contains(&y) {
+                    [(left, right.min(part.left)), (left.max(part.right), right)]
+                } else {
+                    [(left, right), (0, 0)]
+                };
+                for (from, to) in sides {
+                    if from < to {
+                        let run = (y * width + from) * 4..(y * width + to) * 4;
+                        kept.extend_from_slice(&pixels.data_mut()[run.clone()]);
+                        runs.push(run);
+                    }
+                }
+            }
+        }
+
+        draw(pixels);
+
+        let mut kept = kept.as_slice();
+        for run in runs {
+            let (row, rest) = kept.split_at(run.len());
+            pixels.data_mut()[run].copy_from_slice(row);
+            kept = rest;
+        }
+    }
+}
+
 /// What a clip mask holds, kept next to it from frame to frame.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Held {

@@ -4,8 +4,8 @@ use crate::Renderer;
 use crate::core::renderer::Quad;
 use crate::core::text::{self, Alignment, LineHeight, Shaping, Wrapping};
 use crate::core::{
-    Border, Color, Font, Pixels, Point, Rectangle, Renderer as _, Shadow, Size, Vector, alignment,
-    renderer::Headless as _, text::Renderer as _,
+    Background, Border, Color, Font, Pixels, Point, Rectangle, Renderer as _, Shadow, Size, Vector,
+    alignment, renderer::Headless as _, text::Renderer as _,
 };
 
 const WIDTH: u32 = 96;
@@ -646,4 +646,99 @@ fn a_stroke_beside_a_change_matches_a_full_redraw() {
     }
 
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A quad that the damage cuts is drawn again in the colours it had.
+#[test]
+fn a_rounded_quad_redrawn_in_part_matches_a_full_redraw() {
+    let gray = Color::from_rgb8(0x2B, 0x2D, 0x31);
+    let blue = Color::from_rgb8(0x67, 0x71, 0xF3);
+    let fade = crate::core::gradient::Linear::new(0.7)
+        .add_stop(0.0, blue)
+        .add_stop(1.0, gray);
+    let looks: [(Background, Color, f32); 6] = [
+        (gray.into(), blue, 1.0),
+        (gray.into(), Color::from_rgb8(0x58, 0x65, 0xF2), 1.0),
+        (gray.into(), Color { a: 0.6, ..blue }, 1.0),
+        (blue.into(), gray, 3.0),
+        (Color { a: 0.5, ..blue }.into(), gray, 0.0),
+        (fade.into(), blue, 1.5),
+    ];
+    // All of the width, as it ends on a fraction of a pixel, and cut by its layer.
+    let fields = [
+        (rectangle(0.0, 0.0, WIDTH as f32, 31.0), screen()),
+        (rectangle(3.3, 2.0, 50.0, 27.0), screen()),
+        (
+            rectangle(3.0, 2.0, 50.0, 27.0),
+            rectangle(5.0, 0.0, 30.0, 31.0),
+        ),
+    ];
+    // Each damages a part of the field: from its corner, its left side or inside it.
+    let carets = [
+        rectangle(0.0, 0.0, 40.0, 20.0),
+        rectangle(1.5, 1.5, 1.0, 20.0),
+        rectangle(14.0, 12.0, 4.0, 5.0),
+    ];
+    let mut wrong = Vec::new();
+    for (look, (background, border, width)) in looks.into_iter().enumerate() {
+        for (place, (field, layer)) in fields.into_iter().enumerate() {
+            for radius in [0.0, 2.0, 8.0] {
+                let draw = |renderer: &mut Renderer, caret: Option<Rectangle>| {
+                    renderer.reset(screen());
+                    renderer.with_layer(layer, |renderer| {
+                        renderer.fill_quad(
+                            Quad {
+                                bounds: field,
+                                border: Border::default()
+                                    .rounded(radius)
+                                    .width(width)
+                                    .color(border),
+                                ..Quad::default()
+                            },
+                            background,
+                        );
+                    });
+                    if let Some(bounds) = caret {
+                        renderer.fill_quad(
+                            Quad {
+                                bounds,
+                                ..Quad::default()
+                            },
+                            Color::WHITE,
+                        );
+                    }
+                };
+                for scale in [1.0, 1.25, 1.5, 2.0, 2.67] {
+                    let size = Size::new(
+                        (WIDTH as f32 * scale) as u32,
+                        (HEIGHT as f32 * scale) as u32,
+                    );
+                    let mut fresh = Renderer::new(Font::DEFAULT, Pixels(16.0));
+                    draw(&mut fresh, None);
+                    let whole = fresh.screenshot(size, scale, gray);
+
+                    for (index, caret) in carets.into_iter().enumerate() {
+                        let mut damaged = Renderer::new(Font::DEFAULT, Pixels(16.0));
+                        draw(&mut damaged, Some(caret));
+                        let _ = damaged.screenshot(size, scale, gray);
+                        draw(&mut damaged, None);
+                        let part = damaged.screenshot(size, scale, gray);
+
+                        let furthest = whole.iter().zip(&part).map(|(a, b)| a.abs_diff(*b)).max();
+                        if furthest != Some(0) {
+                            wrong.push(format!(
+                                "look {look}, field {place}, radius {radius}, caret {index}, \
+                                 scale {scale}: {furthest:?} at most"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+}
+
+fn rectangle(x: f32, y: f32, width: f32, height: f32) -> Rectangle {
+    Rectangle::new(Point::new(x, y), Size::new(width, height))
 }
