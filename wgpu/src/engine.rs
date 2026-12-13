@@ -10,6 +10,7 @@ use crate::health::Health;
 use crate::pipeline_cache;
 use crate::primitive;
 use crate::quad;
+use crate::sheet;
 use crate::text;
 use crate::triangle;
 
@@ -161,6 +162,10 @@ impl Engine {
         self.lazy.filter(&self.device, self.format)
     }
 
+    pub(crate) fn sheet_pipeline(&self) -> &sheet::Pipeline {
+        self.lazy.sheet(&self.device, self.format)
+    }
+
     pub(crate) fn group_pipeline(&self) -> &group::Pipeline {
         pipeline_cache::used(pipeline_cache::GROUP);
         self.lazy.group(&self.device, self.format)
@@ -306,6 +311,7 @@ struct Lazy {
     blur: OnceLock<blur::Pipeline>,
     filter: OnceLock<filter::Pipeline>,
     group: OnceLock<group::Pipeline>,
+    sheet: OnceLock<sheet::Pipeline>,
 }
 
 impl Lazy {
@@ -357,6 +363,12 @@ impl Lazy {
     fn group(&self, device: &wgpu::Device, format: wgpu::TextureFormat) -> &group::Pipeline {
         build(&self.group, "group pipeline", device, || {
             group::Pipeline::new(device, format)
+        })
+    }
+
+    fn sheet(&self, device: &wgpu::Device, format: wgpu::TextureFormat) -> &sheet::Pipeline {
+        build(&self.sheet, "sheet pipeline", device, || {
+            sheet::Pipeline::new(device, format)
         })
     }
 

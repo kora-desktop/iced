@@ -50,6 +50,7 @@ mod tests {
             GRADIENT_FADE,
             FILTER,
             GROUP,
+            SHEET,
             IMAGE,
             QUAD_SOLID,
             QUAD_GRADIENT,

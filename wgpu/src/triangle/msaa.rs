@@ -1,4 +1,4 @@
-use crate::core::{Size, Transformation};
+use crate::core::{Rectangle, Size, Transformation};
 use crate::graphics;
 
 use std::num::NonZeroU64;
@@ -16,6 +16,8 @@ pub struct Pipeline {
     /// Targets for meshes drawn on their own while `targets` holds a frame's
     /// meshes drawn ahead (see `State::prerender` in the parent module).
     spare: Arc<RwLock<Option<Targets>>>,
+    /// Where the pages after the main one resolve to.
+    extra: Arc<RwLock<Vec<Resolved>>>,
 }
 
 /// Which pair of targets a pass draws into.
@@ -23,6 +25,9 @@ pub struct Pipeline {
 pub enum Page {
     Main,
     Spare,
+    /// More room for a frame's meshes drawn ahead, drawn on the main targets'
+    /// samples one after another.
+    Extra(usize),
 }
 
 impl Pipeline {
@@ -120,13 +125,50 @@ impl Pipeline {
             sample_count: antialiasing.sample_count(),
             targets: Arc::new(RwLock::new(None)),
             spare: Arc::new(RwLock::new(None)),
+            extra: Arc::new(RwLock::new(Vec::new())),
         }
     }
 
-    fn page(&self, page: Page) -> &Arc<RwLock<Option<Targets>>> {
-        match page {
-            Page::Main => &self.targets,
+    /// What a page draws its samples on, and resolves them to.
+    fn page(&self, page: Page) -> (wgpu::TextureView, Resolved) {
+        let targets = match page {
             Page::Spare => &self.spare,
+            Page::Main | Page::Extra(_) => &self.targets,
+        }
+        .read()
+        .expect("Read MSAA targets");
+        let targets = targets.as_ref().expect("MSAA targets");
+        let resolved = match page {
+            Page::Extra(index) => self.extra.read().expect("Read MSAA pages")[index].clone(),
+            Page::Main | Page::Spare => targets.resolved.clone(),
+        };
+
+        (targets.attachment.clone(), resolved)
+    }
+
+    /// The size of the main targets, and of every page after them.
+    pub fn size(&self) -> Size<u32> {
+        self.targets
+            .read()
+            .expect("Read MSAA targets")
+            .as_ref()
+            .map_or(Size::new(0, 0), |targets| targets.size)
+    }
+
+    /// Keeps `count` pages after the main one, of its size.
+    pub fn extra(&self, device: &wgpu::Device, count: usize) {
+        let size = self.size();
+        let mut extra = self.extra.write().expect("Write MSAA pages");
+
+        extra.retain(|page| page.size == size);
+        extra.truncate(count);
+        while extra.len() < count {
+            extra.push(Resolved::new(
+                device,
+                self.format,
+                &self.texture_layout,
+                size,
+            ));
         }
     }
 
@@ -182,15 +224,14 @@ impl Pipeline {
         page: Page,
         store: wgpu::StoreOp,
     ) -> wgpu::RenderPass<'a> {
-        let targets = self.page(page).read().expect("Read MSAA targets");
-        let targets = targets.as_ref().unwrap();
+        let (attachment, resolved) = self.page(page);
 
         encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("iced_wgpu.triangle.render_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &targets.attachment,
+                view: &attachment,
                 depth_slice: None,
-                resolve_target: Some(&targets.resolve),
+                resolve_target: Some(&resolved.view),
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                     store,
@@ -207,7 +248,14 @@ impl Pipeline {
 #[derive(Debug, Clone)]
 struct Targets {
     attachment: wgpu::TextureView,
-    resolve: wgpu::TextureView,
+    resolved: Resolved,
+    size: Size<u32>,
+}
+
+/// What the samples of a page resolve to.
+#[derive(Debug, Clone)]
+struct Resolved {
+    view: wgpu::TextureView,
     bind_group: wgpu::BindGroup,
     size: Size<u32>,
 }
@@ -238,9 +286,30 @@ impl Targets {
             texture_binding_view_dimension: None,
         });
 
+        let attachment = attachment.create_view(&wgpu::TextureViewDescriptor::default());
+
+        Targets {
+            attachment,
+            resolved: Resolved::new(device, format, texture_layout, size),
+            size,
+        }
+    }
+}
+
+impl Resolved {
+    fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        texture_layout: &wgpu::BindGroupLayout,
+        size: Size<u32>,
+    ) -> Self {
         let resolve = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("iced_wgpu::triangle::msaa resolve target"),
-            size: extent,
+            size: wgpu::Extent3d {
+                width: size.width,
+                height: size.height,
+                depth_or_array_layers: 1,
+            },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -249,8 +318,6 @@ impl Targets {
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
-
-        let attachment = attachment.create_view(&wgpu::TextureViewDescriptor::default());
 
         let resolve = resolve.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -263,9 +330,8 @@ impl Targets {
             }],
         });
 
-        Targets {
-            attachment,
-            resolve,
+        Self {
+            view: resolve,
             bind_group,
             size,
         }
@@ -287,6 +353,8 @@ pub struct State {
     ratio: wgpu::Buffer,
     constants: wgpu::BindGroup,
     last_ratio: Option<Ratio>,
+    /// The size of the frame.
+    frame: Size<u32>,
 }
 
 impl State {
@@ -318,6 +386,7 @@ impl State {
             ratio,
             constants,
             last_ratio: None,
+            frame: Size::new(0, 0),
         }
     }
 
@@ -330,6 +399,7 @@ impl State {
         region_size: Size<u32>,
     ) -> Transformation {
         let targets = pipeline.targets(device, region_size);
+        self.frame = region_size;
 
         let ratio = Ratio {
             u: region_size.width as f32 / targets.size.width as f32,
@@ -352,6 +422,11 @@ impl State {
         Transformation::orthographic(targets.size.width, targets.size.height)
     }
 
+    /// The size of the frame the targets were last prepared for.
+    pub fn frame(&self) -> Size<u32> {
+        self.frame
+    }
+
     /// Makes the spare targets ready for a pass.
     pub fn spare(&self, pipeline: &Pipeline) {
         pipeline.spare(&self.device);
@@ -363,6 +438,7 @@ impl State {
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
         page: Page,
+        extent: Rectangle<u32>,
     ) {
         let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("iced_wgpu::triangle::msaa render pass"),
@@ -381,24 +457,46 @@ impl State {
             multiview_mask: None,
         });
 
-        self.blit(pipeline, &mut render_pass, page);
+        // The target may be smaller than the frame, whose top left corner it is.
+        self.lay_out(&mut render_pass, (0, 0));
+        render_pass.set_scissor_rect(extent.x, extent.y, extent.width, extent.height);
+        self.blit(pipeline, &mut render_pass, page, (0, 0));
     }
 
-    /// Draws the resolved meshes of `page` over the whole viewport of `render_pass`.
-    pub fn blit(&self, pipeline: &Pipeline, render_pass: &mut wgpu::RenderPass<'_>, page: Page) {
+    /// Makes `render_pass` draw as on the whole frame, moved `by` pixels.
+    fn lay_out(&self, render_pass: &mut wgpu::RenderPass<'_>, (x, y): (i32, i32)) {
+        render_pass.set_viewport(
+            x as f32,
+            y as f32,
+            self.frame.width as f32,
+            self.frame.height as f32,
+            0.0,
+            1.0,
+        );
+    }
+
+    /// Draws the resolved meshes of `page` over the whole viewport of
+    /// `render_pass`, moved `by` pixels.
+    pub fn blit(
+        &self,
+        pipeline: &Pipeline,
+        render_pass: &mut wgpu::RenderPass<'_>,
+        page: Page,
+        by: (i32, i32),
+    ) {
+        let (_, resolved) = pipeline.page(page);
+
+        if by != (0, 0) {
+            self.lay_out(render_pass, by);
+        }
+
         render_pass.set_pipeline(&pipeline.raw);
         render_pass.set_bind_group(0, &self.constants, &[]);
-        render_pass.set_bind_group(
-            1,
-            &pipeline
-                .page(page)
-                .read()
-                .expect("Read MSAA targets")
-                .as_ref()
-                .unwrap()
-                .bind_group,
-            &[],
-        );
+        render_pass.set_bind_group(1, &resolved.bind_group, &[]);
         render_pass.draw(0..6, 0..1);
+
+        if by != (0, 0) {
+            self.lay_out(render_pass, (0, 0));
+        }
     }
 }

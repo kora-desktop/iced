@@ -7,7 +7,7 @@ use crate::group::{Compositor, Pool, Target};
 use wgpu::util::DeviceExt;
 
 /// The largest standard deviation blurred at full size, in pixels.
-const MAX_SIGMA: f32 = 4.0;
+pub const MAX_SIGMA: f32 = 4.0;
 
 #[derive(Debug, Clone, Copy, Default, bytemuck::Zeroable, bytemuck::Pod)]
 #[repr(C)]
