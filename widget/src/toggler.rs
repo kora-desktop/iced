@@ -755,4 +755,45 @@ mod tests {
     fn reports_nothing_without_a_label() {
         assert!(texts(Toggler::new(false)).0.is_empty());
     }
+
+    #[test]
+    fn its_knob_slides_across() {
+        use crate::core::Point;
+        use crate::core::time::{Duration, Instant};
+        use std::cell::Cell;
+
+        thread_local! {
+            static NOW: Cell<Option<Instant>> = const { Cell::new(None) };
+        }
+
+        fn held() -> Instant {
+            NOW.get().expect("the clock is held")
+        }
+
+        NOW.set(Some(Instant::now()));
+        transition::set_clock(held);
+        transition::enable(true);
+
+        let mut toggler = Toggler::<bool, Theme, ()>::new(false);
+        toggler.last_status = Some(Status::Active { is_toggled: false });
+        let tree = Tree::new(&toggler as &dyn Widget<bool, Theme, ()>);
+        let mark = |toggler: &Toggler<'_, bool, Theme, ()>| {
+            toggler.look(&tree, &Theme::Dark, Point::ORIGIN).mark
+        };
+        assert_eq!(mark(&toggler), 0.0);
+
+        toggler.is_toggled = true;
+        toggler.last_status = Some(Status::Active { is_toggled: true });
+        assert_eq!(mark(&toggler), 0.0);
+        NOW.set(Some(held() + Duration::from_millis(40)));
+        let halfway = mark(&toggler);
+        NOW.set(Some(held() + Duration::from_secs(1)));
+        let _ = transition::take_frame_request();
+        let settled = mark(&toggler);
+        transition::enable(false);
+
+        assert!(halfway > 0.0 && halfway < 1.0, "{halfway}");
+        assert_eq!(settled, 1.0);
+        assert!(!transition::take_frame_request());
+    }
 }
