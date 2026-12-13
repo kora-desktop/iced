@@ -496,6 +496,24 @@ fn draw_layers(
     }
 }
 
+/// Whether `bounds` reaches into one of the corners that `radius` rounds off `container`.
+fn is_in_a_corner(bounds: Rectangle, container: Rectangle, radius: core::border::Radius) -> bool {
+    let (right, bottom) = (
+        container.x + container.width,
+        container.y + container.height,
+    );
+    let corner = |radius: f32, x: f32, y: f32| {
+        radius > 0.0
+            && bounds.intersects(&Rectangle::new(Point::new(x, y), Size::new(radius, radius)))
+    };
+    let [top_left, top_right, bottom_right, bottom_left] = <[f32; 4]>::from(radius);
+
+    corner(top_left, container.x, container.y)
+        || corner(top_right, right - top_right, container.y)
+        || corner(bottom_right, right - bottom_right, bottom - bottom_right)
+        || corner(bottom_left, container.x, bottom - bottom_left)
+}
+
 /// Draws one layer onto `pixels`, within the damaged bounds; `whole` is what they are in a
 /// full redraw.
 fn draw_layer(
@@ -535,11 +553,16 @@ fn draw_layer(
                             .expand(1.0)
                             .is_within(&layer_bounds)
                 }));
-    if unread {
-    } else if let Some(radius) = rounded_clip {
-        let _ = clip.rounded(physical_bounds, radius * scale_factor, damage_bounds);
-    } else {
-        let _ = clip.rectangle(layer_bounds);
+    // A canvas, a picture or a text leaves the mask cut to itself.
+    let clip_to_layer = |clip: &mut Clip<'_>| {
+        if let Some(radius) = rounded_clip {
+            let _ = clip.rounded(physical_bounds, radius * scale_factor, damage_bounds);
+        } else {
+            let _ = clip.rectangle(layer_bounds);
+        }
+    };
+    if !unread {
+        clip_to_layer(clip);
     }
 
     if let Some((filter, opacity)) = &layer.backdrop {
@@ -628,21 +651,19 @@ fn draw_layer(
                 .filter(|whole| !whole.is_within(&damage_bounds))
                 .unwrap_or(group_bounds);
 
-            let _ = clip.rectangle(group_bounds);
-
             for primitive in group.as_slice() {
                 engine.draw_primitive(
                     primitive,
                     Transformation::scale(scale_factor) * group.transformation(),
                     pixels,
-                    clip.mask(),
+                    clip,
                     group_bounds,
                     whole_bounds,
+                    damage_bounds,
                 );
             }
-
-            let _ = clip.rectangle(layer_bounds);
         }
+        clip_to_layer(clip);
 
         render_span.finish();
     }
@@ -651,12 +672,25 @@ fn draw_layer(
         let render_span = debug::render(debug::Primitive::Image);
 
         for image in &layer.images {
+            // Only a vector picture that its layer cuts, or rounds, reads the mask as it is.
+            let drawn = (image.bounds() * scale_factor).expand(2.0);
+            let is_rounded = matches!(image, graphics::Image::Vector { .. })
+                && rounded_clip.is_some_and(|radius| {
+                    is_in_a_corner(drawn, physical_bounds, radius * scale_factor)
+                });
+            if is_rounded
+                || matches!(image, graphics::Image::Vector { .. })
+                    && !drawn.is_within(&layer_bounds)
+            {
+                clip_to_layer(clip);
+            }
             engine.draw_image(
                 image,
                 Transformation::scale(scale_factor),
                 pixels,
                 clip,
                 layer_bounds,
+                is_rounded,
             );
         }
 
@@ -668,6 +702,9 @@ fn draw_layer(
 
         for group in &layer.text {
             for text in group.as_slice() {
+                if matches!(text, graphics::Text::Raw { .. }) {
+                    clip_to_layer(clip);
+                }
                 engine.draw_text(
                     text,
                     Transformation::scale(scale_factor) * group.transformation(),

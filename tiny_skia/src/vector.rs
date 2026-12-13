@@ -40,26 +40,11 @@ impl Pipeline {
         transform: Transform,
         clip_mask: Option<&tiny_skia::Mask>,
     ) {
-        // Use explicit rasterize_size if provided, otherwise compute from bounds.
-        // This allows SVGs to be rasterized once at a fixed size and GPU-scaled
-        // during animations, avoiding re-rasterization every frame.
-        let size = rasterize_size
-            .map(|s| {
-                Size::new(
-                    (s.width * transform.sx) as u32,
-                    (s.height * transform.sy) as u32,
-                )
-            })
-            .unwrap_or_else(|| {
-                Size::new(
-                    (bounds.width * transform.sx) as u32,
-                    (bounds.height * transform.sy) as u32,
-                )
-            });
+        let drawn = drawn(bounds, rasterize_size, transform);
+        let size = Size::new(drawn.width as u32, drawn.height as u32);
 
         if let Some(image) = self.cache.borrow_mut().draw(handle, color, size) {
-            let x = (bounds.x * transform.sx) as i32;
-            let y = (bounds.y * transform.sy) as i32;
+            let (x, y) = (drawn.x as i32, drawn.y as i32);
 
             // Turned on its center, as the wgpu pipeline turns its quad; an
             // upright image keeps its whole pixels.
@@ -93,6 +78,21 @@ impl Pipeline {
 
     pub fn trim_cache(&mut self) {
         self.cache.borrow_mut().trim();
+    }
+}
+
+/// The whole pixels an upright vector picture in `bounds` is drawn on.
+pub fn drawn(bounds: Rectangle, rasterize_size: Option<Size>, transform: Transform) -> Rectangle {
+    // Use explicit rasterize_size if provided, otherwise compute from bounds.
+    // This allows SVGs to be rasterized once at a fixed size and GPU-scaled
+    // during animations, avoiding re-rasterization every frame.
+    let size = rasterize_size.unwrap_or(bounds.size());
+
+    Rectangle {
+        x: (bounds.x * transform.sx).trunc(),
+        y: (bounds.y * transform.sy).trunc(),
+        width: (size.width * transform.sx).max(0.0).trunc(),
+        height: (size.height * transform.sy).max(0.0).trunc(),
     }
 }
 

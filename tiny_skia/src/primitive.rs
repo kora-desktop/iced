@@ -61,4 +61,36 @@ impl Primitive {
         // A line no wider than a pixel is drawn as a hairline, which inks a pixel to each side.
         (bounds.expand(stroke.width / 2.0 * corner.max(end)) * transformation).expand(1.0)
     }
+
+    /// Returns whether the [`Primitive`] draws inside `clip_bounds` alone, its corners and ends
+    /// measured where [`Self::ink_bounds`] only allows for them.
+    pub fn is_drawn_within(&self, clip_bounds: &Rectangle, transformation: Transformation) -> bool {
+        let bounds = self.visible_bounds();
+
+        let Primitive::Stroke { path, stroke, .. } = self else {
+            return (bounds * transformation).is_within(clip_bounds);
+        };
+        if self.ink_bounds(transformation).is_within(clip_bounds) {
+            return true;
+        }
+        if !(bounds.expand(stroke.width / 2.0) * transformation).is_within(clip_bounds) {
+            return false;
+        }
+        let scale = transformation.scale_factor();
+        if stroke.width * scale <= 1.0 {
+            // A hairline covers the pixels that a line one pixel wide touches.
+            return (bounds * transformation).expand(0.5).is_within(clip_bounds);
+        }
+        path.stroke(stroke, scale).is_some_and(|outline| {
+            let bounds = outline.bounds();
+
+            (Rectangle {
+                x: bounds.x(),
+                y: bounds.y(),
+                width: bounds.width(),
+                height: bounds.height(),
+            } * transformation)
+                .is_within(clip_bounds)
+        })
+    }
 }
