@@ -697,11 +697,7 @@ impl Pipeline {
     }
 
     /// Builds the gradient pipeline ahead of its first use.
-    #[cfg(any(
-        target_os = "android",
-        target_os = "ios",
-        all(test, target_os = "macos")
-    ))]
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn build_gradient(&self) {
         let _ = self.gradient.pipeline();
     }
@@ -1407,7 +1403,9 @@ mod gradient {
                             // Offsets
                             5 => Uint32x4,
                             // Direction
-                            6 => Float32x4
+                            6 => Float32x4,
+                            // Gradient type
+                            7 => Uint32
                         ),
                     })],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),

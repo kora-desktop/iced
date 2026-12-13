@@ -241,7 +241,7 @@ fn a_bordered_quad_is_faded_on_a_texture() {
 }
 
 /// Draws `content` and keeps it as `key`.
-fn capture(renderer: &mut Renderer, key: u64, content: impl FnOnce(&mut Renderer)) {
+fn capture(renderer: &mut Renderer, key: u64, content: impl Fn(&mut Renderer)) {
     renderer.with_cached_draw(key, screen(), content);
 }
 

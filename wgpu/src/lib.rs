@@ -52,6 +52,7 @@ mod direct {
         }
     }
 }
+mod damage;
 mod engine;
 mod filter;
 mod group;
@@ -75,6 +76,8 @@ mod image;
 #[cfg(test)]
 mod blur_tests;
 #[cfg(test)]
+mod damage_tests;
+#[cfg(test)]
 mod ground_tests;
 #[cfg(test)]
 mod health_tests;
@@ -94,6 +97,8 @@ mod opacity_tests;
 mod pass_tests;
 #[cfg(test)]
 mod text_clip_tests;
+#[cfg(test)]
+mod warm_tests;
 
 use buffer::Buffer;
 
@@ -143,6 +148,9 @@ pub struct Renderer {
     /// How many solids the last frame left out for its ground.
     #[cfg(test)]
     ground_skipped: usize,
+    /// Where the last frame was drawn again, when not all of it was.
+    #[cfg(test)]
+    drawn_region: Option<Rectangle>,
     /// How many CSS scopes the quads drawn now are in.
     css: core::css::Only<usize>,
     groups: graphics::opacity::Groups,
@@ -162,8 +170,6 @@ pub struct Renderer {
     overlay_quad: quad::State,
     triangle: triangle::State,
     text: text::State,
-    /// For each layer, around the glyphs its text draws on the frame, as last prepared.
-    text_reach: Vec<Option<Rectangle>>,
     text_viewport: text::Viewport,
 
     #[cfg(any(feature = "svg", feature = "image"))]
@@ -197,6 +203,20 @@ pub struct Renderer {
     offscreen: Option<wgpu::Texture>,
     /// The frame [`Renderer::submit_offscreen`] last handed to the GPU, until it is waited for.
     in_flight: Option<wgpu::SubmissionIndex>,
+    /// What a window's frames are drawn into and copied from, kept while the size stays,
+    /// so a frame draws again only what changed.
+    kept: Option<wgpu::Texture>,
+    /// The kept texture the next frame is drawn into.
+    keep: Option<damage::Target>,
+    /// What the frame in a kept texture was drawn from.
+    history: Option<damage::History>,
+    /// Around where the frame being drawn is drawn again, in physical pixels; all of it
+    /// when `None`.
+    region: Option<Rectangle>,
+    /// The parts of the frame drawn again inside `region`, which do not overlap.
+    parts: Vec<Rectangle>,
+    /// For each layer, around what it draws, in physical pixels: the parts it is drawn in.
+    reach: Vec<Option<Rectangle>>,
 }
 
 /// How many textures a frame draws groups on ahead of itself: each is the size of the frame
@@ -274,6 +294,23 @@ fn mark_post_blur_layers(
     rendered[content.start_layer.min(end)..end].fill(true);
 }
 
+/// An opaque `color` as an 8-bit target stores it. A GPU rounds a color between two levels
+/// one way when it clears to it and the other when it draws it.
+fn stored(color: graphics::color::Packed) -> graphics::color::Packed {
+    let [r, g, b, a] = color.components();
+    if a < 1.0 {
+        return color;
+    }
+    let color = if graphics::color::GAMMA_CORRECTION {
+        Color::from_linear_rgba(r, g, b, 1.0)
+    } else {
+        Color::from_rgb(r, g, b)
+    };
+    let [r, g, b, _] = color.into_rgba8();
+
+    graphics::color::pack(Color::from_rgb8(r, g, b))
+}
+
 impl Renderer {
     pub fn new(engine: Engine, default_font: Font, default_text_size: Pixels) -> Self {
         Self {
@@ -293,7 +330,6 @@ impl Renderer {
             overlay_quad: quad::State::new(),
             triangle: triangle::State::new(&engine.device, &engine.triangle_pipeline),
             text: text::State::new(),
-            text_reach: Vec::new(),
             text_viewport: engine.text_pipeline.create_viewport(&engine.device),
 
             #[cfg(any(feature = "svg", feature = "image"))]
@@ -323,6 +359,12 @@ impl Renderer {
             recall_belt: false,
             offscreen: None,
             in_flight: None,
+            kept: None,
+            keep: None,
+            history: None,
+            region: None,
+            parts: Vec::new(),
+            reach: Vec::new(),
             ground: None,
             #[cfg(test)]
             keep_ground: false,
@@ -330,6 +372,8 @@ impl Renderer {
             keep_groups: false,
             #[cfg(test)]
             ground_skipped: 0,
+            #[cfg(test)]
+            drawn_region: None,
 
             engine,
         }
@@ -349,12 +393,20 @@ impl Renderer {
         self.recall_belt = false;
         self.blur_cache = blur::TextureCache::new();
         self.group_pool = group::Pool::default();
+        self.forget_frame();
+        self.kept = None;
+        self.offscreen = None;
         self.staging_belt =
             wgpu::util::StagingBelt::new(self.engine.device.clone(), buffer::MAX_WRITE_SIZE as u64);
         self.engine.trim();
 
         #[cfg(any(feature = "svg", feature = "image"))]
         self.image_cache.borrow_mut().trim();
+    }
+
+    /// Draws the next frame whole: the last one may not have reached the kept texture.
+    pub(crate) fn forget_frame(&mut self) {
+        self.history = None;
     }
 
     /// Scales each primitive of a group that held a backdrop and so could not
@@ -407,7 +459,43 @@ impl Renderer {
                     label: Some("iced_wgpu encoder"),
                 });
 
-        self.prepare(&mut encoder, viewport);
+        let keep = self.keep.take();
+        if keep == Some(damage::Target::Window) {
+            self.keep_window_texture(target_texture.expect("Window frame"));
+        }
+
+        self.prepare(&mut encoder, viewport, keep, clear_color);
+        #[cfg(test)]
+        {
+            self.drawn_region = self.region;
+        }
+
+        // Nothing changed: the kept texture holds this frame already.
+        if self
+            .region
+            .is_some_and(|region| region.width < 1.0 || region.height < 1.0)
+        {
+            if keep == Some(damage::Target::Window) {
+                self.copy_kept(&mut encoder, target_texture.expect("Window frame"));
+            }
+            self.region = None;
+            self.trim_frame();
+            return encoder;
+        }
+
+        // A frame kept for the next one is drawn into the kept texture, and copied onto
+        // the window's.
+        let window = (keep == Some(damage::Target::Window) && self.history.is_some())
+            .then(|| self.kept.clone())
+            .flatten();
+        let window_view = window
+            .as_ref()
+            .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()));
+        let window_frame = target_texture;
+        let (target, target_texture) = match (&window, &window_view) {
+            (Some(texture), Some(view)) => (view, Some(texture)),
+            _ => (target, target_texture),
+        };
 
         // Platform-specific blur handling:
         // - Native: render to swapchain, copy from swapchain, blur (COPY_SRC supported)
@@ -446,10 +534,61 @@ impl Renderer {
         #[cfg(target_arch = "wasm32")]
         self.apply_gradient_fades(&mut encoder, target, viewport);
 
+        if window.is_some() {
+            self.copy_kept(&mut encoder, window_frame.expect("Window frame"));
+        }
+        self.region = None;
+        self.trim_frame();
+
+        encoder
+    }
+
+    /// Keeps a texture like the window's `frame` to draw its frames into.
+    fn keep_window_texture(&mut self, frame: &wgpu::Texture) {
+        if self
+            .kept
+            .as_ref()
+            .is_some_and(|kept| kept.size() == frame.size() && kept.format() == frame.format())
+        {
+            return;
+        }
+
+        self.kept = Some(self.engine.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("iced_wgpu.kept_frame"),
+            size: frame.size(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: frame.format(),
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        }));
+        self.history = None;
+    }
+
+    /// Copies the kept frame onto the window's.
+    fn copy_kept(&self, encoder: &mut wgpu::CommandEncoder, frame: &wgpu::Texture) {
+        if let Some(kept) = &self.kept {
+            encoder.copy_texture_to_texture(
+                kept.as_image_copy(),
+                frame.as_image_copy(),
+                frame.size(),
+            );
+        }
+    }
+
+    fn trim_frame(&mut self) {
         self.quad.trim();
         self.overlay_quad.trim();
         self.triangle.trim();
         self.text.trim();
+        // What was left out is drawn once there is room, though it did not change.
+        if self.text.take_overflowed() {
+            self.forget_frame();
+        }
 
         // TODO: Provide window id (?)
         self.engine.trim();
@@ -459,8 +598,6 @@ impl Renderer {
             self.image.trim();
             self.image_cache.borrow_mut().trim();
         }
-
-        encoder
     }
 
     pub fn present(
@@ -507,6 +644,14 @@ impl Renderer {
         frame_texture: &wgpu::Texture,
         viewport: &Viewport,
     ) -> wgpu::CommandBuffer {
+        // A window frame is drawn apart when it can be copied onto the window's.
+        if !cfg!(target_arch = "wasm32")
+            && frame_texture
+                .usage()
+                .contains(wgpu::TextureUsages::COPY_DST)
+        {
+            self.keep = Some(damage::Target::Window);
+        }
         let encoder = self.draw(clear_color, frame, Some(frame_texture), viewport);
 
         self.staging_belt.finish();
@@ -554,21 +699,25 @@ impl Renderer {
         };
         let texture = match self.offscreen.take() {
             Some(texture) if texture.size() == extent => texture,
-            _ => self.engine.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("iced_wgpu.offscreen.render_texture"),
-                size: extent,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: self.engine.format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            }),
+            _ => {
+                self.history = None;
+                self.engine.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("iced_wgpu.offscreen.render_texture"),
+                    size: extent,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: self.engine.format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                })
+            }
         };
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.keep = Some(damage::Target::Offscreen);
         let encoder = self.draw(Some(background_color), &view, Some(&texture), viewport);
 
         self.staging_belt.finish();
@@ -577,6 +726,13 @@ impl Renderer {
 
         self.in_flight = index;
         self.offscreen = Some(texture);
+    }
+
+    /// [`screenshot`](Self::screenshot), drawn into the texture kept between frames as
+    /// [`render_offscreen`](Self::render_offscreen) does: only what changed is drawn again.
+    fn screenshot_kept(&mut self, viewport: &Viewport, background_color: Color) -> Vec<u8> {
+        self.keep = Some(damage::Target::Offscreen);
+        self.screenshot(viewport, background_color)
     }
 
     /// Renders the current surface to an offscreen buffer.
@@ -630,19 +786,33 @@ impl Renderer {
             depth_or_array_layers: 1,
         };
 
-        let texture = self.engine.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("iced_wgpu.offscreen.source_texture"),
-            size: texture_extent,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: self.engine.format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | frame_usage,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
+        // Tests read back what drawing into the kept texture left there.
+        let kept = self.keep == Some(damage::Target::Offscreen);
+        let reused = kept
+            .then(|| self.offscreen.take())
+            .flatten()
+            .filter(|texture| texture.size() == texture_extent);
+        if kept && reused.is_none() {
+            self.history = None;
+        }
+        let texture = reused.unwrap_or_else(|| {
+            self.engine.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("iced_wgpu.offscreen.source_texture"),
+                size: texture_extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.engine.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | frame_usage,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
         });
+        if kept {
+            self.offscreen = Some(texture.clone());
+        }
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -729,8 +899,23 @@ impl Renderer {
             })
     }
 
-    fn prepare(&mut self, encoder: &mut wgpu::CommandEncoder, viewport: &Viewport) {
+    fn prepare(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        viewport: &Viewport,
+        keep: Option<damage::Target>,
+        background: Option<Color>,
+    ) {
         let scale_factor = viewport.scale_factor();
+
+        // The same text can draw other glyphs now.
+        if self.text.follow_fonts() {
+            self.forget_frame();
+            #[cfg(feature = "css")]
+            {
+                self.outline_text = graphics::text::Cache::new();
+            }
+        }
 
         self.text_viewport
             .update(&self.engine.queue, viewport.physical_size());
@@ -783,14 +968,34 @@ impl Renderer {
 
         let warps = self.warps(tracks_layers, viewport);
 
-        self.text_reach.clear();
-        self.text_reach.resize(self.layers.as_slice().len(), None);
+        self.region = None;
+        if let Some(target) = keep {
+            let plain = !tracks_layers
+                && warps.iter().all(Option::is_none)
+                && self.groups.regions().is_empty()
+                && !self.groups.blends_frame()
+                && self.layers.iter().all(|layer| layer.primitives.is_empty());
+            if plain {
+                match self.damaged(target, viewport, background) {
+                    Some(parts) => {
+                        self.region = Some(damage::union(&parts));
+                        self.parts = parts;
+                    }
+                    None => self.parts.clear(),
+                }
+            } else {
+                self.history = None;
+            }
+        }
+        let physical_bounds = self.region.unwrap_or(physical_bounds);
 
         for (index, layer) in self.layers.iter().enumerate() {
             let clip_bounds = layer.bounds * scale_factor;
 
             if index == 0 {
-                self.ground = (layer.bounds_radius.is_none()
+                // Drawn again in part, the first layer's ground is drawn as it is.
+                self.ground = (self.region.is_none()
+                    && layer.bounds_radius.is_none()
                     && !self.keeps_ground()
                     && warps.first().is_none_or(Option::is_none)
                     // The scissor the layer is drawn with is the whole frame.
@@ -917,7 +1122,7 @@ impl Renderer {
             if !layer.text.is_empty() {
                 let prepare_span = debug::prepare(debug::Primitive::Text);
 
-                self.text_reach[index] = self.text.prepare(
+                self.text.prepare(
                     &self.engine.text_pipeline,
                     &self.engine.device,
                     &self.engine.queue,
@@ -926,6 +1131,7 @@ impl Renderer {
                     &layer.text,
                     layer.bounds,
                     Transformation::scale(scale_factor),
+                    self.region,
                 );
 
                 prepare_span.finish();
@@ -949,6 +1155,106 @@ impl Renderer {
                 prepare_span.finish();
             }
         }
+    }
+
+    /// The parts of this frame, drawn into the kept texture `target`, that differ from the
+    /// frame it holds, in physical pixels; `None` when all of it is drawn. Keeps this frame's
+    /// layers to compare the next one with.
+    fn damaged(
+        &mut self,
+        target: damage::Target,
+        viewport: &Viewport,
+        background: Option<Color>,
+    ) -> Option<Vec<Rectangle>> {
+        let key = damage::Key {
+            target,
+            size: viewport.physical_size(),
+            scale_factor: viewport.scale_factor(),
+            background,
+        };
+        let scale_factor = viewport.scale_factor();
+        let mut underlay = None;
+        let previous = self.history.take().filter(|history| history.key == key);
+        let layers = self.layers.as_slice();
+
+        let shots: Vec<_> = layers
+            .iter()
+            .enumerate()
+            .map(|(index, layer)| {
+                let before = previous
+                    .as_ref()
+                    .and_then(|previous| previous.layers.get(index));
+                damage::Shot::of(layer, before, &mut self.text, scale_factor)
+            })
+            .collect();
+
+        let parts = previous.as_ref().and_then(|previous| {
+            damage::parts(
+                &damage::diff(&previous.layers, &shots),
+                scale_factor,
+                viewport.physical_size(),
+            )
+        });
+
+        let parts = parts.and_then(|parts| {
+            let union = damage::union(&parts);
+            if parts.is_empty() {
+                return Some(parts);
+            }
+
+            // What is drawn again is cleared by the first layer's ground, drawn into it, or
+            // by an opaque background drawn under it.
+            let first = layers.first()?;
+            let covers = first.bounds_radius.is_none()
+                && union
+                    .intersection(&(first.bounds * scale_factor))
+                    .and_then(Rectangle::snap)
+                    == union.snap();
+            if !covers {
+                return None;
+            }
+            if first.quads.ground(scale_factor, union).is_none() {
+                underlay = Some(background.filter(|color| color.a >= 1.0)?);
+            }
+
+            // Meshes are drawn once per layer, through all the parts.
+            let meshes = layers.iter().any(|layer| {
+                !layer.triangles.is_empty() && (layer.bounds * scale_factor).intersects(&union)
+            });
+            if meshes && parts.len() > 1 {
+                return (union.area()
+                    <= viewport.physical_size().width as f32
+                        * viewport.physical_size().height as f32
+                        / 2.0)
+                    .then(|| vec![union]);
+            }
+
+            Some(parts)
+        });
+
+        self.reach = shots
+            .iter()
+            .map(|shot| shot.reach.map(|reach| reach * scale_factor))
+            .collect();
+        self.history = Some(damage::History { key, layers: shots });
+        if parts.is_some()
+            && let Some(first) = self.layers.as_mut_slice().first_mut()
+        {
+            let frame = Rectangle::from(Rectangle::with_size(viewport.physical_size()));
+            first.quads.store_ground(scale_factor, frame);
+        }
+        if let Some(color) = underlay.filter(|_| parts.is_some())
+            && let Some(first) = self.layers.as_mut_slice().first_mut()
+        {
+            first
+                .quads
+                .underlay(color, Rectangle::with_size(viewport.logical_size()));
+            if let Some(reach) = self.reach.first_mut() {
+                *reach = Some(Rectangle::with_size(viewport.logical_size()) * scale_factor);
+            }
+        }
+
+        parts
     }
 
     fn keeps_ground(&self) -> bool {
@@ -1050,10 +1356,10 @@ impl Renderer {
                 .intersection(&(layer.bounds * scale_factor))
                 .and_then(Rectangle::snap)
         };
-        let text_reach = &self.text_reach;
+        let state = &mut self.text;
         // Where a layer draws on the frame: around its quads' boxes, its glyphs and its
         // pictures, with two pixels more each side for their snapped and smoothed edges.
-        let reach = |(index, layer): (usize, &Layer)| {
+        let mut reach = |layer: &Layer| {
             let clip = layer.bounds * scale_factor;
             // A quad with a shadow, or a panel, says no box.
             let quads = [&layer.quads, &layer.overlay_quads]
@@ -1065,12 +1371,13 @@ impl Renderer {
                 .iter()
                 .filter_map(graphics::Image::visible_bounds)
                 .map(|bounds| Some(bounds * scale_factor));
-            // Prepared text knows where its glyphs land, if they land anywhere.
-            let text = match text_reach.get(index) {
-                _ if layer.text.is_empty() => None,
-                Some(glyphs) => glyphs.map(Some),
-                None => Some(None),
-            };
+            let text: Vec<_> = layer
+                .text
+                .iter()
+                .flat_map(|item| state.inks(item, scale_factor, |_, _| None))
+                .flatten()
+                .map(|ink| Some(ink * scale_factor))
+                .collect();
 
             let drawn =
                 quads
@@ -1102,16 +1409,14 @@ impl Renderer {
             let shown = region.opacity > 0.0 || region.stretch.is_some();
             let extent = layers[region.start..region.end]
                 .iter()
-                .enumerate()
-                .map(|(index, layer)| (region.start + index, layer))
-                .filter(|(_, layer)| {
+                .filter(|layer| {
                     !(layer.quads.is_empty()
                         && layer.overlay_quads.is_empty()
                         && layer.text.is_empty()
                         && layer.images.is_empty())
                 })
-                .filter(|(_, layer)| on_frame(layer).is_some())
-                .filter_map(reach)
+                .filter(|layer| on_frame(layer).is_some())
+                .filter_map(&mut reach)
                 .filter_map(Rectangle::snap)
                 .map(Rectangle::<f32>::from)
                 .reduce(|extent, layer| extent.union(&layer))
@@ -1408,8 +1713,12 @@ impl Renderer {
         let mut image_layer = 0;
 
         let scale_factor = viewport.scale_factor();
-        let physical_bounds =
-            Rectangle::<f32>::from(Rectangle::with_size(viewport.physical_size()));
+        // Drawn again in part, everything is clipped to what is.
+        let physical_bounds = self
+            .region
+            .unwrap_or(Rectangle::<f32>::from(Rectangle::with_size(
+                viewport.physical_size(),
+            )));
 
         let scale = Transformation::scale(scale_factor);
 
@@ -1483,17 +1792,20 @@ impl Renderer {
 
         #[cfg(test)]
         pass_tests::began();
-        let mut render_pass =
-            ManuallyDrop::new(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut render_pass = ManuallyDrop::new(
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("iced_wgpu render pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: frame,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: match ground_color.or(clear_color.map(graphics::color::pack)) {
+                        load: match ground_color
+                            .or(clear_color.map(graphics::color::pack))
+                            .filter(|_| self.region.is_none())
+                        {
                             Some(background_color) => wgpu::LoadOp::Clear({
-                                let [r, g, b, a] = background_color.components();
+                                let [r, g, b, a] = stored(background_color).components();
 
                                 wgpu::Color {
                                     r: f64::from(r * a),
@@ -1511,7 +1823,8 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
-            }));
+            }),
+        );
 
         // Use index-based loop so we can call &mut self methods for gradient
         // fade compositing between layers without borrow conflicts.
@@ -1795,17 +2108,32 @@ impl Renderer {
                 continue;
             }
             let scissor_rect = groups.clip(scissor_rect);
+            // Drawn again in parts, the layer is drawn into each part it reaches.
+            let scissors: Vec<Rectangle<u32>> = if self.region.is_some() {
+                let reach = self.reach.get(layer_index).copied().flatten();
+                self.parts
+                    .iter()
+                    .filter_map(|part| part.intersection(&physical_bounds))
+                    .filter(|part| reach.is_some_and(|reach| reach.intersects(part)))
+                    .filter_map(Rectangle::snap)
+                    .map(|part| groups.clip(part))
+                    .collect()
+            } else {
+                vec![scissor_rect]
+            };
 
             if !layer.quads.is_empty() {
                 let render_span = debug::render(debug::Primitive::Quad);
-                self.quad.render(
-                    &self.engine.quad_pipeline,
-                    quad_layer,
-                    scissor_rect,
-                    &layer.quads,
-                    if layer_index == 0 { ground_solids } else { 0 },
-                    &mut render_pass,
-                );
+                for scissor_rect in &scissors {
+                    self.quad.render(
+                        &self.engine.quad_pipeline,
+                        quad_layer,
+                        *scissor_rect,
+                        &layer.quads,
+                        if layer_index == 0 { ground_solids } else { 0 },
+                        &mut render_pass,
+                    );
+                }
                 render_span.finish();
 
                 quad_layer += 1;
@@ -1954,12 +2282,14 @@ impl Renderer {
             #[cfg(any(feature = "svg", feature = "image"))]
             if !layer.images.is_empty() {
                 let render_span = debug::render(debug::Primitive::Image);
-                self.image.render(
-                    &self.engine.image_pipeline,
-                    image_layer,
-                    scissor_rect,
-                    &mut render_pass,
-                );
+                for scissor_rect in &scissors {
+                    self.image.render(
+                        &self.engine.image_pipeline,
+                        image_layer,
+                        *scissor_rect,
+                        &mut render_pass,
+                    );
+                }
                 render_span.finish();
 
                 image_layer += 1;
@@ -1967,14 +2297,22 @@ impl Renderer {
 
             if !layer.text.is_empty() {
                 let render_span = debug::render(debug::Primitive::Text);
-                text_layer += self.text.render(
-                    &self.engine.text_pipeline,
-                    &self.text_viewport,
-                    text_layer,
-                    &layer.text,
-                    scissor_rect,
-                    &mut render_pass,
-                );
+                let mut drawn = layer
+                    .text
+                    .iter()
+                    .filter(|item| matches!(item, text::Item::Group { .. }))
+                    .count();
+                for scissor_rect in &scissors {
+                    drawn = self.text.render(
+                        &self.engine.text_pipeline,
+                        &self.text_viewport,
+                        text_layer,
+                        &layer.text,
+                        *scissor_rect,
+                        &mut render_pass,
+                    );
+                }
+                text_layer += drawn;
                 render_span.finish();
             }
 
@@ -1982,14 +2320,16 @@ impl Renderer {
             // render after the glyphs so they are not occluded by them.
             if !layer.overlay_quads.is_empty() {
                 let render_span = debug::render(debug::Primitive::Quad);
-                self.overlay_quad.render(
-                    &self.engine.quad_pipeline,
-                    overlay_quad_layer,
-                    scissor_rect,
-                    &layer.overlay_quads,
-                    0,
-                    &mut render_pass,
-                );
+                for scissor_rect in &scissors {
+                    self.overlay_quad.render(
+                        &self.engine.quad_pipeline,
+                        overlay_quad_layer,
+                        *scissor_rect,
+                        &layer.overlay_quads,
+                        0,
+                        &mut render_pass,
+                    );
+                }
                 render_span.finish();
 
                 overlay_quad_layer += 1;
@@ -3819,12 +4159,13 @@ impl core::Renderer for Renderer {
         self.start_layer(bounds);
     }
 
-    fn end_cached_draw(&mut self) {
+    fn end_cached_draw(&mut self) -> bool {
         // Pop the clip layer we pushed in start_cached_draw
         self.end_layer();
         self.layers.flush();
         let layer_count = self.layers.active_count();
         self.cached_draw_state.end(layer_count);
+        true
     }
 
     fn draw_cached(&mut self, key: u64, bounds: Rectangle, opacity: f32) {
@@ -4267,7 +4608,8 @@ impl renderer::Headless for Renderer {
         scale_factor: f32,
         background_color: Color,
     ) -> Vec<u8> {
-        self.screenshot(
+        // A headless renderer draws frame after frame, as a window does.
+        self.screenshot_kept(
             &Viewport::with_physical_size(size, scale_factor),
             background_color,
         )

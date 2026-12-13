@@ -1,6 +1,7 @@
 //! Draw text.
 pub mod cache;
 pub mod editor;
+mod ink;
 pub mod paragraph;
 mod wrap;
 
@@ -118,18 +119,8 @@ impl Text {
                 clip_bounds,
                 ..
             } => {
-                // Its position is the anchor it is aligned on, not its top left corner.
-                let x = match align_x {
-                    Alignment::Default | Alignment::Left | Alignment::Justified => bounds.x,
-                    Alignment::Center => bounds.x - bounds.width / 2.0,
-                    Alignment::Right => bounds.x - bounds.width,
-                };
-                let y = match align_y {
-                    alignment::Vertical::Top => bounds.y,
-                    alignment::Vertical::Center => bounds.y - bounds.height / 2.0,
-                    alignment::Vertical::Bottom => bounds.y - bounds.height,
-                };
-                Rectangle::new(Point::new(x, y), bounds.size()).intersection(clip_bounds)
+                let position = anchored(bounds.position(), bounds.size(), *align_x, *align_y);
+                Rectangle::new(position, bounds.size()).intersection(clip_bounds)
             }
             Text::Raw { raw, .. } => Some(raw.clip_bounds),
         }
@@ -172,18 +163,118 @@ impl Text {
                 letter_spacing: *letter_spacing,
             },
         );
-        let Size { width, height } = entry.min_bounds;
-        let x = match align_x {
-            Alignment::Default | Alignment::Left | Alignment::Justified => bounds.x,
-            Alignment::Center => bounds.x - width / 2.0,
-            Alignment::Right => bounds.x - width,
-        };
-        let y = match align_y {
-            alignment::Vertical::Top => bounds.y,
-            alignment::Vertical::Center => bounds.y - height / 2.0,
-            alignment::Vertical::Bottom => bounds.y - height,
-        };
-        Rectangle::new(Point::new(x, y), entry.min_bounds).intersection(clip_bounds)
+        let position = anchored(bounds.position(), entry.min_bounds, *align_x, *align_y);
+        Rectangle::new(position, entry.min_bounds).intersection(clip_bounds)
+    }
+
+    /// Around every pixel the [`Text`] draws, where `transformation` leads to device pixels:
+    /// its glyphs, however far they reach past its lines and its box, inside its clip.
+    /// `None` when it draws nothing. A cached text is laid out with `cache`, as to draw it.
+    pub fn ink(&self, cache: &mut Cache, transformation: Transformation) -> Option<Rectangle> {
+        use crate::core::text::{Editor as _, Paragraph as _};
+
+        match self {
+            Text::Paragraph {
+                paragraph,
+                position,
+                clip_bounds,
+                transformation: own,
+                ..
+            } => {
+                let paragraph = paragraph.upgrade()?;
+                let (position, scale) = placed(
+                    paragraph.buffer(),
+                    *position,
+                    paragraph.hint_factor(),
+                    paragraph.layout_scale().is_some(),
+                    *own,
+                    transformation,
+                );
+
+                ink::drawn(
+                    paragraph.ink()?,
+                    position,
+                    scale,
+                    *clip_bounds * *own * transformation,
+                )
+            }
+            Text::Editor {
+                editor,
+                position,
+                clip_bounds,
+                transformation: own,
+                ..
+            } => {
+                let editor = editor.upgrade()?;
+                let (position, scale) = placed(
+                    editor.buffer(),
+                    *position,
+                    editor.hint_factor(),
+                    false,
+                    *own,
+                    transformation,
+                );
+
+                ink::drawn(
+                    editor.ink()?,
+                    position,
+                    scale,
+                    *clip_bounds * *own * transformation,
+                )
+            }
+            Text::Cached {
+                content,
+                bounds,
+                size,
+                line_height,
+                font,
+                align_x,
+                align_y,
+                shaping,
+                wrapping,
+                ellipsis,
+                letter_spacing,
+                clip_bounds,
+                ..
+            } => {
+                let mut font_system = font_system().write().expect("Write font system");
+                let (_, entry) = cache.allocate(
+                    font_system.raw(),
+                    cache::Key {
+                        content,
+                        size: f32::from(*size),
+                        line_height: f32::from(*line_height),
+                        font: *font,
+                        bounds: bounds.size(),
+                        shaping: *shaping,
+                        align_x: *align_x,
+                        wrapping: *wrapping,
+                        ellipsis: *ellipsis,
+                        letter_spacing: *letter_spacing,
+                    },
+                );
+                let (position, scale) = placed(
+                    &entry.buffer,
+                    anchored(bounds.position(), entry.min_bounds, *align_x, *align_y),
+                    None,
+                    false,
+                    Transformation::IDENTITY,
+                    transformation,
+                );
+
+                ink::drawn(
+                    entry.ink(&mut font_system)?,
+                    position,
+                    scale,
+                    *clip_bounds * transformation,
+                )
+            }
+            // Its buffer is measured by whoever holds it, and its clip is the box it gave.
+            Text::Raw {
+                raw,
+                transformation: own,
+            } => Some((raw.clip_bounds * *own * transformation).expand(1.0)),
+        }
     }
 }
 
@@ -286,6 +377,7 @@ pub fn font_system() -> &'static RwLock<FontSystem> {
             loaded_fonts: HashSet::new(),
             version: Version::default(),
             system_fonts,
+            inks: ink::Inks::default(),
         })
     })
 }
@@ -406,12 +498,18 @@ pub struct FontSystem {
     loaded_fonts: HashSet<usize>,
     version: Version,
     system_fonts: bool,
+    inks: ink::Inks,
 }
 
 impl FontSystem {
     /// Returns the raw [`cosmic_text::FontSystem`].
     pub fn raw(&mut self) -> &mut cosmic_text::FontSystem {
         &mut self.raw
+    }
+
+    /// Around everything `buffer` draws, in its own units from its top left corner.
+    fn ink(&mut self, buffer: &cosmic_text::Buffer) -> Option<Rectangle> {
+        self.inks.around(&mut self.raw, buffer)
     }
 
     /// Loads a font from its bytes.
@@ -518,6 +616,61 @@ pub fn measure(buffer: &cosmic_text::Buffer) -> (Size, bool) {
             });
 
     (Size::new(width, height), has_rtl)
+}
+
+/// The top left corner of a text of `size` hung off `anchor` as it is aligned.
+pub fn anchored(
+    anchor: Point,
+    size: Size,
+    align_x: Alignment,
+    align_y: alignment::Vertical,
+) -> Point {
+    let x = match align_x {
+        Alignment::Default | Alignment::Left | Alignment::Justified => anchor.x,
+        Alignment::Center => anchor.x - size.width / 2.0,
+        Alignment::Right => anchor.x - size.width,
+    };
+    let y = match align_y {
+        alignment::Vertical::Top => anchor.y,
+        alignment::Vertical::Center => anchor.y - size.height / 2.0,
+        alignment::Vertical::Bottom => anchor.y - size.height,
+    };
+
+    Point::new(x, y)
+}
+
+/// Where the glyphs of a `buffer` at `position` are drawn from, in device pixels, and how
+/// many device pixels a buffer unit is. `own` is the text's transformation, and `outer` the
+/// one from there to device pixels.
+pub fn placed(
+    buffer: &cosmic_text::Buffer,
+    position: Point,
+    hint_factor: Option<f32>,
+    browser: bool,
+    own: Transformation,
+    outer: Transformation,
+) -> (Point, f32) {
+    let mut position = position * own * outer;
+    let mut scale = own.scale_factor() * outer.scale_factor();
+
+    if let Some(hint_factor) = hint_factor {
+        let font_size = (buffer.metrics().font_size / hint_factor).round() as u32;
+
+        position.x = position.x.round()
+            // This is a hack! Empirically and cluelessly derived
+            // It tries to nudge hinted text to improve rasterization
+            + if font_size.is_multiple_of(2) {
+                0.25
+            } else if font_size.is_multiple_of(5) {
+                -0.45 // Deliberately avoid 0.5 to circumvent erratic rounding due to floating precision errors
+            } else {
+                -0.25
+            };
+
+        scale /= hint_factor;
+    }
+
+    (snap_baseline(buffer, position, scale, browser), scale)
 }
 
 /// Moves a [`cosmic_text::Buffer`]'s physical `position` so its first baseline lands on

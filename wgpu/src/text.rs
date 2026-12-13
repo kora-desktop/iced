@@ -1,10 +1,8 @@
-use crate::core::alignment;
-use crate::core::text::Alignment;
-use crate::core::{Point, Rectangle, Size, Transformation};
+use crate::core::{Rectangle, Size, Transformation};
 use crate::graphics::cache;
 use crate::graphics::color;
 use crate::graphics::text::cache::{self as text_cache, Cache as BufferCache};
-use crate::graphics::text::{Editor, Paragraph, font_system, to_color};
+use crate::graphics::text::{Editor, Paragraph, Version, anchored, font_system, placed, to_color};
 
 use rustc_hash::FxHashMap;
 use std::collections::hash_map;
@@ -21,7 +19,7 @@ const COLOR_MODE: cryoglyph::ColorMode = if color::GAMMA_CORRECTION {
 
 pub type Batch = Vec<Item>;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Item {
     Group {
         transformation: Transformation,
@@ -33,23 +31,28 @@ pub enum Item {
     },
 }
 
-#[cfg(feature = "css")]
 impl Item {
-    /// Around the text this item lays out, measured with `cache`.
-    pub fn bounds(&self, cache: &mut BufferCache) -> Option<Rectangle> {
-        let (transformation, text) = match self {
+    /// Its texts, and the transformation they are all drawn under.
+    pub fn texts(&self) -> (Transformation, &[Text]) {
+        match self {
             Self::Group {
                 transformation,
                 text,
-            } => (transformation, text.as_slice()),
+            } => (*transformation, text),
             Self::Cached {
                 transformation,
                 cache,
-            } => (transformation, &cache.text[..]),
-        };
+            } => (*transformation, cache.text()),
+        }
+    }
+
+    /// Around the text this item lays out, measured with `cache`.
+    #[cfg(feature = "css")]
+    pub fn bounds(&self, cache: &mut BufferCache) -> Option<Rectangle> {
+        let (transformation, text) = self.texts();
         text.iter()
             .filter_map(|text| text.laid_out(cache))
-            .map(|bounds| bounds * *transformation)
+            .map(|bounds| bounds * transformation)
             .reduce(|a, b| a.union(&b))
     }
 }
@@ -81,6 +84,15 @@ impl Cache {
         })
     }
 
+    /// Whether `other` is this cache with the same text.
+    pub fn same(&self, other: &Self) -> bool {
+        self.id == other.id && self.version == other.version
+    }
+
+    pub fn text(&self) -> &[Text] {
+        &self.text
+    }
+
     pub fn update(&mut self, text: Vec<Text>) {
         if self.text.is_empty() && text.is_empty() {
             return;
@@ -99,7 +111,6 @@ struct Upload {
     group_version: usize,
     text: sync::Weak<[Text]>,
     _atlas: sync::Weak<()>,
-    reach: Option<Rectangle>,
 }
 
 #[derive(Default)]
@@ -138,8 +149,9 @@ impl Storage {
         cache: &Cache,
         new_transformation: Transformation,
         bounds: Rectangle,
-    ) -> Option<Rectangle> {
+    ) -> Result<(), cryoglyph::PrepareError> {
         let group_count = self.groups.len();
+        let mut result = Ok(());
 
         let group = self.groups.entry(cache.group).or_insert_with(|| {
             log::debug!(
@@ -166,10 +178,8 @@ impl Storage {
                     || upload.group_version != group.version
                     || upload.transformation != new_transformation
                 {
-                    upload.reach = if cache.text.is_empty() {
-                        None
-                    } else {
-                        prepare(
+                    if !cache.text.is_empty() {
+                        result = prepare(
                             device,
                             queue,
                             viewport,
@@ -180,9 +190,9 @@ impl Storage {
                             &cache.text,
                             bounds,
                             new_transformation,
-                        )
-                        .1
-                    };
+                            None,
+                        );
+                    }
 
                     // Only trim if glyphs have changed
                     group.should_trim = group.should_trim || upload.version != cache.version;
@@ -194,8 +204,6 @@ impl Storage {
 
                     upload.buffer_cache.trim();
                 }
-
-                upload.reach
             }
             hash_map::Entry::Vacant(entry) => {
                 let mut renderer = cryoglyph::TextRenderer::new(
@@ -207,10 +215,8 @@ impl Storage {
 
                 let mut buffer_cache = BufferCache::new();
 
-                let reach = if cache.text.is_empty() {
-                    None
-                } else {
-                    prepare(
+                if !cache.text.is_empty() {
+                    result = prepare(
                         device,
                         queue,
                         viewport,
@@ -221,9 +227,9 @@ impl Storage {
                         &cache.text,
                         bounds,
                         new_transformation,
-                    )
-                    .1
-                };
+                        None,
+                    );
+                }
 
                 let _ = entry.insert(Upload {
                     renderer,
@@ -233,7 +239,6 @@ impl Storage {
                     group_version: group.version,
                     text: Arc::downgrade(&cache.text),
                     _atlas: Arc::downgrade(&group.handle),
-                    reach,
                 });
 
                 group.should_trim = cache.group.is_singleton();
@@ -243,10 +248,10 @@ impl Storage {
                     cache.id.0,
                     self.uploads.len()
                 );
-
-                reach
             }
         }
+
+        result
     }
 
     pub fn trim(&mut self) {
@@ -345,11 +350,33 @@ pub struct State {
     prepare_layer: usize,
     cache: BufferCache,
     storage: Storage,
+    /// The fonts its texts are laid out with.
+    fonts: Option<Version>,
+    /// Whether the atlas had no room for some text of this frame.
+    overflowed: bool,
 }
 
 impl State {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Forgets the texts laid out with other fonts than the ones loaded now, and tells
+    /// whether the fonts changed since it was last asked.
+    pub fn follow_fonts(&mut self) -> bool {
+        let fonts = font_system().read().expect("Read font system").version();
+        if self.fonts.replace(fonts) == Some(fonts) {
+            return false;
+        }
+
+        self.cache = BufferCache::new();
+        self.storage.uploads.clear();
+        true
+    }
+
+    /// Whether some text was left out since this was last asked, for want of room in the atlas.
+    pub fn take_overflowed(&mut self) -> bool {
+        std::mem::take(&mut self.overflowed)
     }
 
     pub fn prepare(
@@ -362,9 +389,9 @@ impl State {
         batch: &Batch,
         layer_bounds: Rectangle,
         layer_transformation: Transformation,
-    ) -> Option<Rectangle> {
+        region: Option<Rectangle>,
+    ) {
         let mut atlas = pipeline.atlas.write().expect("Write to text atlas");
-        let mut reach = None;
 
         for item in batch {
             match item {
@@ -382,7 +409,7 @@ impl State {
                     }
 
                     let renderer = &mut self.renderers[self.prepare_layer];
-                    let (result, drawn) = prepare(
+                    let result = prepare(
                         device,
                         queue,
                         &viewport.0,
@@ -393,14 +420,14 @@ impl State {
                         text,
                         layer_bounds * layer_transformation,
                         layer_transformation * *transformation,
+                        region,
                     );
-
-                    reach = union(reach, drawn);
 
                     if let Err(cryoglyph::PrepareError::AtlasFull) = result {
                         // If the atlas cannot grow, then all bets are off.
                         // Instead of panicking, we will just pray that the result
                         // will be somewhat readable...
+                        self.overflowed = true;
                     }
 
                     // Always increment even on AtlasFull — the renderer at this
@@ -411,7 +438,7 @@ impl State {
                     transformation,
                     cache,
                 } => {
-                    let drawn = self.storage.prepare(
+                    let result = self.storage.prepare(
                         device,
                         queue,
                         &viewport.0,
@@ -422,13 +449,47 @@ impl State {
                         layer_transformation * *transformation,
                         layer_bounds * layer_transformation,
                     );
-
-                    reach = union(reach, drawn);
+                    self.overflowed |= result.is_err();
                 }
             }
         }
+    }
 
-        reach
+    /// Where each text of `item` draws its glyphs at `scale_factor`, in logical pixels, or
+    /// what `known` knows of the one at an index.
+    pub fn inks(
+        &mut self,
+        item: &Item,
+        scale_factor: f32,
+        known: impl Fn(usize, &Text) -> Option<Option<Rectangle>>,
+    ) -> Vec<Option<Rectangle>> {
+        let (transformation, texts) = item.texts();
+        let transformation = Transformation::scale(scale_factor) * transformation;
+        let uploaded = match item {
+            Item::Cached { cache, .. } => self.storage.uploads.get_mut(&cache.id),
+            Item::Group { .. } => None,
+        }
+        .map(|upload| &mut upload.buffer_cache);
+        let trims = uploaded.is_some();
+        let buffers = uploaded.unwrap_or(&mut self.cache);
+
+        let inks = texts
+            .iter()
+            .enumerate()
+            .map(|(index, text)| {
+                known(index, text).unwrap_or_else(|| {
+                    text.ink(buffers, transformation)
+                        .map(|ink| ink * (1.0 / scale_factor))
+                })
+            })
+            .collect();
+
+        // An upload trims its layouts only once it is drawn, which it may not be.
+        if trims {
+            buffers.trim();
+        }
+
+        inks
     }
 
     pub fn render<'a>(
@@ -499,8 +560,20 @@ fn prepare(
     sections: &[Text],
     layer_bounds: Rectangle,
     layer_transformation: Transformation,
-) -> (Result<(), cryoglyph::PrepareError>, Option<Rectangle>) {
-    let mut reach = None;
+    region: Option<Rectangle>,
+) -> Result<(), cryoglyph::PrepareError> {
+    // A text that draws in `region` is prepared as for the whole frame: the atlas leaves out
+    // lines by their box, and a glyph can reach into the region from a line outside of it.
+    let sections: Vec<&Text> = sections
+        .iter()
+        .filter(|text| {
+            region.is_none_or(|region| {
+                text.ink(buffer_cache, layer_transformation)
+                    .is_some_and(|ink| ink.intersects(&region))
+            })
+        })
+        .collect();
+
     let mut font_system = font_system().write().expect("Write font system");
     let font_system = font_system.raw();
 
@@ -513,7 +586,7 @@ fn prepare(
 
     let allocations: Vec<_> = sections
         .iter()
-        .map(|section| match section {
+        .map(|section| match *section {
             Text::Paragraph { paragraph, .. } => paragraph.upgrade().map(Allocation::Paragraph),
             Text::Editor { editor, .. } => editor.upgrade().map(Allocation::Editor),
             Text::Cached {
@@ -559,7 +632,7 @@ fn prepare(
         .zip(allocations.iter())
         .filter_map(|(section, allocation)| {
             let (buffer, hint_factor, position, color, clip_bounds, transformation, browser) =
-                match section {
+                match *section {
                     Text::Paragraph {
                         position,
                         color,
@@ -620,23 +693,8 @@ fn prepare(
 
                         let entry = buffer_cache.get(key).expect("Get cached buffer");
 
-                        let mut position = bounds.position();
-
-                        position.x = match align_x {
-                            Alignment::Default | Alignment::Left | Alignment::Justified => {
-                                position.x
-                            }
-                            Alignment::Center => position.x - entry.min_bounds.width / 2.0,
-                            Alignment::Right => position.x - entry.min_bounds.width,
-                        };
-
-                        position.y = match align_y {
-                            alignment::Vertical::Top => position.y,
-                            alignment::Vertical::Center => {
-                                position.y - entry.min_bounds.height / 2.0
-                            }
-                            alignment::Vertical::Bottom => position.y - entry.min_bounds.height,
-                        };
+                        let position =
+                            anchored(bounds.position(), entry.min_bounds, *align_x, *align_y);
 
                         (
                             &entry.buffer,
@@ -671,45 +729,20 @@ fn prepare(
             let clip_bounds = layer_bounds
                 .intersection(&(clip_bounds * transformation * layer_transformation))?;
 
-            let mut position = position * transformation * layer_transformation;
-            let mut scale = transformation.scale_factor() * layer_transformation.scale_factor();
-
-            if let Some(hint_factor) = hint_factor {
-                let font_size = (buffer.metrics().font_size / hint_factor).round() as u32;
-
-                position.x = position.x.round()
-                    // This is a hack! Empirically and cluelessly derived
-                    // It tries to nudge hinted text to improve rasterization
-                    + if font_size.is_multiple_of(2) {
-                        0.25
-                    } else if font_size.is_multiple_of(5) {
-                        -0.45 // Deliberately avoid 0.5 to circumvent erratic rounding due to floating precision errors
-                    } else {
-                        -0.25
-                    };
-
-                scale /= hint_factor;
-            }
-
-            let position = crate::graphics::text::snap_baseline(buffer, position, scale, browser);
+            let (position, scale) = placed(
+                buffer,
+                position,
+                hint_factor,
+                browser,
+                transformation,
+                layer_transformation,
+            );
             let bounds = cryoglyph::TextBounds {
                 left: clip_bounds.x.round() as i32,
                 top: clip_bounds.y.round() as i32,
                 right: (clip_bounds.x + clip_bounds.width).round() as i32,
                 bottom: (clip_bounds.y + clip_bounds.height).round() as i32,
             };
-
-            let clip = Rectangle::new(
-                Point::new(bounds.left as f32, bounds.top as f32),
-                Size::new(
-                    (bounds.right - bounds.left) as f32,
-                    (bounds.bottom - bounds.top) as f32,
-                ),
-            );
-            reach = union(
-                reach,
-                ink(buffer, position, scale).and_then(|ink| ink.intersection(&clip)),
-            );
 
             Some(cryoglyph::TextArea {
                 text: buffer.layout_runs(),
@@ -721,7 +754,7 @@ fn prepare(
             })
         });
 
-    let result = renderer.prepare(
+    renderer.prepare(
         device,
         queue,
         encoder,
@@ -730,47 +763,5 @@ fn prepare(
         viewport,
         text_areas,
         &mut cryoglyph::SwashCache::new(),
-    );
-
-    (result, reach)
-}
-
-/// How far a glyph may draw, in its font size: past its advance, as an italic leans out, and
-/// above and below its baseline, as stacked accents, emoji and subjoined letters do.
-const OVERHANG: f32 = 0.35;
-const ASCENT: f32 = 1.25;
-const DESCENT: f32 = 0.6;
-
-/// Around the glyphs of `buffer` drawn from `position` at `scale`, in the same pixels: the
-/// glyphs' advances, and above and below each baseline, widened by what a glyph may draw
-/// past them.
-fn ink(buffer: &cryoglyph::Buffer, position: Point, scale: f32) -> Option<Rectangle> {
-    buffer
-        .layout_runs()
-        .flat_map(|run| {
-            run.glyphs.iter().map(move |glyph| {
-                let size = glyph.font_size;
-                let x = glyph.x + glyph.x_offset * size;
-                let baseline = run.line_y + glyph.y - glyph.y_offset * size;
-
-                Rectangle::new(
-                    Point::new(
-                        position.x + (x - OVERHANG * size) * scale,
-                        position.y + (baseline - ASCENT * size) * scale,
-                    ),
-                    Size::new(
-                        (glyph.w + 2.0 * OVERHANG * size) * scale,
-                        (ASCENT + DESCENT) * size * scale,
-                    ),
-                )
-            })
-        })
-        .reduce(|all, glyph| all.union(&glyph))
-}
-
-fn union(a: Option<Rectangle>, b: Option<Rectangle>) -> Option<Rectangle> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(a.union(&b)),
-        (a, b) => a.or(b),
-    }
+    )
 }
