@@ -40,6 +40,7 @@ pub use iced_accessibility as a11y;
 mod error;
 mod frame_log;
 mod proxy;
+mod scroll;
 mod window;
 
 #[cfg(all(feature = "automation", target_os = "linux"))]
@@ -1090,6 +1091,7 @@ async fn run_instance<P>(
     ))]
     let mut popup_cursor_position: FxHashMap<window::Id, core::Point> = FxHashMap::default();
 
+    let mut scroll_tracker = scroll::Tracker::default();
     let mut compositor = None;
     // How many compositors lost their device, so one that keeps losing it ends the app.
     #[cfg(target_os = "android")]
@@ -1576,11 +1578,16 @@ async fn run_instance<P>(
                         a11y_focus.popup_keyboard(root_window, *focused);
                     }
 
-                    if let Some(event) =
-                        conversion::window_event(event, popup.scale_factor, popup.modifiers)
-                    {
-                        events.push((iced_id, event));
-                    }
+                    let [before, after] = scroll_tracker.around(&event);
+                    let event =
+                        conversion::window_event(event, popup.scale_factor, popup.modifiers);
+
+                    events.extend(
+                        [before, event, after]
+                            .into_iter()
+                            .flatten()
+                            .map(|event| (iced_id, event)),
+                    );
 
                     if let Some(root) = window_manager.get_mut(root_window) {
                         root.request_frame("popup");
@@ -2614,15 +2621,20 @@ async fn run_instance<P>(
                                 );
                             }
 
-                            if let Some(event) = conversion::window_event(
+                            let [before, after] = scroll_tracker.around(&window_event);
+                            let event = conversion::window_event(
                                 window_event,
                                 window.state.scale_factor(),
                                 window.state.modifiers(),
                             )
-                            .filter(|_| !resized_to_same_size)
-                            {
-                                events.push((id, event));
-                            }
+                            .filter(|_| !resized_to_same_size);
+
+                            events.extend(
+                                [before, event, after]
+                                    .into_iter()
+                                    .flatten()
+                                    .map(|event| (id, event)),
+                            );
                         }
                     }
                     event::Event::DeviceEvent {
