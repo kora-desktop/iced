@@ -373,12 +373,13 @@ impl Renderer {
     /// Frees the GPU memory kept between frames for effects, after the device ran out.
     ///
     /// Blur and opacity group textures and upload chunks are allocated again by
-    /// the frames that need them.
+    /// the frames that need them. Cached content has to be captured again.
     pub fn release_memory(&mut self) {
         self.engine.raster.wait();
         self.recall_belt = false;
         self.blur_cache = blur::TextureCache::new();
         self.group_pool = group::Pool::default();
+        self.cached_draw_state.release();
         self.staging_belt =
             wgpu::util::StagingBelt::new(self.engine.device.clone(), buffer::MAX_WRITE_SIZE as u64);
         self.engine.trim();
