@@ -620,7 +620,7 @@ where
                 content_layout,
                 cursor,
                 &viewport,
-            )
+            );
         });
     }
 
@@ -1316,7 +1316,7 @@ mod tests {
         redraw(&mut button, &mut tree, &node);
         let _ = paint(&button, &tree, &node);
 
-        let mut asks = |button: &mut TestButton<'_>, tree: &mut Tree, event: &Event| {
+        let asks = |button: &mut TestButton<'_>, tree: &mut Tree, event: &Event| {
             let mut messages = Vec::new();
             let mut shell = Shell::new(&mut messages);
             button.update(
