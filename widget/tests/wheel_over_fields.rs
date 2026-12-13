@@ -42,6 +42,8 @@ struct Page {
     cursor: Point,
     cache: Cache,
     renderer: Renderer,
+    /// How far the page goes on under its fields.
+    below: u32,
 }
 
 impl Page {
@@ -60,6 +62,7 @@ impl Page {
             cursor: EDITOR,
             cache: Cache::default(),
             renderer,
+            below: 2000,
         };
         // The first event finds the text laid out.
         page.rest();
@@ -74,7 +77,7 @@ impl Page {
                     .height(100)
                     .on_action(Message::Edit),
                 text_input("", "words").on_input(|_| Message::Typed),
-                space::vertical().height(2000),
+                space::vertical().height(self.below),
             ]
             .width(2000),
         )
@@ -133,9 +136,10 @@ impl Page {
 
     /// Scrolls the text to its end, and ends that scroll.
     fn scroll_to_the_end(&mut self) {
-        for _ in 0..40 {
-            let _ = self.wheel(DOWN);
-        }
+        let ran_out = (0..60).any(|_| self.wheel(DOWN).y > 0.0);
+        assert!(ran_out);
+        // The notch that found no more text moved the page.
+        let _ = self.wheel(UP);
         self.rest();
     }
 }
@@ -195,15 +199,34 @@ fn an_editor_scrolled_to_an_end_leaves_the_wheel_to_the_page() {
 }
 
 #[test]
-fn the_rest_of_a_swipe_that_ran_out_of_text_does_not_move_the_page() {
-    let mut page = Page::new(&LONG);
+fn the_rest_of_a_scroll_that_ran_out_of_text_moves_the_page() {
+    for (down, up) in [(DOWN, UP), (SWIPE_DOWN, SWIPE_UP)] {
+        let mut page = Page::new(&LONG);
+        let moved = (0..60).find(|_| page.wheel(down).y > 0.0);
+        assert!(moved.is_some(), "{down:?}");
 
-    for _ in 0..40 {
-        assert_eq!(page.wheel(SWIPE_DOWN), Vector::ZERO);
+        // Back at its start, the page leaves the wheel to the text.
+        let at_the_end = page.lines;
+        assert!(page.wheel(up).y < 0.0, "{up:?}");
+        assert_eq!(page.offset, Vector::ZERO);
+        assert_eq!(page.lines, at_the_end);
+        assert_eq!(page.wheel(up), Vector::ZERO);
+        assert!(page.lines < at_the_end, "{up:?}");
     }
+}
 
-    page.rest();
-    assert!(page.wheel(SWIPE_DOWN).y > 0.0);
+#[test]
+fn a_page_at_its_end_leaves_the_wheel_to_the_text() {
+    for down in [DOWN, SWIPE_DOWN] {
+        let mut page = Page::new(&LONG);
+        page.below = 100;
+        page.cursor = ABOVE;
+        assert!(page.wheel(down).y > 0.0, "{down:?}");
+
+        page.cursor = EDITOR;
+        assert_eq!(page.wheel(down), Vector::ZERO);
+        assert!(page.lines > 0, "{down:?}");
+    }
 }
 
 #[test]

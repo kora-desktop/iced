@@ -28,7 +28,7 @@ jobs:
       run: >-
         cargo test
         -p iced_core -p iced_graphics -p iced_tiny_skia -p iced_renderer -p iced_widget
-        --lib --test css --test group --test wheel_over_fields
+        --lib --test css --test group --test wheel_over_fields --test wheel_between_scrollables
         --features iced_tiny_skia/x11${{ matrix.css && ',iced_widget/css' || '' }}
         -- --include-ignored
     - name: Test the wgpu renderer

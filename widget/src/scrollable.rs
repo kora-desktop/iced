@@ -246,6 +246,35 @@ where
         self
     }
 
+    /// How far a wheel turned by `delta` moves the offsets, and whether it is in
+    /// lines, which ease in.
+    fn wheel_delta(&self, delta: mouse::ScrollDelta, state: &State) -> (Vector, bool) {
+        let (delta, is_lines) = match delta {
+            mouse::ScrollDelta::Lines { x, y } => {
+                let is_shift_pressed = state.keyboard_modifiers.shift();
+
+                // macOS automatically inverts the axes when Shift is pressed
+                let (x, y) = if cfg!(target_os = "macos") && is_shift_pressed {
+                    (y, x)
+                } else {
+                    (x, y)
+                };
+
+                let movement = if !is_shift_pressed {
+                    Vector::new(x, y)
+                } else {
+                    Vector::new(y, x)
+                };
+
+                (-movement * SmoothScroll::LINE, true)
+            }
+            // Touchpads already scroll smoothly; easing them again would lag.
+            mouse::ScrollDelta::Pixels { x, y } => (-Vector::new(x, y), false),
+        };
+
+        (self.direction.align(delta), is_lines)
+    }
+
     /// Automatically scrolls the focused child into view whenever focus
     /// changes inside this [`Scrollable`].
     ///
@@ -649,10 +678,8 @@ where
 
         let last_offsets = (state.offset_x, state.offset_y);
 
-        if let Some(last_scrolled) = state.last_scrolled
-            && ends_transaction(event, last_scrolled)
-        {
-            state.last_scrolled = None;
+        for last_scrolled in &mut state.last_scrolled {
+            let _ = last_scrolled.take_if(|last| ends_transaction(event, *last));
         }
 
         let mut update = || {
@@ -808,9 +835,17 @@ where
                 return;
             }
 
-            if state.last_scrolled.is_none()
-                || !matches!(event, Event::Mouse(mouse::Event::WheelScrolled { .. }))
-            {
+            let in_transaction = match event {
+                Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
+                    let (delta, is_lines) = self.wheel_delta(*delta, state);
+                    let is_eased = self.smooth_scroll && is_lines;
+
+                    state.in_transaction(delta, is_eased, bounds, content_bounds)
+                }
+                _ => false,
+            };
+
+            if !in_transaction {
                 let translation = state.translation(self.direction, bounds, content_bounds);
 
                 let cursor = match cursor_over_scrollable {
@@ -883,30 +918,8 @@ where
                         return;
                     }
 
-                    let (delta, is_lines) = match *delta {
-                        mouse::ScrollDelta::Lines { x, y } => {
-                            let is_shift_pressed = state.keyboard_modifiers.shift();
-
-                            // macOS automatically inverts the axes when Shift is pressed
-                            let (x, y) = if cfg!(target_os = "macos") && is_shift_pressed {
-                                (y, x)
-                            } else {
-                                (x, y)
-                            };
-
-                            let movement = if !is_shift_pressed {
-                                Vector::new(x, y)
-                            } else {
-                                Vector::new(y, x)
-                            };
-
-                            (-movement * SmoothScroll::LINE, true)
-                        }
-                        // Touchpads already scroll smoothly; easing them again would lag.
-                        mouse::ScrollDelta::Pixels { x, y } => (-Vector::new(x, y), false),
-                    };
-
-                    let delta = self.direction.align(delta);
+                    let (delta, is_lines) = self.wheel_delta(*delta, state);
+                    let destination = state.wheel_destination();
 
                     if self.smooth_scroll && is_lines {
                         state.scroll_smoothly(delta, bounds, content_bounds);
@@ -917,13 +930,17 @@ where
                     let has_scrolled =
                         notify_scroll(state, &self.on_scroll, bounds, content_bounds, shell);
 
-                    let in_transaction = state.last_scrolled.is_some() || state.is_wheel_easing();
+                    let is_easing = state.is_wheel_easing();
 
-                    if has_scrolled || in_transaction {
+                    // At its end the wheel is for whatever is around it.
+                    if has_scrolled
+                        || in_transaction
+                        || (is_easing && state.wheel_destination() != destination)
+                    {
                         shell.capture_event();
                     }
 
-                    if state.is_wheel_easing() {
+                    if is_easing {
                         shell.request_redraw();
                     }
                 }
@@ -1575,9 +1592,8 @@ where
     }
 }
 
-/// Whether `event` ends the scroll that last moved at `last_scrolled`. Until then
-/// the wheel stays with the widget that scrolled, whatever slides under the cursor.
-pub(crate) fn ends_transaction(event: &Event, last_scrolled: Instant) -> bool {
+/// Whether `event` ends the scroll that last moved at `last_scrolled`.
+fn ends_transaction(event: &Event, last_scrolled: Instant) -> bool {
     match event {
         Event::Mouse(
             mouse::Event::ButtonPressed(_)
@@ -1598,8 +1614,21 @@ fn notify_scroll<Message>(
     content_bounds: Rectangle,
     shell: &mut Shell<'_, Message>,
 ) -> bool {
+    let before = state
+        .last_notified
+        .map(|viewport| viewport.absolute_offset());
+
     if notify_viewport(state, on_scroll, bounds, content_bounds, shell) {
-        state.last_scrolled = Some(Instant::now());
+        let offset = state.absolute(bounds, content_bounds);
+        let now = Instant::now();
+
+        if before.is_none_or(|before| before.x != offset.x) {
+            state.last_scrolled[0] = Some(now);
+        }
+
+        if before.is_none_or(|before| before.y != offset.y) {
+            state.last_scrolled[1] = Some(now);
+        }
 
         true
     } else {
@@ -1663,7 +1692,8 @@ struct State {
     interaction: Interaction,
     keyboard_modifiers: keyboard::Modifiers,
     last_notified: Option<Viewport>,
-    last_scrolled: Option<Instant>,
+    /// When each axis, `x` and `y`, last scrolled in the scroll under way.
+    last_scrolled: [Option<Instant>; 2],
     is_scrollbar_visible: bool,
     /// Active scroll animation state.
     scroll_animation: Option<ActiveScrollAnimation>,
@@ -1712,7 +1742,7 @@ impl Default for State {
             interaction: Interaction::None,
             keyboard_modifiers: keyboard::Modifiers::default(),
             last_notified: None,
-            last_scrolled: None,
+            last_scrolled: [None; 2],
             is_scrollbar_visible: true,
             scroll_animation: None,
             last_focused_bounds: None,
@@ -1909,7 +1939,44 @@ impl State {
     }
 
     fn is_wheel_easing(&self) -> bool {
-        matches!(self.scroll_animation, Some(ActiveScrollAnimation::Wheel(_)))
+        self.wheel_destination().is_some()
+    }
+
+    /// Where a running wheel animation ends.
+    fn wheel_destination(&self) -> Option<Vector> {
+        match self.scroll_animation {
+            Some(ActiveScrollAnimation::Wheel(wheel)) => wheel.destination(),
+            _ => None,
+        }
+    }
+
+    /// Whether a wheel that turns by `delta` goes on with the scroll under way,
+    /// whatever slid under the cursor. Once it cannot move that way the scroll is
+    /// over.
+    fn in_transaction(
+        &mut self,
+        delta: Vector,
+        is_eased: bool,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+    ) -> bool {
+        let max = Self::max_offset(bounds, content_bounds);
+        let offset = self
+            .wheel_destination()
+            .filter(|_| is_eased)
+            .unwrap_or_else(|| self.absolute(bounds, content_bounds));
+
+        let (axis, offset, delta, max) = if delta.x.abs() > delta.y.abs() {
+            (0, offset.x, delta.x, max.x)
+        } else {
+            (1, offset.y, delta.y, max.y)
+        };
+
+        if delta != 0.0 && (offset + delta).clamp(0.0, max) == offset {
+            self.last_scrolled[axis] = None;
+        }
+
+        self.last_scrolled[axis].is_some()
     }
 
     fn absolute(&self, bounds: Rectangle, content_bounds: Rectangle) -> Vector {
