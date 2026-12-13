@@ -277,6 +277,47 @@ fn a_damaged_screenshot_matches_a_full_redraw_at_twice_the_scale() {
     damage_matches_a_full_redraw(2.0);
 }
 
+/// A page that moves and ends a part of a pixel past the frame, which cuts it. At these scales
+/// the sum of where the damage starts and its width can round to more than the frame's width.
+#[test]
+fn a_page_cut_by_the_edge_of_the_frame_matches_a_full_redraw() {
+    let mut wrong = Vec::new();
+
+    for scale in [1.25, 1.5, 1.75] {
+        let mut dice = Dice(0x9E37_79B9_7F4A_7C15);
+        let mut damaged = Renderer::new(Font::DEFAULT, Pixels(16.0));
+
+        for frame in 0..400 {
+            let x = dice.unit() * 31.7;
+            let page = rectangle(x, 10.3, WIDTH as f32 + 0.4 - x, 30.0);
+            let draw = |renderer: &mut Renderer| {
+                renderer.reset(screen());
+                renderer.with_layer(page, |renderer| {
+                    renderer.fill_quad(
+                        Quad {
+                            bounds: page,
+                            snap: false,
+                            ..Quad::default()
+                        },
+                        Color::BLACK,
+                    );
+                });
+                let size = screen().size() * scale;
+                renderer.screenshot(
+                    Size::new(size.width as u32, size.height as u32),
+                    scale,
+                    Color::WHITE,
+                )
+            };
+            let expected = draw(&mut Renderer::new(Font::DEFAULT, Pixels(16.0)));
+            if draw(&mut damaged) != expected {
+                wrong.push((scale, frame, x));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong: {wrong:?}", wrong.len());
+}
+
 /// How a piece of text reaches the renderer.
 #[derive(Debug, Clone, Copy)]
 enum Given {
