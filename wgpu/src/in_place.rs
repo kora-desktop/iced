@@ -64,8 +64,8 @@ impl Clip {
             return None;
         };
         // As the pipeline places them.
-        let own = (*clip_bounds * scale_factor).round();
-        let shown = (bounds.rotate(image.rotation) * scale_factor).round();
+        let own = crate::on_pixels(*clip_bounds * scale_factor);
+        let shown = crate::on_pixels(bounds.rotate(image.rotation) * scale_factor);
         let radii = <[f32; 4]>::from(image.border_radius * scale_factor);
         let cuts = self.cuts(shown.intersection(&own)?);
 
@@ -269,16 +269,30 @@ fn place(
         }
     }
 
-    // Glyphs are cut by the whole pixels of their own clip, not as the group's edges and
-    // corners cut them: none may reach those.
+    // Glyphs are cut by the whole pixels of their own clip, and by the layer's rounded clip
+    // in the shader: what reaches the group's edges takes the group's clip.
     let inside = clip.bounds.shrink(1.0);
     for item in &layer.text {
-        if state.reaches(item, scale_factor, |ink| {
-            ink.intersection(&bounds)
-                .is_some_and(|ink| !ink.is_within(&inside) || clip.cuts(ink).contains(&true))
-        }) {
+        let reaches = |state: &mut text::State, cut: &dyn Fn(Rectangle) -> bool| {
+            state.reaches(item, scale_factor, |ink| {
+                ink.intersection(&bounds).is_some_and(cut)
+            })
+        };
+        if !reaches(state, &|ink| !ink.is_within(&inside)) {
+            continue;
+        }
+        // A cached text is not cut by a rounded clip.
+        if matches!(item, text::Item::Cached { .. }) {
             return None;
         }
+        for (corner, drawn) in drawn.iter_mut().enumerate() {
+            *drawn += usize::from(reaches(state, &|ink| clip.cuts(ink)[corner]));
+        }
+        rounds = true;
+        kept |= own.is_some_and(|own| reaches(state, &|ink| own.cuts(ink).contains(&true)));
+    }
+    if rounds && kept {
+        return None;
     }
 
     // Each corner cuts one thing at most.

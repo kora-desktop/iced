@@ -1131,6 +1131,7 @@ impl Renderer {
                     layer.bounds,
                     Transformation::scale(scale_factor),
                     self.region,
+                    rounded_text_clip(layer, scale_factor),
                 );
 
                 prepare_span.finish();
@@ -3862,6 +3863,37 @@ fn rounded_clip(layer: &Layer, scale_factor: f32) -> quad::Clip {
         bounds: [bounds.x, bounds.y, bounds.width, bounds.height],
         radius: <[f32; 4]>::from(radius * scale_factor).map(|radius| radius.min(max_radius)),
     }
+}
+
+/// `value`, in physical pixels, on the nearest 64th of a pixel, where a browser lays things out.
+/// What lands a hair off a 64th, as a picture's corner moves it, lands on it again.
+pub(crate) fn on_grid(value: f32) -> f32 {
+    (value * 64.0).round() / 64.0
+}
+
+/// `bounds` in physical pixels with each edge on the nearest whole pixel, a half up, so that it
+/// lands the same on a frame as in a picture whose corner is on a whole pixel of it.
+pub(crate) fn on_pixels(bounds: Rectangle) -> Rectangle {
+    let land = |value: f32| (on_grid(value) + 0.5).floor();
+    let (x, y) = (land(bounds.x), land(bounds.y));
+    Rectangle {
+        x,
+        y,
+        width: land(bounds.x + bounds.width) - x,
+        height: land(bounds.y + bounds.height) - y,
+    }
+}
+
+/// The rounded clip that cuts a layer's glyphs, as it cuts its quads.
+fn rounded_text_clip(layer: &Layer, scale_factor: f32) -> Option<cryoglyph::RoundedBounds> {
+    let clip = rounded_clip(layer, scale_factor);
+    clip.radius
+        .iter()
+        .any(|radius| *radius > 0.0)
+        .then_some(cryoglyph::RoundedBounds {
+            bounds: clip.bounds,
+            radii: clip.radius,
+        })
 }
 
 impl core::Renderer for Renderer {
