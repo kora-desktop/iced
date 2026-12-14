@@ -131,9 +131,12 @@ impl Content {
     /// Rasterizes the content for `scale_factor`, unless it is already.
     fn rasterize(&self, engine: &mut Engine, scale_factor: f32) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let State::Recorded(recorded) = &*state else {
+        let State::Recorded(recorded) = &mut *state else {
             return;
         };
+        for layer in &mut recorded.layers {
+            layer.measure(&mut engine.text_cache(), scale_factor);
+        }
         rasterize(engine, &recorded.layers, scale_factor);
 
         *state = picture(engine, recorded, self.bounds, scale_factor)
