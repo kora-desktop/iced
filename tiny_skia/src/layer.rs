@@ -37,8 +37,17 @@ pub struct Layer {
     pub primitives: Vec<Item<Primitive>>,
     pub images: Vec<Image>,
     pub text: Vec<Item<Text>>,
+    inks: Inks,
     /// Content captured earlier, drawn in a layer of its own.
     pub cached: Option<Cached>,
+}
+
+/// Where each text of a [`Layer`] draws its glyphs at a scale factor, in logical pixels. Kept
+/// with the layer: the texts of a past frame may be gone when the next is compared with it.
+#[derive(Debug, Clone, Default)]
+struct Inks {
+    scale_factor: f32,
+    items: Vec<Vec<Option<Rectangle>>>,
 }
 
 /// A quad whose border and shadow are `scale` times as large.
@@ -316,6 +325,50 @@ impl Layer {
             .reduce(|a, b| a.union(&b))
     }
 
+    /// Measures where the texts draw their glyphs at `scale_factor`, laid out with `cache`.
+    pub fn measure(&mut self, cache: &mut graphics::text::Cache, scale_factor: f32) {
+        if self.inks.scale_factor == scale_factor && self.inks.items.len() == self.text.len() {
+            return;
+        }
+
+        let items = self.text.iter().map(|item| {
+            let transformation = Transformation::scale(scale_factor) * item.transformation();
+            item.as_slice()
+                .iter()
+                .map(|text| Some(text.ink(cache, transformation)? * (1.0 / scale_factor)))
+                .collect()
+        });
+        self.inks = Inks {
+            items: items.collect(),
+            scale_factor,
+        };
+    }
+
+    /// Where the text at `index` of the text item at `item` draws its glyphs, in logical
+    /// pixels: the box it is laid out in when the layer is not measured.
+    pub fn ink(&self, item: usize, index: usize) -> Option<Rectangle> {
+        if let Some(inks) = self.inks.items.get(item) {
+            return inks.get(index).copied().flatten();
+        }
+
+        let item = self.text.get(item)?;
+        let bounds = item.as_slice().get(index)?.visible_bounds()?;
+        Some((bounds * item.transformation()).expand(2.0))
+    }
+
+    /// Each text, with how it is placed and where it draws its glyphs, in logical pixels.
+    fn texts(&self) -> Vec<(Transformation, &Text, Option<Rectangle>)> {
+        let items = self.text.iter().enumerate();
+
+        items
+            .flat_map(|(item, group)| {
+                let transformation = group.transformation();
+                let texts = group.as_slice().iter().enumerate();
+                texts.map(move |(index, text)| (transformation, text, self.ink(item, index)))
+            })
+            .collect()
+    }
+
     /// The area this layer draws on, as damage tracking measures it; `None`
     /// when it draws nothing.
     pub fn content_bounds(&self) -> Option<Rectangle> {
@@ -332,15 +385,7 @@ impl Layer {
         #[cfg(not(feature = "css"))]
         let panels = std::iter::empty();
 
-        // Glyphs can overhang the laid out bounds by a little.
-        let text = self.text.iter().flat_map(|item| {
-            let transformation = item.transformation();
-            item.as_slice()
-                .iter()
-                .filter_map(Text::visible_bounds)
-                .map(move |bounds| (bounds * transformation).expand(2.0))
-                .collect::<Vec<_>>()
-        });
+        let text = self.texts().into_iter().filter_map(|(_, _, ink)| ink);
 
         let primitives = self.primitives.iter().flat_map(|item| match item {
             Item::Live(primitive) => vec![primitive.ink_bounds(Transformation::IDENTITY)],
@@ -430,30 +475,18 @@ impl Layer {
             },
         );
 
-        let drawn = |item: &Item<Text>| -> Vec<_> {
-            item.as_slice()
-                .iter()
-                .filter_map(Text::visible_bounds)
-                .map(|bounds| bounds * item.transformation())
-                .collect()
-        };
-        let text = damage::diff(&previous.text, &current.text, drawn, |text_a, text_b| {
-            // Another text can take the place of one drawn through another transformation.
-            if text_a.transformation() != text_b.transformation() {
-                return drawn(text_a).into_iter().chain(drawn(text_b)).collect();
-            }
-            damage::list(
-                text_a.as_slice(),
-                text_b.as_slice(),
-                |text| {
-                    text.visible_bounds()
-                        .into_iter()
-                        .map(|bounds| bounds * text_a.transformation())
-                        .collect()
-                },
-                |text_a, text_b| text_a == text_b,
-            )
-        });
+        let text = damage::list(
+            &previous.texts(),
+            &current.texts(),
+            |(_, _, ink)| {
+                ink.and_then(|ink| ink.intersection(&layer_bounds))
+                    .into_iter()
+                    .collect()
+            },
+            |(transformation_a, text_a, _), (transformation_b, text_b, _)| {
+                transformation_a == transformation_b && text_a == text_b
+            },
+        );
 
         let primitives = damage::list(
             &previous.primitives,
@@ -568,6 +601,7 @@ impl Default for Layer {
             primitives: Vec::new(),
             text: Vec::new(),
             images: Vec::new(),
+            inks: Inks::default(),
             cached: None,
         }
     }
@@ -612,6 +646,7 @@ impl graphics::Layer for Layer {
         }
         self.primitives.clear();
         self.text.clear();
+        self.inks = Inks::default();
         self.images.clear();
         self.cached = None;
     }
