@@ -109,6 +109,58 @@ fn a_canvas_is_drawn_again_where_its_shapes_changed() {
     }
 }
 
+/// A drawing kept as a texture, over a canvas that moves: each redraws its own area alone.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn a_canvas_beside_a_kept_drawing_is_drawn_again_where_it_changed() {
+    const KEY: u64 = 7;
+    let paper = rect(430.0, 300.0, 120.0, 120.0);
+
+    for scale in [1.0, 1.25, 2.0] {
+        let viewport = viewport(scale);
+        let (mut kept, mut whole) = (renderer(), renderer());
+
+        for step in 0..12 {
+            // At rest at first, then on its way.
+            let by = step.max(6) as f32 - 6.0;
+            let apart = differs(&mut kept, &mut whole, &viewport, Color::WHITE, |r| {
+                sky(r, step);
+                r.with_translation([by * -6.0, by * -4.0].into(), |r| {
+                    if r.is_cached(KEY) {
+                        return r.draw_cached(KEY, paper, 0.8);
+                    }
+                    r.with_cached_draw(KEY, paper, |r| {
+                        fill(r, paper, Color::from_rgb(0.2, 0.5, 0.4));
+                        r.with_translation([paper.x, paper.y].into(), |r| {
+                            let mut frame =
+                                crate::geometry::Frame::new(Rectangle::with_size(paper.size()));
+                            for index in 0..6 {
+                                frame.fill(
+                                    &Path::circle(
+                                        Point::new(60.0, 60.0),
+                                        50.0 - index as f32 * 8.0,
+                                    ),
+                                    Color::from_rgba(1.0, 0.8, index as f32 * 0.2, 0.6),
+                                );
+                            }
+                            r.draw_geometry(frame.into_geometry());
+                        });
+                    });
+                });
+            });
+            assert!(apart.is_none(), "{step} at {scale}: {apart:?}");
+
+            // The frame that takes the drawing is drawn whole, and so is the one after.
+            if step > 1 {
+                let region = kept.drawn_region.expect("drawn in part");
+                let size = viewport.physical_size();
+                let share = region.area() / (size.width * size.height) as f32;
+                assert!(share > 0.0 && share < 0.6, "{step}: {region:?}");
+            }
+        }
+    }
+}
+
 /// Shapes blurred on their own share textures. Neither what another canvas nor what an earlier
 /// frame left there may show.
 #[cfg(feature = "css")]
