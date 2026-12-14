@@ -78,8 +78,8 @@ impl Primitive {
         }
         let scale = transformation.scale_factor();
         if stroke.width * scale <= 1.0 {
-            // A hairline covers the pixels that a line one pixel wide touches.
-            return (bounds * transformation).expand(0.5).is_within(clip_bounds);
+            // A hairline is a pixel wide, and goes on as steeply to the middle of its last pixel.
+            return (bounds * transformation).expand(1.0).is_within(clip_bounds);
         }
         path.stroke(stroke, scale).is_some_and(|outline| {
             let bounds = outline.bounds();
