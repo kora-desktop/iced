@@ -718,6 +718,18 @@ impl<T> Item<T> {
         }
     }
 
+    /// The items, copied first when a cache shares them.
+    pub fn make_mut(&mut self) -> &mut [T]
+    where
+        T: Clone,
+    {
+        match self {
+            Item::Live(item) => std::slice::from_mut(item),
+            Item::Group(group, _, _) => group.as_mut_slice(),
+            Item::Cached(cache, _, _) => Arc::make_mut(cache),
+        }
+    }
+
     pub fn as_slice(&self) -> &[T] {
         match self {
             Item::Live(item) => std::slice::from_ref(item),

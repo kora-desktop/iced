@@ -70,6 +70,14 @@ pub trait Focusable {
     /// Returns whether the widget is focused or not.
     fn is_focused(&self) -> bool;
 
+    /// Returns whether the widget is focused and its focus should be shown.
+    ///
+    /// This is the `:focus-visible` of a browser: a button focused by a key shows it, one focused
+    /// by a click does not. A widget that cannot tell them apart shows every focus.
+    fn is_focus_visible(&self) -> bool {
+        self.is_focused()
+    }
+
     /// Focuses the widget.
     fn focus(&mut self);
 

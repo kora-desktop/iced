@@ -273,6 +273,19 @@ impl State {
         groups(batch)
     }
 
+    /// How many prepared meshes `batch` takes, for a layer drawn elsewhere.
+    pub fn len_of(&self, batch: &Batch) -> usize {
+        groups(batch)
+    }
+
+    /// Where the prepared meshes of `batch` start, for [`render`](Self::render).
+    pub fn start_of(&self, batch: &Batch) -> usize {
+        self.starts
+            .get(&(batch.as_ptr() as usize))
+            .copied()
+            .unwrap_or_default()
+    }
+
     /// Draws, in one MSAA pass ahead of the frame, every batch that overlaps no
     /// batch before it. `render_in_pass` then composites each one inside the
     /// frame's pass, where `render` would end that pass for a full-target MSAA
