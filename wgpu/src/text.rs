@@ -492,6 +492,38 @@ impl State {
         inks
     }
 
+    /// Whether `cut` says yes to something a text of `item` draws at `scale_factor`, in
+    /// physical pixels: asked of each text, then of its lines, and of the glyphs of a line it
+    /// says yes to.
+    #[cfg(feature = "css")]
+    pub fn reaches(
+        &mut self,
+        item: &Item,
+        scale_factor: f32,
+        mut cut: impl FnMut(Rectangle) -> bool,
+    ) -> bool {
+        let (transformation, texts) = item.texts();
+        let transformation = Transformation::scale(scale_factor) * transformation;
+        let uploaded = match item {
+            Item::Cached { cache, .. } => self.storage.uploads.get_mut(&cache.id),
+            Item::Group { .. } => None,
+        }
+        .map(|upload| &mut upload.buffer_cache);
+        let trims = uploaded.is_some();
+        let buffers = uploaded.unwrap_or(&mut self.cache);
+
+        let reaches = texts
+            .iter()
+            .any(|text| text.reaches(buffers, transformation, &mut cut));
+
+        // As in `inks`.
+        if trims {
+            buffers.trim();
+        }
+
+        reaches
+    }
+
     pub fn render<'a>(
         &'a self,
         pipeline: &'a Pipeline,

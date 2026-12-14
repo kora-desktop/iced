@@ -1,4 +1,6 @@
 use crate::cached_draw::Cached;
+#[cfg(feature = "css")]
+use crate::core::Vector;
 use crate::core::{self, Background, Color, Point, Rectangle, Svg, Transformation, renderer};
 use crate::graphics;
 use crate::graphics::Mesh;
@@ -17,10 +19,9 @@ pub type Stack = layer::Stack<Layer>;
 #[derive(Debug)]
 pub struct Layer {
     pub bounds: Rectangle,
-    /// When `Some`, this layer's quads are clipped to a *rounded* rectangle
-    /// (these radii, in the layer's own logical-pixel space) on top of the
-    /// rectangular scissor.
-    pub bounds_radius: Option<core::border::Radius>,
+    /// When `Some`, this layer's quads are clipped to this *rounded* rectangle
+    /// (in the layer's own logical-pixel space) on top of the rectangular scissor.
+    pub rounded: Option<(Rectangle, core::border::Radius)>,
     pub quads: quad::Batch,
     pub triangles: triangle::Batch,
     pub primitives: primitive::Batch,
@@ -69,6 +70,56 @@ impl Layer {
             .chain(meshes)
             .filter_map(|bounds| bounds.intersection(&self.bounds))
             .reduce(|a, b| a.union(&b))
+    }
+
+    /// Its rounded clip in physical pixels, if it has one.
+    #[cfg(feature = "css")]
+    pub(crate) fn rounded_clip(&self, scale_factor: f32) -> Option<crate::in_place::Clip> {
+        self.rounded.map(|(bounds, radius)| {
+            crate::in_place::Clip::new(bounds * scale_factor, Some((radius * scale_factor).into()))
+        })
+    }
+
+    /// Moves it, with all it holds but its primitives.
+    #[cfg(feature = "css")]
+    pub(crate) fn translate(&mut self, by: Vector) {
+        let transformation = Transformation::translate(by.x, by.y);
+        self.bounds = self.bounds + by;
+        self.rounded = self.rounded.map(|(bounds, radius)| (bounds + by, radius));
+        self.quads.translate(by);
+        self.overlay_quads.translate(by);
+        for item in &mut self.triangles {
+            let (triangle::Item::Group {
+                transformation: at, ..
+            }
+            | triangle::Item::Cached {
+                transformation: at, ..
+            }) = item;
+            *at = transformation * *at;
+        }
+        for item in &mut self.text {
+            let (text::Item::Group {
+                transformation: at, ..
+            }
+            | text::Item::Cached {
+                transformation: at, ..
+            }) = item;
+            *at = transformation * *at;
+        }
+        for image in &mut self.images {
+            let (Image::Raster {
+                bounds,
+                clip_bounds,
+                ..
+            }
+            | Image::Vector {
+                bounds,
+                clip_bounds,
+                ..
+            }) = image;
+            *bounds = *bounds + by;
+            *clip_bounds = *clip_bounds + by;
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -460,12 +511,12 @@ impl graphics::Layer for Layer {
 
     fn resize(&mut self, bounds: Rectangle) {
         self.bounds = bounds;
-        self.bounds_radius = None;
+        self.rounded = None;
     }
 
     fn reset(&mut self) {
         self.bounds = Rectangle::INFINITE;
-        self.bounds_radius = None;
+        self.rounded = None;
 
         self.quads.clear();
         self.triangles.clear();
@@ -479,11 +530,15 @@ impl graphics::Layer for Layer {
     }
 
     fn set_clip_radius(&mut self, radius: core::border::Radius) {
-        self.bounds_radius = Some(radius);
+        self.rounded = Some((self.bounds, radius));
     }
 
     fn clip_radius(&self) -> Option<core::border::Radius> {
-        self.bounds_radius
+        self.rounded.map(|(_, radius)| radius)
+    }
+
+    fn rounded_bounds(&self) -> Option<Rectangle> {
+        self.rounded.map(|(bounds, _)| bounds)
     }
 
     fn start(&self) -> usize {
@@ -568,7 +623,7 @@ impl Default for Layer {
     fn default() -> Self {
         Self {
             bounds: Rectangle::INFINITE,
-            bounds_radius: None,
+            rounded: None,
             quads: quad::Batch::default(),
             triangles: triangle::Batch::default(),
             primitives: primitive::Batch::default(),
@@ -634,7 +689,7 @@ mod tests {
         stack.split();
         let split = stack.as_slice().last().expect("a layer");
         assert_eq!(split.bounds, card());
-        assert_eq!(split.bounds_radius, Some(12.0.into()));
+        assert_eq!(split.rounded, Some((card(), 12.0.into())));
     }
 
     #[derive(Debug)]

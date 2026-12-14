@@ -32,43 +32,83 @@ impl Inks {
     ) -> Option<Rectangle> {
         let mut swash = None;
         let mut all: Option<Rectangle> = None;
-        let mut add = |area: Rectangle| {
-            all = Some(all.map_or(area, |all| all.union(&area)));
-        };
 
         for run in buffer.layout_runs() {
-            for glyph in run.glyphs {
-                let size = glyph.font_size;
-
-                if let Some(ink) = self.glyph(font_system, &mut swash, glyph) {
-                    let origin = Point::new(
-                        glyph.x + glyph.x_offset * size,
-                        run.line_y + glyph.y - glyph.y_offset * size,
-                    );
-                    add(Rectangle::new(
-                        Point::new(origin.x + ink.x * size, origin.y + ink.y * size),
-                        Size::new(ink.width * size, ink.height * size),
-                    ));
-                }
-
-                // A highlight fills the line; the lines through and under a word stay
-                // within an em of its baseline.
-                if glyph.background_opt.is_some() {
-                    add(Rectangle::new(
-                        Point::new(glyph.x, run.line_top),
-                        Size::new(glyph.w, run.line_height),
-                    ));
-                }
-                if glyph.underline_opt.is_some() || glyph.strikethrough_opt.is_some() {
-                    add(Rectangle::new(
-                        Point::new(glyph.x, run.line_y - size),
-                        Size::new(glyph.w, 2.0 * size),
-                    ));
-                }
-            }
+            self.line(font_system, &mut swash, &run, |area| {
+                all = Some(all.map_or(area, |all| all.union(&area)));
+            });
         }
 
         all
+    }
+
+    /// Whether `cut` says yes to something `buffer` draws, where `place` puts it: asked of
+    /// each line first, and of the glyphs of a line it says yes to.
+    pub fn reaches(
+        &mut self,
+        font_system: &mut cosmic_text::FontSystem,
+        buffer: &cosmic_text::Buffer,
+        place: impl Fn(Rectangle) -> Option<Rectangle>,
+        mut cut: impl FnMut(Rectangle) -> bool,
+    ) -> bool {
+        let mut swash = None;
+        let mut glyphs = Vec::new();
+
+        for run in buffer.layout_runs() {
+            glyphs.clear();
+            self.line(font_system, &mut swash, &run, |area| glyphs.push(area));
+
+            let line = glyphs.iter().copied().reduce(|a, b| a.union(&b));
+            if line.and_then(&place).is_some_and(&mut cut)
+                && glyphs
+                    .iter()
+                    .filter_map(|glyph| place(*glyph))
+                    .any(&mut cut)
+            {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    /// Gives `add` the area of each thing `run` draws, in its buffer's units.
+    fn line(
+        &mut self,
+        font_system: &mut cosmic_text::FontSystem,
+        swash: &mut Option<cosmic_text::SwashCache>,
+        run: &cosmic_text::LayoutRun<'_>,
+        mut add: impl FnMut(Rectangle),
+    ) {
+        for glyph in run.glyphs {
+            let size = glyph.font_size;
+
+            if let Some(ink) = self.glyph(font_system, swash, glyph) {
+                let origin = Point::new(
+                    glyph.x + glyph.x_offset * size,
+                    run.line_y + glyph.y - glyph.y_offset * size,
+                );
+                add(Rectangle::new(
+                    Point::new(origin.x + ink.x * size, origin.y + ink.y * size),
+                    Size::new(ink.width * size, ink.height * size),
+                ));
+            }
+
+            // A highlight fills the line; the lines through and under a word stay
+            // within an em of its baseline.
+            if glyph.background_opt.is_some() {
+                add(Rectangle::new(
+                    Point::new(glyph.x, run.line_top),
+                    Size::new(glyph.w, run.line_height),
+                ));
+            }
+            if glyph.underline_opt.is_some() || glyph.strikethrough_opt.is_some() {
+                add(Rectangle::new(
+                    Point::new(glyph.x, run.line_y - size),
+                    Size::new(glyph.w, 2.0 * size),
+                ));
+            }
+        }
     }
 
     /// Around the pixels of `glyph`, in ems from its origin on the baseline; `None` when it
@@ -260,6 +300,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_cut_beside_a_short_last_line_reaches_no_glyph() {
+        let paragraph = Paragraph::with_text(crate::core::Text {
+            content: "A much longer first line\nab",
+            bounds: Size::new(400.0, 400.0),
+            size: Pixels(20.0),
+            line_height: LineHeight::default(),
+            font: Font::DEFAULT,
+            align_x: Alignment::Left,
+            align_y: alignment::Vertical::Top,
+            shaping: Shaping::Advanced,
+            wrapping: Wrapping::None,
+            ellipsis: Ellipsis::default(),
+            hint_factor: None,
+            letter_spacing: None,
+        });
+        let text = Text::Paragraph {
+            paragraph: paragraph.downgrade(),
+            position: Point::ORIGIN,
+            color: Color::BLACK,
+            clip_bounds: Rectangle::with_size(Size::new(1e3, 1e3)),
+            transformation: Transformation::IDENTITY,
+        };
+        let mut cache = Cache::new();
+        let ink = text
+            .ink(&mut cache, Transformation::IDENTITY)
+            .expect("it draws");
+        let corner =
+            |x| Rectangle::new(Point::new(x, ink.y + ink.height - 8.0), Size::new(8.0, 8.0));
+
+        // The box around all of it reaches the corner past the short line; no glyph does.
+        let past = corner(ink.x + ink.width - 8.0);
+        assert!(ink.intersects(&past));
+        assert!(!text.reaches(&mut cache, Transformation::IDENTITY, |area| {
+            area.intersects(&past)
+        }));
+
+        // The short line reaches the other one.
+        let under = corner(ink.x);
+        assert!(text.reaches(&mut cache, Transformation::IDENTITY, |area| {
+            area.intersects(&under)
+        }));
     }
 
     #[test]

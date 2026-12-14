@@ -350,6 +350,26 @@ impl Groups {
         }
     }
 
+    /// Whether `region`, the last group to end, holds other composited groups.
+    pub fn holds_others(&self, region: &Region) -> bool {
+        self.regions
+            .iter()
+            .rev()
+            .skip(1)
+            .take_while(|other| other.end > region.start)
+            .any(|other| other.start >= region.start)
+    }
+
+    /// Forgets the last group to end: its layers are drawn in place instead.
+    pub fn forget_last(&mut self) {
+        let picture = self.regions.pop().and_then(|region| region.picture());
+        if let (Some(picture), Some(pictures)) = (picture, self.pictures.get_mut())
+            && picture + 1 == pictures.all.len()
+        {
+            let _ = pictures.all.pop();
+        }
+    }
+
     /// The pictures of the groups of the frame.
     pub fn pictures(&self) -> &[Picture] {
         self.pictures.get().map_or(&[], |pictures| &pictures.all)
