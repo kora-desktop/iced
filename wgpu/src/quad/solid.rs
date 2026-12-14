@@ -20,38 +20,53 @@ pub struct Solid {
     pub quad: Quad,
 }
 
+/// The solid quads of every layer.
 #[derive(Debug)]
-pub struct Layer {
-    instances: Buffer<Solid>,
-    instance_count: usize,
+pub struct Instances {
+    buffer: Buffer<Solid>,
+    pending: Vec<Solid>,
 }
 
-impl Layer {
+impl Instances {
     pub fn new(device: &wgpu::Device) -> Self {
-        let instances = Buffer::new(
-            device,
-            "iced_wgpu.quad.solid.buffer",
-            quad::INITIAL_INSTANCES,
-            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        );
-
         Self {
-            instances,
-            instance_count: 0,
+            buffer: Buffer::new(
+                device,
+                "iced_wgpu.quad.solid.buffer",
+                quad::INITIAL_INSTANCES,
+                wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            ),
+            pending: Vec::new(),
         }
     }
 
-    pub fn prepare(
+    pub fn len(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn extend(&mut self, more: impl Iterator<Item = Solid>) {
+        self.pending.extend(more);
+    }
+
+    pub fn clear(&mut self) {
+        self.pending.clear();
+    }
+
+    #[cfg(test)]
+    pub fn bytes(&self) -> u64 {
+        self.buffer.size()
+    }
+
+    pub fn upload(
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         belt: &mut wgpu::util::StagingBelt,
-        instances: &[Solid],
     ) {
-        let _ = self.instances.resize(device, instances.len());
-        let _ = self.instances.write(encoder, belt, 0, instances);
-
-        self.instance_count = instances.len();
+        let _ = self.buffer.hold(device, self.pending.len());
+        if !self.pending.is_empty() {
+            let _ = self.buffer.write(encoder, belt, 0, &self.pending);
+        }
     }
 }
 
@@ -189,8 +204,8 @@ impl Pipeline {
     pub fn render<'a>(
         &'a self,
         render_pass: &mut wgpu::RenderPass<'a>,
-        constants: &'a wgpu::BindGroup,
-        layer: &'a Layer,
+        (constants, offset): (&'a wgpu::BindGroup, u32),
+        instances: &'a Instances,
         range: Range<usize>,
         effects: bool,
     ) {
@@ -202,8 +217,8 @@ impl Pipeline {
             self.full.get().unwrap_or(&self.plain)
         };
         render_pass.set_pipeline(pipeline);
-        render_pass.set_bind_group(0, constants, &[]);
-        render_pass.set_vertex_buffer(0, layer.instances.slice(..));
+        render_pass.set_bind_group(0, constants, &[offset]);
+        render_pass.set_vertex_buffer(0, instances.buffer.slice(..));
 
         render_pass.draw(0..6, range.start as u32..range.end as u32);
     }
@@ -216,14 +231,14 @@ impl Pipeline {
     pub fn render_split<'a>(
         &'a self,
         render_pass: &mut wgpu::RenderPass<'a>,
-        constants: &'a wgpu::BindGroup,
-        layer: &'a Layer,
+        (constants, at): (&'a wgpu::BindGroup, u32),
+        shared: &'a Instances,
         solids: &[Solid],
         offset: usize,
         scale: f32,
     ) {
-        render_pass.set_bind_group(0, constants, &[]);
-        render_pass.set_vertex_buffer(0, layer.instances.slice(..));
+        render_pass.set_bind_group(0, constants, &[at]);
+        render_pass.set_vertex_buffer(0, shared.buffer.slice(..));
 
         let mut start = 0;
         while start < solids.len() {
