@@ -789,7 +789,9 @@ mod meshes {
                     if group {
                         let corner = Rectangle::with_size(Size::new(8.0, 8.0));
                         renderer.with_opacity(corner, 0.5, |renderer| {
+                            // Two over each other, which cannot just be faded each.
                             quad(renderer, corner, 0.0, Color::WHITE);
+                            quad(renderer, corner, 2.0, Color::BLACK);
                         });
                     }
                     let (_, pixels) = frame(&mut renderer, scale);
