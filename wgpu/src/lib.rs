@@ -3865,16 +3865,16 @@ fn rounded_clip(layer: &Layer, scale_factor: f32) -> quad::Clip {
     }
 }
 
-/// `value`, in physical pixels, on the nearest 64th of a pixel, where a browser lays things out.
-/// What lands a hair off a 64th, as a picture's corner moves it, lands on it again.
+/// `value`, in physical pixels, on the nearest 64th of a pixel, for where a text starts: what
+/// a picture's corner moves a hair off a 64th lands on it again.
 pub(crate) fn on_grid(value: f32) -> f32 {
     (value * 64.0).round() / 64.0
 }
 
-/// `bounds` in physical pixels with each edge on the nearest whole pixel, a half up, so that it
-/// lands the same on a frame as in a picture whose corner is on a whole pixel of it.
+/// `bounds` in physical pixels with each edge on a whole pixel, by the rule and in the order of
+/// `shader/quad/solid.wgsl`, so that an image and a quad of the same bounds share their edges.
 pub(crate) fn on_pixels(bounds: Rectangle) -> Rectangle {
-    let land = |value: f32| (on_grid(value) + 0.5).floor();
+    let land = |value: f32| (value + 0.001).round_ties_even();
     let (x, y) = (land(bounds.x), land(bounds.y));
     Rectangle {
         x,
