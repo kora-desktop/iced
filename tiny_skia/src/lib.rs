@@ -153,6 +153,14 @@ impl Renderer {
         self.layers.split();
     }
 
+    /// Measures where each text draws its glyphs at `scale_factor`.
+    pub(crate) fn measure(&mut self, scale_factor: f32) {
+        self.layers.flush();
+        for layer in self.layers.as_mut_slice() {
+            layer.measure(&mut self.engine.text_cache(), scale_factor);
+        }
+    }
+
     pub fn layers(&mut self) -> &[Layer] {
         self.layers.flush();
         self.layers.as_slice()
@@ -167,7 +175,7 @@ impl Renderer {
         background_color: Color,
     ) {
         let scale_factor = viewport.scale_factor();
-        self.layers.flush();
+        self.measure(scale_factor);
         let layers = self.layers.as_slice();
         cached::rasterize(&mut self.engine, layers, scale_factor);
         draw_layers(
@@ -636,6 +644,12 @@ fn draw_layer(
         render_span.finish();
     }
 
+    let layer_clip = clip::LayerClip {
+        bounds: physical_bounds,
+        radius: rounded_clip.map(|radius| radius * scale_factor),
+        part: damage_bounds,
+    };
+
     if !layer.images.is_empty() {
         let render_span = debug::render(debug::Primitive::Image);
 
@@ -645,11 +659,7 @@ fn draw_layer(
                 Transformation::scale(scale_factor),
                 pixels,
                 clip,
-                &clip::LayerClip {
-                    bounds: physical_bounds,
-                    radius: rounded_clip.map(|radius| radius * scale_factor),
-                    part: damage_bounds,
-                },
+                &layer_clip,
             );
         }
 
@@ -659,18 +669,20 @@ fn draw_layer(
     if !layer.text.is_empty() {
         let render_span = debug::render(debug::Primitive::Image);
 
-        for group in &layer.text {
-            for text in group.as_slice() {
-                if matches!(text, graphics::Text::Raw { .. }) {
-                    clip_to_layer(clip);
+        for (item, group) in layer.text.iter().enumerate() {
+            let transformation = Transformation::scale(scale_factor) * group.transformation();
+
+            for (index, text) in group.as_slice().iter().enumerate() {
+                if let Some(ink) = layer.ink(item, index) {
+                    engine.draw_text(
+                        text,
+                        transformation,
+                        pixels,
+                        clip,
+                        &layer_clip,
+                        ink * scale_factor,
+                    );
                 }
-                engine.draw_text(
-                    text,
-                    Transformation::scale(scale_factor) * group.transformation(),
-                    pixels,
-                    clip,
-                    layer_bounds,
-                );
             }
         }
 

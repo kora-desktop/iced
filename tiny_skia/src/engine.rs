@@ -527,14 +527,20 @@ impl Engine {
         }
     }
 
+    /// Draws `text`, whose glyphs cover `ink`.
     pub fn draw_text(
         &mut self,
         text: &Text,
         transformation: Transformation,
         pixels: &mut tiny_skia::PixmapMut<'_>,
         clip: &mut Clip<'_>,
-        clip_bounds: Rectangle,
+        layer: &LayerClip,
+        ink: Rectangle,
     ) {
+        let Some(visible) = layer.visible().filter(|area| area.intersects(&ink)) else {
+            return;
+        };
+
         match text {
             Text::Paragraph {
                 paragraph,
@@ -545,22 +551,12 @@ impl Engine {
             } => {
                 let transformation = transformation * *local_transformation;
                 let Some(clip_bounds) =
-                    clip_bounds.intersection(&(*local_clip_bounds * transformation))
+                    visible.intersection(&(*local_clip_bounds * transformation))
                 else {
                     return;
                 };
 
-                let physical_bounds =
-                    Rectangle::new(*position, paragraph.min_bounds) * transformation;
-
-                if !clip_bounds.intersects(&physical_bounds) {
-                    return;
-                }
-
-                let clip_mask = match physical_bounds.is_within(&clip_bounds) {
-                    true => None,
-                    false => Some(clip.rectangle(clip_bounds)),
-                };
+                let clip_mask = (!ink.is_within(&clip_bounds)).then(|| clip.rectangle(clip_bounds));
 
                 self.text_pipeline.draw_paragraph(
                     paragraph,
@@ -581,19 +577,19 @@ impl Engine {
                 let transformation = transformation * *local_transformation;
 
                 let Some(clip_bounds) =
-                    clip_bounds.intersection(&(*local_clip_bounds * transformation))
+                    visible.intersection(&(*local_clip_bounds * transformation))
                 else {
                     return;
                 };
 
-                let clip_mask = clip.rectangle(clip_bounds);
+                let clip_mask = (!ink.is_within(&clip_bounds)).then(|| clip.rectangle(clip_bounds));
 
                 self.text_pipeline.draw_editor(
                     editor,
                     *position,
                     *color,
                     pixels,
-                    Some(clip_mask),
+                    clip_mask,
                     transformation,
                 );
             }
@@ -613,21 +609,12 @@ impl Engine {
                 clip_bounds: local_clip_bounds,
             } => {
                 let Some(clip_bounds) =
-                    clip_bounds.intersection(&(*local_clip_bounds * transformation))
+                    visible.intersection(&(*local_clip_bounds * transformation))
                 else {
                     return;
                 };
 
-                // The text's area is known only once it is laid out, so the mask is set then.
-                let clip_mask = move |drawn: Rectangle| {
-                    let clip = clip;
-
-                    if drawn.is_within(&clip_bounds) {
-                        return None;
-                    }
-
-                    Some(clip.rectangle(clip_bounds))
-                };
+                let clip_mask = (!ink.is_within(&clip_bounds)).then(|| clip.rectangle(clip_bounds));
 
                 self.text_pipeline.draw_cached(
                     content,
@@ -656,28 +643,22 @@ impl Engine {
                 };
 
                 let transformation = transformation * *local_transformation;
-                let (width, height) = buffer.size();
-
-                let physical_bounds = Rectangle::new(
-                    raw.position,
-                    Size::new(
-                        width.unwrap_or(clip_bounds.width),
-                        height.unwrap_or(clip_bounds.height),
-                    ),
-                ) * transformation;
-
-                if !clip_bounds.intersects(&physical_bounds) {
+                let clip_mask = if let Some(radius) = layer.radius {
+                    clip.rounded(layer.bounds, radius, layer.part)
+                } else if let Some(clip_bounds) =
+                    visible.intersection(&(raw.clip_bounds * transformation))
+                {
+                    clip.rectangle(clip_bounds)
+                } else {
                     return;
-                }
-
-                let clip_mask = (!physical_bounds.is_within(&clip_bounds)).then_some(clip.mask());
+                };
 
                 self.text_pipeline.draw_raw(
                     &buffer,
                     raw.position,
                     raw.color,
                     pixels,
-                    clip_mask,
+                    Some(clip_mask),
                     transformation,
                 );
             }
