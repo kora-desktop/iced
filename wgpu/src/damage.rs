@@ -1,4 +1,5 @@
 //! What changed on the frame since the last one, so that only it is drawn again.
+use crate::cached_draw::Cached;
 use crate::core::{Point, Rectangle, Size, Transformation, border};
 use crate::graphics::{Mesh, mesh};
 use crate::layer::Layer;
@@ -20,6 +21,7 @@ pub struct Shot {
     /// its upload lands or it is uploaded at another size, so they are not compared.
     images: Vec<Rectangle>,
     meshes: Vec<MeshShot>,
+    cached: Option<Cached>,
     /// Around everything it draws, inside its bounds.
     pub reach: Option<Rectangle>,
 }
@@ -156,6 +158,7 @@ impl Shot {
                 .iter()
                 .map(|item| MeshShot::of(item, scale_factor))
                 .collect(),
+            cached: layer.cached.clone(),
         };
         shot.reach = shot
             .areas()
@@ -172,6 +175,7 @@ impl Shot {
             .chain(self.text.iter().flat_map(TextShot::drawn))
             .chain(self.images.iter().copied())
             .chain(self.meshes.iter().filter_map(MeshShot::area))
+            .chain(self.cached.as_ref().map(Cached::area))
     }
 
     fn is_empty(&self) -> bool {
@@ -180,6 +184,7 @@ impl Shot {
             && self.text.is_empty()
             && self.images.is_empty()
             && self.meshes.is_empty()
+            && self.cached.is_none()
     }
 }
 
@@ -307,6 +312,17 @@ fn layer(previous: &Shot, current: &Shot, scale_factor: f32, damage: &mut Vec<Re
             (Some(before), Some(mesh)) => before.damage(mesh, scale_factor, &mut changed),
             (before, mesh) => changed.extend(before.or(mesh).and_then(MeshShot::area)),
         }
+    }
+
+    if previous.cached != current.cached {
+        // Where it was and where it is now.
+        changed.extend(
+            previous
+                .cached
+                .iter()
+                .chain(&current.cached)
+                .map(Cached::area),
+        );
     }
 
     // Nothing in a layer draws outside of it.

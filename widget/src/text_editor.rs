@@ -35,6 +35,7 @@ pub mod drag;
 pub mod touch_selection;
 
 use crate::core::alignment;
+use crate::core::animation::transition::{self, Eased, Key, Subject};
 use crate::core::clipboard;
 use crate::core::dnd;
 use crate::core::input_method;
@@ -127,6 +128,8 @@ where
     highlighter_settings: Highlighter::Settings,
     highlighter_format: fn(&Highlighter::Highlight, &Theme) -> highlighter::Format<Renderer::Font>,
     last_status: Option<Status>,
+    motion: transition::Motion,
+    key: Option<Key>,
 }
 
 /// What dragged-out text offers besides itself; see [`TextEditor::drag_formats`].
@@ -160,6 +163,8 @@ where
             highlighter_settings: (),
             highlighter_format: |_highlight, _theme| highlighter::Format::default(),
             last_status: None,
+            motion: transition::Motion::default(),
+            key: None,
         }
     }
 
@@ -301,6 +306,8 @@ where
             highlighter_settings: settings,
             highlighter_format: to_format,
             last_status: self.last_status,
+            motion: self.motion,
+            key: self.key,
         }
     }
 
@@ -320,6 +327,27 @@ where
         key_binding: impl Fn(KeyPress) -> Option<Binding<Message>> + 'a,
     ) -> Self {
         self.key_binding = Some(Box::new(key_binding));
+        self
+    }
+
+    /// Sets how the [`TextEditor`] goes from one look to the next when its own status changes:
+    /// hovered, focused or disabled.
+    ///
+    /// By default it eases over the [process-wide transition](transition::set_default);
+    /// [`transition::Motion::Snap`] steps, for a look that must never lag behind what it shows.
+    #[must_use]
+    pub fn motion(mut self, motion: transition::Motion) -> Self {
+        self.motion = motion;
+        self
+    }
+
+    /// Eases the changes the app makes to the look too, such as a selection.
+    ///
+    /// `key` says what the [`TextEditor`] stands for, like the id of a row: with another key it
+    /// shows its look at once. An index will not do, see [`Key`](transition::Key).
+    #[must_use]
+    pub fn eased(mut self, key: impl std::hash::Hash) -> Self {
+        self.key = Some(Key::new(key));
         self
     }
 
@@ -913,6 +941,7 @@ pub struct State<Highlighter: text::Highlighter> {
     /// Whether text will be selected once the app performs the actions of the keys pressed
     /// since the last view, all of which may come before it performs the first.
     has_selection: Option<bool>,
+    eased: Eased<Style>,
     /// The text last published as the primary selection.
     primary: Option<String>,
 }
@@ -992,6 +1021,7 @@ where
             highlighter_settings: self.highlighter_settings.clone(),
             highlighter_format_address: self.highlighter_format as usize,
             has_selection: None,
+            eased: Eased::default(),
             primary: None,
         })
     }
@@ -1432,7 +1462,13 @@ where
             }
         };
 
+        let is_easing = state.eased.observe(status, self.motion);
+
         if is_redraw {
+            if is_easing {
+                shell.request_redraw();
+            }
+
             self.last_status = Some(status);
 
             shell.request_input_method(&self.input_method(state, renderer, layout));
@@ -1479,7 +1515,13 @@ where
             |highlight| (self.highlighter_format)(highlight, theme),
         );
 
-        let style = theme.style(&self.class, self.last_status.unwrap_or(Status::Active));
+        let status = self.last_status.unwrap_or(Status::Active);
+        let style = state.eased.look(
+            status,
+            |status| theme.style(&self.class, status),
+            Subject::at(bounds.position()).keyed(self.key),
+            self.motion,
+        );
 
         if let Some(outline) = style.outline {
             renderer.draw_outline(bounds, outline);
@@ -2153,6 +2195,22 @@ fn motion(key: key::Named) -> Option<Motion> {
         key::Named::PageUp => Some(Motion::PageUp),
         key::Named::PageDown => Some(Motion::PageDown),
         _ => None,
+    }
+}
+
+impl transition::Look for Style {
+    type Status = Status;
+
+    fn between(from: &Self, to: &Self, amount: f32, fill: f32) -> Self {
+        Self {
+            background: from.background.lerp(to.background, fill),
+            border: from.border.lerp(to.border, amount),
+            outline: Outline::lerp_maybe(from.outline, to.outline, amount),
+            placeholder: from.placeholder.lerp_premultiplied(to.placeholder, fill),
+            value: from.value.lerp_premultiplied(to.value, fill),
+            selection: from.selection.lerp_premultiplied(to.selection, fill),
+            caret: Color::lerp_maybe(from.caret, to.caret, fill),
+        }
     }
 }
 

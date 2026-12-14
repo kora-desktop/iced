@@ -23,6 +23,11 @@ pub(crate) fn began() {
     BEGUN.with(|begun| begun.set(begun.get() + 1));
 }
 
+/// The passes counted since the last call.
+pub(crate) fn take() -> u32 {
+    BEGUN.with(|begun| begun.replace(0))
+}
+
 fn renderer(keep_groups: bool) -> Renderer {
     let mut renderer = futures::executor::block_on(<Renderer as Headless>::new(
         Font::DEFAULT,
