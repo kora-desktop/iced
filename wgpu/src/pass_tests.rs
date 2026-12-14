@@ -780,6 +780,31 @@ mod meshes {
         )
     }
 
+    /// A browser softens an edge once for each shape that ends on it, so two that meet there
+    /// cover three quarters of a pixel they each half cover.
+    #[cfg(feature = "geometry")]
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn drawings_that_meet_each_soften_the_edge() {
+        use crate::geometry::Frame;
+        use crate::graphics::geometry::Renderer as _;
+        use crate::graphics::geometry::frame::Backend as _;
+
+        let mut renderer = renderer(false);
+        quad(&mut renderer, screen(), 0.0, Color::BLACK);
+        for _ in 0..2 {
+            let mut drawing = Frame::new(screen());
+            drawing.fill_rectangle(Point::new(10.0, 10.0), Size::new(20.5, 20.0), Color::WHITE);
+            renderer.with_layer(screen(), |renderer| {
+                renderer.draw_geometry(drawing.into_geometry());
+            });
+        }
+        let (_, pixels) = frame(&mut renderer, 1);
+
+        let edge = pixels[((20 * WIDTH + 30) * 4) as usize];
+        assert!((185..=197).contains(&edge), "{edge}");
+    }
+
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn shapes_over_one_another_share_msaa_pages() {

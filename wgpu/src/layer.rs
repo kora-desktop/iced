@@ -400,11 +400,8 @@ impl Layer {
     pub fn draw_text_group(&mut self, text: Vec<Text>, transformation: Transformation) {
         self.flush_text();
 
-        // A drawing of shapes alone.
-        if text.is_empty() {
-            return;
-        }
-
+        // Empty or not, it keeps the drawings of two layers apart: shapes that meet on an edge
+        // each soften it, as in a browser, which one antialiased pass for both does not.
         self.text.push(text::Item::Group {
             text,
             transformation,
