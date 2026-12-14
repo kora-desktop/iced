@@ -692,7 +692,11 @@ mod meshes {
 
         assert_eq!(ahead, scene(true));
         for at in places {
-            assert_ne!(middle(&ahead, Rectangle::new(at.into(), size)), [0; 3], "{at:?}");
+            assert_ne!(
+                middle(&ahead, Rectangle::new(at.into(), size)),
+                [0; 3],
+                "{at:?}"
+            );
         }
     }
 
@@ -883,6 +887,27 @@ mod meshes {
                 assert_eq!(each, 24);
                 assert_eq!(ahead, behind, "scale {scale}");
             }
+        }
+    }
+
+    /// An edge may round another way once moved, so a shape that stays put would change where a
+    /// frame drawn in part finds other room for it.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn a_frame_that_may_be_drawn_in_part_moves_no_shape() {
+        for group in [false, true] {
+            let mut renderer = renderer(false);
+            pile(&mut renderer);
+            if group {
+                let corner = Rectangle::with_size(Size::new(8.0, 8.0));
+                renderer.with_opacity(corner, 0.5, |renderer| {
+                    quad(renderer, corner, 0.0, Color::WHITE);
+                    quad(renderer, corner, 2.0, Color::BLACK);
+                });
+            }
+            let _ = frame(&mut renderer, 1);
+
+            assert_eq!(renderer.triangle.moved > 0, group);
         }
     }
 
