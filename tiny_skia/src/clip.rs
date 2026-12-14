@@ -101,7 +101,7 @@ pub fn first_pixel(edge: f32) -> f32 {
     (edge + HAIR.copysign(edge)).trunc()
 }
 
-/// What cuts the pictures of a layer, in physical pixels.
+/// What cuts the pictures and texts of a layer, in physical pixels.
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(not(feature = "svg"), allow(dead_code))]
 pub struct LayerClip {
@@ -114,7 +114,6 @@ pub struct LayerClip {
 
 impl LayerClip {
     /// The part of the layer that is drawn.
-    #[cfg(any(feature = "image", feature = "svg"))]
     pub fn visible(&self) -> Option<Rectangle> {
         self.part.intersection(&self.bounds)
     }
