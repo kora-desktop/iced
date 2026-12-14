@@ -56,6 +56,7 @@ mod damage;
 mod engine;
 mod filter;
 mod group;
+mod ink;
 mod metal;
 mod pipeline_cache;
 mod quad;
@@ -1644,6 +1645,21 @@ impl Renderer {
 
         let plan = sheet::Plan::new(found, pictures, frame, scale_factor);
         let mut targets = Vec::with_capacity(plan.sheets.len());
+        let parts: Vec<_> = plan
+            .entries
+            .iter()
+            .map(|entry| {
+                let (_, filters) = &plan.sheets[entry.sheet];
+                let drawn = &layers[entry.region.start..entry.region.end];
+
+                ink::parts(
+                    drawn.iter().map(|layer| &layer.triangles),
+                    entry.size,
+                    sheet::reach(filters, scale_factor),
+                    scale_factor,
+                )
+            })
+            .collect();
 
         for (index, (size, filters)) in plan.sheets.iter().enumerate() {
             let compositor = compositor(
@@ -1674,11 +1690,24 @@ impl Renderer {
             }
             drop(pass);
 
+            let taken: Vec<_> = plan
+                .entries
+                .iter()
+                .zip(&parts)
+                .filter(|(entry, _)| entry.sheet == index)
+                .flat_map(|(entry, parts)| {
+                    let (x, y) = (entry.at.x as i32, entry.at.y as i32);
+                    parts
+                        .iter()
+                        .map(move |part| [part[0] + x, part[1] + y, part[2] + x, part[3] + y])
+                })
+                .collect();
             targets.push(
                 filter::Filters {
                     pool: &mut self.group_pool,
                     compositor,
                     encoder,
+                    parts: Some(&taken),
                 }
                 .run(target, *size, filters, None),
             );
@@ -1688,6 +1717,7 @@ impl Renderer {
             &self.engine.device,
             self.engine.sheet_pipeline(),
             &plan,
+            &parts,
             &targets,
             pictures,
             frame,
