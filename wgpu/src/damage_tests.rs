@@ -349,6 +349,34 @@ fn a_frame_on_an_opaque_background_is_drawn_again_in_part() {
     assert!(regions[1..].iter().all(partial), "{regions:?}");
 }
 
+/// A list of which one row is lit, as the one under the pointer is: the light is a box more.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn a_box_that_comes_or_goes_is_drawn_again_alone() {
+    let regions = kept_frames_match(
+        |renderer, step| {
+            quad(renderer, screen(), 0.0, Color::WHITE);
+            for row in 0..20 {
+                let y = row as f32 * 16.0;
+                if [None, Some(4), None, Some(9), Some(10)][step] == Some(row) {
+                    let bounds = Rectangle::new([0.0, y].into(), Size::new(400.0, 16.0));
+                    quad(renderer, bounds, 4.0, Color::from_rgb(0.6, 0.8, 1.0));
+                }
+                let bounds = Rectangle::new([8.0, y + 4.0].into(), Size::new(8.0, 8.0));
+                quad(renderer, bounds, 2.0, Color::BLACK);
+            }
+        },
+        0..5,
+        1.0,
+        Color::WHITE,
+    );
+
+    for (region, rows) in regions[1..].iter().zip([1.0, 1.0, 1.0, 2.0]) {
+        let height = region.expect("a part of the frame").height;
+        assert!(height <= rows * 16.0 + 4.0, "{regions:?}");
+    }
+}
+
 /// A card whose shadow reaches far outside `bounds`.
 fn card(renderer: &mut Renderer, bounds: Rectangle) {
     renderer.fill_quad(
