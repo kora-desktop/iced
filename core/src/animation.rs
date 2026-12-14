@@ -5,6 +5,7 @@ pub use lilt::{Easing, FloatRepresentable as Float, Interpolable};
 pub use smooth_scroll::SmoothScroll;
 
 mod smooth_scroll;
+pub mod transition;
 
 /// The animation of some particular state.
 ///
