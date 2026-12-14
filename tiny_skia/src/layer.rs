@@ -430,18 +430,16 @@ impl Layer {
             &previous.quads,
             &current.quads,
             |(quad, _)| {
-                let Some(bounds) = quad.bounds.expand(1.0).intersection(&layer_bounds) else {
-                    return vec![];
-                };
-
-                vec![if quad.shadow.color.a > 0.0 {
-                    bounds.expand(
+                // The shadow of a quad outside the layer can still reach into it.
+                let mut bounds = quad.bounds.expand(1.0);
+                if quad.shadow.color.a > 0.0 {
+                    bounds = bounds.expand(
                         quad.shadow.offset.x.abs().max(quad.shadow.offset.y.abs())
                             + crate::shadow::reach(&quad.shadow),
-                    )
-                } else {
-                    bounds
-                }]
+                    );
+                }
+
+                bounds.intersection(&layer_bounds).into_iter().collect()
             },
             |(quad_a, background_a), (quad_b, background_b)| {
                 quad_a == quad_b && background_a == background_b
@@ -712,6 +710,18 @@ impl<T> Item<T> {
         match self {
             Item::Live(_) => Rectangle::INFINITE,
             Item::Group(_, clip_bounds, _) | Item::Cached(_, clip_bounds, _) => *clip_bounds,
+        }
+    }
+
+    /// The items, copied first when a cache shares them.
+    pub fn make_mut(&mut self) -> &mut [T]
+    where
+        T: Clone,
+    {
+        match self {
+            Item::Live(item) => std::slice::from_mut(item),
+            Item::Group(group, _, _) => group.as_mut_slice(),
+            Item::Cached(cache, _, _) => Arc::make_mut(cache),
         }
     }
 
