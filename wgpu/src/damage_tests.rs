@@ -10,6 +10,7 @@ use crate::core::{
 use crate::graphics::Viewport;
 
 mod cases;
+mod easing;
 mod random;
 
 /// Twice the page each way: a page that changes all over is drawn whole.
