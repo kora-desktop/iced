@@ -683,11 +683,12 @@ impl Engine {
             return;
         }
 
-        // What a whole frame draws without a mask is cut by the part alone: at an edge between
-        // two pixels, the mask would also drop the half that the shape covers outside.
+        // What a whole frame draws without a mask is cut by the part alone, and only if it leaves
+        // it: at an edge between two pixels, the layer's mask would also drop the half that the
+        // shape covers outside, and any mask rounds a hairline's shades apart.
         let clip_mask = if !primitive.is_drawn_within(&whole_bounds, transformation) {
             Some(clip.rectangle(clip_bounds))
-        } else if clip_bounds == whole_bounds || ink.is_within(&clip_bounds) {
+        } else if clip_bounds == whole_bounds || primitive.is_drawn_within(&part, transformation) {
             None
         } else {
             Some(clip.rectangle(part))
