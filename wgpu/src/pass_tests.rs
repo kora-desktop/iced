@@ -647,6 +647,55 @@ mod meshes {
         });
     }
 
+    /// The middle of a wedge in `bounds` in the frame's `pixels`.
+    fn middle(pixels: &[u8], bounds: Rectangle) -> [u8; 3] {
+        let (x, y) = (bounds.center_x() as u32, bounds.center_y() as u32);
+        let at = ((y * WIDTH + x) * 4) as usize;
+        [pixels[at], pixels[at + 1], pixels[at + 2]]
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn a_shape_with_an_endless_clip_is_drawn() {
+        let bounds = Rectangle::new([10.0, 10.0].into(), Size::new(30.0, 30.0));
+        for behind in [false, true] {
+            let mut renderer = renderer(false);
+            renderer.triangle.behind = behind;
+            quad(&mut renderer, screen(), 0.0, Color::BLACK);
+            wedge(&mut renderer, bounds, Color::WHITE);
+
+            let (_, pixels) = frame(&mut renderer, 1);
+            assert_eq!(middle(&pixels, bounds), [255; 3]);
+        }
+    }
+
+    /// The third shape needs a second page of its own, and the fourth goes back to the first.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn a_shape_on_an_earlier_page_leaves_the_later_ones() {
+        let size = Size::new(24.0, 24.0);
+        let places = [[16.0, 4.0], [28.0, 8.0], [22.0, 14.0], [2.0, 4.0]];
+        let scene = |behind: bool| {
+            let mut renderer = super::renderer(false);
+            renderer.triangle.behind = behind;
+            quad(&mut renderer, screen(), 0.0, Color::BLACK);
+            for (index, at) in places.into_iter().enumerate() {
+                renderer.with_layer(screen(), |renderer| {
+                    let corner = Rectangle::with_size(Size::new(1.0, 1.0));
+                    quad(renderer, corner, 0.0, Color::BLACK);
+                    wedge(renderer, Rectangle::new(at.into(), size), shade(index));
+                });
+            }
+            frame(&mut renderer, 1).1
+        };
+        let ahead = scene(false);
+
+        assert_eq!(ahead, scene(true));
+        for at in places {
+            assert_ne!(middle(&ahead, Rectangle::new(at.into(), size)), [0; 3], "{at:?}");
+        }
+    }
+
     /// Cards with a chart each, one chart drawn over another, and quads above and below.
     fn charts(renderer: &mut Renderer) {
         quad(renderer, screen(), 0.0, Color::from_rgb(0.1, 0.1, 0.12));

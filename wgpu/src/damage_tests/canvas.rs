@@ -111,6 +111,59 @@ fn a_canvas_is_drawn_again_where_its_shapes_changed() {
     }
 }
 
+/// Drawings over one another take several pages, and a frame drawn in part holds fewer of them
+/// than a whole one. Their edges land on the same pixels either way.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn drawings_over_one_another_look_the_same_drawn_in_part() {
+    let scene = |r: &mut Renderer, step: usize| {
+        fill(r, all(), Color::from_rgb(0.1, 0.1, 0.12));
+        for index in 0..18 {
+            r.with_layer(PAPER, |r| {
+                let mut frame = crate::geometry::Frame::new(all());
+                // One of them moves.
+                let by = if index == 7 { step as f32 * 3.3 } else { 0.0 };
+                let at = Point::new(
+                    40.0 + (index % 6) as f32 * 31.7 + by,
+                    40.0 + (index / 6) as f32 * 43.3,
+                );
+                let path = Path::new(|path| {
+                    path.move_to(at);
+                    path.line_to(Point::new(at.x + 88.3, at.y + 21.7));
+                    path.line_to(Point::new(at.x + 37.1, at.y + 93.9));
+                    path.close();
+                });
+                let color = Color::from_rgba(
+                    0.3 + (index % 3) as f32 * 0.3,
+                    0.9 - (index % 5) as f32 * 0.15,
+                    0.4,
+                    0.7,
+                );
+                frame.fill(&path, color);
+                frame.stroke(&path, Stroke::default().with_color(Color::WHITE));
+                r.draw_geometry(frame.into_geometry());
+            });
+        }
+    };
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        let viewport = viewport(scale);
+        let (mut kept, mut whole) = (renderer(), renderer());
+
+        for step in 0..10 {
+            let apart = differs(&mut kept, &mut whole, &viewport, Color::WHITE, |r| {
+                scene(r, step);
+            });
+            assert!(apart.is_none(), "{step} at {scale}: {apart:?}");
+            if step > 0 {
+                let region = kept
+                    .drawn_region
+                    .unwrap_or_else(|| panic!("{step} at {scale}: all"));
+                assert!(region.area() > 0.0, "{step} at {scale}");
+            }
+        }
+    }
+}
+
 /// A drawing kept as a texture, over a canvas that moves: each redraws its own area alone.
 #[test]
 #[ignore = "needs a GPU adapter"]
