@@ -5,11 +5,13 @@ use crate::Renderer;
 use crate::core::renderer::{Headless, Quad};
 use crate::core::text::{Alignment, Ellipsis, LineHeight, Renderer as _, Shaping, Text, Wrapping};
 use crate::core::{
-    Border, Color, Font, Pixels, Point, Rectangle, Renderer as _, Shadow, Size, Vector, alignment,
+    Border, Color, Font, Pixels, Point, Rectangle, Renderer as _, Shadow, Size, Transformation,
+    Vector, alignment,
 };
 use crate::graphics::Viewport;
 
 mod cases;
+mod easing;
 mod random;
 
 /// Twice the page each way: a page that changes all over is drawn whole.
@@ -390,9 +392,63 @@ fn a_moving_cached_layer_leaves_nothing_behind() {
         Color::WHITE,
     );
 
-    assert!(partial(&regions[1]) && partial(&regions[8]), "{regions:?}");
-    // Its texture is not compared, so frames with it, and the one after, are drawn whole.
-    assert_eq!(regions[2..8], [None; 6]);
+    // The frame that takes the capture is drawn whole, and so is the one after.
+    assert_eq!(regions[2..4], [None; 2]);
+    assert!(
+        partial(&regions[1]) && regions[4..].iter().all(partial),
+        "{regions:?}"
+    );
+}
+
+/// The damage of the layer cuts the boxes under it, whose sides fall between two pixels.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn a_moving_cached_layer_redraws_boxes_between_pixels_as_they_were() {
+    const KEY: u64 = 7;
+    let bounds = Rectangle::new([30.0, 20.0].into(), Size::new(90.0, 60.0));
+
+    for scale in [1.25, 1.5, 1.75] {
+        let regions = kept_frames_match(
+            |renderer, step| {
+                quad(renderer, screen(), 0.0, Color::from_rgb(0.2, 0.5, 0.4));
+                for (x, y, width, height, border) in [
+                    (5.5, 7.5, 151.0, 99.5, 0.0),
+                    (12.5, 14.5, 99.5, 70.0, 1.0),
+                    (60.75, 40.25, 88.5, 60.5, 1.5),
+                ] {
+                    renderer.fill_quad(
+                        Quad {
+                            bounds: Rectangle::new([x, y].into(), Size::new(width, height)),
+                            border: Border::default()
+                                .rounded(8.0)
+                                .width(border)
+                                .color(Color::from_rgb(0.4, 0.4, 0.95)),
+                            snap: false,
+                            ..Quad::default()
+                        },
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.7),
+                    );
+                }
+
+                let at = step as f32;
+                let by = Transformation::translate(at * 4.3 - 14.0, at * 2.1 - 8.0);
+                renderer.with_transformation(by, |renderer| {
+                    if renderer.is_cached(KEY) {
+                        renderer.draw_cached(KEY, bounds, 0.6);
+                    } else {
+                        renderer.with_cached_draw(KEY, bounds, |renderer| {
+                            card(renderer, bounds.shrink(12.0));
+                        });
+                    }
+                });
+            },
+            [0, 1, 2, 3, 4, 6, 9, 9, 7, 3, 0],
+            scale,
+            Color::WHITE,
+        );
+
+        assert!(regions[2..].iter().all(partial), "{scale}: {regions:?}");
+    }
 }
 
 #[test]

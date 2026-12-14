@@ -36,3 +36,7 @@ tiny-skia.workspace = true
 
 resvg.workspace = true
 resvg.optional = true
+
+[dev-dependencies]
+# The controls whose looks ease.
+iced_widget.workspace = true
