@@ -819,14 +819,8 @@ impl Engine {
                         None => _clip.rectangle(visible),
                     })
                 } else {
-                    // The layer's edge can be inside its first pixel, which shows whole.
-                    let is_upright = radians == 0.0 && svg.rasterize_size.is_none();
-                    let shown = if is_upright {
-                        _layer.part
-                    } else {
-                        whole_pixels(_layer.bounds)
-                            .intersection(&_layer.part)
-                            .unwrap_or(_layer.part)
+                    let Some(shown) = _layer.pixels() else {
+                        return;
                     };
 
                     (!drawn.is_within(&shown)).then(|| _clip.rectangle(shown))

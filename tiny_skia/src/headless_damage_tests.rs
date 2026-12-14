@@ -682,6 +682,134 @@ fn a_drawing_that_fills_its_layer_is_not_cut() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// `value`, `steps` of the smallest float steps further.
+#[cfg(any(feature = "image", feature = "svg"))]
+fn nudged(value: f32, steps: i32) -> f32 {
+    (0..steps.abs()).fold(value, |value, _| {
+        if steps < 0 {
+            value.next_down()
+        } else {
+            value.next_up()
+        }
+    })
+}
+
+/// A picture or a drawing in a layer whose edges are meant for the same whole pixels, but come
+/// from sums that round a few float steps apart, as in a scrolled list. It is drawn on exactly
+/// those pixels, also when something beside an edge is all that changes.
+#[test]
+#[cfg(any(feature = "image", feature = "svg"))]
+fn edges_a_hair_off_a_whole_pixel_land_on_it() {
+    let items: &[fn(Rectangle) -> Item] = &[
+        #[cfg(feature = "svg")]
+        |bounds| Item::Drawing {
+            bounds,
+            turned: 0.0,
+        },
+        #[cfg(feature = "image")]
+        |bounds| Item::Picture {
+            bounds,
+            turned: 0.0,
+            radius: 0.0,
+        },
+    ];
+    let mut dice = Dice(0x9E37_79B9_7F4A_7C15);
+    let mut wrong = Vec::new();
+
+    for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+        let (width, height) = ((WIDTH as f32 * scale) as usize, HEIGHT as f32 * scale);
+        let mut damaged = Renderer::new(Font::DEFAULT, Pixels(16.0));
+
+        for index in 0..2_000 {
+            // In whole pixels: a layer, and what is in it, which can reach past it on two sides.
+            let at = [0; 4].map(|_| dice.below(16) as f32);
+            let clip = [12.0 + at[0], 12.0 + at[1], 14.0 + at[2], 14.0 + at[3]];
+            let past = if index % 4 == 0 { 3.0 } else { 0.0 };
+            let full = [clip[0] - past, clip[1], clip[2] + past, clip[3] + past];
+            // Up to four float steps off on any edge, or placed by a scroll offset's sum.
+            let mut place = |[x, y, width, height]: [f32; 4], by: Vector| {
+                let mut edge =
+                    |edge: f32, by: f32| nudged(edge / scale, dice.below(9) as i32 - 4) + by;
+                let (left, top) = (edge(x, by.x), edge(y, by.y));
+                rectangle(left, top, edge(width, 0.0), edge(height, 0.0))
+            };
+            let scroll = if index % 2 == 0 {
+                Vector::ZERO
+            } else {
+                Vector::new(index as f32 * 0.3, index as f32 * 4.7)
+            };
+            let layer = place(clip, Vector::ZERO);
+            let item = items[index % items.len()](place(full, scroll));
+
+            // Dots on the pixels beside each edge of the layer, some touching it.
+            let mut dots = || {
+                let gap = dice.below(2) as f32;
+                let along = dice.below(10) as f32;
+                let (x, y) = match dice.below(4) {
+                    0 => (clip[0] - 2.0 - gap, clip[1] + along),
+                    1 => (clip[0] + clip[2] + gap, clip[1] + along),
+                    2 => (clip[0] + along, clip[1] - 2.0 - gap),
+                    _ => (clip[0] + along, clip[1] + clip[3] + gap),
+                };
+                rectangle(x / scale, y / scale, 2.0 / scale, 2.0 / scale)
+            };
+            let (before, after) = (dots(), dots());
+            let draw = |renderer: &mut Renderer, dot: Option<Rectangle>| {
+                renderer.reset(screen());
+                if let Some(dot) = dot {
+                    // Cut to its pixels, so that what is redrawn ends at them.
+                    renderer.with_layer(dot, |renderer| {
+                        Item::Quad {
+                            bounds: dot.expand(4.0),
+                            color: Color::BLACK,
+                            radius: 0.0,
+                            border: 0.0,
+                            shadow: Shadow::default(),
+                        }
+                        .draw(renderer);
+                    });
+                }
+                renderer.with_layer(layer, |renderer| {
+                    renderer.with_translation(Vector::ZERO - scroll, |renderer| {
+                        item.draw(renderer);
+                    });
+                });
+                let size = Size::new(width as u32, height as u32);
+                renderer.screenshot(size, scale, Color::WHITE)
+            };
+            let new = || Renderer::new(Font::DEFAULT, Pixels(16.0));
+
+            drop(draw(&mut damaged, Some(before)));
+            let part = draw(&mut damaged, Some(after));
+            let whole = draw(&mut new(), Some(after));
+            let alone = draw(&mut new(), None);
+
+            let (mut outside, mut missing) = (false, false);
+            for (index, pixel) in alone.chunks_exact(4).enumerate() {
+                let (x, y) = ((index % width) as f32, (index / width) as f32);
+                let is_inside =
+                    x >= clip[0] && y >= clip[1] && x < clip[0] + clip[2] && y < clip[1] + clip[3];
+                let is_drawn = pixel != [255; 4];
+                outside |= is_drawn && !is_inside;
+                missing |= !is_drawn && is_inside;
+            }
+            if outside || missing || part != whole {
+                wrong.push(format!(
+                    "scale {scale}: {item:?} in {layer:?}, scrolled by {scroll:?}: outside \
+                     {outside}, missing {missing}, in part {}",
+                    part == whole
+                ));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong, as {:#?}",
+        wrong.len(),
+        &wrong[..wrong.len().min(6)]
+    );
+}
+
 /// A page that moves and ends a part of a pixel past the frame, which cuts it. At these scales
 /// the sum of where the damage starts and its width can round to more than the frame's width.
 #[test]
