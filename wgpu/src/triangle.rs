@@ -224,6 +224,9 @@ pub struct State {
     /// The MSAA passes drawn this frame.
     #[cfg(test)]
     pub(crate) passes: u32,
+    /// How many batches were drawn elsewhere than where they land.
+    #[cfg(test)]
+    pub(crate) moved: usize,
 }
 
 impl State {
@@ -248,6 +251,8 @@ impl State {
             behind: false,
             #[cfg(test)]
             passes: 0,
+            #[cfg(test)]
+            moved: 0,
         }
     }
 
@@ -520,6 +525,10 @@ impl State {
                 by: (at.x as i32 - extent.x as i32, at.y as i32 - extent.y as i32),
             };
             let _ = self.drawn.insert(batch.as_ptr() as usize, Some(drawn));
+            #[cfg(test)]
+            {
+                self.moved += usize::from(drawn.by != (0, 0));
+            }
             if plans.len() < page + 2 {
                 plans.resize_with(page + 2, Vec::new);
             }
