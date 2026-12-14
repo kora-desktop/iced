@@ -446,6 +446,64 @@ fn damage_matches_a_full_redraw(scale: f32) {
     );
 }
 
+/// A hairline ends at the edge of its faded layer, and is drawn again as it was.
+#[test]
+#[cfg(feature = "geometry")]
+fn a_line_at_the_edge_of_its_layer_keeps_its_shades_when_drawn_again() {
+    let scene = [Item::Layer {
+        bounds: rectangle(36.280003, 42.92, 31.72, 21.56),
+        by: Vector::new(-1.992, -2.928),
+        opacity: 0.5,
+        radius: 0.0,
+        items: vec![Item::Stroke {
+            canvas: rectangle(44.079994, 54.536003, 25.32, 19.58),
+            points: [
+                Point::new(9.64692, 10.886479),
+                Point::new(0.60767984, 7.651864),
+                Point::new(9.292439, 6.7198553),
+            ],
+            width: 0.5,
+        }],
+    }];
+    let mut renderer = Renderer::new(Font::DEFAULT, Pixels(16.0));
+    let first = shot(&mut renderer, &scene, 2.0);
+
+    assert!(
+        first == shot(&mut renderer, &scene, 2.0),
+        "drawn again, it differs"
+    );
+}
+
+/// A slanted hairline goes on past its end to the middle of the pixel there, which can be
+/// outside its layer.
+#[test]
+#[cfg(feature = "geometry")]
+fn a_slanted_hairline_stays_in_its_layer() {
+    let scene = [Item::Layer {
+        bounds: rectangle(8.0, 0.0, 40.0, 64.0),
+        by: Vector::ZERO,
+        opacity: 1.0,
+        radius: 0.0,
+        items: vec![Item::Stroke {
+            canvas: rectangle(8.08, 43.536, 3.0, 28.19),
+            points: [
+                Point::new(0.88259995, 17.291744),
+                Point::new(1.92, 15.239513),
+                Point::new(0.6222, 16.66029),
+            ],
+            width: 0.5,
+        }],
+    }];
+    let pixels = shot(&mut Renderer::new(Font::DEFAULT, Pixels(16.0)), &scene, 1.0);
+    let row = WIDTH as usize * 4;
+
+    assert!(pixels.iter().any(|value| *value != 255), "the line shows");
+    assert!(
+        pixels.chunks(row).all(|row| row[..8 * 4] == [255; 8 * 4]),
+        "it is drawn left of its layer"
+    );
+}
+
 /// The card is outside its layer, which shows only its shadow.
 #[test]
 fn a_shadow_that_moves_at_the_edge_of_its_layer_leaves_no_trail() {
