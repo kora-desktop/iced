@@ -408,6 +408,7 @@ impl Pass {
                         pool,
                         compositor,
                         encoder,
+                        parts: None,
                     }
                     .run(
                         target,
@@ -474,6 +475,7 @@ impl Pass {
                 pool,
                 compositor,
                 encoder,
+                parts: None,
             }
             .copy(&view, size)
         });

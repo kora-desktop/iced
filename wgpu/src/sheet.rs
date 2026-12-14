@@ -11,6 +11,7 @@ use crate::graphics::filter::Step;
 use crate::graphics::group::Picture;
 use crate::graphics::opacity::Region;
 use crate::group::Target;
+use crate::ink::Part;
 use crate::triangle::Shelves;
 
 use wgpu::util::DeviceExt;
@@ -95,6 +96,13 @@ fn spread(filters: &[Step], scale_factor: f32) -> (u32, u32) {
     })
 }
 
+/// How far from what is drawn blurs may leave anything, in pixels, at any of the sizes they go
+/// through.
+pub fn reach(filters: &[Step], scale_factor: f32) -> u32 {
+    let (reach, grid) = spread(filters, scale_factor);
+    reach + 2 * grid
+}
+
 impl Plan {
     /// Places each of `found`, a group, the size of its picture in pixels and where it lands, on
     /// textures no larger than `frame`. What finds no room is left out.
@@ -173,6 +181,8 @@ impl Plan {
 #[derive(Debug)]
 pub struct Drawn {
     instances: wgpu::Buffer,
+    /// The instances of each picture.
+    ranges: Vec<std::ops::Range<u32>>,
     bindings: Vec<wgpu::BindGroup>,
 }
 
@@ -184,23 +194,50 @@ struct Instance {
     opacity: f32,
 }
 
+impl Instance {
+    /// The part of it that covers `part` of its picture.
+    fn within(mut self, entry: &Entry, part: &Part) -> Option<Self> {
+        let (x, y) = entry.landing;
+        let [left, top, right, bottom] = &mut self.landing;
+        *left = left.max((part[0] + x) as f32);
+        *top = top.max((part[1] + y) as f32);
+        *right = right.min((part[2] + x) as f32);
+        *bottom = bottom.min((part[3] + y) as f32);
+
+        (*right > *left && *bottom > *top).then_some(self)
+    }
+}
+
 impl Drawn {
     pub fn new(
         device: &wgpu::Device,
         pipeline: &Pipeline,
         plan: &Plan,
+        parts: &[Vec<Part>],
         sheets: &[Target],
         pictures: &[Picture],
         frame: Size<u32>,
         scale_factor: f32,
     ) -> Self {
-        let instances: Vec<_> = plan
+        let mut instances = Vec::new();
+        let ranges = plan
             .entries
             .iter()
-            .map(|entry| entry.instance(pictures, frame, scale_factor))
+            .zip(parts)
+            .map(|(entry, parts)| {
+                let first = instances.len() as u32;
+                let whole = entry.instance(pictures, frame, scale_factor);
+                instances.extend(parts.iter().filter_map(|part| whole.within(entry, part)));
+                first..instances.len() as u32
+            })
             .collect();
+        // A buffer cannot be empty.
+        if instances.is_empty() {
+            instances.push(bytemuck::Zeroable::zeroed());
+        }
 
         Self {
+            ranges,
             instances: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("iced_wgpu.sheet.instances"),
                 contents: bytemuck::cast_slice(&instances),
@@ -233,7 +270,7 @@ impl Drawn {
         pass.set_pipeline(&pipeline.raw);
         pass.set_bind_group(0, &self.bindings[sheet], &[]);
         pass.set_vertex_buffer(0, self.instances.slice(..));
-        pass.draw(0..4, index as u32..index as u32 + 1);
+        pass.draw(0..4, self.ranges[index].clone());
     }
 }
 

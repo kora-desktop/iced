@@ -31,6 +31,16 @@ fn vs_main(input: Instance) -> VertexOutput {
     return out;
 }
 
+// A part of a target to fill, in its clip space: left, top, right and bottom.
+@vertex
+fn vs_part(
+    @builtin(vertex_index) index: u32,
+    @location(0) part: vec4<f32>,
+) -> @builtin(position) vec4<f32> {
+    let corner = vec2<f32>(f32(index & 1u), f32(index >> 1u));
+    return vec4<f32>(mix(part.xy, part.zw, corner), 0.0, 1.0);
+}
+
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     return textureLoad(u_texture, vec2<i32>(floor(input.position.xy) + input.shift), 0)

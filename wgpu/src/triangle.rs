@@ -403,11 +403,11 @@ impl State {
     /// batch before it, and the others on a few more pages of that size: side by
     /// side if the frame `moves` them, else each in its place. Edges may round
     /// differently once moved, so a frame that may be drawn in part moves nothing.
+    /// `render_in_pass` then composites each one inside the frame's pass, where
+    /// `render` would end that pass for a full-target MSAA pass and blit per batch.
     ///
     /// In a frame drawn in part, only what reaches `region` is drawn, but whole:
-    /// some drivers round the edges of a triangle the scissor cuts differently. `render_in_pass` then composites each one inside the frame's pass,
-    /// where `render` would end that pass for a full-target MSAA pass and blit
-    /// per batch.
+    /// some drivers round the edges of a triangle the scissor cuts differently.
     pub fn prerender<'b>(
         &mut self,
         pipeline: &Pipeline,
