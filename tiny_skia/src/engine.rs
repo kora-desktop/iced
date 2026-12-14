@@ -2281,7 +2281,8 @@ mod tests {
                 },
                 Transformation::IDENTITY,
                 &mut drawn.as_mut(),
-                &mask,
+                &mut Clip::new(&mut mask, &mut crate::clip::Held::default()),
+                frame,
                 frame,
                 frame,
             );
