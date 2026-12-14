@@ -582,6 +582,12 @@ struct Starved {
 }
 
 impl State {
+    /// How many effects it recorded this frame.
+    #[cfg(feature = "css")]
+    pub(crate) fn recorded(&self) -> usize {
+        self.captures.len() + self.open.len()
+    }
+
     /// Whether this state is holding on to any layer indices, which merging layers would
     /// change. What [`Cached`] places needs none.
     pub fn tracks_layers(&self) -> bool {

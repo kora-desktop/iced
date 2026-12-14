@@ -55,6 +55,11 @@ pub trait Layer: Default {
     fn clip_radius(&self) -> Option<crate::core::border::Radius> {
         None
     }
+
+    /// The rectangle whose corners this layer's clip rounds, where that is not its bounds.
+    fn rounded_bounds(&self) -> Option<Rectangle> {
+        None
+    }
 }
 
 /// A stack of layers used for drawing.
@@ -317,6 +322,7 @@ impl<T: Layer> Stack<T> {
                 if end > target_start
                     || candidate.bounds() != target.bounds()
                     || candidate.clip_radius() != target.clip_radius()
+                    || candidate.rounded_bounds() != target.rounded_bounds()
                 {
                     // It is the topmost layer of the next block
                     current += 1;
