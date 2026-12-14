@@ -446,6 +446,40 @@ fn damage_matches_a_full_redraw(scale: f32) {
     );
 }
 
+/// The card is outside its layer, which shows only its shadow.
+#[test]
+fn a_shadow_that_moves_at_the_edge_of_its_layer_leaves_no_trail() {
+    let scene = |down: f32| {
+        [Item::Layer {
+            bounds: Rectangle::new(Point::new(10.0, 10.0), Size::new(30.0, 40.0)),
+            by: Vector::ZERO,
+            opacity: 1.0,
+            radius: 0.0,
+            items: vec![Item::Quad {
+                bounds: Rectangle::new(Point::new(42.0, 14.0 + down), Size::new(20.0, 10.0)),
+                color: Color::BLACK,
+                radius: 0.0,
+                border: 0.0,
+                shadow: Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.4),
+                    offset: Vector::new(1.0, 2.0),
+                    blur_radius: 8.0,
+                    ..Shadow::default()
+                },
+            }],
+        }]
+    };
+    let renderer = || Renderer::new(Font::DEFAULT, Pixels(16.0));
+    let mut damaged = renderer();
+    let first = shot(&mut damaged, &scene(0.0), 1.0);
+    let moved = shot(&mut damaged, &scene(16.0), 1.0);
+    assert!(first != moved, "the shadow shows");
+    assert!(
+        moved == shot(&mut renderer(), &scene(16.0), 1.0),
+        "a trail is left"
+    );
+}
+
 #[test]
 fn a_damaged_screenshot_matches_a_full_redraw() {
     damage_matches_a_full_redraw(1.0);

@@ -1076,13 +1076,13 @@ impl core::Renderer for Renderer {
         let scale_factor = self.scale_factor.unwrap_or(1.0);
 
         let target = bounds * transformation;
-        let apart = graphics::cached::apart(bounds, transformation, frame, scale_factor);
+        let apart = graphics::cached::apart(bounds, transformation, frame, scale_factor, false);
         let take = self.cached.take(key, target, apart);
         let record = match take {
             Take::Placed => {
                 let (layer, _) = self.layers.current_mut();
                 let clip = (layer.bounds, layer.bounds_radius);
-                self.split_layer();
+                self.layers.split_in_place();
                 cached::Record::Placed {
                     start: self.layers.active_count() - 1,
                     area: target,
@@ -1123,7 +1123,7 @@ impl core::Renderer for Renderer {
         let key = open.key;
         match open.record {
             cached::Record::Placed { start, area, clip } => {
-                self.split_layer();
+                self.layers.split_in_place();
                 let drawn = start..self.layers.active_count() - 1;
                 if self.layout_only {
                     return true;
@@ -1157,8 +1157,8 @@ impl core::Renderer for Renderer {
         self.cached.contains(key)
     }
 
-    fn keep_cached(&mut self, key: u64) {
-        self.cached.keep_alive(key);
+    fn keep_cached(&mut self, key: u64) -> bool {
+        self.cached.keep_alive(key)
     }
 
     fn draw_cached(&mut self, key: u64, bounds: Rectangle, opacity: f32) {
@@ -1168,14 +1168,14 @@ impl core::Renderer for Renderer {
         if opacity <= 0.0 {
             return;
         }
-        self.split_layer();
+        self.layers.split_in_place();
         let (layer, transformation) = self.layers.current_mut();
         layer.cached = Some(cached::Cached {
             content,
             target: bounds * transformation,
             opacity,
         });
-        self.split_layer();
+        self.layers.split_in_place();
     }
 
     fn start_layer(&mut self, bounds: Rectangle) {
@@ -1208,9 +1208,9 @@ impl core::Renderer for Renderer {
     fn start_opacity(&mut self, _bounds: Rectangle, opacity: f32) {
         match self.groups.start(opacity) {
             graphics::opacity::Start::Pass => {}
-            graphics::opacity::Start::Split => self.layers.split(),
+            graphics::opacity::Start::Split => self.layers.split_in_place(),
             graphics::opacity::Start::Composite => {
-                self.layers.split();
+                self.layers.split_in_place();
                 self.groups.open(self.layers.active_count() - 1);
             }
         }
@@ -1219,7 +1219,7 @@ impl core::Renderer for Renderer {
     fn end_opacity(&mut self) {
         match self.groups.end() {
             graphics::opacity::End::Pass => {}
-            graphics::opacity::End::Split => self.layers.split(),
+            graphics::opacity::End::Split => self.layers.split_in_place(),
             graphics::opacity::End::Close => {
                 self.layers.flush();
                 let composited = self.groups.regions().len();
@@ -1235,7 +1235,7 @@ impl core::Renderer for Renderer {
                         }
                     }
                 }
-                self.layers.split();
+                self.layers.split_in_place();
             }
         }
     }
@@ -1270,9 +1270,9 @@ impl core::Renderer for Renderer {
         };
         match self.groups.start_stretch(stretch) {
             graphics::opacity::Start::Pass => {}
-            graphics::opacity::Start::Split => self.layers.split(),
+            graphics::opacity::Start::Split => self.layers.split_in_place(),
             graphics::opacity::Start::Composite => {
-                self.layers.split();
+                self.layers.split_in_place();
                 self.groups.open(self.layers.active_count() - 1);
             }
         }
@@ -1584,6 +1584,10 @@ mod opacity_tests;
 #[cfg(test)]
 #[path = "headless_damage_tests.rs"]
 mod headless_damage_tests;
+
+#[cfg(test)]
+#[path = "easing_damage_tests.rs"]
+mod easing_damage_tests;
 
 #[cfg(test)]
 #[path = "text_clip_tests.rs"]
