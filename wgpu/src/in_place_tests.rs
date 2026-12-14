@@ -236,3 +236,133 @@ fn text_a_corner_cuts_is_cut_in_place_and_looks_the_same() {
 fn two_things_in_a_corner_keep_their_group() {
     assert!(same_both_ways(Card::Crowded).iter().all(|left| *left == 6));
 }
+
+/// How the boxes of [`boxes`] are clipped.
+#[derive(Clone, Copy, Debug)]
+enum Clip {
+    Not,
+    Rounded,
+    RoundedGroup,
+}
+
+/// Forty boxes a fortieth of a pixel apart, and two whose bottom edges are just under a half
+/// pixel at 1.1x and 1.9x.
+fn boxes() -> impl Iterator<Item = Rectangle> {
+    (0..40)
+        .map(|i| {
+            let (column, row, part) = ((i % 8) as f32, (i / 8) as f32, i as f32 / 40.0);
+            Rectangle::new(
+                Point::new(4.0 + column * 20.0 + part, 4.0 + row * 20.0 + part),
+                Size::new(10.3, 9.7),
+            )
+        })
+        .chain([10.15, 15.75].into_iter().enumerate().map(|(i, y)| {
+            Rectangle::new(
+                Point::new(166.0 + i as f32 * 18.0, y),
+                Size::new(10.0, 40.3),
+            )
+        }))
+}
+
+/// The page of [`boxes`] at `scale`, each a photo or a quad of one colour.
+fn draw_boxes(scale: f32, clip: Clip, photos: bool, keep_groups: bool) -> Vec<u8> {
+    const INK: [u8; 4] = [255, 0, 255, 255];
+
+    let mut renderer = futures::executor::block_on(<Renderer as Headless>::new(
+        Font::DEFAULT,
+        Pixels(16.0),
+        None,
+    ))
+    .expect("a GPU adapter");
+    renderer.keep_groups = keep_groups;
+    renderer.hint(scale);
+    let photo = image::Handle::from_rgba(8, 8, INK.repeat(64));
+    let page = Size::new(204.0, 106.0);
+    let size = Size::new(
+        (page.width * scale).round() as u32,
+        (page.height * scale).round() as u32,
+    );
+
+    for _ in 0..50 {
+        renderer.reset(Rectangle::with_size(page));
+        renderer.fill_quad(
+            Quad {
+                bounds: Rectangle::with_size(page),
+                ..Quad::default()
+            },
+            Color::WHITE,
+        );
+        for bounds in boxes() {
+            let around = bounds.expand(3.0);
+            if !matches!(clip, Clip::Not) {
+                renderer.start_layer_rounded(around, 2.0.into());
+            }
+            if matches!(clip, Clip::RoundedGroup) {
+                renderer.start_group(
+                    around,
+                    &Group {
+                        isolated: true,
+                        ..Group::default()
+                    },
+                );
+            }
+            if photos {
+                renderer.draw_image(image::Image::new(photo.clone()), bounds, around);
+            } else {
+                renderer.fill_quad(
+                    Quad {
+                        bounds,
+                        snap: true,
+                        ..Quad::default()
+                    },
+                    Color::from_rgb8(INK[0], INK[1], INK[2]),
+                );
+            }
+            if matches!(clip, Clip::RoundedGroup) {
+                renderer.end_group();
+            }
+            if !matches!(clip, Clip::Not) {
+                renderer.end_layer();
+            }
+        }
+        let pixels = renderer.screenshot(&Viewport::with_physical_size(size, scale), Color::WHITE);
+        let shown = boxes().all(|bounds| {
+            let at = (bounds * scale).center();
+            let at = (at.y as usize * size.width as usize + at.x as usize) * 4;
+            pixels[at..at + 4] == INK
+        });
+        if shown {
+            return pixels;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    panic!("a box is missing at {scale}x");
+}
+
+#[test]
+#[ignore = "draws on a GPU"]
+fn a_photo_and_a_quad_of_the_same_bounds_share_their_edges() {
+    let mut wrong = Vec::new();
+    for scale in scales() {
+        for (clip, keep_groups) in [
+            (Clip::Not, false),
+            (Clip::Rounded, false),
+            (Clip::RoundedGroup, false),
+            (Clip::RoundedGroup, true),
+        ] {
+            let quads = draw_boxes(scale, clip, false, keep_groups);
+            let photos = draw_boxes(scale, clip, true, keep_groups);
+            let differ = quads
+                .chunks(4)
+                .zip(photos.chunks(4))
+                .filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 2))
+                .count();
+            if differ > 0 {
+                wrong.push(format!(
+                    "{scale}x {clip:?}, groups kept {keep_groups}: {differ} pixels differ"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
