@@ -234,8 +234,8 @@ impl State {
                     bounds,
                     clip_bounds,
                 } => {
-                    let bounds = (*bounds * scale).round();
-                    let clip_bounds = (*clip_bounds * scale).round();
+                    let bounds = crate::on_pixels(*bounds * scale);
+                    let clip_bounds = crate::on_pixels(*clip_bounds * scale);
 
                     // Too small to cover a pixel: skip this image, not the
                     // rest of the layer behind it.
@@ -274,8 +274,8 @@ impl State {
                     bounds,
                     clip_bounds,
                 } => {
-                    let bounds = (*bounds * scale).round();
-                    let clip_bounds = (*clip_bounds * scale).round();
+                    let bounds = crate::on_pixels(*bounds * scale);
+                    let clip_bounds = crate::on_pixels(*clip_bounds * scale);
 
                     // Too small to cover a pixel: skip this image, not the
                     // rest of the layer behind it.

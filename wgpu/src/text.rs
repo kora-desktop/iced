@@ -191,6 +191,7 @@ impl Storage {
                             bounds,
                             new_transformation,
                             None,
+                            None,
                         );
                     }
 
@@ -227,6 +228,7 @@ impl Storage {
                         &cache.text,
                         bounds,
                         new_transformation,
+                        None,
                         None,
                     );
                 }
@@ -390,6 +392,7 @@ impl State {
         layer_bounds: Rectangle,
         layer_transformation: Transformation,
         region: Option<Rectangle>,
+        rounded: Option<cryoglyph::RoundedBounds>,
     ) {
         let mut atlas = pipeline.atlas.write().expect("Write to text atlas");
 
@@ -421,6 +424,7 @@ impl State {
                         layer_bounds * layer_transformation,
                         layer_transformation * *transformation,
                         region,
+                        rounded,
                     );
 
                     if let Err(cryoglyph::PrepareError::AtlasFull) = result {
@@ -593,6 +597,7 @@ fn prepare(
     layer_bounds: Rectangle,
     layer_transformation: Transformation,
     region: Option<Rectangle>,
+    rounded: Option<cryoglyph::RoundedBounds>,
 ) -> Result<(), cryoglyph::PrepareError> {
     // A text that draws in `region` is prepared as for the whole frame: the atlas leaves out
     // lines by their box, and a glyph can reach into the region from a line outside of it.
@@ -769,20 +774,22 @@ fn prepare(
                 transformation,
                 layer_transformation,
             );
+            let clip_bounds = crate::on_pixels(clip_bounds);
             let bounds = cryoglyph::TextBounds {
-                left: clip_bounds.x.round() as i32,
-                top: clip_bounds.y.round() as i32,
-                right: (clip_bounds.x + clip_bounds.width).round() as i32,
-                bottom: (clip_bounds.y + clip_bounds.height).round() as i32,
+                left: clip_bounds.x as i32,
+                top: clip_bounds.y as i32,
+                right: (clip_bounds.x + clip_bounds.width) as i32,
+                bottom: (clip_bounds.y + clip_bounds.height) as i32,
             };
 
             Some(cryoglyph::TextArea {
                 text: buffer.layout_runs(),
-                left: position.x,
-                top: position.y,
+                left: crate::on_grid(position.x),
+                top: crate::on_grid(position.y),
                 scale,
                 bounds,
                 default_color: to_color(color),
+                rounded,
             })
         });
 
