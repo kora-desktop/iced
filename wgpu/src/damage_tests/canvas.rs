@@ -93,7 +93,9 @@ fn a_canvas_is_drawn_again_where_its_shapes_changed() {
             assert!(apart.is_none(), "{step} at {scale}: {apart:?}");
 
             if step > 0 {
-                let region = kept.drawn_region.expect("drawn in part");
+                let region = kept
+                    .drawn_region
+                    .unwrap_or_else(|| panic!("{step} at {scale}: all"));
                 let size = viewport.physical_size();
                 let share = region.area() / (size.width * size.height) as f32;
                 assert!(share > 0.0 && share < 0.5, "{step}: {region:?}");
@@ -114,7 +116,7 @@ fn a_canvas_is_drawn_again_where_its_shapes_changed() {
 #[ignore = "needs a GPU adapter"]
 fn a_canvas_beside_a_kept_drawing_is_drawn_again_where_it_changed() {
     const KEY: u64 = 7;
-    let paper = rect(430.0, 300.0, 120.0, 120.0);
+    let paper = rect(300.0, 60.0, 120.0, 120.0);
 
     for scale in [1.0, 1.25, 2.0] {
         let viewport = viewport(scale);
@@ -152,7 +154,9 @@ fn a_canvas_beside_a_kept_drawing_is_drawn_again_where_it_changed() {
 
             // The frame that takes the drawing is drawn whole, and so is the one after.
             if step > 1 {
-                let region = kept.drawn_region.expect("drawn in part");
+                let region = kept
+                    .drawn_region
+                    .unwrap_or_else(|| panic!("{step} at {scale}: all"));
                 let size = viewport.physical_size();
                 let share = region.area() / (size.width * size.height) as f32;
                 assert!(share > 0.0 && share < 0.6, "{step}: {region:?}");
