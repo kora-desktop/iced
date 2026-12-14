@@ -70,13 +70,7 @@ fn a_font_that_loads_changes_whole_labels() {
 
     #[cfg(feature = "geometry")]
     let canvas = canvas();
-    let draw = |renderer: &mut Renderer, step: usize| {
-        renderer.reset(Rectangle::with_size(Size::new(640.0, 480.0)));
-        fill(renderer, 0.0, 0.0, Size::new(640.0, 480.0), Color::WHITE);
-        // Nothing changes at first but the font, then a bar slides under half of the labels.
-        let x = 40.0 + step.saturating_sub(4) as f32 * 20.0;
-        let bar = Color::from_rgb(0.8, 0.9, 1.0);
-        fill(renderer, x, 110.0, Size::new(50.0, 240.0), bar);
+    let label = |renderer: &mut Renderer| {
         renderer.fill_text(
             Text {
                 content: "Regular &Qg 37".to_owned(),
@@ -96,6 +90,15 @@ fn a_font_that_loads_changes_whole_labels() {
             Color::BLACK,
             Rectangle::with_size(Size::new(640.0, 480.0)),
         );
+    };
+    let draw = |renderer: &mut Renderer, step: usize| {
+        renderer.reset(Rectangle::with_size(Size::new(640.0, 480.0)));
+        fill(renderer, 0.0, 0.0, Size::new(640.0, 480.0), Color::WHITE);
+        // Nothing changes at first but the font, then a bar slides under half of the labels.
+        let x = 40.0 + step.saturating_sub(4) as f32 * 20.0;
+        let bar = Color::from_rgb(0.8, 0.9, 1.0);
+        fill(renderer, x, 110.0, Size::new(50.0, 240.0), bar);
+        label(renderer);
         #[cfg(feature = "geometry")]
         {
             use iced_wgpu::graphics::cache::Cached as _;
@@ -107,11 +110,25 @@ fn a_font_that_loads_changes_whole_labels() {
 
     // Unlike the one of its own, the `screenshot` of `Headless` draws on the last frame.
     let mut kept = renderer();
+    let page = Rectangle::with_size(Size::new(640.0, 480.0));
+    let mut moving = renderer();
     let mut shown = Vec::new();
     for step in 0..8 {
         if step == 2 {
             font_system().write().unwrap().load_font(GEIST.into());
+            assert!(!moving.keep_cached(1), "a picture in the old font is kept");
         }
+
+        // A picture of the labels is taken again in the font that loaded, and only then.
+        assert_eq!(moving.is_cached(1), step != 0 && step != 2, "step {step}");
+        moving.reset(page);
+        if moving.is_cached(1) {
+            moving.draw_cached(1, page, 1.0);
+        } else {
+            moving.with_cached_draw(1, page, |renderer| label(renderer));
+        }
+        let _ = Headless::screenshot(&mut moving, SIZE, 1.0, Color::WHITE);
+
         draw(&mut kept, step);
         let frame = Headless::screenshot(&mut kept, SIZE, 1.0, Color::WHITE);
 

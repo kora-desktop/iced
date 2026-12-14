@@ -87,6 +87,20 @@ impl Damage {
     }
 }
 
+/// How far from a whole pixel an edge still counts as on it, in pixels: two sums for the same
+/// edge can round apart by this much some 10,000 pixels down a scrolled page.
+#[cfg(feature = "svg")]
+const HAIR: f32 = 0.002;
+
+/// The whole pixel that something from `edge` on starts at: the one that holds `edge`.
+///
+/// An SVG is placed and sized by it, and a layer shows its SVGs from it on. Both must use it:
+/// an SVG that fills its layer would otherwise lose its first pixel, or draw it outside.
+#[cfg(feature = "svg")]
+pub fn first_pixel(edge: f32) -> f32 {
+    (edge + HAIR.copysign(edge)).trunc()
+}
+
 /// What cuts the pictures and texts of a layer, in physical pixels.
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(not(feature = "svg"), allow(dead_code))]
@@ -104,11 +118,27 @@ impl LayerClip {
         self.part.intersection(&self.bounds)
     }
 
+    /// The whole pixels of the layer that are drawn.
+    #[cfg(feature = "svg")]
+    pub fn pixels(&self) -> Option<Rectangle> {
+        let visible = self.visible()?;
+        let end = |edge: f32| (edge - HAIR).ceil();
+        let (left, top) = (first_pixel(visible.x), first_pixel(visible.y));
+        let width = end(visible.x + visible.width) - left;
+        let height = end(visible.y + visible.height) - top;
+
+        (width > 0.0 && height > 0.0).then_some(Rectangle {
+            x: left,
+            y: top,
+            width,
+            height,
+        })
+    }
+
     /// Whether the layer shows all of `bounds`.
     #[cfg(feature = "svg")]
     pub fn shows(&self, bounds: Rectangle) -> bool {
-        // Two sums for the same edge can round apart by a little.
-        bounds.is_within(&self.bounds.expand(0.01))
+        bounds.is_within(&self.bounds.expand(HAIR))
             && !self
                 .radius
                 .is_some_and(|radius| is_in_a_corner(bounds.expand(2.0), self.bounds, radius))

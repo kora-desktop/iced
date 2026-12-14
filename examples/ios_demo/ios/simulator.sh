@@ -1,6 +1,7 @@
 #!/bin/sh
 # Builds the demo for the iOS simulator, installs it, drives it with the UI
-# test in uitests/, and leaves the screenshots and the app's log in $OUT.
+# test in uitests/, and leaves the screenshots and the app's log in $OUT. The simulators are its
+# own, made for the run and deleted after it.
 #
 # Needs a Mac with Xcode, the aarch64-apple-ios-sim Rust target and XcodeGen.
 set -eu
@@ -23,16 +24,39 @@ cp "target/$target/release/ios_demo" "$app/"
 cp examples/ios_demo/ios/Info.plist "$app/"
 codesign --force --sign - "$app"
 
-# The simulator named $1, or else the last iPhone whose name contains $2.
+# Makes a new simulator of the type $1, or else of the last iPhone whose name contains $2, on
+# the newest iOS that runs one. Never takes one that is there: it may hold somebody's apps.
 simulator() {
-    xcrun simctl list devices available -j | DEVICE="$1" KIND="$2" python3 -c '
-import json, os, sys
-devices = [d for runtime, ds in json.load(sys.stdin)["devices"].items() if "iOS" in runtime for d in ds]
-named = [d for d in devices if d["name"] == os.environ["DEVICE"]]
-phones = [d for d in devices if d["name"].startswith("iPhone") and os.environ["KIND"] in d["name"]]
-print((named or phones)[-1]["udid"])
+    xcrun simctl list -j runtimes devicetypes | DEVICE="$1" KIND="$2" python3 -c '
+import json, os, subprocess, sys
+listed = json.load(sys.stdin)
+types = [t for t in listed["devicetypes"] if t["name"].startswith("iPhone")]
+named = [t for t in types if t["name"] == os.environ["DEVICE"]]
+phones = [t for t in types if os.environ["KIND"] in t["name"]]
+runtimes = [r for r in listed["runtimes"] if r["isAvailable"] and r["name"].startswith("iOS")]
+runtimes.sort(key=lambda r: [int(n) for n in r["version"].split(".")], reverse=True)
+for kind in named + phones[::-1]:
+    for runtime in runtimes:
+        made = subprocess.run(
+            ["xcrun", "simctl", "create", os.environ.get("SIMULATOR_NAME", "iced-demo"),
+             kind["identifier"], runtime["identifier"]],
+            capture_output=True, text=True)
+        if made.returncode == 0:
+            print(made.stdout.strip())
+            print("Made an", kind["name"], "on", runtime["name"], file=sys.stderr)
+            sys.exit()
+sys.exit("No iOS simulator could be made: " + (made.stdout + made.stderr if runtimes and phones else "no runtime"))
 '
 }
+udid=
+discard() {
+    [ -n "$udid" ] || return 0
+    xcrun simctl shutdown "$udid" 2>/dev/null || true
+    xcrun simctl delete "$udid" || true
+    udid=
+}
+trap discard EXIT
+trap 'exit 1' INT TERM HUP
 udid=$(simulator "$device" "")
 echo "Simulator: $udid"
 
@@ -116,7 +140,7 @@ fi
 # Redraws come from the display link at the screen's maximum rate, on a
 # ProMotion phone, which goes above 60 Hz only because Info.plist sets
 # CADisableMinimumFrameDurationOnPhone.
-xcrun simctl shutdown "$udid" || true
+discard
 udid=$(simulator "${PRO_DEVICE:-iPhone 16 Pro}" Pro)
 echo "Frame rate simulator: $udid"
 xcrun simctl boot "$udid" 2>/dev/null || true
@@ -161,7 +185,6 @@ else
     if frame_rate "-retry"; then result=PASS; else result=FAIL; status=1; fi
     cp "$out/frame-rate-retry.txt" "$out/frame-rate.txt"
 fi
-xcrun simctl shutdown "$udid" || true
 echo "$result 3a the display link paces redraws at the screen's maximum rate: $(cat "$out/frame-rate.txt")" | tee -a "$out/checks.txt"
 
 exit "$status"

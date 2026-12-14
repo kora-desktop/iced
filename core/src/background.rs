@@ -30,7 +30,9 @@ impl Background {
     /// flattening the fill and making it disappear mid-transition.
     pub fn lerp(self, other: Self, amount: f32) -> Self {
         match (self, other) {
-            (Self::Color(from), Self::Color(to)) => Self::Color(from.lerp(to, amount)),
+            (Self::Color(from), Self::Color(to)) => {
+                Self::Color(from.lerp_premultiplied(to, amount))
+            }
             (Self::Gradient(from), Self::Gradient(to)) => {
                 from.lerp(to, amount).map_or(other, Self::Gradient)
             }
@@ -204,5 +206,31 @@ mod tests {
     #[test]
     fn two_absent_backgrounds_stay_absent() {
         assert_eq!(Background::lerp_maybe(None, None, 0.5), None);
+    }
+
+    /// Black at no alpha and no fill at all look the same, and so does every step from them.
+    #[test]
+    fn a_light_fill_over_a_transparent_one_never_dips_dark() {
+        let light = Background::Color(Color::from_rgb(0.95, 0.96, 0.97));
+
+        for step in 0..=20 {
+            let amount = step as f32 / 20.0;
+            let from_none = Background::lerp_maybe(None, Some(light), amount);
+            let from_clear = Background::lerp_maybe(
+                Some(Background::Color(Color::TRANSPARENT)),
+                Some(light),
+                amount,
+            );
+
+            let (Some(Background::Color(none)), Some(Background::Color(clear))) =
+                (from_none, from_clear)
+            else {
+                panic!("two colors have an in-between");
+            };
+
+            for (none, clear) in none.into_linear().iter().zip(clear.into_linear()) {
+                assert!((none - clear).abs() < 1e-4, "at {amount}: {none} {clear}");
+            }
+        }
     }
 }

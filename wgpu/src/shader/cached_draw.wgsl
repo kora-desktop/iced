@@ -1,19 +1,28 @@
 // Cached draw compositor shader
 // Renders a cached texture at a given opacity within specified bounds,
-// optionally through Android 12's overscroll stretch.
+// optionally through Android 12's overscroll stretch, or moved and scaled to
+// another place on the target.
 
 struct Uniforms {
     // Bounds in normalized coordinates (x, y, width, height)
     bounds: vec4<f32>,
     // params.x = opacity (0.0 to 1.0)
     // params.yz = the size of one texel in normalized coordinates
-    // params.w = unused
+    // params.w = 1 when the texture is placed with the four rectangles below
     params: vec4<f32>,
     // The stretched bounds in normalized coordinates (x, y, width, height)
     stretch_bounds: vec4<f32>,
     // stretch.xy = the stretch intensity on each axis, zero for none
     // stretch.zw = unused
     stretch: vec4<f32>,
+    // Placed: in pixels, what of the texture is drawn and where it lands
+    // (x, y, width, height).
+    source: vec4<f32>,
+    land: vec4<f32>,
+    // Placed: in pixels of the target, the rounded rectangle that cuts it. The
+    // radii are zero where the scissor is enough.
+    clip_bounds: vec4<f32>,
+    clip_radius: vec4<f32>,
 }
 
 @group(0) @binding(0) var u_sampler: sampler;
@@ -69,8 +78,44 @@ fn stretch_source(position: f32, extent: f32, intensity: f32) -> f32 {
     return select(moved, position, intensity == 0.0);
 }
 
+// The same corners, with the same smoothing, as the rounded clip of quad.wgsl.
+fn clip_alpha(position: vec2<f32>) -> f32 {
+    let radii = u_uniforms.clip_radius;
+    if (all(radii == vec4<f32>(0.0))) {
+        return 1.0;
+    }
+    let half_size = u_uniforms.clip_bounds.zw * 0.5;
+    let from_center = position - u_uniforms.clip_bounds.xy - half_size;
+    // top left, top right, bottom right, bottom left
+    let side = select(radii.xw, radii.yz, from_center.x > 0.0);
+    let radius = select(side.x, side.y, from_center.y > 0.0);
+    let q = abs(from_center) - half_size + radius;
+    let distance = min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0))) - radius;
+    return clamp(0.5 - distance, 0.0, 1.0);
+}
+
+fn placed(position: vec2<f32>) -> vec4<f32> {
+    let source = u_uniforms.source;
+    let land = u_uniforms.land;
+
+    let at = source.xy + (position - land.xy) / land.zw * source.zw;
+    let inside = clamp(at, source.xy + 0.5, source.xy + source.zw - 0.5);
+    let color = textureSampleLevel(u_texture, u_sampler, inside * u_uniforms.params.yz, 0.0);
+
+    // An edge that lands between pixels is smoothed.
+    let before = clamp(position - land.xy + 0.5, vec2<f32>(0.0), vec2<f32>(1.0));
+    let after = clamp(land.xy + land.zw - position + 0.5, vec2<f32>(0.0), vec2<f32>(1.0));
+    let edges = before * after;
+
+    return color * edges.x * edges.y * clip_alpha(position);
+}
+
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    if (u_uniforms.params.w > 0.0) {
+        return placed(input.position.xy) * u_uniforms.params.x;
+    }
+
     // Sample from the bounds region of the texture
     var tex_coord = vec2<f32>(
         u_uniforms.bounds.x + input.uv.x * u_uniforms.bounds.z,

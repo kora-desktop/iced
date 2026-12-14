@@ -1,3 +1,4 @@
+use crate::clip::first_pixel;
 use crate::core::svg::{Data, Handle};
 use crate::core::{Color, Rectangle, Size};
 
@@ -89,10 +90,10 @@ pub fn drawn(bounds: Rectangle, rasterize_size: Option<Size>, transform: Transfo
     let size = rasterize_size.unwrap_or(bounds.size());
 
     Rectangle {
-        x: (bounds.x * transform.sx).trunc(),
-        y: (bounds.y * transform.sy).trunc(),
-        width: (size.width * transform.sx).max(0.0).trunc(),
-        height: (size.height * transform.sy).max(0.0).trunc(),
+        x: first_pixel(bounds.x * transform.sx),
+        y: first_pixel(bounds.y * transform.sy),
+        width: first_pixel((size.width * transform.sx).max(0.0)),
+        height: first_pixel((size.height * transform.sy).max(0.0)),
     }
 }
 

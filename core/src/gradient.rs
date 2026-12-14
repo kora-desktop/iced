@@ -82,7 +82,7 @@ fn lerp_stops(
         *stop = match (from, to) {
             (Some(from), Some(to)) => Some(ColorStop {
                 offset: lerp(from.offset, to.offset, amount),
-                color: from.color.lerp(to.color, amount),
+                color: from.color.lerp_premultiplied(to.color, amount),
             }),
             (None, None) => None,
             _ => return None,
