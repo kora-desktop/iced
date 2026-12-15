@@ -389,6 +389,19 @@ where
                         state.touch.anchor(position, at);
                         shell.request_redraw_at(state.touch.press(id, at - origin, now));
                     }
+                    touch_selection::Aim::Near(at, distance) => {
+                        let now = Instant::now();
+                        let reach = shell.reach(distance);
+                        let is_focused = state.focus.is_some();
+                        state.touch.anchor(position, at);
+                        shell.request_redraw_at(state.touch.press_near(
+                            id,
+                            at - origin,
+                            now,
+                            reach,
+                            is_focused,
+                        ));
+                    }
                     touch_selection::Aim::Outside(at) if state.focus.is_some() => {
                         state.touch.anchor(position, at);
                         state.touch.press_outside(id, at - origin);

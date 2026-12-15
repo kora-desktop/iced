@@ -967,6 +967,9 @@ where
                                 finger: *id,
                                 at: *position,
                             };
+
+                            shell.capture_scroll();
+                            return;
                         }
                         touch::Event::FingerMoved { id, position } => {
                             // Only the finger that started the scroll moves it; the
