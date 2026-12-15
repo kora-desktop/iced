@@ -31,6 +31,12 @@ use crate::core::{Color, Event, Pixels, Point, Rectangle, Shadow, Shell, Size, V
 /// leaves taps and long presses to it, and shows no handles or menu of its own.
 pub const SYSTEM: bool = cfg!(target_os = "ios");
 
+/// Whether the platform places the caret for a tap at `position` in a focused field. It knows
+/// only where the text is, so a tap in the field's padding is the field's own.
+pub(crate) fn takes_tap(text: Rectangle, position: Point) -> bool {
+    SYSTEM && text.contains(position)
+}
+
 /// How long a finger must stay still to select the word under it.
 pub const LONG_PRESS: Duration = Duration::from_millis(500);
 
