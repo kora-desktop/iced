@@ -435,8 +435,18 @@ impl graphics::shell::Notifier for Late {
     }
 }
 
+/// The bind groups to ask a device for: wgpu's default, which an application's own primitives
+/// may count on, or what the adapter has when that is fewer.
+pub(crate) fn bind_groups(adapter: &wgpu::Limits) -> u32 {
+    wgpu::Limits::default()
+        .max_bind_groups
+        .min(adapter.max_bind_groups)
+}
+
 /// The limits to ask a device for, the first that works, on an adapter with these of its own.
 fn device_limits(adapter: wgpu::Limits) -> impl Iterator<Item = wgpu::Limits> {
+    let max_bind_groups = bind_groups(&adapter);
+
     #[cfg(target_arch = "wasm32")]
     let limits = [wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter)];
 
@@ -446,8 +456,8 @@ fn device_limits(adapter: wgpu::Limits) -> impl Iterator<Item = wgpu::Limits> {
         wgpu::Limits::downlevel_defaults().using_resolution(adapter),
     ];
 
-    limits.into_iter().map(|limits| wgpu::Limits {
-        max_bind_groups: 2,
+    limits.into_iter().map(move |limits| wgpu::Limits {
+        max_bind_groups,
         max_non_sampler_bindings: 2048,
         ..limits
     })
@@ -1541,6 +1551,20 @@ mod tests {
 
         for limits in device_limits(phone) {
             assert_eq!(limits.max_texture_dimension_2d, 4096);
+        }
+    }
+
+    #[test]
+    fn every_device_has_the_bind_groups_of_its_adapter_up_to_the_default() {
+        for (adapter, device) in [(2, 2), (4, 4), (8, 4)] {
+            let adapter = wgpu::Limits {
+                max_bind_groups: adapter,
+                ..wgpu::Limits::default()
+            };
+
+            for limits in device_limits(adapter) {
+                assert_eq!(limits.max_bind_groups, device);
+            }
         }
     }
 }

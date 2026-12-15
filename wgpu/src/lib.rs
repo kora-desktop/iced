@@ -4678,7 +4678,7 @@ impl renderer::Headless for Renderer {
                     features
                 },
                 required_limits: wgpu::Limits {
-                    max_bind_groups: 2,
+                    max_bind_groups: window::compositor::bind_groups(&adapter.limits()),
                     ..wgpu::Limits::default()
                 },
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
