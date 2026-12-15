@@ -968,7 +968,7 @@ where
                                 at: *position,
                             };
 
-                            shell.capture_scroll();
+                            shell.capture_around();
                             return;
                         }
                         touch::Event::FingerMoved { id, position } => {
