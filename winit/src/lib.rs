@@ -1879,10 +1879,16 @@ async fn run_instance<P>(
                             }
                             // Move clipboard out of state before dropping it
                             let auto_focus_from_state = state.is_auto_focus_pending();
-                            let mut intermediate_clipboard = match state {
-                                user_interface::State::Updated { clipboard: cb, .. }
-                                | user_interface::State::Outdated { clipboard: cb, .. } => cb,
-                            };
+                            let (user_interface::State::Updated {
+                                clipboard: mut intermediate_clipboard,
+                                input_method,
+                                ..
+                            }
+                            | user_interface::State::Outdated {
+                                clipboard: mut intermediate_clipboard,
+                                input_method,
+                                ..
+                            }) = state;
                             accumulated_clipboard.merge(&mut intermediate_clipboard);
 
                             // A pass that goes round again asks for no frame of its own.
@@ -1896,13 +1902,12 @@ async fn run_instance<P>(
 
                                 // Build a minimal state to break with, carrying
                                 // accumulated clipboard requests.
-                                let (final_state, _) = interface.update(
-                                    &[],
+                                break interface.settle(
+                                    input_method,
                                     cursor,
                                     &mut window.renderer,
                                     &mut messages,
                                 );
-                                break final_state;
                             }
 
                             redraw_count += 1;
@@ -2073,7 +2078,7 @@ async fn run_instance<P>(
 
                         if let user_interface::State::Updated {
                             redraw_request,
-                            input_method,
+                            mut input_method,
                             mouse_interaction,
                             clipboard: mut clipboard_requests,
                             ..
@@ -2090,6 +2095,8 @@ async fn run_instance<P>(
                             }
 
                             window.request_redraw(redraw_request, "draw");
+                            // Widgets report it before the draw that shows where it is.
+                            input_method.place(core::Renderer::input_place(&window.renderer));
                             window.request_input_method(input_method);
 
                             // Only update the parent window's cursor if no popup
@@ -2395,12 +2402,11 @@ async fn run_instance<P>(
                                                         );
                                                     }
                                                 } else {
-                                                    window.surface = Some(window::create_surface(
+                                                    window.replace_surface(
                                                         current_compositor,
-                                                        &window.raw,
                                                         physical_size.width,
                                                         physical_size.height,
-                                                    ));
+                                                    );
                                                 }
                                             }),
                                         );
@@ -2419,12 +2425,14 @@ async fn run_instance<P>(
                                         }
 
                                         window.request_frame("surface recover");
-                                    } else if error == compositor::SurfaceError::Outdated {
+                                    } else {
+                                        // Without a frame nothing recovers the surface until
+                                        // something else asks for one, so the window freezes.
                                         window.request_redraw(
                                             crate::core::window::RedrawRequest::At(
-                                                now + Duration::from_secs(1),
+                                                now + window::SurfaceErrors::PAUSE,
                                             ),
-                                            "surface outdated",
+                                            "surface failing",
                                         );
                                     }
                                 }

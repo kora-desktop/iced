@@ -12,6 +12,7 @@ pub use group::{Group, Tile};
 pub use panel::{Line, LineStyle, Panel, Side, Style as SideStyle};
 
 use crate::image;
+use crate::input_method;
 use crate::{
     Background, Border, Color, Font, Outline, Pixels, Rectangle, Shadow, Size, Transformation,
     Vector,
@@ -104,6 +105,15 @@ pub trait Renderer {
     /// Applies a translation to the primitives recorded in the given closure.
     fn with_translation(&mut self, translation: Vector, f: impl FnOnce(&mut Self)) {
         self.with_transformation(Transformation::translate(translation.x, translation.y), f);
+    }
+
+    /// Records where the focused input is drawn, in the lengths of the current
+    /// [`Transformation`]: the input method is told the place on the screen.
+    fn place_input(&mut self, _place: input_method::Place) {}
+
+    /// Where the focused input of this frame is on the screen, if one is drawn.
+    fn input_place(&self) -> Option<input_method::Place> {
+        None
     }
 
     /// Starts recording a new opacity group.
