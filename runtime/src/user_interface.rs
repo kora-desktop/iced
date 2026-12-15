@@ -1,5 +1,6 @@
 //! Implement your own event loop to drive a user interface.
 use crate::core::event::{self, Event};
+use crate::core::input_method;
 use crate::core::keyboard;
 use crate::core::layout;
 use crate::core::mouse;
@@ -723,6 +724,56 @@ where
                 overlay.draw(renderer, theme, style, Layout::new(layout), cursor);
             }
         }
+    }
+
+    /// What lies over the focused input in the frame that was just drawn with `renderer`: parts
+    /// of it where a hit test, the one of a mouse, finds something else.
+    pub fn input_covers(&mut self, renderer: &Renderer) -> Vec<Rectangle> {
+        let Some(place) = renderer.input_place() else {
+            return Vec::new();
+        };
+
+        let viewport = Rectangle::with_size(self.bounds);
+        let Self {
+            overlay,
+            root,
+            base,
+            state,
+            ..
+        } = self;
+
+        place.covers(renderer.painted_over_input(), |point| {
+            let cursor = mouse::Cursor::Available(point);
+
+            input_method::probe(|| {
+                let over = overlay.as_ref().and_then(|Overlay { layout, .. }| {
+                    let overlay = root.as_widget_mut().overlay(
+                        state,
+                        Layout::new(base),
+                        renderer,
+                        &viewport,
+                        Vector::ZERO,
+                    )?;
+
+                    Some(overlay::Nested::new(overlay).mouse_interaction(
+                        Layout::new(layout),
+                        cursor,
+                        renderer,
+                    ))
+                });
+
+                match over.unwrap_or_default() {
+                    mouse::Interaction::None => root.as_widget().mouse_interaction(
+                        state,
+                        Layout::new(base),
+                        cursor,
+                        &viewport,
+                        renderer,
+                    ),
+                    over => over,
+                }
+            })
+        })
     }
 
     /// Applies a [`widget::Operation`] to the [`UserInterface`].

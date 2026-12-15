@@ -473,6 +473,11 @@ where
                     .map(conversion::ime_text_layout)
                     .as_ref(),
             );
+            input_method::set_platform_selects(
+                surrounding
+                    .as_ref()
+                    .is_some_and(|surrounding| surrounding.layout.is_some()),
+            );
 
             self.ime_surrounding = surrounding;
         }
@@ -482,6 +487,7 @@ where
         if self.ime_state.is_some() {
             self.raw.set_ime_allowed(false);
             self.ime_state = None;
+            input_method::set_platform_selects(false);
         }
 
         self.ime_surrounding = None;

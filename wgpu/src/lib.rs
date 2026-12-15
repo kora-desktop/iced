@@ -3877,7 +3877,15 @@ impl core::Renderer for Renderer {
         self.layers.input_place()
     }
 
+    fn painted_over_input(&self) -> &[Rectangle] {
+        self.layers.painted_over_input()
+    }
+
     fn fill_quad(&mut self, mut quad: core::renderer::Quad, background: impl Into<Background>) {
+        let background = background.into();
+        if !matches!(background, Background::Color(color) if color.a == 0.0) {
+            self.layers.paint_over_input(quad.bounds);
+        }
         let in_picture = self.groups.in_composited_picture();
         // A browser lines up nothing that lands turned.
         quad.snap &= !self.groups.in_turned_picture();
@@ -3895,12 +3903,7 @@ impl core::Renderer for Renderer {
             quad
         };
         let css = self.css.get().is_some_and(|depth| *depth > 0);
-        layer.draw_quad(
-            quad,
-            background.into(),
-            transformation,
-            core::css::Only::new(css),
-        );
+        layer.draw_quad(quad, background, transformation, core::css::Only::new(css));
     }
 
     #[cfg(feature = "css")]
@@ -3919,6 +3922,7 @@ impl core::Renderer for Renderer {
 
     #[cfg(feature = "css")]
     fn fill_panel(&mut self, panel: core::renderer::Panel) {
+        self.layers.paint_over_input(panel.bounds);
         let scale_factor = self.scale_factor.unwrap_or(1.0);
         // A picture that may be drawn through its matrix lands its boxes then.
         let drawn_through = self.groups.in_picture() && !self.groups.in_composited_picture();
@@ -4255,6 +4259,7 @@ impl core::Renderer for Renderer {
         if opacity <= 0.0 {
             return;
         }
+        self.layers.paint_over_input(bounds);
         self.groups.fill_picture();
         self.layers.split_in_place();
         let (layer, transformation) = self.layers.current_mut();
@@ -4319,6 +4324,8 @@ impl core::Renderer for Renderer {
         if self.cached_draw_state.is_apart() {
             return;
         }
+
+        self.layers.paint_over_input(bounds);
 
         // A group around the blur is scaled rather than composited, and
         // scales the region's strength when it ends (see `scale_group`).

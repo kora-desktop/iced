@@ -650,6 +650,8 @@ where
                     cursor: self.cursor_area(state, value, text_bounds),
                     text: text_bounds,
                     visible: text_bounds,
+                    field: layout.bounds(),
+                    touch: touch_selection::touch_area(layout.bounds()),
                 }
                 .clip(*viewport),
             );
@@ -845,7 +847,7 @@ where
                 let state = self::state::<Renderer>(tree);
                 let at = state.touch.follow(position);
                 let systems =
-                    state.is_focused.is_some() && touch_selection::takes_tap(text_bounds, at);
+                    state.is_focused.is_some() && touch_selection::takes_tap(layout.bounds(), at);
                 let touch = &mut state.touch;
                 let now = Instant::now();
                 let outcome = touch.lifted(id, now);
@@ -2234,12 +2236,17 @@ where
 
     fn mouse_interaction(
         &self,
-        _tree: &Tree,
+        tree: &Tree,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
         _viewport: &Rectangle,
         _renderer: &Renderer,
     ) -> mouse::Interaction {
+        let state = tree.state.downcast_ref::<State<Renderer::Paragraph>>();
+        if state.is_focused.is_some() {
+            touch_selection::probe(layout.bounds(), cursor);
+        }
+
         if cursor.is_over(layout.bounds()) {
             if self.on_input.is_none() {
                 mouse::Interaction::Idle
@@ -2652,6 +2659,8 @@ fn text_layout<P: text::Paragraph>(
 
     input_method::TextLayout {
         area: text_bounds,
+        touch: text_bounds,
+        covers: Vec::new(),
         boxes,
     }
 }

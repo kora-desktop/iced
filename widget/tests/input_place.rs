@@ -157,7 +157,7 @@ fn frames<'a>(
             else {
                 panic!("an updated interface");
             };
-            input_method.place(place);
+            input_method.place(place, Vec::new());
             let InputMethod::Enabled { cursor, .. } = input_method else {
                 panic!("the field has the focus");
             };
