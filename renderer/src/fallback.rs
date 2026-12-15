@@ -80,6 +80,10 @@ where
         delegate!(self, renderer, renderer.input_place())
     }
 
+    fn painted_over_input(&self) -> &[Rectangle] {
+        delegate!(self, renderer, renderer.painted_over_input())
+    }
+
     fn start_opacity(&mut self, bounds: Rectangle, opacity: f32) {
         delegate!(self, renderer, renderer.start_opacity(bounds, opacity));
     }

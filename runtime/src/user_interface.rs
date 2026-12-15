@@ -1,5 +1,6 @@
 //! Implement your own event loop to drive a user interface.
 use crate::core::event::{self, Event};
+use crate::core::input_method;
 use crate::core::keyboard;
 use crate::core::layout;
 use crate::core::mouse;
@@ -235,6 +236,16 @@ where
                     &mut shell,
                 );
 
+                if let Some(reach) = shell.take_reach()
+                    && is_free(overlay.mouse_interaction(
+                        Layout::new(&layout),
+                        finger_cursor(event, cursor),
+                        renderer,
+                    ))
+                {
+                    reach.grant();
+                }
+
                 event_statuses.push(shell.event_status());
                 redraw_request = redraw_request.min(shell.redraw_request());
                 input_method.merge(shell.input_method());
@@ -369,6 +380,18 @@ where
                     &mut shell,
                     &viewport,
                 );
+
+                if let Some(reach) = shell.take_reach()
+                    && is_free(self.root.as_widget().mouse_interaction(
+                        &self.state,
+                        Layout::new(&self.base),
+                        event_cursor,
+                        &viewport,
+                        renderer,
+                    ))
+                {
+                    reach.grant();
+                }
 
                 if shell.event_status() == event::Status::Captured {
                     self.overlay = None;
@@ -725,6 +748,56 @@ where
         }
     }
 
+    /// What lies over the focused input in the frame that was just drawn with `renderer`: parts
+    /// of it where a hit test, the one of a mouse, finds something else.
+    pub fn input_covers(&mut self, renderer: &Renderer) -> Vec<Rectangle> {
+        let Some(place) = renderer.input_place() else {
+            return Vec::new();
+        };
+
+        let viewport = Rectangle::with_size(self.bounds);
+        let Self {
+            overlay,
+            root,
+            base,
+            state,
+            ..
+        } = self;
+
+        place.covers(renderer.painted_over_input(), |point| {
+            let cursor = mouse::Cursor::Available(point);
+
+            input_method::probe(|| {
+                let over = overlay.as_ref().and_then(|Overlay { layout, .. }| {
+                    let overlay = root.as_widget_mut().overlay(
+                        state,
+                        Layout::new(base),
+                        renderer,
+                        &viewport,
+                        Vector::ZERO,
+                    )?;
+
+                    Some(overlay::Nested::new(overlay).mouse_interaction(
+                        Layout::new(layout),
+                        cursor,
+                        renderer,
+                    ))
+                });
+
+                match over.unwrap_or_default() {
+                    mouse::Interaction::None => root.as_widget().mouse_interaction(
+                        state,
+                        Layout::new(base),
+                        cursor,
+                        &viewport,
+                        renderer,
+                    ),
+                    over => over,
+                }
+            })
+        })
+    }
+
     /// Applies a [`widget::Operation`] to the [`UserInterface`].
     pub fn operate(&mut self, renderer: &Renderer, operation: &mut dyn widget::Operation) {
         let viewport = Rectangle::with_size(self.bounds);
@@ -938,6 +1011,14 @@ fn finger_position(event: &Event) -> Option<Point> {
         ) => Some(touch.position()),
         _ => None,
     }
+}
+
+/// Whether nothing takes a press where the cursor has this `interaction`.
+fn is_free(interaction: mouse::Interaction) -> bool {
+    matches!(
+        interaction,
+        mouse::Interaction::None | mouse::Interaction::Idle
+    )
 }
 
 /// The cursor a widget sees for an event.

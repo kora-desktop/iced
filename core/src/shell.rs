@@ -4,6 +4,32 @@ use crate::event;
 use crate::window;
 use crate::{Clipboard, InputMethod};
 
+use std::cell::Cell;
+use std::rc::Rc;
+
+/// A finger's press beside a widget that takes it only if nothing else does.
+///
+/// The widget asks with [`Shell::reach`] and keeps this. The runtime answers once every
+/// widget has seen the press, so before the next event.
+#[derive(Debug, Clone)]
+pub struct Reach {
+    distance: f32,
+    is_granted: Rc<Cell<bool>>,
+}
+
+impl Reach {
+    /// Gives the press to the widget that asked.
+    pub fn grant(&self) {
+        self.is_granted.set(true);
+    }
+
+    /// Whether the press went to the widget that asked.
+    #[must_use]
+    pub fn is_granted(&self) -> bool {
+        self.is_granted.get()
+    }
+}
+
 /// A connection to the state of a shell.
 ///
 /// A [`Widget`] can leverage a [`Shell`] to trigger changes in an application,
@@ -21,6 +47,7 @@ pub struct Shell<'a, Message> {
     is_auto_focus_pending: bool,
     needs_update_before_draw: bool,
     clipboard: Clipboard,
+    reach: Option<Reach>,
 }
 
 impl<'a, Message> Shell<'a, Message> {
@@ -42,6 +69,7 @@ impl<'a, Message> Shell<'a, Message> {
                 primary_reads: false,
                 primary_write: None,
             },
+            reach: None,
         }
     }
 
@@ -77,6 +105,13 @@ impl<'a, Message> Shell<'a, Message> {
     /// A widget should capture an event when no ancestor should
     /// handle it.
     pub fn capture_event(&mut self) {
+        self.event_status = event::Status::Captured;
+        self.reach = None;
+    }
+
+    /// Captures a press that may become a scroll. Unlike [`capture_event`](Self::capture_event)
+    /// it leaves the press to the widget that asked for it with [`reach`](Self::reach).
+    pub fn capture_scroll(&mut self) {
         self.event_status = event::Status::Captured;
     }
 
@@ -334,6 +369,30 @@ impl<'a, Message> Shell<'a, Message> {
         self.is_auto_focus_pending = true;
     }
 
+    /// Asks for a finger's press `distance` away from the widget, should nothing else take
+    /// it. The nearest widget that asks gets it, and a captured press is nobody's.
+    pub fn reach(&mut self, distance: f32) -> Reach {
+        let reach = Reach {
+            distance,
+            is_granted: Rc::default(),
+        };
+        if !self.is_event_captured() && self.is_nearest(&reach) {
+            self.reach = Some(reach.clone());
+        }
+        reach
+    }
+
+    fn is_nearest(&self, other: &Reach) -> bool {
+        self.reach
+            .as_ref()
+            .is_none_or(|reach| other.distance < reach.distance)
+    }
+
+    /// Returns the request of the widget nearest to a finger's press, if one asked for it.
+    pub fn take_reach(&mut self) -> Option<Reach> {
+        self.reach.take()
+    }
+
     /// Merges the current [`Shell`] with another one by applying the given
     /// function to the messages of the latter.
     ///
@@ -347,6 +406,13 @@ impl<'a, Message> Shell<'a, Message> {
         self.needs_update_before_draw =
             self.needs_update_before_draw || other.needs_update_before_draw;
         self.redraw_request = self.redraw_request.min(other.redraw_request);
+        if !self.is_event_captured() {
+            let reach = other.reach.take();
+
+            if other.is_event_captured() || reach.as_ref().is_some_and(|r| self.is_nearest(r)) {
+                self.reach = reach;
+            }
+        }
         self.event_status = self.event_status.merge(other.event_status);
 
         self.input_method.merge(&other.input_method);
