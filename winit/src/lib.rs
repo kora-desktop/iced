@@ -2096,7 +2096,13 @@ async fn run_instance<P>(
 
                             window.request_redraw(redraw_request, "draw");
                             // Widgets report it before the draw that shows where it is.
-                            input_method.place(core::Renderer::input_place(&window.renderer));
+                            let covers = if input_method.has_text_layout() {
+                                interface.input_covers(&window.renderer)
+                            } else {
+                                Vec::new()
+                            };
+                            input_method
+                                .place(core::Renderer::input_place(&window.renderer), covers);
                             window.request_input_method(input_method);
 
                             // Only update the parent window's cursor if no popup

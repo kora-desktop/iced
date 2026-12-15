@@ -408,8 +408,7 @@ where
                 let held = state.touch.tick(Instant::now());
                 self.apply_touch(state, held, renderer, shell);
                 let at = state.touch.follow(position);
-                let systems = state.focus.is_some()
-                    && touch_selection::takes_tap(bounds.shrink(self.padding), at);
+                let systems = state.focus.is_some() && touch_selection::takes_tap(bounds, at);
                 let now = Instant::now();
                 let outcome = state.touch.lifted(id, now);
 
@@ -686,6 +685,8 @@ fn whole_surrounding(
 
     let layout = (boxes.len() == text.chars().count() + 1).then_some(input_method::TextLayout {
         area: text_bounds,
+        touch: text_bounds,
+        covers: Vec::new(),
         boxes,
     });
 
@@ -1614,6 +1615,8 @@ where
                     cursor: self.cursor_area(&selection, text_bounds, renderer),
                     text: text_bounds,
                     visible: text_bounds,
+                    field: layout.bounds(),
+                    touch: touch_selection::touch_area(layout.bounds()),
                 }
                 .clip(*viewport),
             );
@@ -1742,6 +1745,10 @@ where
     ) -> mouse::Interaction {
         let is_disabled = self.on_edit.is_none();
         let state = tree.state.downcast_ref::<State<Highlighter>>();
+
+        if state.focus.is_some() {
+            touch_selection::probe(layout.bounds(), cursor);
+        }
 
         if state.drag.drop_point().is_some() {
             mouse::Interaction::Grabbing

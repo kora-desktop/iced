@@ -10,7 +10,6 @@
 //! are scaled one by one instead, and a stretch is dropped. Both renderers
 //! decide this here, so they draw the same picture.
 use crate::core::css;
-use crate::core::input_method;
 use crate::core::renderer::Group;
 use crate::core::{Matrix, Rectangle, Transformation};
 use crate::group::{self, Picture, Place, Placement};
@@ -99,7 +98,7 @@ pub enum End {
     Close,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Open {
     Pass,
     Split,
@@ -116,7 +115,7 @@ enum Open {
         start: usize,
         picture: usize,
         /// Where the focused input drawn before it is.
-        input: Option<input_method::Place>,
+        input: layer::Input,
     },
 }
 
@@ -315,7 +314,7 @@ impl Groups {
             }
             Placement::Picture(picture, transformation) => {
                 self.open.push(Open::Picture {
-                    input: layers.set_input_place(None),
+                    input: layers.replace_input(layer::Input::default()),
                     start: layers.push_picture(picture.size, transformation),
                     picture: pictures.all.len(),
                 });
@@ -350,12 +349,22 @@ impl Groups {
                 budget.close(picture);
 
                 // What was recorded in the picture is where the picture lands.
-                let inside = layers
-                    .set_input_place(input)
-                    .and_then(|place| place.through(picture.matrix))
-                    .map(|place| place.clip(picture.clip));
-                if inside.is_some() {
-                    let _ = layers.set_input_place(inside);
+                let inside = layers.replace_input(input);
+                if let Some(place) = inside.place.and_then(|place| place.through(picture.matrix)) {
+                    let painted = inside.painted.into_iter();
+                    let _ = layers.replace_input(layer::Input {
+                        place: Some(place.clip(picture.clip)),
+                        painted: painted
+                            .filter_map(|bounds| picture.matrix.bounds(bounds))
+                            .filter_map(|bounds| bounds.intersection(&picture.clip))
+                            .collect(),
+                    });
+                } else if let Some(bounds) = picture
+                    .matrix
+                    .bounds(Rectangle::with_size(picture.size))
+                    .and_then(|bounds| bounds.intersection(&picture.clip))
+                {
+                    layers.paint_over_input(bounds);
                 }
 
                 Some((region, picture))

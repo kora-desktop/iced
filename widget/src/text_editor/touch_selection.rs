@@ -15,6 +15,7 @@
 //! [`Action::Click`]: crate::text_editor::Action::Click
 use crate::core::alignment;
 use crate::core::border;
+use crate::core::input_method;
 use crate::core::layout::{self, Layout};
 use crate::core::mouse;
 use crate::core::overlay;
@@ -24,17 +25,37 @@ use crate::core::text::{self, LineHeight, Text, Wrapping};
 use crate::core::time::{Duration, Instant};
 use crate::core::touch::{self, Finger};
 use crate::core::window::RedrawRequest;
-use crate::core::{Color, Event, Pixels, Point, Rectangle, Shadow, Shell, Size, Vector};
+use crate::core::{Color, Event, Padding, Pixels, Point, Rectangle, Shadow, Shell, Size, Vector};
 
 /// Whether the platform selects text itself, with its own handles, magnifier and edit
 /// menu: iOS, through the text's layout given to the input method. A focused field then
 /// leaves taps and long presses to it, and shows no handles or menu of its own.
 pub const SYSTEM: bool = cfg!(target_os = "ios");
 
-/// Whether the platform places the caret for a tap at `position` in a focused field. It knows
-/// only where the text is, so a tap in the field's padding is the field's own.
-pub(crate) fn takes_tap(text: Rectangle, position: Point) -> bool {
-    SYSTEM && text.contains(position)
+/// Whether the platform places the caret for a tap at `position` in the focused field at
+/// `bounds`. It does not where it was told no layout: in a password, or with the caret covered.
+pub(crate) fn takes_tap(bounds: Rectangle, position: Point) -> bool {
+    SYSTEM && input_method::platform_selects() && bounds.contains(position)
+}
+
+/// The least height of what a finger is meant to press.
+const FINGER: f32 = 44.0;
+
+/// Where a finger's press is meant for a field at `bounds`, unless something else takes it
+/// there: a low field also has a margin above and below it.
+pub(crate) fn touch_area(bounds: Rectangle) -> Rectangle {
+    let margin = ((FINGER - bounds.height) / 2.0).max(0.0);
+
+    bounds.expand(Padding::ZERO.vertical(margin))
+}
+
+/// Tells iced's search for what covers the focused field, at `bounds`, whether `cursor` is on it.
+pub(crate) fn probe(bounds: Rectangle, cursor: mouse::Cursor) {
+    if cursor.is_over(bounds) {
+        input_method::found(input_method::Found::Input);
+    } else if cursor.is_over(touch_area(bounds)) {
+        input_method::found(input_method::Found::Margin);
+    }
 }
 
 /// What a finger's press means to a field; see [`Touch::aim`].
