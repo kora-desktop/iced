@@ -183,7 +183,9 @@ impl Pipeline {
 pub struct State {
     layers: Vec<Layer>,
     prepare_layer: usize,
+    /// The instances of every layer, one after the other.
     instances: Vec<Instance>,
+    shared: Option<Shared>,
 }
 
 impl State {
@@ -202,16 +204,25 @@ impl State {
         transformation: Transformation,
         scale: f32,
     ) {
-        if self.layers.len() <= self.prepare_layer {
-            self.layers.push(Layer::new(
+        let shared = self.shared.get_or_insert_with(|| {
+            Shared::new(
                 device,
                 &pipeline.constant_layout,
                 &pipeline.nearest_sampler,
                 &pipeline.linear_sampler,
-            ));
+            )
+        });
+        // Every layer of a frame draws with the viewport's projection.
+        debug_assert!(self.prepare_layer == 0 || shared.transformation == transformation);
+        shared.transformation = transformation;
+
+        if self.layers.len() <= self.prepare_layer {
+            self.layers.push(Layer::default());
         }
 
         let layer = &mut self.layers[self.prepare_layer];
+        layer.start = self.instances.len();
+        layer.total = layer.start;
 
         let mut batch: Option<(Arc<wgpu::BindGroup>, FilterMethod)> = None;
 
@@ -321,10 +332,27 @@ impl State {
             layer.push(atlas, *filter, &self.instances);
         }
 
-        layer.prepare(device, encoder, belt, transformation, &self.instances);
-
         self.prepare_layer += 1;
-        self.instances.clear();
+    }
+
+    /// Sends what the layers prepared to the GPU, once for all of them.
+    pub fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        belt: &mut wgpu::util::StagingBelt,
+    ) {
+        if let Some(shared) = &mut self.shared {
+            shared.upload(device, encoder, belt, &self.instances);
+        }
+    }
+
+    /// The bytes its instances take on the GPU.
+    #[cfg(test)]
+    pub fn bytes(&self) -> u64 {
+        self.shared
+            .as_ref()
+            .map_or(0, |shared| shared.instances.size())
     }
 
     pub fn render<'a>(
@@ -334,12 +362,12 @@ impl State {
         bounds: Rectangle<u32>,
         render_pass: &mut wgpu::RenderPass<'a>,
     ) {
-        if let Some(layer) = self.layers.get(layer) {
+        if let (Some(layer), Some(shared)) = (self.layers.get(layer), &self.shared) {
             render_pass.set_pipeline(&pipeline.raw);
 
             render_pass.set_scissor_rect(bounds.x, bounds.y, bounds.width, bounds.height);
 
-            layer.render(render_pass);
+            layer.render(shared, render_pass);
         }
     }
 
@@ -349,6 +377,7 @@ impl State {
         }
 
         self.prepare_layer = 0;
+        self.instances.clear();
     }
 }
 
@@ -374,14 +403,14 @@ fn batch_for(
     }
 }
 
-#[derive(Debug)]
+/// Where the images of a layer are in the instances all layers share.
+#[derive(Debug, Default)]
 struct Layer {
-    uniforms: wgpu::Buffer,
-    instances: Buffer<Instance>,
+    /// Its first instance.
+    start: usize,
     groups: Vec<Group>,
+    /// The instances up to the end of its last group.
     total: usize,
-    nearest_layout: wgpu::BindGroup,
-    linear_layout: wgpu::BindGroup,
 }
 
 #[derive(Debug)]
@@ -392,6 +421,63 @@ struct Group {
 }
 
 impl Layer {
+    fn push(&mut self, atlas: &Arc<wgpu::BindGroup>, filter: FilterMethod, instances: &[Instance]) {
+        let new = instances.len() - self.total;
+
+        if new > 0 {
+            self.groups.push(Group {
+                atlas: atlas.clone(),
+                filter,
+                instance_count: new,
+            });
+
+            self.total = instances.len();
+        }
+    }
+
+    fn render<'a>(&'a self, shared: &'a Shared, render_pass: &mut wgpu::RenderPass<'a>) {
+        render_pass.set_vertex_buffer(0, shared.instances.slice(..));
+
+        let mut offset = self.start as u32;
+        let mut sampler = None;
+
+        for group in &self.groups {
+            if sampler != Some(group.filter) {
+                render_pass.set_bind_group(
+                    0,
+                    match group.filter {
+                        FilterMethod::Nearest => &shared.nearest_layout,
+                        FilterMethod::Linear => &shared.linear_layout,
+                    },
+                    &[],
+                );
+
+                sampler = Some(group.filter);
+            }
+
+            render_pass.set_bind_group(1, group.atlas.as_ref(), &[]);
+            render_pass.draw(0..6, offset..offset + group.instance_count as u32);
+
+            offset += group.instance_count as u32;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.groups.clear();
+    }
+}
+
+/// What every layer draws from.
+#[derive(Debug)]
+struct Shared {
+    transformation: Transformation,
+    uniforms: wgpu::Buffer,
+    instances: Buffer<Instance>,
+    nearest_layout: wgpu::BindGroup,
+    linear_layout: wgpu::BindGroup,
+}
+
+impl Shared {
     fn new(
         device: &wgpu::Device,
         constant_layout: &wgpu::BindGroupLayout,
@@ -412,66 +498,52 @@ impl Layer {
             wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         );
 
-        let nearest_layout = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("iced_wgpu::image constants bind group"),
-            layout: constant_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &uniforms,
-                        offset: 0,
-                        size: None,
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(nearest_sampler),
-                },
-            ],
-        });
-
-        let linear_layout = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("iced_wgpu::image constants bind group"),
-            layout: constant_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &uniforms,
-                        offset: 0,
-                        size: None,
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(linear_sampler),
-                },
-            ],
-        });
+        let bind = |sampler| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("iced_wgpu::image constants bind group"),
+                layout: constant_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &uniforms,
+                            offset: 0,
+                            size: None,
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(sampler),
+                    },
+                ],
+            })
+        };
 
         Self {
+            transformation: Transformation::IDENTITY,
+            nearest_layout: bind(nearest_sampler),
+            linear_layout: bind(linear_sampler),
             uniforms,
             instances,
-            groups: Vec::new(),
-            total: 0,
-            nearest_layout,
-            linear_layout,
         }
     }
 
-    fn prepare(
+    fn upload(
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         belt: &mut wgpu::util::StagingBelt,
-        transformation: Transformation,
         instances: &[Instance],
     ) {
-        let uniforms = Uniforms {
-            transform: transformation.into(),
-        };
+        let _ = self.instances.hold(device, instances.len());
 
+        if instances.is_empty() {
+            return;
+        }
+
+        let uniforms = Uniforms {
+            transform: self.transformation.into(),
+        };
         let bytes = bytemuck::bytes_of(&uniforms);
 
         belt.write_buffer(
@@ -482,57 +554,7 @@ impl Layer {
         )
         .copy_from_slice(bytes);
 
-        let _ = self.instances.resize(device, self.total);
-
-        if !instances.is_empty() {
-            let _ = self.instances.write(encoder, belt, 0, instances);
-        }
-    }
-
-    fn push(&mut self, atlas: &Arc<wgpu::BindGroup>, filter: FilterMethod, instances: &[Instance]) {
-        let new = instances.len() - self.total;
-
-        if new > 0 {
-            self.groups.push(Group {
-                atlas: atlas.clone(),
-                filter,
-                instance_count: new,
-            });
-
-            self.total = instances.len();
-        }
-    }
-
-    fn render<'a>(&'a self, render_pass: &mut wgpu::RenderPass<'a>) {
-        render_pass.set_vertex_buffer(0, self.instances.slice(..));
-
-        let mut offset = 0;
-        let mut sampler = None;
-
-        for group in &self.groups {
-            if sampler != Some(group.filter) {
-                render_pass.set_bind_group(
-                    0,
-                    match group.filter {
-                        FilterMethod::Nearest => &self.nearest_layout,
-                        FilterMethod::Linear => &self.linear_layout,
-                    },
-                    &[],
-                );
-
-                sampler = Some(group.filter);
-            }
-
-            render_pass.set_bind_group(1, group.atlas.as_ref(), &[]);
-            render_pass.draw(0..6, offset..offset + group.instance_count as u32);
-
-            offset += group.instance_count as u32;
-        }
-    }
-
-    fn clear(&mut self) {
-        self.groups.clear();
-        self.total = 0;
+        let _ = self.instances.write(encoder, belt, 0, instances);
     }
 }
 

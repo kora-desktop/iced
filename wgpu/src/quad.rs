@@ -6,6 +6,7 @@ use gradient::Gradient;
 use renderer::Panel;
 use solid::Solid;
 
+use crate::Buffer;
 use crate::core::css;
 use crate::core::renderer;
 use crate::core::{Background, Color, Rectangle, Transformation};
@@ -20,7 +21,7 @@ use bytemuck::{Pod, Zeroable};
 use std::mem;
 use std::sync::{Arc, OnceLock};
 
-const INITIAL_INSTANCES: usize = 2_000;
+const INITIAL_INSTANCES: usize = 64;
 
 /// A rounded clip region applied to a whole quad layer, in physical pixels.
 ///
@@ -313,7 +314,7 @@ pub struct Pipeline {
 #[derive(Default)]
 pub struct State {
     layers: Vec<Layer>,
-    prepare_layer: usize,
+    shared: Option<Shared>,
 }
 
 impl State {
@@ -325,19 +326,12 @@ impl State {
         &mut self,
         pipeline: &Pipeline,
         device: &wgpu::Device,
-        belt: &mut wgpu::util::StagingBelt,
-        encoder: &mut wgpu::CommandEncoder,
         quads: &Batch,
         transformation: Transformation,
         scale: f32,
         clip: Clip,
         warp: Option<&Warp>,
     ) {
-        if self.layers.len() <= self.prepare_layer {
-            self.layers
-                .push(Layer::new(device, &pipeline.constant_layout));
-        }
-
         for (kind, _) in &quads.order {
             match kind {
                 Kind::Gradient => {
@@ -356,19 +350,81 @@ impl State {
             let _ = pipeline.solid.effects();
         }
 
-        let layer = &mut self.layers[self.prepare_layer];
-        layer.prepare(
-            device,
-            encoder,
-            belt,
-            quads,
-            transformation,
-            scale,
-            clip,
-            warp,
-        );
+        let shared = self.shared.get_or_insert_with(|| Shared {
+            constants: Constants::new(device, &pipeline.constant_layout),
+            solid: solid::Instances::new(device),
+            gradient: None,
+            panel: css::Only::default(),
+        });
 
-        self.prepare_layer += 1;
+        let solid = shared.solid.len();
+        match warp {
+            Some(warp) => shared.solid.extend(quads.solids.iter().map(|solid| Solid {
+                quad: warp.quad(solid.quad),
+                ..*solid
+            })),
+            None => shared.solid.extend(quads.solids.iter().copied()),
+        }
+
+        let mut gradient = 0;
+        if !quads.gradients.is_empty() {
+            let gradients = shared
+                .gradient
+                .get_or_insert_with(|| gradient::Instances::new(device));
+            gradient = gradients.len();
+            match warp {
+                Some(warp) => gradients.extend(
+                    quads
+                        .gradients
+                        .iter()
+                        .map(|gradient| Gradient::new(gradient.gradient, warp.quad(gradient.quad))),
+                ),
+                None => gradients.extend(quads.gradients.iter().copied()),
+            }
+        }
+
+        let mut panel = 0;
+        if let Some(panels) = quads.panels.get()
+            && !panels.is_empty()
+            && let Some(shared) = shared.panel.get_mut()
+        {
+            panel = shared
+                .get_or_insert_with(|| panel::Instances::new(device))
+                .extend(panels, scale, warp);
+        }
+
+        self.layers.push(Layer {
+            constants: shared
+                .constants
+                .push(&Uniforms::new(transformation, scale, clip, warp)),
+            scale,
+            unclipped: warp.is_none()
+                && clip.bounds == Clip::NONE.bounds
+                && clip.radius == Clip::NONE.radius,
+            solid,
+            gradient,
+            panel,
+        });
+    }
+
+    /// Sends what the layers prepared to the GPU, once for all of them.
+    pub fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        belt: &mut wgpu::util::StagingBelt,
+    ) {
+        let Some(shared) = &mut self.shared else {
+            return;
+        };
+        shared.constants.upload(device, encoder, belt);
+        shared.solid.upload(device, encoder, belt);
+        if let Some(gradient) = &mut shared.gradient {
+            gradient.upload(device, encoder, belt);
+        }
+        if let Some(Some(panel)) = shared.panel.get_mut() {
+            panel.upload(device, encoder, belt);
+        }
     }
 
     pub fn render<'a>(
@@ -380,7 +436,8 @@ impl State {
         skip: usize,
         render_pass: &mut wgpu::RenderPass<'a>,
     ) {
-        if let Some(layer) = self.layers.get(layer) {
+        if let (Some(layer), Some(shared)) = (self.layers.get(layer), &self.shared) {
+            let constants = (&shared.constants.bind_group, layer.constants);
             render_pass.set_scissor_rect(bounds.x, bounds.y, bounds.width, bounds.height);
 
             // The first `skip` solids lead the order (see `Batch::ground`), so dropping them
@@ -412,18 +469,18 @@ impl State {
                             if piece[0].has_effects() {
                                 pipeline.solid.render(
                                     render_pass,
-                                    &layer.constants,
-                                    &layer.solid,
-                                    offset..offset + piece.len(),
+                                    constants,
+                                    &shared.solid,
+                                    layer.solid + offset..layer.solid + offset + piece.len(),
                                     true,
                                 );
                             } else {
                                 pipeline.solid.render_split(
                                     render_pass,
-                                    &layer.constants,
-                                    &layer.solid,
+                                    constants,
+                                    &shared.solid,
                                     piece,
-                                    offset,
+                                    layer.solid + offset,
                                     layer.scale,
                                 );
                             }
@@ -435,44 +492,50 @@ impl State {
                     Kind::Solid => {
                         pipeline.solid.render(
                             render_pass,
-                            &layer.constants,
-                            &layer.solid,
-                            solid_offset..(solid_offset + count),
+                            constants,
+                            &shared.solid,
+                            layer.solid + solid_offset..(layer.solid + solid_offset + count),
                             quads.effects,
                         );
 
                         solid_offset += count;
                     }
                     Kind::Gradient => {
-                        pipeline.gradient().render(
-                            render_pass,
-                            &layer.constants,
-                            &layer.gradient,
-                            gradient_offset..(gradient_offset + count),
-                        );
+                        if let Some(gradients) = &shared.gradient {
+                            pipeline.gradient().render(
+                                render_pass,
+                                constants,
+                                gradients,
+                                layer.gradient + gradient_offset
+                                    ..(layer.gradient + gradient_offset + count),
+                            );
+                        }
 
                         gradient_offset += count;
                     }
                     Kind::CssGradient => {
-                        if let Some(pipeline) = pipeline.css_gradient() {
+                        if let Some(pipeline) = pipeline.css_gradient()
+                            && let Some(gradients) = &shared.gradient
+                        {
                             pipeline.render(
                                 render_pass,
-                                &layer.constants,
-                                &layer.gradient,
-                                gradient_offset..(gradient_offset + count),
+                                constants,
+                                gradients,
+                                layer.gradient + gradient_offset
+                                    ..(layer.gradient + gradient_offset + count),
                             );
                         }
                         gradient_offset += count;
                     }
                     Kind::Panel => {
                         if let Some(pipeline) = pipeline.panel()
-                            && let Some(Some(panels)) = layer.panel.get()
+                            && let Some(Some(panels)) = shared.panel.get()
                         {
                             pipeline.render(
                                 render_pass,
-                                &layer.constants,
+                                constants,
                                 panels,
-                                panel_offset..(panel_offset + count),
+                                layer.panel + panel_offset..(layer.panel + panel_offset + count),
                             );
                         }
                         panel_offset += count;
@@ -482,8 +545,33 @@ impl State {
         }
     }
 
+    /// The bytes its buffers take on the GPU.
+    #[cfg(test)]
+    pub fn bytes(&self) -> u64 {
+        self.shared.as_ref().map_or(0, |shared| {
+            let panel = shared.panel.get().and_then(Option::as_ref);
+            shared.constants.buffer.size()
+                + shared.solid.bytes()
+                + shared
+                    .gradient
+                    .as_ref()
+                    .map_or(0, gradient::Instances::bytes)
+                + panel.map_or(0, panel::Instances::bytes)
+        })
+    }
+
     pub fn trim(&mut self) {
-        self.prepare_layer = 0;
+        self.layers.clear();
+        if let Some(shared) = &mut self.shared {
+            shared.constants.bytes.clear();
+            shared.solid.clear();
+            if let Some(gradient) = &mut shared.gradient {
+                gradient.clear();
+            }
+            if let Some(Some(panel)) = shared.panel.get_mut() {
+                panel.clear();
+            }
+        }
     }
 }
 
@@ -497,7 +585,7 @@ impl Pipeline {
                 visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
+                    has_dynamic_offset: true,
                     min_binding_size: wgpu::BufferSize::new(
                         mem::size_of::<Uniforms>() as wgpu::BufferAddress
                     ),
@@ -564,128 +652,107 @@ impl Pipeline {
     }
 }
 
+/// Where the quads of a layer are in the buffers all layers share.
 #[derive(Debug)]
-pub struct Layer {
-    constants: wgpu::BindGroup,
+struct Layer {
+    /// Where its constants are, in bytes.
+    constants: u32,
     /// The scale factor of the quads, in physical pixels per logical one.
     scale: f32,
     /// Whether the layer has no rounded clip, so its quads can draw split.
     unclipped: bool,
-    constants_buffer: wgpu::Buffer,
-    solid: solid::Layer,
-    gradient: gradient::Layer,
-    panel: css::Only<Option<panel::Layer>>,
+    solid: usize,
+    gradient: usize,
+    panel: usize,
 }
 
-impl Layer {
-    pub fn new(device: &wgpu::Device, constant_layout: &wgpu::BindGroupLayout) -> Self {
-        let constants_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("iced_wgpu::quad uniforms buffer"),
-            size: mem::size_of::<Uniforms>() as wgpu::BufferAddress,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+/// The constants of every layer, one after the other.
+#[derive(Debug)]
+struct Constants {
+    buffer: Buffer<u8>,
+    bind_group: wgpu::BindGroup,
+    layout: wgpu::BindGroupLayout,
+    /// The bytes from the constants of one layer to those of the next.
+    step: usize,
+    bytes: Vec<u8>,
+}
 
-        let constants = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("iced_wgpu::quad uniforms bind group"),
-            layout: constant_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: constants_buffer.as_entire_binding(),
-            }],
-        });
-
+impl Constants {
+    fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> Self {
+        let step = mem::size_of::<Uniforms>()
+            .next_multiple_of(device.limits().min_uniform_buffer_offset_alignment as usize);
+        let buffer = Buffer::new(
+            device,
+            "iced_wgpu::quad uniforms buffer",
+            step,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        );
         Self {
-            constants,
-            scale: 1.0,
-            unclipped: true,
-            constants_buffer,
-            solid: solid::Layer::new(device),
-            gradient: gradient::Layer::new(device),
-            panel: css::Only::default(),
+            bind_group: Self::bind(device, layout, &buffer),
+            buffer,
+            layout: layout.clone(),
+            step,
+            bytes: Vec::new(),
         }
     }
 
-    pub fn prepare(
+    fn bind(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        buffer: &Buffer<u8>,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("iced_wgpu::quad uniforms bind group"),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &buffer.raw,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(mem::size_of::<Uniforms>() as u64),
+                }),
+            }],
+        })
+    }
+
+    /// Adds the constants of a layer, unless they are those of the last one. Returns where
+    /// they are.
+    fn push(&mut self, uniforms: &Uniforms) -> u32 {
+        let new = bytemuck::bytes_of(uniforms);
+        let last = self.bytes.len().checked_sub(self.step);
+        if let Some(last) = last
+            && &self.bytes[last..last + new.len()] == new
+        {
+            return last as u32;
+        }
+        let at = self.bytes.len();
+        self.bytes.extend_from_slice(new);
+        self.bytes.resize(at + self.step, 0);
+        at as u32
+    }
+
+    fn upload(
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         belt: &mut wgpu::util::StagingBelt,
-        quads: &Batch,
-        transformation: Transformation,
-        scale: f32,
-        clip: Clip,
-        warp: Option<&Warp>,
     ) {
-        self.update(encoder, belt, transformation, scale, clip, warp);
-
-        if !quads.solids.is_empty() {
-            match warp {
-                Some(warp) => {
-                    let solids: Vec<Solid> = quads
-                        .solids
-                        .iter()
-                        .map(|solid| Solid {
-                            quad: warp.quad(solid.quad),
-                            ..*solid
-                        })
-                        .collect();
-                    self.solid.prepare(device, encoder, belt, &solids);
-                }
-                None => self.solid.prepare(device, encoder, belt, &quads.solids),
-            }
+        if self.buffer.hold(device, self.bytes.len().max(self.step)) {
+            self.bind_group = Self::bind(device, &self.layout, &self.buffer);
         }
-
-        if !quads.gradients.is_empty() {
-            match warp {
-                Some(warp) => {
-                    let gradients: Vec<Gradient> = quads
-                        .gradients
-                        .iter()
-                        .map(|gradient| Gradient::new(gradient.gradient, warp.quad(gradient.quad)))
-                        .collect();
-                    self.gradient.prepare(device, encoder, belt, &gradients);
-                }
-                None => self
-                    .gradient
-                    .prepare(device, encoder, belt, &quads.gradients),
-            }
-        }
-
-        if let Some(panels) = quads.panels.get()
-            && !panels.is_empty()
-            && let Some(layer) = self.panel.get_mut()
-        {
-            layer
-                .get_or_insert_with(|| panel::Layer::new(device))
-                .prepare(device, encoder, belt, panels, scale, warp);
+        if !self.bytes.is_empty() {
+            let _ = self.buffer.write(encoder, belt, 0, &self.bytes);
         }
     }
+}
 
-    pub fn update(
-        &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        belt: &mut wgpu::util::StagingBelt,
-        transformation: Transformation,
-        scale: f32,
-        clip: Clip,
-        warp: Option<&Warp>,
-    ) {
-        self.scale = scale;
-        self.unclipped =
-            warp.is_none() && clip.bounds == Clip::NONE.bounds && clip.radius == Clip::NONE.radius;
-
-        let uniforms = Uniforms::new(transformation, scale, clip, warp);
-        let bytes = bytemuck::bytes_of(&uniforms);
-
-        belt.write_buffer(
-            encoder,
-            &self.constants_buffer,
-            0,
-            (bytes.len() as u64).try_into().expect("Sized uniforms"),
-        )
-        .copy_from_slice(bytes);
-    }
+/// What every layer draws from.
+#[derive(Debug)]
+struct Shared {
+    constants: Constants,
+    solid: solid::Instances,
+    gradient: Option<gradient::Instances>,
+    panel: css::Only<Option<panel::Instances>>,
 }
 
 /// What a [`Batch`] draws, for folding a group's opacity into it.

@@ -56,17 +56,18 @@ fn instance_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     })
 }
 
+/// The gradient quads of every layer.
 #[derive(Debug)]
-pub struct Layer {
-    instances: Buffer<Gradient>,
+pub struct Instances {
+    buffer: Buffer<Gradient>,
+    pending: Vec<Gradient>,
     #[cfg(not(target_arch = "wasm32"))]
     layout: wgpu::BindGroupLayout,
     #[cfg(not(target_arch = "wasm32"))]
     bind_group: wgpu::BindGroup,
-    instance_count: usize,
 }
 
-impl Layer {
+impl Instances {
     pub fn new(device: &wgpu::Device) -> Self {
         // The web draws the WebGL variant, which reads its instances as vertex attributes only.
         #[cfg(not(target_arch = "wasm32"))]
@@ -90,8 +91,8 @@ impl Layer {
             bind_group: Self::bind_group(device, &layout, &instances),
             #[cfg(not(target_arch = "wasm32"))]
             layout,
-            instances,
-            instance_count: 0,
+            buffer: instances,
+            pending: Vec::new(),
         }
     }
 
@@ -111,22 +112,38 @@ impl Layer {
         })
     }
 
-    pub fn prepare(
+    pub fn len(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn extend(&mut self, more: impl Iterator<Item = Gradient>) {
+        self.pending.extend(more);
+    }
+
+    pub fn clear(&mut self) {
+        self.pending.clear();
+    }
+
+    #[cfg(test)]
+    pub fn bytes(&self) -> u64 {
+        self.buffer.size()
+    }
+
+    pub fn upload(
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         belt: &mut wgpu::util::StagingBelt,
-        instances: &[Gradient],
     ) {
-        if self.instances.resize(device, instances.len()) {
+        if self.buffer.hold(device, self.pending.len()) {
             #[cfg(not(target_arch = "wasm32"))]
             {
-                self.bind_group = Self::bind_group(device, &self.layout, &self.instances);
+                self.bind_group = Self::bind_group(device, &self.layout, &self.buffer);
             }
         }
-        let _ = self.instances.write(encoder, belt, 0, instances);
-
-        self.instance_count = instances.len();
+        if !self.pending.is_empty() {
+            let _ = self.buffer.write(encoder, belt, 0, &self.pending);
+        }
     }
 }
 
@@ -387,15 +404,15 @@ impl Pipeline {
     pub fn render<'a>(
         &'a self,
         render_pass: &mut wgpu::RenderPass<'a>,
-        constants: &'a wgpu::BindGroup,
-        layer: &'a Layer,
+        (constants, offset): (&'a wgpu::BindGroup, u32),
+        instances: &'a Instances,
         range: Range<usize>,
     ) {
         render_pass.set_pipeline(&self.pipeline);
-        render_pass.set_bind_group(0, constants, &[]);
+        render_pass.set_bind_group(0, constants, &[offset]);
         #[cfg(not(target_arch = "wasm32"))]
-        render_pass.set_bind_group(1, &layer.bind_group, &[]);
-        render_pass.set_vertex_buffer(0, layer.instances.slice(..));
+        render_pass.set_bind_group(1, &instances.bind_group, &[]);
+        render_pass.set_vertex_buffer(0, instances.buffer.slice(..));
 
         render_pass.draw(0..6, range.start as u32..range.end as u32);
     }
