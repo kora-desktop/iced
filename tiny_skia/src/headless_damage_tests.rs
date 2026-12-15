@@ -462,6 +462,11 @@ fn damage_matches_a_full_redraw(scale: f32) {
                     }
                     // Some frames change nothing.
                     2 => {}
+                    // Neighbours swap places, as rows that are sorted again.
+                    3 if scene.len() > 1 => {
+                        let at = dice.below(scene.len() as u64 - 1) as usize;
+                        scene.swap(at, at + 1);
+                    }
                     _ => {
                         let at = dice.below(scene.len() as u64) as usize;
                         scene[at].mutate(&mut dice);
@@ -816,6 +821,34 @@ fn a_box_that_comes_or_goes_is_redrawn_alone() {
     assert_eq!(changed(&third, &last), 2);
 }
 
+/// A panel and a box that overlap swap places and back. Only their order changes, so the
+/// damage comes from comparing them in the order they are drawn.
+#[test]
+#[cfg(feature = "css")]
+fn a_panel_and_a_box_that_swap_places_match_a_full_redraw() {
+    let panel = Item::Panel {
+        bounds: rectangle(10.0, 12.4, 40.6, 30.3),
+        color: Color::from_rgb(0.9, 0.1, 0.1),
+        border: 1.0,
+    };
+    let quad = Item::Quad {
+        bounds: rectangle(22.0, 20.4, 40.6, 30.3),
+        color: Color::from_rgb(0.1, 0.1, 0.9),
+        radius: 0.0,
+        border: 0.0,
+        shadow: Shadow::default(),
+    };
+    let up = [panel.clone(), quad.clone()];
+    let down = [quad, panel];
+
+    let mut damaged = Renderer::new(Font::DEFAULT, Pixels(16.0));
+    for (frame, scene) in [&up, &down, &up].into_iter().enumerate() {
+        let drawn = shot(&mut damaged, scene, 1.0);
+        let expected = shot(&mut Renderer::new(Font::DEFAULT, Pixels(16.0)), scene, 1.0);
+        assert!(drawn == expected, "frame {frame}");
+    }
+}
+
 /// A text whose widget is gone when the next frame is drawn, as one that a page replaces.
 #[test]
 fn a_text_that_is_gone_leaves_nothing_behind() {
@@ -856,6 +889,70 @@ fn a_text_that_is_gone_leaves_nothing_behind() {
         let after = draw(&mut damaged, "nnn");
         assert!(before != after, "both are drawn");
         assert!(after == draw(&mut new(), "nnn"), "at scale {scale}");
+    }
+}
+
+/// Raw text whose letters reach below its own clip, in a layer with and without round
+/// corners, as it moves. Nothing is drawn past the clip, so a redraw of what changed leaves nothing behind.
+#[test]
+fn raw_text_past_its_clip_is_cut_there() {
+    use crate::graphics::text::{Raw, Renderer as _, cosmic_text, font_system};
+    use std::sync::Arc;
+
+    let buffer = {
+        let mut fonts = font_system().write().unwrap();
+        let mut buffer =
+            cosmic_text::Buffer::new(fonts.raw(), cosmic_text::Metrics::new(30.0, 30.0));
+        buffer.set_size(fonts.raw(), Some(60.0), Some(200.0));
+        buffer.set_text(
+            fonts.raw(),
+            "gypj",
+            &cosmic_text::Attrs::new(),
+            cosmic_text::Shaping::Advanced,
+            None,
+        );
+        buffer.shape_until_scroll(fonts.raw(), false);
+        Arc::new(buffer)
+    };
+    // The clip ends at y 22; the letters reach about 20 pixels further.
+    let draw = |renderer: &mut Renderer, x: f32, radius: f32| {
+        renderer.reset(screen());
+        let layer = rectangle(4.0, 4.0, 88.0, 56.0);
+        let text = |renderer: &mut Renderer| {
+            renderer.fill_raw(Raw {
+                buffer: Arc::downgrade(&buffer),
+                position: Point::new(x, 10.0),
+                color: Color::BLACK,
+                clip_bounds: rectangle(x, 10.0, 60.0, 12.0),
+            });
+        };
+        if radius > 0.0 {
+            renderer.with_layer_rounded(layer, radius.into(), text);
+        } else {
+            renderer.with_layer(layer, text);
+        }
+        renderer.screenshot(Size::new(WIDTH, HEIGHT), 1.0, Color::WHITE)
+    };
+    let new = || Renderer::new(Font::DEFAULT, Pixels(16.0));
+    let below_the_clip = |pixels: &[u8]| {
+        pixels
+            .chunks(4)
+            .skip(23 * WIDTH as usize)
+            .filter(|pixel| pixel[0] < 255)
+            .count()
+    };
+
+    for radius in [0.0, 8.0] {
+        let mut damaged = new();
+        for x in [10.0, 40.0, 10.0] {
+            let drawn = draw(&mut damaged, x, radius);
+            let at = format!("at x {x} in a layer of radius {radius}");
+            assert_eq!(below_the_clip(&drawn), 0, "nothing past the clip {at}");
+            assert!(
+                drawn == draw(&mut new(), x, radius),
+                "as a full redraw {at}"
+            );
+        }
     }
 }
 
