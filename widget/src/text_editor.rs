@@ -580,6 +580,28 @@ where
         true
     }
 
+    /// The area of the cursor of the input method, with the text in `text_bounds`.
+    fn cursor_area(
+        &self,
+        selection: &Selection,
+        text_bounds: Rectangle,
+        renderer: &Renderer,
+    ) -> Rectangle {
+        let cursor = match selection {
+            Selection::Caret(position) => *position,
+            Selection::Range(ranges) => ranges.first().cloned().unwrap_or_default().position(),
+        };
+
+        let line_height = self
+            .line_height
+            .to_absolute(self.text_size.unwrap_or_else(|| renderer.default_size()));
+
+        Rectangle::new(
+            cursor + (text_bounds.position() - Point::ORIGIN),
+            Size::new(1.0, f32::from(line_height)),
+        )
+    }
+
     fn input_method<'b>(
         &self,
         state: &'b State<Highlighter>,
@@ -598,21 +620,9 @@ where
         let internal = self.content.0.borrow_mut();
 
         let text_bounds = bounds.shrink(self.padding);
-        let translation = text_bounds.position() - Point::ORIGIN;
-
-        let cursor = match internal.editor.selection() {
-            Selection::Caret(position) => position,
-            Selection::Range(ranges) => ranges.first().cloned().unwrap_or_default().position(),
-        };
-
-        let line_height = self
-            .line_height
-            .to_absolute(self.text_size.unwrap_or_else(|| renderer.default_size()));
-
-        let position = cursor + translation;
 
         InputMethod::Enabled {
-            cursor: Rectangle::new(position, Size::new(1.0, f32::from(line_height))),
+            cursor: self.cursor_area(&internal.editor.selection(), text_bounds, renderer),
             purpose: input_method::Purpose::Normal,
             preedit: state.preedit.as_ref().map(input_method::Preedit::as_ref),
             surrounding: if touch_selection::SYSTEM {
@@ -1488,7 +1498,7 @@ where
         _defaults: &renderer::Style,
         layout: Layout<'_>,
         _cursor: mouse::Cursor,
-        _viewport: &Rectangle,
+        viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
 
@@ -1589,7 +1599,18 @@ where
         let translation = text_bounds.position() - Point::ORIGIN;
 
         if let Some(focus) = state.focus.as_ref() {
-            match internal.editor.selection() {
+            let selection = internal.editor.selection();
+
+            renderer.place_input(
+                input_method::Place {
+                    cursor: self.cursor_area(&selection, text_bounds, renderer),
+                    text: text_bounds,
+                    visible: text_bounds,
+                }
+                .clip(*viewport),
+            );
+
+            match selection {
                 Selection::Caret(position) if focus.is_cursor_visible() => {
                     let cursor = Rectangle::new(
                         position + translation,
