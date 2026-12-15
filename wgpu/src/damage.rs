@@ -2,8 +2,12 @@
 use crate::cached_draw::Cached;
 use crate::core::{Point, Rectangle, Size, Transformation, border};
 use crate::graphics::mesh;
+use crate::graphics::opacity::Region;
 use crate::layer::Layer;
 use crate::{image, quad, text, triangle};
+
+/// How far past what a group draws its composited edge can reach, in physical pixels.
+const GROUP_EDGE: f32 = 2.0;
 
 /// A layer as the last frame drew it, kept to compare the next frame's with.
 #[derive(Debug)]
@@ -477,4 +481,23 @@ pub struct Key {
 pub struct History {
     pub key: Key,
     pub layers: Vec<Shot>,
+    pub groups: Vec<Region>,
+}
+
+/// Whether the opacity groups look as they did in the last frame, and none of them reaches into
+/// `union`, in physical pixels: their pixels can stay. A changed one is composited again, and
+/// only a frame drawn whole does that. `reach` is where each layer draws, in physical pixels.
+pub fn groups_stay(
+    previous: &[Region],
+    current: &[Region],
+    reach: impl Fn(usize) -> Option<Rectangle>,
+    union: Rectangle,
+) -> bool {
+    let stays = |group: &Region| {
+        group.start > 0
+            && (group.start..group.end)
+                .filter_map(&reach)
+                .all(|reach| !reach.expand(GROUP_EDGE).intersects(&union))
+    };
+    previous == current && (union.area() <= 0.0 || current.iter().all(stays))
 }
