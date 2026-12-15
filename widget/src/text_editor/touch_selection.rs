@@ -37,6 +37,17 @@ pub(crate) fn takes_tap(text: Rectangle, position: Point) -> bool {
     SYSTEM && text.contains(position)
 }
 
+/// What a finger's press means to a field; see [`Touch::aim`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Aim {
+    /// It is on the field, at this point.
+    Field(Point),
+    /// It is on something drawn over the field, which takes it.
+    Cover,
+    /// It is elsewhere, at this point.
+    Outside(Point),
+}
+
 /// How long a finger must stay still to select the word under it.
 pub const LONG_PRESS: Duration = Duration::from_millis(500);
 
@@ -163,9 +174,33 @@ pub struct Touch {
     touched_at: Option<Instant>,
     /// How far the caret's handle has faded, from 0 (shown) to 1 (gone).
     faded: f32,
+    /// From where the window has the pressed finger to where the field sees it.
+    shift: Vector,
 }
 
 impl Touch {
+    /// Where a finger's press at `position` is for a field at `bounds` that sees `cursor`.
+    ///
+    /// What holds a field moves or hides the cursor, never the event's position.
+    pub(crate) fn aim(position: Point, cursor: mouse::Cursor, bounds: Rectangle) -> Aim {
+        match cursor.position() {
+            Some(at) if bounds.contains(at) => Aim::Field(at),
+            None if bounds.contains(position) => Aim::Cover,
+            at => Aim::Outside(at.unwrap_or(position)),
+        }
+    }
+
+    /// Takes the press of a finger at `position` in the window, which the field sees at `at`:
+    /// [`follow`](Self::follow) then finds the rest of its way.
+    pub(crate) fn anchor(&mut self, position: Point, at: Point) {
+        self.shift = at - position;
+    }
+
+    /// Where the field sees the pressed finger once it is at `position` in the window.
+    pub(crate) fn follow(&self, position: Point) -> Point {
+        position + self.shift
+    }
+
     /// Whether the handles show.
     pub fn has_handles(&self) -> bool {
         self.handles
