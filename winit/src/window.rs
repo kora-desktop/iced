@@ -647,6 +647,10 @@ impl SurfaceErrors {
     /// How many times in a row an outdated surface is recovered at once.
     const OUTDATED_IN_A_ROW: u32 = 5;
 
+    /// The time between two recoveries of a surface that keeps failing. A failure that is not
+    /// recovered at once must ask for a frame after it, or nothing draws the window again.
+    pub const PAUSE: Duration = Duration::from_secs(1);
+
     /// Whether to recover a surface that failed to present with `error`, and draw again.
     ///
     /// A window that changed under its surface gets a new frame at once, a few times in a
@@ -660,7 +664,7 @@ impl SurfaceErrors {
 
         let due = self
             .recovered_at
-            .is_none_or(|last| now.saturating_duration_since(last) > Duration::from_secs(1));
+            .is_none_or(|last| now.saturating_duration_since(last) >= Self::PAUSE);
 
         if due {
             self.recovered_at = Some(now);
@@ -719,6 +723,27 @@ mod tests {
                 [0, 63, 126, 189],
                 "{error:?}"
             );
+        }
+    }
+
+    /// The frame asked for after a failure that was not recovered finds the surface due, so a
+    /// failing surface costs two frames a second and is never given up.
+    #[test]
+    fn the_frame_after_the_pause_recovers_the_surface() {
+        for error in [
+            SurfaceError::Panicked,
+            SurfaceError::Lost,
+            SurfaceError::Other,
+        ] {
+            let mut errors = SurfaceErrors::default();
+            let mut now = Instant::now();
+
+            for _ in 0..5 {
+                assert!(errors.recover(&error, now), "{error:?}");
+                now += Duration::from_millis(16);
+                assert!(!errors.recover(&error, now), "{error:?}");
+                now += SurfaceErrors::PAUSE;
+            }
         }
     }
 

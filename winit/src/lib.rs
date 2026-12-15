@@ -2421,12 +2421,14 @@ async fn run_instance<P>(
                                         }
 
                                         window.request_frame("surface recover");
-                                    } else if error == compositor::SurfaceError::Outdated {
+                                    } else {
+                                        // Without a frame nothing recovers the surface until
+                                        // something else asks for one, so the window freezes.
                                         window.request_redraw(
                                             crate::core::window::RedrawRequest::At(
-                                                now + Duration::from_secs(1),
+                                                now + window::SurfaceErrors::PAUSE,
                                             ),
-                                            "surface outdated",
+                                            "surface failing",
                                         );
                                     }
                                 }
