@@ -950,12 +950,12 @@ impl Renderer {
         // transform did not: opacity was scaled per primitive then, and
         // everything that went through layer indices had quietly stopped
         // applying.
-        let tracks_layers = self.blur_state.has_post_blur_content()
+        let effects = self.blur_state.has_post_blur_content()
             || self.blur_state.has_regions()
             || self.cached_scale_state.tracks_layers()
             || self.cached_draw_state.tracks_layers()
-            || self.gradient_fade.tracks_layers()
-            || self.groups.tracks_layers();
+            || self.gradient_fade.tracks_layers();
+        let tracks_layers = effects || self.groups.tracks_layers();
         log::trace!(
             "PREPARE: tracks_layers={}, post_blur_content={}, blur_regions={}, cached_scale={}, \
              cached_draw={}, gradient_fade={}",
@@ -985,9 +985,13 @@ impl Renderer {
 
         self.region = None;
         if let Some(target) = keep {
-            let plain = !tracks_layers
+            let plain = !effects
                 && warps.iter().all(Option::is_none)
-                && self.groups.regions().is_empty()
+                && self
+                    .groups
+                    .regions()
+                    .iter()
+                    .all(|group| group.picture().is_none() && group.stretch.is_none())
                 && !self.groups.blends_frame()
                 && self.layers.iter().all(|layer| layer.primitives.is_empty());
             if plain {
@@ -995,6 +999,8 @@ impl Renderer {
                     Some(parts) => {
                         self.region = Some(damage::union(&parts));
                         self.parts = parts;
+                        // None of them is in the parts.
+                        self.groups.clear();
                     }
                     None => self.parts.clear(),
                 }
@@ -1235,6 +1241,14 @@ impl Renderer {
 
         let parts = parts.and_then(|parts| {
             let union = damage::union(&parts);
+            let reach = |layer: usize| {
+                let shot: &damage::Shot = shots.get(layer)?;
+                shot.reach.map(|reach| reach * scale_factor)
+            };
+            let before = previous.as_ref().map_or(&[][..], |last| &last.groups);
+            if !damage::groups_stay(before, self.groups.regions(), reach, union) {
+                return None;
+            }
             if parts.is_empty() {
                 return Some(parts);
             }
@@ -1273,7 +1287,11 @@ impl Renderer {
             .iter()
             .map(|shot| shot.reach.map(|reach| reach * scale_factor))
             .collect();
-        self.history = Some(damage::History { key, layers: shots });
+        self.history = Some(damage::History {
+            key,
+            layers: shots,
+            groups: self.groups.regions().to_vec(),
+        });
         if parts.is_some()
             && let Some(first) = self.layers.as_mut_slice().first_mut()
         {
