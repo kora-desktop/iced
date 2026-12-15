@@ -1,3 +1,5 @@
+#[cfg(target_os = "ios")]
+mod layer;
 mod state;
 
 use state::State;
@@ -90,7 +92,11 @@ where
         let state = State::new(program, id, &window, system_theme);
         let surface_size = state.physical_size();
         let surface_version = state.surface_version();
+        #[cfg(target_os = "ios")]
+        let before = layer::all(&window);
         let surface = create_surface(compositor, &window, surface_size.width, surface_size.height);
+        #[cfg(target_os = "ios")]
+        let surface_layer = layer::added(&window, &before);
         let renderer = compositor.create_renderer();
 
         let _ = self.aliases.insert(window.id(), id);
@@ -103,6 +109,8 @@ where
                 exit_on_close_request,
                 frames: transition::Frames::default(),
                 surface: Some(surface),
+                #[cfg(target_os = "ios")]
+                surface_layer,
                 surface_version,
                 surface_errors: SurfaceErrors::default(),
                 safe_area: crate::core::Padding::ZERO,
@@ -210,6 +218,9 @@ where
     pub mouse_interaction: mouse::Interaction,
     /// `None` while the app is suspended: Android destroys the native window then.
     pub surface: Option<C::Surface>,
+    /// The Metal layer wgpu added to the view for `surface`.
+    #[cfg(target_os = "ios")]
+    surface_layer: Option<layer::Layer>,
     pub surface_version: u64,
     pub surface_errors: SurfaceErrors,
     /// The last safe area the program was told about, in logical pixels.
@@ -314,6 +325,24 @@ where
             // The oldest frame still undrawn: asking again doesn't restart it
             // (see `iced_automation::frame_due`).
             let _ = self.redraw_requested_at.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// Draws into a new surface from now on.
+    ///
+    /// On iOS the old one's layer leaves the view with it: wgpu leaves it there, over what the
+    /// app put under its own layer, with the last picture it showed.
+    pub fn replace_surface(&mut self, compositor: &mut C, width: u32, height: u32) {
+        #[cfg(target_os = "ios")]
+        let before = layer::all(&self.raw);
+
+        self.surface = Some(create_surface(compositor, &self.raw, width, height));
+
+        #[cfg(target_os = "ios")]
+        if let Some(added) = layer::added(&self.raw, &before)
+            && let Some(old) = self.surface_layer.replace(added)
+        {
+            layer::remove(&old);
         }
     }
 
