@@ -236,6 +236,16 @@ where
                     &mut shell,
                 );
 
+                if let Some(reach) = shell.take_reach()
+                    && is_free(overlay.mouse_interaction(
+                        Layout::new(&layout),
+                        finger_cursor(event, cursor),
+                        renderer,
+                    ))
+                {
+                    reach.grant();
+                }
+
                 event_statuses.push(shell.event_status());
                 redraw_request = redraw_request.min(shell.redraw_request());
                 input_method.merge(shell.input_method());
@@ -370,6 +380,18 @@ where
                     &mut shell,
                     &viewport,
                 );
+
+                if let Some(reach) = shell.take_reach()
+                    && is_free(self.root.as_widget().mouse_interaction(
+                        &self.state,
+                        Layout::new(&self.base),
+                        event_cursor,
+                        &viewport,
+                        renderer,
+                    ))
+                {
+                    reach.grant();
+                }
 
                 if shell.event_status() == event::Status::Captured {
                     self.overlay = None;
@@ -989,6 +1011,14 @@ fn finger_position(event: &Event) -> Option<Point> {
         ) => Some(touch.position()),
         _ => None,
     }
+}
+
+/// Whether nothing takes a press where the cursor has this `interaction`.
+fn is_free(interaction: mouse::Interaction) -> bool {
+    matches!(
+        interaction,
+        mouse::Interaction::None | mouse::Interaction::Idle
+    )
 }
 
 /// The cursor a widget sees for an event.
