@@ -644,7 +644,11 @@ impl Engine {
 
                 let transformation = transformation * *local_transformation;
                 let clip_mask = if let Some(radius) = layer.radius {
-                    clip.rounded(layer.bounds, radius, layer.part)
+                    let Some(within) = layer.part.intersection(&(raw.clip_bounds * transformation))
+                    else {
+                        return;
+                    };
+                    clip.rounded(layer.bounds, radius, within)
                 } else if let Some(clip_bounds) =
                     visible.intersection(&(raw.clip_bounds * transformation))
                 {

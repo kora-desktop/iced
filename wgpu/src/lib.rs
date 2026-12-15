@@ -99,6 +99,8 @@ mod opacity_tests;
 #[cfg(test)]
 mod pass_tests;
 #[cfg(test)]
+mod quad_buffer_tests;
+#[cfg(test)]
 mod text_clip_tests;
 #[cfg(test)]
 mod warm_tests;
@@ -1044,8 +1046,6 @@ impl Renderer {
                 self.quad.prepare(
                     &self.engine.quad_pipeline,
                     &self.engine.device,
-                    &mut self.staging_belt,
-                    encoder,
                     &layer.quads,
                     viewport.projection(),
                     scale_factor,
@@ -1133,8 +1133,6 @@ impl Renderer {
                 self.overlay_quad.prepare(
                     &self.engine.quad_pipeline,
                     &self.engine.device,
-                    &mut self.staging_belt,
-                    encoder,
                     &layer.overlay_quads,
                     viewport.projection(),
                     scale_factor,
@@ -1145,6 +1143,13 @@ impl Renderer {
                 prepare_span.finish();
             }
         }
+
+        let device = &self.engine.device;
+        self.quad.upload(device, encoder, &mut self.staging_belt);
+        self.overlay_quad
+            .upload(device, encoder, &mut self.staging_belt);
+        #[cfg(any(feature = "svg", feature = "image"))]
+        self.image.upload(device, encoder, &mut self.staging_belt);
 
         self.prepare_primitives(physical_bounds, viewport);
     }
