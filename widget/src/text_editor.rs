@@ -375,6 +375,7 @@ where
         state: &mut State<Highlighter>,
         event: &touch::Event,
         bounds: Rectangle,
+        cursor: mouse::Cursor,
         renderer: &Renderer,
         shell: &mut Shell<'_, Message>,
     ) {
@@ -382,11 +383,17 @@ where
 
         let outcome = match *event {
             touch::Event::FingerPressed { id, position } => {
-                if bounds.contains(position) {
-                    let now = Instant::now();
-                    shell.request_redraw_at(state.touch.press(id, position - origin, now));
-                } else if state.focus.is_some() {
-                    state.touch.press_outside(id, position - origin);
+                match touch_selection::Touch::aim(position, cursor, bounds) {
+                    touch_selection::Aim::Field(at) => {
+                        let now = Instant::now();
+                        state.touch.anchor(position, at);
+                        shell.request_redraw_at(state.touch.press(id, at - origin, now));
+                    }
+                    touch_selection::Aim::Outside(at) if state.focus.is_some() => {
+                        state.touch.anchor(position, at);
+                        state.touch.press_outside(id, at - origin);
+                    }
+                    touch_selection::Aim::Outside(_) | touch_selection::Aim::Cover => {}
                 }
                 touch_selection::Outcome::None
             }
@@ -394,13 +401,15 @@ where
                 // A finger held past the long press selects even if no redraw came.
                 let held = state.touch.tick(Instant::now());
                 self.apply_touch(state, held, renderer, shell);
-                state.touch.moved(id, position - origin)
+                let at = state.touch.follow(position);
+                state.touch.moved(id, at - origin)
             }
             touch::Event::FingerLifted { id, position } => {
                 let held = state.touch.tick(Instant::now());
                 self.apply_touch(state, held, renderer, shell);
+                let at = state.touch.follow(position);
                 let systems = state.focus.is_some()
-                    && touch_selection::takes_tap(bounds.shrink(self.padding), position);
+                    && touch_selection::takes_tap(bounds.shrink(self.padding), at);
                 let now = Instant::now();
                 let outcome = state.touch.lifted(id, now);
 
@@ -1199,7 +1208,7 @@ where
 
         // Fingers select as on phones; see `touch_selection`.
         let is_touch = if let Event::Touch(event) = event {
-            self.update_touch(state, event, layout.bounds(), renderer, shell);
+            self.update_touch(state, event, layout.bounds(), cursor, renderer, shell);
             true
         } else {
             false
