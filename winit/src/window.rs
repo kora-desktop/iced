@@ -1,6 +1,8 @@
 #[cfg(target_os = "ios")]
 mod layer;
 mod state;
+#[cfg(target_os = "ios")]
+mod still;
 
 use state::State;
 
@@ -97,6 +99,8 @@ where
         let surface = create_surface(compositor, &window, surface_size.width, surface_size.height);
         #[cfg(target_os = "ios")]
         let surface_layer = layer::added(&window, &before);
+        #[cfg(target_os = "ios")]
+        still::never_stretch(&window);
         let renderer = compositor.create_renderer();
 
         let _ = self.aliases.insert(window.id(), id);
@@ -111,6 +115,10 @@ where
                 surface: Some(surface),
                 #[cfg(target_os = "ios")]
                 surface_layer,
+                #[cfg(target_os = "ios")]
+                still: None,
+                #[cfg(target_os = "ios")]
+                drawn: None,
                 surface_version,
                 surface_errors: SurfaceErrors::default(),
                 safe_area: crate::core::Padding::ZERO,
@@ -221,6 +229,12 @@ where
     /// The Metal layer wgpu added to the view for `surface`.
     #[cfg(target_os = "ios")]
     surface_layer: Option<layer::Layer>,
+    /// What lies over that layer while its frame has another shape than the window.
+    #[cfg(target_os = "ios")]
+    still: Option<still::Still>,
+    /// The size and ground of the last frame on that layer.
+    #[cfg(target_os = "ios")]
+    drawn: Option<(Size<u32>, Color)>,
     pub surface_version: u64,
     pub surface_errors: SurfaceErrors,
     /// The last safe area the program was told about, in logical pixels.
@@ -343,6 +357,67 @@ where
             && let Some(old) = self.surface_layer.replace(added)
         {
             layer::remove(&old);
+        }
+
+        #[cfg(target_os = "ios")]
+        still::never_stretch(&self.raw);
+    }
+
+    /// Covers a frame of another shape with the still of this one, after the window was sized.
+    /// Returns whether a still has to be drawn: the app is in the background, where iOS takes a
+    /// picture of the window in this shape and the GPU is out of reach.
+    #[cfg(target_os = "ios")]
+    pub fn needs_still(&self) -> bool {
+        let size = self.state.physical_size();
+        let drawn = self.drawn.is_some_and(|(drawn, _)| drawn == size);
+        let kept = self
+            .still
+            .as_ref()
+            .is_some_and(|still| still.size() == size);
+
+        if let Some(still) = &self.still {
+            still.show(kept && !drawn);
+        }
+
+        self.occluded
+            && !drawn
+            && !kept
+            && size.width > 0
+            && size.height > 0
+            && still::in_background()
+    }
+
+    /// Shows `pixels`, premultiplied RGBA of the window's size, until the GPU draws again.
+    #[cfg(target_os = "ios")]
+    pub fn set_still(&mut self, pixels: &[u8]) {
+        if let Some(still) = self.still.take() {
+            still.remove();
+        }
+
+        self.still = still::Still::new(
+            &self.raw,
+            pixels,
+            self.state.physical_size(),
+            self.state.scale_factor(),
+        );
+    }
+
+    /// Notes that the GPU drew a frame of the window's size, which ends a still.
+    #[cfg(target_os = "ios")]
+    pub fn drew(&mut self) {
+        let drawn = (self.state.physical_size(), self.state.background_color());
+
+        if self.drawn.is_none_or(|(_, ground)| ground != drawn.1) {
+            still::ground(&self.raw, drawn.1);
+        }
+        self.drawn = Some(drawn);
+
+        if let Some(still) = self.still.take() {
+            if still.size() == drawn.0 {
+                still.fade();
+            } else {
+                still.remove();
+            }
         }
     }
 
