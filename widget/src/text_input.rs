@@ -650,6 +650,8 @@ where
                     cursor: self.cursor_area(state, value, text_bounds),
                     text: text_bounds,
                     visible: text_bounds,
+                    field: layout.bounds(),
+                    touch: touch_selection::touch_area(layout.bounds()),
                 }
                 .clip(*viewport),
             );
@@ -803,6 +805,7 @@ where
         tree: &mut Tree,
         event: &touch::Event,
         layout: Layout<'_>,
+        cursor: mouse::Cursor,
         shell: &mut Shell<'_, Message>,
     ) {
         if self.on_input.is_none() {
@@ -816,11 +819,30 @@ where
 
         let outcome = match *event {
             touch::Event::FingerPressed { id, position } => {
-                if layout.bounds().contains(position) {
-                    let now = Instant::now();
-                    shell.request_redraw_at(state.touch.press(id, position - origin, now));
-                } else if state.is_focused.is_some() {
-                    state.touch.press_outside(id, position - origin);
+                match touch_selection::Touch::aim(position, cursor, layout.bounds()) {
+                    touch_selection::Aim::Field(at) => {
+                        let now = Instant::now();
+                        state.touch.anchor(position, at);
+                        shell.request_redraw_at(state.touch.press(id, at - origin, now));
+                    }
+                    touch_selection::Aim::Near(at, distance) => {
+                        let now = Instant::now();
+                        let reach = shell.reach(distance);
+                        let is_focused = state.is_focused.is_some();
+                        state.touch.anchor(position, at);
+                        shell.request_redraw_at(state.touch.press_near(
+                            id,
+                            at - origin,
+                            now,
+                            reach,
+                            is_focused,
+                        ));
+                    }
+                    touch_selection::Aim::Outside(at) if state.is_focused.is_some() => {
+                        state.touch.anchor(position, at);
+                        state.touch.press_outside(id, at - origin);
+                    }
+                    touch_selection::Aim::Outside(_) | touch_selection::Aim::Cover => {}
                 }
                 touch_selection::Outcome::None
             }
@@ -828,16 +850,17 @@ where
                 // A finger held past the long press selects even if no redraw came.
                 let held = state.touch.tick(Instant::now());
                 self.apply_touch(tree, held, shell);
-                self::state::<Renderer>(tree)
-                    .touch
-                    .moved(id, position - origin)
+                let touch = &mut self::state::<Renderer>(tree).touch;
+                let at = touch.follow(position);
+                touch.moved(id, at - origin)
             }
             touch::Event::FingerLifted { id, position } => {
                 let held = state.touch.tick(Instant::now());
                 self.apply_touch(tree, held, shell);
                 let state = self::state::<Renderer>(tree);
+                let at = state.touch.follow(position);
                 let systems =
-                    state.is_focused.is_some() && touch_selection::takes_tap(text_bounds, position);
+                    state.is_focused.is_some() && touch_selection::takes_tap(layout.bounds(), at);
                 let touch = &mut state.touch;
                 let now = Instant::now();
                 let outcome = touch.lifted(id, now);
@@ -1264,7 +1287,7 @@ where
         match &event {
             // Fingers select as on phones; see `touch_selection`.
             Event::Touch(event) => {
-                self.update_touch(tree, event, layout, shell);
+                self.update_touch(tree, event, layout, cursor, shell);
             }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 let state = state::<Renderer>(tree);
@@ -2226,12 +2249,17 @@ where
 
     fn mouse_interaction(
         &self,
-        _tree: &Tree,
+        tree: &Tree,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
         _viewport: &Rectangle,
         _renderer: &Renderer,
     ) -> mouse::Interaction {
+        let state = tree.state.downcast_ref::<State<Renderer::Paragraph>>();
+        if state.is_focused.is_some() {
+            touch_selection::probe(layout.bounds(), cursor);
+        }
+
         if cursor.is_over(layout.bounds()) {
             if self.on_input.is_none() {
                 mouse::Interaction::Idle
@@ -2644,6 +2672,8 @@ fn text_layout<P: text::Paragraph>(
 
     input_method::TextLayout {
         area: text_bounds,
+        touch: text_bounds,
+        covers: Vec::new(),
         boxes,
     }
 }

@@ -231,6 +231,8 @@ where
         state.tap.update(event, layout.bounds(), cursor, viewport);
         state.is_holding &= state.tap.is_down();
 
+        let around = shell.take_reach();
+
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -240,6 +242,13 @@ where
             shell,
             viewport,
         );
+
+        // A press this area takes is still for a field it holds, not for one around it.
+        let held = shell.take_reach();
+
+        if !shell.is_event_captured() {
+            shell.return_reach(around);
+        }
 
         if shell.is_event_captured() {
             if matches!(event, Event::Touch(_)) {
@@ -253,10 +262,12 @@ where
                 );
             }
 
+            shell.return_reach(held);
             return;
         }
 
         update(self, tree, event, layout, cursor, shell);
+        shell.return_reach(held);
     }
 
     fn mouse_interaction(
