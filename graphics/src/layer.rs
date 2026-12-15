@@ -501,6 +501,7 @@ mod tests {
             visible: text,
             field: text,
             touch: text,
+            tint: crate::core::Color::BLACK,
         };
 
         let mut stack = Stack::<Test>::new();
