@@ -832,10 +832,13 @@ where
                     .touch
                     .moved(id, position - origin)
             }
-            touch::Event::FingerLifted { id, .. } => {
+            touch::Event::FingerLifted { id, position } => {
                 let held = state.touch.tick(Instant::now());
                 self.apply_touch(tree, held, shell);
-                let touch = &mut self::state::<Renderer>(tree).touch;
+                let state = self::state::<Renderer>(tree);
+                let systems =
+                    state.is_focused.is_some() && touch_selection::takes_tap(text_bounds, position);
+                let touch = &mut state.touch;
                 let now = Instant::now();
                 let outcome = touch.lifted(id, now);
                 // Lifting after a long press opens the menu, which no other event draws.
@@ -846,7 +849,10 @@ where
                 if let Some(at) = touch.wake(now) {
                     shell.request_redraw_at(at);
                 }
-                outcome
+                match outcome {
+                    touch_selection::Outcome::Click(_) if systems => touch_selection::Outcome::None,
+                    outcome => outcome,
+                }
             }
             touch::Event::FingerLost { id, .. } => {
                 state.touch.lost(id);
@@ -880,8 +886,6 @@ where
                 shell.request_redraw();
                 return;
             }
-            // The platform places the caret in a focused field.
-            Outcome::Click(_) if touch_selection::SYSTEM && state.is_focused.is_some() => return,
             Outcome::Click(at) => {
                 let position = index(state, at);
                 touch_focus(state);
