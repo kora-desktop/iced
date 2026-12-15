@@ -542,6 +542,7 @@ where
         (
             if outdated {
                 State::Outdated {
+                    input_method,
                     clipboard,
                     auto_focus_pending,
                 }
@@ -557,6 +558,28 @@ where
             },
             event_statuses,
         )
+    }
+
+    /// Brings the [`UserInterface`] up to date for a draw, without an event.
+    ///
+    /// Widgets ask for the input method again at every redraw, so an update without one would
+    /// report none and close an on-screen keyboard. `input_method` is what they last asked for.
+    pub fn settle(
+        &mut self,
+        input_method: InputMethod,
+        cursor: mouse::Cursor,
+        renderer: &mut Renderer,
+        messages: &mut Vec<Message>,
+    ) -> State {
+        let (mut state, _) = self.update(&[], cursor, renderer, messages);
+        if let State::Updated {
+            input_method: asked,
+            ..
+        } = &mut state
+        {
+            *asked = input_method;
+        }
+        state
     }
 
     /// Draws the [`UserInterface`] with the provided [`Renderer`].
@@ -851,6 +874,8 @@ pub enum State {
     /// Clipboard requests from the update cycle are still preserved so they
     /// can be processed even when the widget tree needs rebuilding.
     Outdated {
+        /// What its widgets asked of the [`InputMethod`] before they were outdated.
+        input_method: InputMethod,
         /// The set of [`Clipboard`] requests that the user interface has produced.
         clipboard: Clipboard,
         /// Whether an auto-focus operation should be run after the tree is rebuilt.
@@ -929,7 +954,7 @@ fn finger_cursor(event: &Event, cursor: mouse::Cursor) -> mouse::Cursor {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cache, UserInterface};
+    use super::{Cache, State, UserInterface};
 
     use crate::core;
     use crate::core::layout;
@@ -937,7 +962,7 @@ mod tests {
     use crate::core::renderer;
     use crate::core::widget;
     use crate::core::window;
-    use crate::core::{Element, Event, Length, Rectangle, Shell, Size};
+    use crate::core::{Element, Event, InputMethod, Length, Rectangle, Shell, Size};
 
     type Renderer = ();
 
@@ -1071,7 +1096,7 @@ mod tests {
         assert_eq!(messages.len(), 1);
     }
 
-    /// Publishes one message per redraw, after the draw or before it.
+    /// Publishes one message per redraw, after the draw or before it, and holds the keyboard.
     struct Publisher {
         after_draw: bool,
     }
@@ -1118,8 +1143,42 @@ mod tests {
                 } else {
                     shell.publish(());
                 }
+                shell.request_input_method(&writing());
             }
         }
+    }
+
+    fn writing() -> InputMethod {
+        InputMethod::Enabled {
+            cursor: Rectangle::with_size(Size::new(1.0, 20.0)),
+            purpose: core::input_method::Purpose::Normal,
+            preedit: None,
+            surrounding: None,
+        }
+    }
+
+    /// A window stops after a few rounds of messages and draws what it has.
+    #[test]
+    fn a_settled_interface_keeps_the_keyboard_open() {
+        let mut renderer = ();
+        let mut messages = Vec::new();
+        let cursor = core::mouse::Cursor::Unavailable;
+        let mut user_interface = UserInterface::build(
+            Element::new(Publisher { after_draw: false }),
+            window::Settings::default().size,
+            Cache::default(),
+            &mut renderer,
+        );
+        let redraw = Event::Window(window::Event::RedrawRequested(core::time::Instant::now()));
+
+        let (state, _) = user_interface.update(&[redraw], cursor, &mut renderer, &mut messages);
+        let State::Updated { input_method, .. } = state else {
+            panic!("the redraw changed no widget");
+        };
+        assert_eq!(input_method, writing());
+
+        let state = user_interface.settle(input_method, cursor, &mut renderer, &mut messages);
+        assert!(matches!(state, State::Updated { input_method, .. } if input_method == writing()));
     }
 
     fn redraw(root: Element<'_, (), core::Theme, Renderer>) -> (usize, bool) {
