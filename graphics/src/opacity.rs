@@ -10,6 +10,7 @@
 //! are scaled one by one instead, and a stretch is dropped. Both renderers
 //! decide this here, so they draw the same picture.
 use crate::core::css;
+use crate::core::input_method;
 use crate::core::renderer::Group;
 use crate::core::{Matrix, Rectangle, Transformation};
 use crate::group::{self, Picture, Place, Placement};
@@ -114,6 +115,8 @@ enum Open {
     Picture {
         start: usize,
         picture: usize,
+        /// Where the focused input drawn before it is.
+        input: Option<input_method::Place>,
     },
 }
 
@@ -312,6 +315,7 @@ impl Groups {
             }
             Placement::Picture(picture, transformation) => {
                 self.open.push(Open::Picture {
+                    input: layers.set_input_place(None),
                     start: layers.push_picture(picture.size, transformation),
                     picture: pictures.all.len(),
                 });
@@ -327,7 +331,11 @@ impl Groups {
         layers: &mut layer::Stack<T>,
     ) -> Option<(Region, &Picture)> {
         match self.open.pop()? {
-            Open::Picture { start, picture } => {
+            Open::Picture {
+                start,
+                picture,
+                input,
+            } => {
                 let region = Region {
                     start,
                     end: layers.pop_picture(),
@@ -340,6 +348,16 @@ impl Groups {
                 let Pictures { all, budget } = self.pictures.get_mut()?;
                 let picture = &all[picture];
                 budget.close(picture);
+
+                // What was recorded in the picture is where the picture lands.
+                let inside = layers
+                    .set_input_place(input)
+                    .and_then(|place| place.through(picture.matrix))
+                    .map(|place| place.clip(picture.clip));
+                if inside.is_some() {
+                    let _ = layers.set_input_place(inside);
+                }
+
                 Some((region, picture))
             }
             Open::Moved => {
