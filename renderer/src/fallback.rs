@@ -72,6 +72,14 @@ where
         delegate!(self, renderer, renderer.end_transformation());
     }
 
+    fn place_input(&mut self, place: core::input_method::Place) {
+        delegate!(self, renderer, renderer.place_input(place));
+    }
+
+    fn input_place(&self) -> Option<core::input_method::Place> {
+        delegate!(self, renderer, renderer.input_place())
+    }
+
     fn start_opacity(&mut self, bounds: Rectangle, opacity: f32) {
         delegate!(self, renderer, renderer.start_opacity(bounds, opacity));
     }

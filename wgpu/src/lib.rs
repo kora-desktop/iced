@@ -3869,6 +3869,14 @@ impl core::Renderer for Renderer {
         self.layers.pop_transformation();
     }
 
+    fn place_input(&mut self, place: core::input_method::Place) {
+        self.layers.place_input(place);
+    }
+
+    fn input_place(&self) -> Option<core::input_method::Place> {
+        self.layers.input_place()
+    }
+
     fn fill_quad(&mut self, mut quad: core::renderer::Quad, background: impl Into<Background>) {
         let in_picture = self.groups.in_composited_picture();
         // A browser lines up nothing that lands turned.

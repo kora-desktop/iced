@@ -1,4 +1,5 @@
 //! Draw and stack layers of graphical primitives.
+use crate::core::input_method;
 use crate::core::{Point, Rectangle, Size, Transformation};
 use crate::group;
 
@@ -66,6 +67,7 @@ pub struct Stack<T: Layer> {
     current: usize,
     active_count: usize,
     split_on_pop: bool,
+    input: Option<input_method::Place>,
 }
 
 impl<T: Layer> Stack<T> {
@@ -78,7 +80,31 @@ impl<T: Layer> Stack<T> {
             current: 0,
             active_count: 1,
             split_on_pop: false,
+            input: None,
         }
+    }
+
+    /// Records where the focused input is drawn, in the lengths of the current
+    /// [`Transformation`].
+    pub fn place_input(&mut self, place: input_method::Place) {
+        self.input = Some(
+            place
+                .transform(self.transformation())
+                .clip(self.layers[self.current].bounds()),
+        );
+    }
+
+    /// Where the focused input recorded last is.
+    pub fn input_place(&self) -> Option<input_method::Place> {
+        self.input
+    }
+
+    /// Changes where the focused input recorded last is. Returns where it was.
+    pub fn set_input_place(
+        &mut self,
+        place: Option<input_method::Place>,
+    ) -> Option<input_method::Place> {
+        std::mem::replace(&mut self.input, place)
     }
 
     /// Returns a mutable reference to the current [`Layer`] of the [`Stack`], together with
@@ -362,6 +388,7 @@ impl<T: Layer> Stack<T> {
         self.active_count = 1;
         self.previous.clear();
         self.split_on_pop = false;
+        self.input = None;
     }
 }
 
@@ -436,6 +463,33 @@ mod tests {
         fn clip_radius(&self) -> Option<Radius> {
             self.radius
         }
+    }
+
+    #[test]
+    fn the_focused_input_is_placed_on_the_screen() {
+        let text = Rectangle::new(Point::new(20.0, 300.0), Size::new(200.0, 80.0));
+        let place = input_method::Place {
+            cursor: text,
+            text,
+            visible: text,
+        };
+
+        let mut stack = Stack::<Test>::new();
+        stack.push_clip(Rectangle::new(
+            Point::new(0.0, 100.0),
+            Size::new(400.0, 300.0),
+        ));
+        stack.push_transformation(Transformation::translate(0.0, -213.0));
+        stack.place_input(place);
+        stack.pop_transformation();
+        stack.pop_clip();
+
+        let placed = stack.input_place().expect("a place");
+        assert_eq!(placed.text.y, 87.0);
+        assert_eq!((placed.visible.y, placed.visible.height), (100.0, 67.0));
+
+        stack.reset(Rectangle::INFINITE);
+        assert_eq!(stack.input_place(), None, "a frame starts with none");
     }
 
     const QUAD: usize = 1;
