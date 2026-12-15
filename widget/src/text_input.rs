@@ -511,6 +511,34 @@ where
         }
     }
 
+    /// The area of the cursor of the input method, with the text in `text_bounds`.
+    fn cursor_area(
+        &self,
+        state: &State<Renderer::Paragraph>,
+        value: &Value,
+        text_bounds: Rectangle,
+    ) -> Rectangle {
+        let caret_index = match state.cursor.state(value) {
+            cursor::State::Index(position) => position,
+            cursor::State::Selection { start, end } => start.min(end),
+        };
+
+        let text = state.value.raw();
+        let (cursor_x, scroll_offset) =
+            measure_cursor_and_scroll_offset(text, text_bounds, caret_index);
+
+        let alignment_offset =
+            alignment_offset(text_bounds.width, text.min_width(), self.alignment);
+
+        Rectangle::new(
+            Point::new(
+                (text_bounds.x + cursor_x).floor() - scroll_offset + alignment_offset,
+                text_bounds.y,
+            ),
+            Size::new(1.0, text_bounds.height),
+        )
+    }
+
     fn input_method<'b>(
         &self,
         state: &'b State<Renderer::Paragraph>,
@@ -530,25 +558,14 @@ where
 
         let text_bounds = layout.children().next().unwrap().bounds();
 
-        let caret_index = match state.cursor.state(value) {
-            cursor::State::Index(position) => position,
-            cursor::State::Selection { start, end } => start.min(end),
-        };
-
-        let text = state.value.raw();
-        let (cursor_x, scroll_offset) =
-            measure_cursor_and_scroll_offset(text, text_bounds, caret_index);
-
-        let alignment_offset =
-            alignment_offset(text_bounds.width, text.min_width(), self.alignment);
-
-        let x = (text_bounds.x + cursor_x).floor() - scroll_offset + alignment_offset;
+        let alignment_offset = alignment_offset(
+            text_bounds.width,
+            state.value.raw().min_width(),
+            self.alignment,
+        );
 
         InputMethod::Enabled {
-            cursor: Rectangle::new(
-                Point::new(x, text_bounds.y),
-                Size::new(1.0, text_bounds.height),
-            ),
+            cursor: self.cursor_area(state, value, text_bounds),
             purpose: if self.is_secure {
                 input_method::Purpose::Secure
             } else {
@@ -624,6 +641,17 @@ where
                 ),
                 style.icon,
                 *viewport,
+            );
+        }
+
+        if state.is_focused.is_some() {
+            renderer.place_input(
+                input_method::Place {
+                    cursor: self.cursor_area(state, value, text_bounds),
+                    text: text_bounds,
+                    visible: text_bounds,
+                }
+                .clip(*viewport),
             );
         }
 

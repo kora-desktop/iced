@@ -2073,7 +2073,7 @@ async fn run_instance<P>(
 
                         if let user_interface::State::Updated {
                             redraw_request,
-                            input_method,
+                            mut input_method,
                             mouse_interaction,
                             clipboard: mut clipboard_requests,
                             ..
@@ -2090,6 +2090,8 @@ async fn run_instance<P>(
                             }
 
                             window.request_redraw(redraw_request, "draw");
+                            // Widgets report it before the draw that shows where it is.
+                            input_method.place(core::Renderer::input_place(&window.renderer));
                             window.request_input_method(input_method);
 
                             // Only update the parent window's cursor if no popup
