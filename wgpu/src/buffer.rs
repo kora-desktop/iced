@@ -7,11 +7,17 @@ pub const MAX_WRITE_SIZE: usize = 100 * 1024;
 const MAX_WRITE_SIZE_U64: NonZeroU64 =
     NonZeroU64::new(MAX_WRITE_SIZE as u64).expect("MAX_WRITE_SIZE must be non-zero");
 
+/// How many frames a buffer stays far too large before it is given back: a page that redraws
+/// a little and then all of itself again keeps it.
+pub const CALM: u8 = 8;
+
 #[derive(Debug)]
 pub struct Buffer<T> {
     label: &'static str,
     size: u64,
     usage: wgpu::BufferUsages,
+    /// How many frames in a row needed little of it.
+    calm: u8,
     pub(crate) raw: wgpu::Buffer,
     type_: PhantomData<T>,
 }
@@ -36,6 +42,7 @@ impl<T: bytemuck::Pod> Buffer<T> {
             label,
             size,
             usage,
+            calm: 0,
             raw,
             type_: PhantomData,
         }
@@ -58,6 +65,33 @@ impl<T: bytemuck::Pod> Buffer<T> {
         } else {
             false
         }
+    }
+
+    /// Makes room for the `count` items of a frame, doubling so that a growing page seldom
+    /// needs a new buffer. Gives the room back once [`CALM`] frames in a row need little of it.
+    /// Returns whether the buffer is a new one.
+    pub fn hold(&mut self, device: &wgpu::Device, count: usize) -> bool {
+        let count = count.next_power_of_two();
+        let needed = next_copy_size::<T>(count);
+
+        if needed * 8 <= self.size && self.size > MAX_WRITE_SIZE as u64 {
+            self.calm += 1;
+        } else {
+            self.calm = 0;
+        }
+
+        if needed > self.size || self.calm == CALM {
+            *self = Self::new(device, self.label, count, self.usage);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The bytes it takes.
+    #[cfg(test)]
+    pub fn size(&self) -> u64 {
+        self.size
     }
 
     /// Returns the size of the written bytes.
