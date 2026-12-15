@@ -1,6 +1,8 @@
 //! The Metal layers in a window's view, which wgpu adds one of for each surface.
 //!
 //! Everything here runs in the event loop, on the main thread.
+#![allow(unsafe_code)]
+
 use crate::runtime::window::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use objc2::rc::Retained;

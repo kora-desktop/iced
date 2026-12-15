@@ -692,7 +692,20 @@ mod geometry {
                 (Self::Secondary(renderer), Geometry::Secondary(geometry)) => {
                     renderer.draw_geometry(geometry);
                 }
-                _ => unreachable!(),
+                // Made by the other backend and kept without a `Cache`.
+                _ => {}
+            }
+        }
+
+        fn accepts(&self, geometry: &Self::Geometry) -> bool {
+            match (self, geometry) {
+                (Self::Primary(renderer), Geometry::Primary(geometry)) => {
+                    renderer.accepts(geometry)
+                }
+                (Self::Secondary(renderer), Geometry::Secondary(geometry)) => {
+                    renderer.accepts(geometry)
+                }
+                _ => false,
             }
         }
     }
@@ -722,14 +735,11 @@ mod geometry {
                 (Self::Primary(geometry), Some(Geometry::Primary(previous))) => {
                     Geometry::Primary(geometry.cache(group, Some(previous)))
                 }
-                (Self::Primary(geometry), None) => Geometry::Primary(geometry.cache(group, None)),
+                (Self::Primary(geometry), _) => Geometry::Primary(geometry.cache(group, None)),
                 (Self::Secondary(geometry), Some(Geometry::Secondary(previous))) => {
                     Geometry::Secondary(geometry.cache(group, Some(previous)))
                 }
-                (Self::Secondary(geometry), None) => {
-                    Geometry::Secondary(geometry.cache(group, None))
-                }
-                _ => unreachable!(),
+                (Self::Secondary(geometry), _) => Geometry::Secondary(geometry.cache(group, None)),
             }
         }
     }
@@ -927,4 +937,41 @@ where
     B: compositor::Default,
 {
     type Compositor = Compositor<A::Compositor, B::Compositor>;
+}
+
+#[cfg(all(test, feature = "geometry", feature = "tiny-skia"))]
+mod tests {
+    use crate::core::{Color, Font, Pixels, Size};
+    use crate::graphics::geometry::{Cache, Renderer as _};
+
+    use std::cell::Cell;
+
+    type Renderer = super::Renderer<iced_tiny_skia::Renderer, iced_tiny_skia::Renderer>;
+
+    #[test]
+    fn a_cache_draws_again_for_the_other_backend() {
+        let backend = || iced_tiny_skia::Renderer::new(Font::DEFAULT, Pixels(16.0));
+        let mut primary = Renderer::Primary(backend());
+        let mut secondary = Renderer::Secondary(backend());
+        let cache = Cache::<Renderer>::new();
+        let drawn = Cell::new(0);
+        let size = Size::new(8.0, 8.0);
+
+        let draw = |renderer: &mut Renderer| {
+            let geometry = cache.draw(renderer, size, |frame| {
+                drawn.set(drawn.get() + 1);
+                frame.fill_rectangle(crate::core::Point::ORIGIN, size, Color::WHITE);
+            });
+            assert!(renderer.accepts(&geometry));
+            renderer.draw_geometry(geometry);
+        };
+
+        draw(&mut primary);
+        draw(&mut primary);
+        assert_eq!(drawn.get(), 1);
+
+        draw(&mut secondary);
+        draw(&mut primary);
+        assert_eq!(drawn.get(), 3);
+    }
 }
