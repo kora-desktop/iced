@@ -1225,6 +1225,10 @@ impl core::Renderer for Renderer {
         self.layers.input_place()
     }
 
+    fn painted_over_input(&self) -> &[Rectangle] {
+        self.layers.painted_over_input()
+    }
+
     fn start_opacity(&mut self, _bounds: Rectangle, opacity: f32) {
         match self.groups.start(opacity) {
             graphics::opacity::Start::Pass => {}
@@ -1322,6 +1326,10 @@ impl core::Renderer for Renderer {
     }
 
     fn fill_quad(&mut self, mut quad: renderer::Quad, background: impl Into<Background>) {
+        let background = background.into();
+        if !matches!(background, Background::Color(color) if color.a == 0.0) {
+            self.layers.paint_over_input(quad.bounds);
+        }
         let in_group = self.groups.in_group();
         let in_picture = self.groups.in_composited_picture();
         // A browser lines up nothing that lands turned.
@@ -1340,7 +1348,7 @@ impl core::Renderer for Renderer {
         } else {
             quad
         };
-        layer.draw_quad(quad, background.into(), transformation);
+        layer.draw_quad(quad, background, transformation);
         #[cfg(feature = "css")]
         if self.css.get().is_some_and(|depth| *depth > 0) {
             layer.mark_css();
@@ -1363,6 +1371,7 @@ impl core::Renderer for Renderer {
 
     #[cfg(feature = "css")]
     fn fill_panel(&mut self, panel: renderer::Panel) {
+        self.layers.paint_over_input(panel.bounds);
         let scale_factor = self.scale_factor.unwrap_or(1.0);
         // A picture that may be drawn through its matrix lands its boxes then.
         let drawn_through = self.groups.in_picture() && !self.groups.in_composited_picture();
