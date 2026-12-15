@@ -1,5 +1,5 @@
 //! Listen to input method events.
-use crate::{Pixels, Rectangle, Vector};
+use crate::{Matrix, Pixels, Point, Rectangle, Size, Transformation, Vector};
 
 use std::ops::Range;
 
@@ -65,6 +65,75 @@ impl TextLayout {
 
         for b in &mut self.boxes {
             *b = *b + offset;
+        }
+    }
+
+    /// Fits the layout to where the text is drawn.
+    fn fit(mut self, place: Place) -> Self {
+        let ratio = |to: f32, from: f32| if from > 0.0 { to / from } else { 1.0 };
+        let (from, to) = (self.area, place.text);
+        let scale = (ratio(to.width, from.width), ratio(to.height, from.height));
+
+        if from != to {
+            for b in &mut self.boxes {
+                *b = Rectangle::new(
+                    Point::new(
+                        to.x + (b.x - from.x) * scale.0,
+                        to.y + (b.y - from.y) * scale.1,
+                    ),
+                    Size::new(b.width * scale.0, b.height * scale.1),
+                );
+            }
+        }
+
+        self.area = place.visible;
+        self
+    }
+}
+
+/// Where the focused input is drawn.
+///
+/// An input reports its [`InputMethod`] while it handles events, before anything that only moves
+/// what it draws: a scroll, a slide, a layout that changes in the same frame. Its place is
+/// recorded while drawing instead, with
+/// [`Renderer::place_input`](crate::Renderer::place_input), and corrects the report.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Place {
+    /// The area of the cursor.
+    pub cursor: Rectangle,
+    /// The bounds of the text, the [`TextLayout::area`] of the report.
+    pub text: Rectangle,
+    /// The part of `text` in sight.
+    pub visible: Rectangle,
+}
+
+impl Place {
+    /// The [`Place`] after a transformation.
+    pub fn transform(self, transformation: Transformation) -> Self {
+        Self {
+            cursor: self.cursor * transformation,
+            text: self.text * transformation,
+            visible: self.visible * transformation,
+        }
+    }
+
+    /// The [`Place`] seen through a [`Matrix`], if it can be seen.
+    pub fn through(self, matrix: Matrix) -> Option<Self> {
+        Some(Self {
+            cursor: matrix.bounds(self.cursor)?,
+            text: matrix.bounds(self.text)?,
+            visible: matrix.bounds(self.visible)?,
+        })
+    }
+
+    /// The [`Place`] with no more than `clip` of it in sight.
+    pub fn clip(self, clip: Rectangle) -> Self {
+        Self {
+            visible: self
+                .visible
+                .intersection(&clip)
+                .unwrap_or(Rectangle::new(self.visible.position(), Size::ZERO)),
+            ..self
         }
     }
 }
@@ -180,6 +249,35 @@ impl InputMethod {
 }
 
 impl<T> InputMethod<T> {
+    /// Moves what was reported to where it is drawn.
+    ///
+    /// With no text in sight, the [`Surrounding`] has no layout: the platform must not select,
+    /// or take touches, where nothing shows.
+    pub fn place(&mut self, place: Option<Place>) {
+        let Self::Enabled {
+            cursor,
+            surrounding,
+            ..
+        } = self
+        else {
+            return;
+        };
+
+        if let Some(place) = place {
+            *cursor = place.cursor;
+        }
+
+        let Some(surrounding) = surrounding else {
+            return;
+        };
+
+        surrounding.layout = surrounding
+            .layout
+            .take()
+            .zip(place.filter(|place| place.visible.width > 0.0 && place.visible.height > 0.0))
+            .map(|(layout, place)| layout.fit(place));
+    }
+
     /// Turns an [`InputMethod`] into its owned version.
     pub fn to_owned(&self) -> InputMethod
     where
@@ -264,4 +362,97 @@ pub enum Event {
     ///
     /// [`Shell::request_input_method`]: crate::Shell::request_input_method
     Closed,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rectangle(x: f32, y: f32, width: f32, height: f32) -> Rectangle {
+        Rectangle::new(Point::new(x, y), Size::new(width, height))
+    }
+
+    fn reported() -> InputMethod {
+        InputMethod::Enabled {
+            cursor: rectangle(30.0, 300.0, 1.0, 20.0),
+            purpose: Purpose::Normal,
+            preedit: None,
+            surrounding: Some(Surrounding {
+                text: "a".to_owned(),
+                cursor: 1,
+                anchor: 1,
+                layout: Some(TextLayout {
+                    area: rectangle(20.0, 300.0, 200.0, 80.0),
+                    boxes: vec![
+                        rectangle(20.0, 300.0, 10.0, 20.0),
+                        rectangle(30.0, 300.0, 0.0, 20.0),
+                    ],
+                }),
+            }),
+        }
+    }
+
+    fn layout(input_method: &InputMethod) -> Option<&TextLayout> {
+        match input_method {
+            InputMethod::Enabled { surrounding, .. } => surrounding.as_ref()?.layout.as_ref(),
+            InputMethod::Disabled => None,
+        }
+    }
+
+    #[test]
+    fn a_report_moves_to_where_the_text_is_drawn() {
+        let drawn = Place {
+            cursor: rectangle(30.0, 300.0, 1.0, 20.0),
+            text: rectangle(20.0, 300.0, 200.0, 80.0),
+            visible: rectangle(20.0, 300.0, 200.0, 80.0),
+        }
+        .transform(Transformation::translate(0.0, -213.0))
+        .clip(rectangle(0.0, 100.0, 400.0, 300.0));
+
+        // The same place whatever the widgets in between made of the report.
+        for moved in [0.0, -213.0, 40.0] {
+            let mut input_method = reported();
+            if let InputMethod::Enabled {
+                cursor,
+                surrounding: Some(surrounding),
+                ..
+            } = &mut input_method
+            {
+                *cursor = *cursor + Vector::new(0.0, moved);
+                surrounding
+                    .layout
+                    .as_mut()
+                    .unwrap()
+                    .translate(Vector::new(0.0, moved));
+            }
+
+            input_method.place(Some(drawn));
+
+            let InputMethod::Enabled { cursor, .. } = &input_method else {
+                unreachable!("an enabled input method");
+            };
+            assert_eq!(*cursor, rectangle(30.0, 87.0, 1.0, 20.0));
+            let layout = layout(&input_method).expect("a layout");
+            assert_eq!(layout.area, rectangle(20.0, 100.0, 200.0, 67.0));
+            assert_eq!(layout.boxes[1], rectangle(30.0, 87.0, 0.0, 20.0));
+        }
+    }
+
+    #[test]
+    fn text_out_of_sight_has_no_layout() {
+        let mut input_method = reported();
+        input_method.place(None);
+        assert_eq!(layout(&input_method), None);
+
+        let mut input_method = reported();
+        let hidden = Place {
+            cursor: rectangle(30.0, 300.0, 1.0, 20.0),
+            text: rectangle(20.0, 300.0, 200.0, 80.0),
+            visible: rectangle(20.0, 300.0, 200.0, 80.0),
+        }
+        .clip(rectangle(0.0, 0.0, 400.0, 200.0));
+        input_method.place(Some(hidden));
+        assert_eq!(layout(&input_method), None);
+        assert!(input_method.is_enabled(), "it still takes the keyboard");
+    }
 }

@@ -1206,6 +1206,14 @@ impl core::Renderer for Renderer {
         self.layers.pop_transformation();
     }
 
+    fn place_input(&mut self, place: core::input_method::Place) {
+        self.layers.place_input(place);
+    }
+
+    fn input_place(&self) -> Option<core::input_method::Place> {
+        self.layers.input_place()
+    }
+
     fn start_opacity(&mut self, _bounds: Rectangle, opacity: f32) {
         match self.groups.start(opacity) {
             graphics::opacity::Start::Pass => {}
