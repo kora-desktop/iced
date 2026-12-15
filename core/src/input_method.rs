@@ -31,7 +31,11 @@ pub fn probe(hit_test: impl FnOnce() -> mouse::Interaction) -> bool {
 
     match PROBED.replace(outer) {
         Some(Found::Input) => true,
-        Some(Found::Margin) => interaction == mouse::Interaction::None,
+        // What only stops a press from going through, such as a dialog, is idle.
+        Some(Found::Margin) => matches!(
+            interaction,
+            mouse::Interaction::None | mouse::Interaction::Idle
+        ),
         _ => false,
     }
 }

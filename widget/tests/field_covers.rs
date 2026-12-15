@@ -127,10 +127,17 @@ fn a_shade_that_lets_touches_through_covers_nothing() {
 
 #[test]
 fn a_field_in_the_dialog_is_on_top() {
-    let behind = TextInput::new("", "behind").on_input(|_| ());
+    let behind = container(TextInput::new("", "behind").on_input(|_| ()))
+        .padding(20)
+        .width(Length::Fill)
+        .height(Length::Fill);
     let dialog = opaque(container(page()).style(|_| container::background(Color::WHITE)));
-    let (_, covers) = covers(vec![stack![behind, dialog].into()]).remove(0);
-    assert_eq!(covers, []);
+    let (field, covers) = covers(vec![stack![behind, dialog].into()]).remove(0);
+    assert!(
+        (20.0..44.0).contains(&field.height),
+        "a low field: {field:?}"
+    );
+    assert_eq!(covers, [], "nor over its margin");
 }
 
 #[test]
@@ -143,7 +150,8 @@ fn a_button_beside_a_low_field_keeps_its_own_touches() {
         column![above, field].width(200).into()
     };
     let label = page(Space::new().width(100).height(40).into());
-    let button = page(opaque(Space::new().width(100).height(40)));
+    let button = mouse_area(Space::new().width(100).height(40)).on_press(());
+    let button = page(button.interaction(mouse::Interaction::Pointer).into());
     let frames = covers(vec![label, button]);
 
     assert_eq!(frames[0].1, [], "nothing there takes the touch");
