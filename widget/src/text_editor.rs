@@ -396,9 +396,11 @@ where
                 self.apply_touch(state, held, renderer, shell);
                 state.touch.moved(id, position - origin)
             }
-            touch::Event::FingerLifted { id, .. } => {
+            touch::Event::FingerLifted { id, position } => {
                 let held = state.touch.tick(Instant::now());
                 self.apply_touch(state, held, renderer, shell);
+                let systems = state.focus.is_some()
+                    && touch_selection::takes_tap(bounds.shrink(self.padding), position);
                 let now = Instant::now();
                 let outcome = state.touch.lifted(id, now);
 
@@ -406,7 +408,10 @@ where
                 if let Some(at) = state.touch.wake(now) {
                     shell.request_redraw_at(at);
                 }
-                outcome
+                match outcome {
+                    touch_selection::Outcome::Click(_) if systems => touch_selection::Outcome::None,
+                    outcome => outcome,
+                }
             }
             touch::Event::FingerLost { id, .. } => {
                 state.touch.lost(id);
@@ -436,12 +441,6 @@ where
                 state.drag_click = None;
                 state.touch.hide();
                 shell.request_redraw();
-                return;
-            }
-            // The platform places the caret in a focused editor.
-            touch_selection::Outcome::Click(_)
-                if touch_selection::SYSTEM && state.focus.is_some() =>
-            {
                 return;
             }
             touch_selection::Outcome::Click(at) => {
