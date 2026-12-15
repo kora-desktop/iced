@@ -2397,12 +2397,11 @@ async fn run_instance<P>(
                                                         );
                                                     }
                                                 } else {
-                                                    window.surface = Some(window::create_surface(
+                                                    window.replace_surface(
                                                         current_compositor,
-                                                        &window.raw,
                                                         physical_size.width,
                                                         physical_size.height,
-                                                    ));
+                                                    );
                                                 }
                                             }),
                                         );
