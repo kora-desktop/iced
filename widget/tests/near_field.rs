@@ -151,6 +151,16 @@ fn a_row_just_beside_a_field_keeps_its_press_in_a_list_too() {
 }
 
 #[test]
+fn a_press_the_whole_page_listens_to_still_reaches_its_field() {
+    let text = content();
+    for field in fields(&text) {
+        let page = iced_widget::mouse_area(column![space(100.0), field]).on_press(());
+        let mut hand = Hand::on(page);
+        assert_eq!(hand.tap(95.0), self::field());
+    }
+}
+
+#[test]
 fn the_nearer_of_two_fields_takes_the_press_between_them() {
     let page = column![space(100.0), input("above"), space(10.0), input("below")];
     let mut hand = Hand::on(page);
