@@ -109,9 +109,10 @@ impl<'a, Message> Shell<'a, Message> {
         self.reach = None;
     }
 
-    /// Captures a press that may become a scroll. Unlike [`capture_event`](Self::capture_event)
-    /// it leaves the press to the widget that asked for it with [`reach`](Self::reach).
-    pub fn capture_scroll(&mut self) {
+    /// Captures an event for a widget that holds others, as a scrolled list or a card does.
+    /// Unlike [`capture_event`](Self::capture_event) it leaves a press to the one of them that
+    /// asked for it with [`reach`](Self::reach).
+    pub fn capture_around(&mut self) {
         self.event_status = event::Status::Captured;
     }
 
@@ -380,6 +381,13 @@ impl<'a, Message> Shell<'a, Message> {
             self.reach = Some(reach.clone());
         }
         reach
+    }
+
+    /// Puts back what [`take_reach`](Self::take_reach) returned.
+    pub fn return_reach(&mut self, reach: Option<Reach>) {
+        if reach.as_ref().is_some_and(|reach| self.is_nearest(reach)) {
+            self.reach = reach;
+        }
     }
 
     fn is_nearest(&self, other: &Reach) -> bool {
