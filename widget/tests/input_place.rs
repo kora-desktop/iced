@@ -4,17 +4,18 @@ use iced_test::runtime::user_interface::{Cache, State, UserInterface};
 use iced_widget::core::input_method::InputMethod;
 use iced_widget::core::layout::{self, Layout};
 use iced_widget::core::time::Instant;
-use iced_widget::core::widget::{Tree, Widget};
+use iced_widget::core::widget::operation::focusable::focus;
+use iced_widget::core::widget::{Operation, Tree, Widget};
 use iced_widget::core::{
-    Element, Event, Font, Length, Pixels, Point, Rectangle, Shell, Size, Theme, Vector, mouse,
-    renderer, window,
+    Element, Event, Font, Length, Pixels, Rectangle, Shell, Size, Theme, Vector, mouse, renderer,
+    window,
 };
 use iced_widget::text_editor::{self, TextEditor};
 use iced_widget::{TextInput, container};
 
 type Renderer = iced_tiny_skia::Renderer;
 
-const SIZE: Size = Size::new(400.0, 600.0);
+const SIZE: Size = Size::new(400.0, 1000.0);
 
 /// Draws its content moved up, as a scrolled list, a sheet or a sliding page does, and says
 /// nothing of it to the reports that pass.
@@ -47,6 +48,21 @@ impl Widget<(), Theme, Renderer> for Moved<'_> {
             .as_widget_mut()
             .layout(&mut tree.children[0], renderer, limits);
         layout::Node::with_children(content.size(), vec![content])
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content.as_widget_mut().operate(
+            &mut tree.children[0],
+            layout.children().next().unwrap(),
+            renderer,
+            operation,
+        );
     }
 
     fn update(
@@ -118,14 +134,13 @@ fn frames<'a>(
             });
             let mut ui =
                 UserInterface::build(page, SIZE, std::mem::take(&mut cache), &mut renderer);
-            let mut events = vec![Event::Window(
+            if frame == 0 {
+                ui.operate(&renderer, &mut focus::<()>("field".into()));
+            }
+            let events = [Event::Window(
                 window::Event::RedrawRequested(Instant::now()),
             )];
-            if frame == 0 {
-                let press = mouse::Event::ButtonPressed(mouse::Button::Left);
-                events.insert(0, Event::Mouse(press));
-            }
-            let at = mouse::Cursor::Available(Point::new(100.0, 310.0 - up));
+            let at = mouse::Cursor::Unavailable;
             let (state, _) = ui.update(&events, at, &mut renderer, &mut Vec::new());
             ui.draw(
                 &mut renderer,
@@ -168,18 +183,33 @@ fn follows<'a>(field: impl Fn() -> Element<'a, (), Theme, Renderer>) {
 #[test]
 fn an_editor_is_told_where_each_frame_draws_it() {
     let content = text_editor::Content::with_text("Song about a mocking bird ");
-    follows(|| TextEditor::new(&content).on_action(|_| ()).into());
+    follows(|| {
+        TextEditor::new(&content)
+            .id("field")
+            .on_action(|_| ())
+            .into()
+    });
 }
 
 #[test]
 fn an_input_is_told_where_each_frame_draws_it() {
-    follows(|| TextInput::new("Name", "a song").on_input(|_| ()).into());
+    follows(|| {
+        TextInput::new("Name", "a song")
+            .id("field")
+            .on_input(|_| ())
+            .into()
+    });
 }
 
 #[test]
 fn a_field_moved_out_of_sight_shows_nothing() {
     let places = frames(
-        || TextInput::new("Name", "a song").on_input(|_| ()).into(),
+        || {
+            TextInput::new("Name", "a song")
+                .id("field")
+                .on_input(|_| ())
+                .into()
+        },
         &[0.0, 500.0, 0.0],
     );
     let shows: Vec<bool> = places.iter().map(|(_, shows)| *shows).collect();

@@ -2091,7 +2091,7 @@ async fn run_instance<P>(
 
                             window.request_redraw(redraw_request, "draw");
                             // Widgets report it before the draw that shows where it is.
-                            input_method.place(window.renderer.input_place());
+                            input_method.place(core::Renderer::input_place(&window.renderer));
                             window.request_input_method(input_method);
 
                             // Only update the parent window's cursor if no popup
