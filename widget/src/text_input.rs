@@ -572,10 +572,12 @@ where
                 self.purpose
             },
             preedit: state.preedit.as_ref().map(input_method::Preedit::as_ref),
-            surrounding: (!self.is_secure).then(|| input_method::Surrounding {
-                layout: touch_selection::SYSTEM
-                    .then(|| text_layout(state, value, text_bounds, alignment_offset)),
-                ..surrounding(value, &state.cursor)
+            surrounding: (!self.is_secure || touch_selection::SYSTEM).then(|| {
+                input_method::Surrounding {
+                    layout: touch_selection::SYSTEM
+                        .then(|| text_layout(state, value, text_bounds, alignment_offset)),
+                    ..surrounding(value, &state.cursor)
+                }
             }),
         }
     }
@@ -652,6 +654,7 @@ where
                     visible: text_bounds,
                     field: layout.bounds(),
                     touch: touch_selection::touch_area(layout.bounds()),
+                    tint: touch_selection::tint(self.caret, style.selection),
                 }
                 .clip(*viewport),
             );
@@ -735,6 +738,8 @@ where
             (None, 0.0, false)
         };
 
+        let cursor = cursor.filter(|_| !touch_selection::platform_draws());
+
         let draw = |renderer: &mut Renderer, viewport| {
             let paragraph = if text.is_empty()
                 && state
@@ -799,6 +804,15 @@ where
         }
     }
 
+    /// The text whose bytes the input method counts: as drawn where the platform selects it.
+    fn told_value(&self) -> Value {
+        if touch_selection::platform_draws() {
+            self.shown_value()
+        } else {
+            self.value.clone()
+        }
+    }
+
     /// Drives the touch gestures of `touch_selection` with a finger's `event`.
     fn update_touch(
         &mut self,
@@ -848,14 +862,14 @@ where
             }
             touch::Event::FingerMoved { id, position } => {
                 // A finger held past the long press selects even if no redraw came.
-                let held = state.touch.tick(Instant::now());
+                let held = state.touch.held(Instant::now(), state.is_focused.is_some());
                 self.apply_touch(tree, held, shell);
                 let touch = &mut self::state::<Renderer>(tree).touch;
                 let at = touch.follow(position);
                 touch.moved(id, at - origin)
             }
             touch::Event::FingerLifted { id, position } => {
-                let held = state.touch.tick(Instant::now());
+                let held = state.touch.held(Instant::now(), state.is_focused.is_some());
                 self.apply_touch(tree, held, shell);
                 let state = self::state::<Renderer>(tree);
                 let at = state.touch.follow(position);
@@ -2072,6 +2086,7 @@ where
                     }
                 }
                 input_method::Event::DeleteSurrounding { before, after } => {
+                    let told = self.told_value();
                     let state = state::<Renderer>(tree);
 
                     if let Some(focus) = &mut state.is_focused {
@@ -2083,9 +2098,9 @@ where
                         }
 
                         let caret = state.cursor.end(&self.value);
-                        let byte = self.value.byte_offset(caret);
-                        let start = index_at_byte(&self.value, byte.saturating_sub(*before), false);
-                        let end = index_at_byte(&self.value, byte.saturating_add(*after), true);
+                        let byte = told.byte_offset(caret);
+                        let start = index_at_byte(&told, byte.saturating_sub(*before), false);
+                        let end = index_at_byte(&told, byte.saturating_add(*after), true);
                         if start == end {
                             return;
                         }
@@ -2114,11 +2129,12 @@ where
                     }
                 }
                 input_method::Event::Select { cursor, anchor } => {
+                    let told = self.told_value();
                     let state = state::<Renderer>(tree);
 
                     if let Some(focus) = &mut state.is_focused {
-                        let cursor = index_at_byte(&self.value, *cursor, false);
-                        let anchor = index_at_byte(&self.value, *anchor, false);
+                        let cursor = index_at_byte(&told, *cursor, false);
+                        let anchor = index_at_byte(&told, *anchor, false);
 
                         state.cursor.select_range(anchor, cursor);
                         focus.updated_at = Instant::now();
@@ -2147,20 +2163,20 @@ where
             Event::Window(window::Event::RedrawRequested(now)) => {
                 let state = state::<Renderer>(tree);
 
-                if state.is_focused.is_some() {
-                    let held = state.touch.tick(*now);
-                    self.apply_touch(tree, held, shell);
+                let held = state.touch.held(*now, state.is_focused.is_some());
+                self.apply_touch(tree, held, shell);
 
-                    if let Some(at) = self::state::<Renderer>(tree).touch.wake(*now) {
-                        shell.request_redraw_at(at);
-                    }
-                }
                 let state = self::state::<Renderer>(tree);
+                if let Some(at) = state.touch.wake(*now) {
+                    shell.request_redraw_at(at);
+                }
 
                 if let Some(focus) = &mut state.is_focused
                     && focus.is_window_focused
                 {
-                    if matches!(state.cursor.state(&self.value), cursor::State::Index(_)) {
+                    if !touch_selection::platform_draws()
+                        && matches!(state.cursor.state(&self.value), cursor::State::Index(_))
+                    {
                         focus.now = *now;
 
                         let millis_until_redraw = CURSOR_BLINK_INTERVAL_MILLIS
@@ -2671,6 +2687,7 @@ fn text_layout<P: text::Paragraph>(
     boxes.push(rectangle(x(count), 0.0));
 
     input_method::TextLayout {
+        tint: Color::default(),
         area: text_bounds,
         touch: text_bounds,
         covers: Vec::new(),
