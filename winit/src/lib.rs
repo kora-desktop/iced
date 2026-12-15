@@ -1879,10 +1879,16 @@ async fn run_instance<P>(
                             }
                             // Move clipboard out of state before dropping it
                             let auto_focus_from_state = state.is_auto_focus_pending();
-                            let mut intermediate_clipboard = match state {
-                                user_interface::State::Updated { clipboard: cb, .. }
-                                | user_interface::State::Outdated { clipboard: cb, .. } => cb,
-                            };
+                            let (user_interface::State::Updated {
+                                clipboard: mut intermediate_clipboard,
+                                input_method,
+                                ..
+                            }
+                            | user_interface::State::Outdated {
+                                clipboard: mut intermediate_clipboard,
+                                input_method,
+                                ..
+                            }) = state;
                             accumulated_clipboard.merge(&mut intermediate_clipboard);
 
                             // A pass that goes round again asks for no frame of its own.
@@ -1896,13 +1902,12 @@ async fn run_instance<P>(
 
                                 // Build a minimal state to break with, carrying
                                 // accumulated clipboard requests.
-                                let (final_state, _) = interface.update(
-                                    &[],
+                                break interface.settle(
+                                    input_method,
                                     cursor,
                                     &mut window.renderer,
                                     &mut messages,
                                 );
-                                break final_state;
                             }
 
                             redraw_count += 1;
