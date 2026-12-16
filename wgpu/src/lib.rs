@@ -221,7 +221,7 @@ pub struct Renderer {
     /// Whether this frame is drawn whole and kept, with its glass.
     keeps_backdrops: bool,
     /// The region whose content alone this frame draws again, and its layers.
-    over_glass: Option<(usize, Vec<std::ops::Range<usize>>)>,
+    over_glass: Option<blur::Over>,
     /// Around where the frame being drawn is drawn again, in physical pixels; all of it
     /// when `None`.
     region: Option<Rectangle>,
@@ -417,6 +417,7 @@ impl Renderer {
         self.cached_draw_state.release();
         self.forget_frame();
         self.kept = None;
+        self.backdrops = None;
         self.offscreen = None;
         self.staging_belt =
             wgpu::util::StagingBelt::new(self.engine.device.clone(), buffer::MAX_WRITE_SIZE as u64);
@@ -555,11 +556,13 @@ impl Renderer {
             } else {
                 // Render to the swapchain (gradient fades applied inline at
                 // the correct z-position during render), then blur.
-                if let Some((region, _)) = &self.over_glass
+                if let Some(over) = &self.over_glass
                     && let Some((backdrops, texture)) = self.backdrops.as_ref().zip(target_texture)
                 {
-                    for part in self.parts.iter().filter_map(|part| part.snap()) {
-                        backdrops.put_back(*region, part, texture, &mut encoder);
+                    for (part, region) in self.parts.iter().zip(&over.on) {
+                        if let Some(part) = part.snap() {
+                            backdrops.put_back(*region, part, texture, &mut encoder);
+                        }
                     }
                 }
                 self.render(&mut encoder, target, clear_color, viewport);
@@ -749,7 +752,8 @@ impl Renderer {
                     format: self.engine.format,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                         | wgpu::TextureUsages::TEXTURE_BINDING
-                        | wgpu::TextureUsages::COPY_SRC,
+                        | wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
                     texture_binding_view_dimension: None,
                 })
@@ -1344,13 +1348,20 @@ impl Renderer {
             })
         });
         let over = parts.as_ref().filter(|_| !away).and_then(|parts| {
-            let changed = damage::changed(&previous.as_ref()?.layers, &shots)?;
+            let last = &previous.as_ref()?.layers;
+            let changed = damage::changed(last, &shots)?;
+            let reached = |layer: usize| {
+                let now = reach(layer);
+                let before = last.get(layer).and_then(|shot| shot.reach);
+                let before = before.map(|reach| reach * scale_factor);
+                now.into_iter().chain(before).reduce(|a, b| a.union(&b))
+            };
             glass.holds(
                 parts,
                 &changed,
                 viewport,
                 |blur| self.blur_levels(blur, viewport),
-                reach,
+                reached,
                 shots.len(),
             )
         });
@@ -1992,10 +2003,12 @@ impl Renderer {
                 .any(|r| layer_index >= r.start_layer && layer_index < r.end_layer);
 
             // Under what is drawn again on glass, the rest stays as it is.
-            let stays = self
-                .over_glass
-                .as_ref()
-                .is_some_and(|(_, over)| !over.iter().any(|layers| layers.contains(&layer_index)));
+            let stays = self.over_glass.as_ref().is_some_and(|over| {
+                !over
+                    .layers
+                    .iter()
+                    .any(|layers| layers.contains(&layer_index))
+            });
 
             if in_fade
                 || in_cached_scale

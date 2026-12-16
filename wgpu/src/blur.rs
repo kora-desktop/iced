@@ -1302,9 +1302,10 @@ impl Glass {
         })
     }
 
-    /// The region whose own content holds all that changed, and the layers of that content:
-    /// `parts` lie on its glass, and no other glass reads or covers them. `changed` are the
-    /// layers that differ from the last frame's.
+    /// The glass each of `parts` lies on, and the layers drawn over that glass, when only
+    /// those layers changed: no other glass reads a part, and nothing else covers it, as the
+    /// last frame or this one drew it. `changed` are the layers that differ from the last
+    /// frame's, and `reach` where a layer draws in either.
     pub fn holds(
         &self,
         parts: &[Rectangle],
@@ -1313,41 +1314,67 @@ impl Glass {
         levels: impl Fn(&BackdropBlur) -> usize,
         reach: impl Fn(usize) -> Option<Rectangle>,
         layers: usize,
-    ) -> Option<(usize, Vec<std::ops::Range<usize>>)> {
+    ) -> Option<Over> {
         let range = |content: &PostBlurContent| {
             content.start_layer..content.end_layer.unwrap_or(layers).min(layers)
         };
-
-        self.regions.iter().enumerate().find_map(|(index, region)| {
-            let own: Vec<_> = if self.regions.len() == 1 {
-                self.content.iter().map(range).collect()
-            } else {
-                crate::content_for_blur_region(region, &self.content, layers)
-                    .iter()
-                    .map(range)
-                    .collect()
-            };
-            let is_own = |layer: &usize| own.iter().any(|layers| layers.contains(layer));
-            let bounds = region.blur.physical_bounds(viewport.scale_factor());
-            let clear = |part: &Rectangle| {
-                part.is_within(&bounds)
-                    && !self.regions.iter().enumerate().any(|(other, region)| {
-                        other != index
-                            && reads(&region.blur, levels(&region.blur), viewport)
-                                .is_some_and(|strip| Rectangle::<f32>::from(strip).intersects(part))
-                    })
-                    && !self
-                        .content
+        let own: Vec<Vec<_>> = if self.regions.len() == 1 {
+            vec![self.content.iter().map(range).collect()]
+        } else {
+            self.regions
+                .iter()
+                .map(|region| {
+                    crate::content_for_blur_region(region, &self.content, layers)
                         .iter()
-                        .flat_map(range)
-                        .filter(|layer| !is_own(layer))
-                        .filter_map(&reach)
-                        .any(|reach| reach.intersects(part))
-            };
+                        .map(range)
+                        .collect()
+                })
+                .collect()
+        };
+        let is_own = |index: usize, layer: &usize| own[index].iter().any(|own| own.contains(layer));
+        let all: Vec<usize> = self.content.iter().flat_map(range).collect();
 
-            (changed.iter().all(is_own) && parts.iter().all(clear)).then(|| (index, own.clone()))
-        })
+        let on = parts
+            .iter()
+            .map(|part| {
+                self.regions.iter().enumerate().position(|(index, region)| {
+                    part.is_within(&region.blur.physical_bounds(viewport.scale_factor()))
+                        // A blur before this glass read the frame before what is over it.
+                        && !self.regions.iter().enumerate().any(|(other, later)| {
+                            other != index
+                                && later.layer_index > region.layer_index
+                                && reads(&later.blur, levels(&later.blur), viewport).is_some_and(
+                                    |strip| Rectangle::<f32>::from(strip).intersects(part),
+                                )
+                        })
+                        && !all
+                            .iter()
+                            .filter(|layer| !is_own(index, layer))
+                            .filter_map(|layer| reach(*layer))
+                            .any(|reach| reach.intersects(part))
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+
+        changed
+            .iter()
+            .all(|layer| on.iter().any(|index| is_own(*index, layer)))
+            .then(|| {
+                let mut layers: Vec<_> = on.iter().flat_map(|index| own[*index].clone()).collect();
+                layers.sort_by_key(|layers| layers.start);
+                layers.dedup();
+                Over { on, layers }
+            })
     }
+}
+
+/// What a frame draws again over the glass kept from the last one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Over {
+    /// The region each part of the frame lies on.
+    pub on: Vec<usize>,
+    /// The layers drawn over those regions.
+    pub layers: Vec<std::ops::Range<usize>>,
 }
 
 /// Each bar of glass as a frame left it, before what goes over it was drawn, one under another
