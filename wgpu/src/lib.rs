@@ -1751,6 +1751,8 @@ impl Renderer {
         let mut image_layer = 0;
 
         let scale_factor = viewport.scale_factor();
+        // With no blur in the frame, what would go over one is drawn in its place.
+        let after_blur = self.blur_state.has_regions();
         // Drawn again in part, everything is clipped to what is.
         let physical_bounds = self
             .region
@@ -2045,7 +2047,7 @@ impl Renderer {
 
             // Check if this layer is post-blur content - if so, skip it here
             // It will be rendered after blur is applied
-            if self.blur_state.is_layer_in_post_blur(layer_index) {
+            if after_blur && self.blur_state.is_layer_in_post_blur(layer_index) {
                 log::trace!(
                     "render: SKIPPING layer {} (post-blur content), bounds=({:.1},{:.1},{:.1},{:.1})",
                     layer_index,
@@ -2647,16 +2649,6 @@ impl Renderer {
                     target,
                     physical_size,
                 );
-                if !post_blur_content.is_empty() {
-                    self.render_post_blur_layers(
-                        encoder,
-                        target,
-                        viewport,
-                        &post_blur_content,
-                        &[],
-                        None,
-                    );
-                }
             }
             [region] => self.render_single_backdrop_blur(
                 encoder,
