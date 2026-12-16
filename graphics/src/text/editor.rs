@@ -407,6 +407,14 @@ impl editor::Editor for Editor {
         }
     }
 
+    fn can_undo(&self) -> bool {
+        self.internal().editor.can_undo()
+    }
+
+    fn can_redo(&self) -> bool {
+        self.internal().editor.can_redo()
+    }
+
     fn can_scroll(&self, lines: f32) -> bool {
         // Less than a pixel is rounding, not text out of view.
         const VISIBLE: f32 = 1.0;
