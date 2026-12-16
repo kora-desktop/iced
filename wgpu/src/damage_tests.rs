@@ -14,6 +14,8 @@ use crate::graphics::Viewport;
 mod canvas;
 mod cases;
 mod easing;
+#[cfg(all(feature = "image", feature = "svg"))]
+mod pictures;
 mod random;
 
 /// Twice the page each way: a page that changes all over is drawn whole.
@@ -525,4 +527,71 @@ fn effects_and_window_changes_between_kept_frames_leave_nothing_behind() {
     for step in [0, 3, 4, 5, 6, 7, 8, 12, 14, 15, 16, 18] {
         assert_eq!(regions[step], None, "step {step}");
     }
+}
+
+/// A dialog with a button that is not ready, and a caret that blinks in its field.
+fn dialog(renderer: &mut Renderer, caret: Option<Point>, opacity: f32, label: &str) {
+    page(renderer, 0);
+    let button = Rectangle::new([210.0, 220.0].into(), Size::new(150.0, 40.0));
+    renderer.with_opacity(button, opacity, |renderer| {
+        card(renderer, button);
+        text(renderer, label, button.position(), Alignment::Left);
+    });
+    if let Some(at) = caret {
+        let caret = Rectangle::new(at, Size::new(1.0, 18.0));
+        quad(renderer, caret, 0.0, Color::BLACK);
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn a_faded_group_that_stays_lets_the_rest_be_drawn_again_in_part() {
+    for scale in [1.0, 1.25, 1.5] {
+        let beside = Point::new(20.0, 180.0);
+        let regions = kept_frames_match(
+            |renderer, step| {
+                let caret = step.is_multiple_of(2).then_some(beside);
+                dialog(renderer, caret, 0.5, "Create");
+            },
+            0..6,
+            scale,
+            Color::WHITE,
+        );
+
+        assert!(regions[1..].iter().all(partial), "{scale}: {regions:?}");
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn a_faded_group_that_changes_or_is_reached_is_drawn_whole() {
+    let beside = Point::new(20.0, 180.0);
+    let (inside, at_its_edge) = (Point::new(230.0, 230.0), Point::new(209.5, 225.0));
+    let frames = [
+        (Some(beside), 0.5, "Create"),
+        // Only the opacity.
+        (Some(beside), 0.6, "Create"),
+        // Only what is in it.
+        (Some(beside), 0.6, "Draft"),
+        (Some(inside), 0.6, "Draft"),
+        (Some(at_its_edge), 0.6, "Draft"),
+        // It comes to full opacity, then goes on as before.
+        (Some(beside), 1.0, "Draft"),
+        (None, 1.0, "Draft"),
+        (None, 0.4, "Draft"),
+    ];
+    let regions = kept_frames_match(
+        |renderer, step| {
+            let (caret, opacity, label) = frames[step];
+            dialog(renderer, caret, opacity, label);
+        },
+        0..frames.len(),
+        1.0,
+        Color::WHITE,
+    );
+
+    for step in [1, 2, 3, 4, 5, 7] {
+        assert_eq!(regions[step], None, "step {step}: {regions:?}");
+    }
+    assert!(partial(&regions[6]), "{regions:?}");
 }

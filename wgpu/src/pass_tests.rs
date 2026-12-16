@@ -824,6 +824,25 @@ mod meshes {
         }
     }
 
+    /// A frame with a blur in it is never drawn in part, so its shapes may move on the pages.
+    fn blurred_corner(renderer: &mut Renderer) {
+        let corner = Rectangle::with_size(Size::new(8.0, 8.0));
+        #[cfg(feature = "css")]
+        {
+            use crate::core::renderer::{Filter, Group};
+
+            let group = Group {
+                filters: vec![Filter::Blur(0.5)],
+                ..Group::default()
+            };
+            renderer.with_group(corner, &group, |renderer| {
+                quad(renderer, corner, 0.0, Color::WHITE);
+            });
+        }
+        #[cfg(not(feature = "css"))]
+        quad(renderer, corner, 0.0, Color::WHITE);
+    }
+
     fn shade(index: usize) -> Color {
         Color::from_rgba(
             0.2 + (index % 4) as f32 * 0.25,
@@ -861,8 +880,8 @@ mod meshes {
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn shapes_over_one_another_share_msaa_pages() {
-        // A frame with a group in it is never drawn in part, so shapes may move on the pages.
-        for (group, most) in [(false, 14), (true, 5)] {
+        for (group, most) in [(false, 14), (cfg!(feature = "css"), 5)] {
+            let most = if group { most } else { 14 };
             for scale in [1, 2] {
                 let draw = |behind| {
                     let mut renderer = renderer(false);
@@ -870,12 +889,7 @@ mod meshes {
                     renderer.triangle.passes = 0;
                     pile(&mut renderer);
                     if group {
-                        let corner = Rectangle::with_size(Size::new(8.0, 8.0));
-                        renderer.with_opacity(corner, 0.5, |renderer| {
-                            // Two over each other, which cannot just be faded each.
-                            quad(renderer, corner, 0.0, Color::WHITE);
-                            quad(renderer, corner, 2.0, Color::BLACK);
-                        });
+                        blurred_corner(&mut renderer);
                     }
                     let (_, pixels) = frame(&mut renderer, scale);
                     (renderer.triangle.passes, pixels)
@@ -895,24 +909,33 @@ mod meshes {
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn a_frame_that_may_be_drawn_in_part_moves_no_shape() {
-        for group in [false, true] {
+        for group in [false, cfg!(feature = "css")] {
             let mut renderer = renderer(false);
             pile(&mut renderer);
             if group {
-                let corner = Rectangle::with_size(Size::new(8.0, 8.0));
-                renderer.with_opacity(corner, 0.5, |renderer| {
-                    quad(renderer, corner, 0.0, Color::WHITE);
-                    quad(renderer, corner, 2.0, Color::BLACK);
-                });
+                blurred_corner(&mut renderer);
             }
             let _ = frame(&mut renderer, 1);
 
             assert_eq!(renderer.triangle.moved > 0, group);
         }
+
+        // Beside a faded group that stays as it is, a frame is drawn in part too.
+        let mut renderer = renderer(false);
+        pile(&mut renderer);
+        let corner = Rectangle::with_size(Size::new(8.0, 8.0));
+        renderer.with_opacity(corner, 0.5, |renderer| {
+            // Two over each other, which cannot just be faded each.
+            quad(renderer, corner, 0.0, Color::WHITE);
+            quad(renderer, corner, 2.0, Color::BLACK);
+        });
+        let _ = frame(&mut renderer, 1);
+        assert_eq!(renderer.triangle.moved, 0);
     }
 
     /// The rasterizer puts corners on a grid, and a shape drawn elsewhere on a page must not round
     /// to another step of it than in its place.
+    #[cfg(feature = "css")]
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn a_shape_moved_on_its_page_covers_the_same_samples() {
@@ -940,13 +963,8 @@ mod meshes {
                     wedge(renderer, bounds, shade(index.into()));
                 });
             }
-            // Only a frame that is never drawn in part moves shapes.
             if moves {
-                let corner = Rectangle::with_size(Size::new(8.0, 8.0));
-                renderer.with_opacity(corner, 0.5, |renderer| {
-                    quad(renderer, corner, 0.0, Color::WHITE);
-                    quad(renderer, corner, 2.0, Color::BLACK);
-                });
+                blurred_corner(&mut renderer);
             }
             let viewport = Viewport::with_physical_size(size, 1.0);
             let pixels = renderer.screenshot(&viewport, Color::WHITE);
@@ -955,8 +973,8 @@ mod meshes {
         };
         let (stays, moved) = (scene(false), scene(true));
 
-        // Past the rows the group is in.
-        let first = 8 * size.width as usize * 4;
+        // Past the rows the blur reaches.
+        let first = 16 * size.width as usize * 4;
         let apart = stays[first..]
             .chunks_exact(4)
             .zip(moved[first..].chunks_exact(4))
