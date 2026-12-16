@@ -1,6 +1,7 @@
 //! Selecting text with a finger, as phones do.
 //!
-//! A finger dragged over the text scrolls it instead of selecting. Held still
+//! A finger dragged over the text scrolls it instead of selecting, until it lifts. Where
+//! the text has nowhere to go that way, the drag is left to what holds the field. Held still
 //! for [`LONG_PRESS`], it selects the word under it, and moving on extends the
 //! selection word by word. A selection made this way shows a handle at each
 //! end that drags that end, and a floating menu to cut, copy, paste and
@@ -182,8 +183,10 @@ pub enum Outcome {
     SelectWord(Point),
     /// Move the selection's moving end here.
     Drag(Point),
-    /// Scroll the text down by this many pixels; negative scrolls up.
-    Scroll(f32),
+    /// Scroll the text by this many pixels, right and down; negative scrolls back.
+    Scroll(Vector),
+    /// Nothing to do, but the move is the field's: nothing around it may take it.
+    Hold,
     /// A tap outside the editor: let go of the focus.
     Unfocus,
 }
@@ -466,21 +469,42 @@ impl Touch {
         }
     }
 
-    /// A finger moved to `at`.
-    pub fn moved(&mut self, finger: Finger, at: Point) -> Outcome {
+    /// A finger moved to `at`. `has_room` tells whether the text can scroll by a distance.
+    ///
+    /// Once past the [`SLOP`], a drag is the text's or of what holds the field, and stays so
+    /// until the finger lifts.
+    pub fn moved(
+        &mut self,
+        finger: Finger,
+        at: Point,
+        has_room: impl FnOnce(Vector) -> bool,
+    ) -> Outcome {
         match &mut self.phase {
+            // The platform selects with a finger held for so long.
+            Phase::Pressed {
+                finger: f, since, ..
+            } if SYSTEM && *f == finger && since.elapsed() >= LONG_PRESS => Outcome::Hold,
             Phase::Pressed {
                 finger: f, from, ..
             } if *f == finger => {
-                if from.distance(at) < SLOP {
-                    return Outcome::None;
+                let scroll = *from - at;
+                let is_drag = from.distance(at) >= SLOP;
+
+                match (is_drag, has_room(scroll)) {
+                    (false, false) => Outcome::None,
+                    (false, true) => Outcome::Hold,
+                    (true, false) => {
+                        self.phase = Phase::Idle;
+                        Outcome::None
+                    }
+                    (true, true) => {
+                        self.phase = Phase::Scrolling { finger, last: at };
+                        Outcome::Scroll(scroll)
+                    }
                 }
-                let scroll = from.y - at.y;
-                self.phase = Phase::Scrolling { finger, last: at };
-                Outcome::Scroll(scroll)
             }
             Phase::Scrolling { finger: f, last } if *f == finger => {
-                let scroll = last.y - at.y;
+                let scroll = *last - at;
                 *last = at;
                 Outcome::Scroll(scroll)
             }
@@ -490,7 +514,7 @@ impl Touch {
                 moved,
             } if *f == finger => {
                 if !*moved && from.distance(at) < SLOP {
-                    return Outcome::None;
+                    return Outcome::Hold;
                 }
                 *moved = true;
                 Outcome::Drag(at)
@@ -518,6 +542,13 @@ impl Touch {
                 }
             }
             _ => Outcome::None,
+        }
+    }
+
+    /// The text's own space went `by` under a finger that scrolls it.
+    pub(crate) fn scrolled(&mut self, by: Vector) {
+        if let Phase::Scrolling { last, .. } = &mut self.phase {
+            *last += by;
         }
     }
 
@@ -970,7 +1001,11 @@ where
                 }
             }
             touch::Event::FingerMoved { id, position } if self.target.touch().is_dragging(id) => {
-                match self.target.touch_mut().moved(id, position - origin) {
+                match self
+                    .target
+                    .touch_mut()
+                    .moved(id, position - origin, |_| false)
+                {
                     Outcome::Drag(at) => self.target.request(Request::Drag(at), shell),
                     Outcome::Click(at) => self.target.request(Request::Click(at), shell),
                     _ => {}
@@ -1148,7 +1183,7 @@ mod tests {
         );
         assert!(touch.has_handles());
         assert_eq!(
-            touch.moved(F, Point::new(40.0, 5.0)),
+            touch.moved(F, Point::new(40.0, 5.0), |_| false),
             Outcome::Drag(Point::new(40.0, 5.0))
         );
         assert!(!touch.has_menu());
@@ -1160,15 +1195,16 @@ mod tests {
     fn a_finger_held_still_after_a_long_press_keeps_the_word() {
         let (mut touch, now) = pressed(Point::new(10.0, 5.0));
         let _ = touch.tick(now + LONG_PRESS);
-        assert_eq!(touch.moved(F, Point::new(12.0, 6.0)), Outcome::None);
-        assert_eq!(touch.moved(F, Point::new(9.0, 3.0)), Outcome::None);
+        for jitter in [Point::new(12.0, 6.0), Point::new(9.0, 3.0)] {
+            assert_eq!(touch.moved(F, jitter, |_| false), Outcome::Hold);
+        }
         assert_eq!(
-            touch.moved(F, Point::new(20.0, 5.0)),
+            touch.moved(F, Point::new(20.0, 5.0), |_| false),
             Outcome::Drag(Point::new(20.0, 5.0))
         );
         // Past the threshold, it follows the finger even back near the start.
         assert_eq!(
-            touch.moved(F, Point::new(11.0, 5.0)),
+            touch.moved(F, Point::new(11.0, 5.0), |_| false),
             Outcome::Drag(Point::new(11.0, 5.0))
         );
     }
@@ -1176,14 +1212,16 @@ mod tests {
     #[test]
     fn a_drag_scrolls_instead_of_selecting() {
         let (mut touch, now) = pressed(Point::new(10.0, 50.0));
-        assert_eq!(touch.moved(F, Point::new(10.0, 48.0)), Outcome::None);
+        let down = |by: Vector| by.y > 0.0;
+        assert_eq!(touch.moved(F, Point::new(10.0, 48.0), down), Outcome::Hold);
         assert_eq!(
-            touch.moved(F, Point::new(10.0, 30.0)),
-            Outcome::Scroll(20.0)
+            touch.moved(F, Point::new(10.0, 30.0), down),
+            Outcome::Scroll(Vector::new(0.0, 20.0))
         );
+        // It is the text's until the finger lifts, with room or not.
         assert_eq!(
-            touch.moved(F, Point::new(10.0, 40.0)),
-            Outcome::Scroll(-10.0)
+            touch.moved(F, Point::new(10.0, 40.0), down),
+            Outcome::Scroll(Vector::new(0.0, -10.0))
         );
         // Holding after the drag selects nothing.
         assert_eq!(touch.tick(now + LONG_PRESS * 2), Outcome::None);
@@ -1192,12 +1230,27 @@ mod tests {
     }
 
     #[test]
+    fn a_drag_the_text_has_no_room_for_is_not_its_own() {
+        let (mut touch, now) = pressed(Point::new(10.0, 50.0));
+        let up = |by: Vector| by.y < 0.0;
+        assert_eq!(touch.moved(F, Point::new(10.0, 48.0), up), Outcome::None);
+        assert_eq!(touch.moved(F, Point::new(10.0, 30.0), up), Outcome::None);
+        // Nor once it turns to where there is room: it belongs to something else by then.
+        assert_eq!(touch.moved(F, Point::new(10.0, 90.0), up), Outcome::None);
+        assert_eq!(touch.tick(now + LONG_PRESS * 2), Outcome::None);
+        assert_eq!(touch.lifted(F, Instant::now()), Outcome::None);
+    }
+
+    #[test]
     fn a_tap_outside_unfocuses_and_a_scroll_outside_does_not() {
         let mut touch = Touch::default();
         touch.press_outside(F, Point::new(0.0, -300.0));
         assert_eq!(touch.lifted(F, Instant::now()), Outcome::Unfocus);
         touch.press_outside(F, Point::new(0.0, -300.0));
-        assert_eq!(touch.moved(F, Point::new(0.0, -200.0)), Outcome::None);
+        assert_eq!(
+            touch.moved(F, Point::new(0.0, -200.0), |_| false),
+            Outcome::None
+        );
         assert_eq!(touch.lifted(F, Instant::now()), Outcome::None);
     }
 
@@ -1207,9 +1260,12 @@ mod tests {
         let target = Point::new(50.0, 10.0);
         touch.press_handle(F, Handle::End, Point::new(58.0, 30.0), target);
         assert!(touch.is_dragging(F));
-        assert_eq!(touch.moved(F, Point::new(60.0, 30.0)), Outcome::None);
         assert_eq!(
-            touch.moved(F, Point::new(78.0, 30.0)),
+            touch.moved(F, Point::new(60.0, 30.0), |_| false),
+            Outcome::None
+        );
+        assert_eq!(
+            touch.moved(F, Point::new(78.0, 30.0), |_| false),
             Outcome::Drag(Point::new(70.0, 10.0))
         );
         assert_eq!(touch.lifted(F, Instant::now()), Outcome::None);
