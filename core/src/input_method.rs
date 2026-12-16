@@ -112,6 +112,11 @@ pub struct Surrounding {
     /// [`Named::Undo`]: crate::keyboard::key::Named::Undo
     /// [`Named::Redo`]: crate::keyboard::key::Named::Redo
     pub history: History,
+    /// Whether the input takes pasted pictures and files, for platforms whose own menu pastes
+    /// (iOS): each arrives as a [`FileDropped`].
+    ///
+    /// [`FileDropped`]: crate::window::Event::FileDropped
+    pub takes_files: bool,
 }
 
 /// Whether an input has edits to undo and to redo.
@@ -635,6 +640,7 @@ mod tests {
                 cursor: 1,
                 anchor: 1,
                 history: History::default(),
+                takes_files: false,
                 layout: Some(TextLayout {
                     area: rectangle(20.0, 300.0, 200.0, 80.0),
                     touch: rectangle(20.0, 300.0, 200.0, 80.0),

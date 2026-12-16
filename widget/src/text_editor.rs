@@ -124,6 +124,7 @@ where
     class: Theme::Class<'a>,
     key_binding: Option<Box<dyn Fn(KeyPress) -> Option<Binding<Message>> + 'a>>,
     on_edit: Option<Box<dyn Fn(Action) -> Message + 'a>>,
+    takes_files: bool,
     drag_formats: Option<Box<DragFormats<'a>>>,
     highlighter_settings: Highlighter::Settings,
     highlighter_format: fn(&Highlighter::Highlight, &Theme) -> highlighter::Format<Renderer::Font>,
@@ -159,6 +160,7 @@ where
             class: <Theme as Catalog>::default(),
             key_binding: None,
             on_edit: None,
+            takes_files: false,
             drag_formats: None,
             highlighter_settings: (),
             highlighter_format: |_highlight, _theme| highlighter::Format::default(),
@@ -218,6 +220,14 @@ where
     /// If this method is not called, the [`TextEditor`] will be disabled.
     pub fn on_action(mut self, on_edit: impl Fn(Action) -> Message + 'a) -> Self {
         self.on_edit = Some(Box::new(on_edit));
+        self
+    }
+
+    /// Sets whether pictures and files can be pasted in the [`TextEditor`]. Where the platform's
+    /// own menu pastes (iOS), it then offers Paste for them, and each arrives as a
+    /// [`window::Event::FileDropped`].
+    pub fn takes_files(mut self, takes_files: bool) -> Self {
+        self.takes_files = takes_files;
         self
     }
 
@@ -302,6 +312,7 @@ where
             class: self.class,
             key_binding: self.key_binding,
             on_edit: self.on_edit,
+            takes_files: self.takes_files,
             drag_formats: self.drag_formats,
             highlighter_settings: settings,
             highlighter_format: to_format,
@@ -659,7 +670,11 @@ where
                 whole_surrounding(&internal.editor, text_bounds)
             } else {
                 surrounding(&internal.editor)
-            },
+            }
+            .map(|surrounding| input_method::Surrounding {
+                takes_files: self.takes_files,
+                ..surrounding
+            }),
         }
     }
 }
@@ -720,6 +735,7 @@ fn whole_surrounding(
         anchor,
         layout,
         history: history(editor),
+        takes_files: false,
     })
 }
 
@@ -770,6 +786,7 @@ fn surrounding(editor: &impl text::Editor) -> Option<input_method::Surrounding> 
         anchor,
         layout: None,
         history: history(editor),
+        takes_files: false,
     })
 }
 
