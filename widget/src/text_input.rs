@@ -526,6 +526,7 @@ where
         let text = state.value.raw();
         let (cursor_x, scroll_offset) =
             measure_cursor_and_scroll_offset(text, text_bounds, caret_index);
+        let scroll_offset = dragged(text_bounds, value, state).unwrap_or(scroll_offset);
 
         let alignment_offset =
             alignment_offset(text_bounds.width, text.min_width(), self.alignment);
@@ -572,10 +573,12 @@ where
                 self.purpose
             },
             preedit: state.preedit.as_ref().map(input_method::Preedit::as_ref),
-            surrounding: (!self.is_secure).then(|| input_method::Surrounding {
-                layout: touch_selection::SYSTEM
-                    .then(|| text_layout(state, value, text_bounds, alignment_offset)),
-                ..surrounding(value, &state.cursor)
+            surrounding: (!self.is_secure || touch_selection::SYSTEM).then(|| {
+                input_method::Surrounding {
+                    layout: touch_selection::SYSTEM
+                        .then(|| text_layout(state, value, text_bounds, alignment_offset)),
+                    ..surrounding(value, &state.cursor)
+                }
             }),
         }
     }
@@ -652,6 +655,7 @@ where
                     visible: text_bounds,
                     field: layout.bounds(),
                     touch: touch_selection::touch_area(layout.bounds()),
+                    tint: touch_selection::tint(self.caret, style.selection),
                 }
                 .clip(*viewport),
             );
@@ -735,6 +739,10 @@ where
             (None, 0.0, false)
         };
 
+        let cursor = cursor.filter(|_| !touch_selection::platform_draws());
+
+        let offset = dragged(text_bounds, value, state).unwrap_or(offset);
+
         let draw = |renderer: &mut Renderer, viewport| {
             let paragraph = if text.is_empty()
                 && state
@@ -799,6 +807,15 @@ where
         }
     }
 
+    /// The text whose bytes the input method counts: as drawn where the platform selects it.
+    fn told_value(&self) -> Value {
+        if touch_selection::platform_draws() {
+            self.shown_value()
+        } else {
+            self.value.clone()
+        }
+    }
+
     /// Drives the touch gestures of `touch_selection` with a finger's `event`.
     fn update_touch(
         &mut self,
@@ -848,14 +865,38 @@ where
             }
             touch::Event::FingerMoved { id, position } => {
                 // A finger held past the long press selects even if no redraw came.
-                let held = state.touch.tick(Instant::now());
+                let held = state.touch.held(Instant::now(), state.is_focused.is_some());
                 self.apply_touch(tree, held, shell);
-                let touch = &mut self::state::<Renderer>(tree).touch;
-                let at = touch.follow(position);
-                touch.moved(id, at - origin)
+                let state = self::state::<Renderer>(tree);
+                let at = state.touch.follow(position);
+                let scroll = offset(text_bounds, &shown, state);
+                let furthest = furthest(text_bounds, state);
+
+                let outcome = state.touch.moved(id, at - origin, |by| {
+                    // Less than a pixel is rounding, not text out of view.
+                    furthest > 0.0
+                        && by.x.abs() > by.y.abs()
+                        && ((by.x < 0.0 && scroll >= 1.0)
+                            || (by.x > 0.0 && furthest - scroll >= 1.0))
+                });
+
+                if let touch_selection::Outcome::Scroll(by) = outcome {
+                    let to = (scroll + by.x).clamp(0.0, furthest);
+
+                    state.touch.scrolled(Vector::new(to - scroll, 0.0));
+                    state.dragged = Some(Dragged {
+                        offset: to,
+                        cursor: state.cursor,
+                        is_focused: state.is_focused(),
+                    });
+                    shell.capture_event();
+                    shell.request_redraw();
+                }
+
+                outcome
             }
             touch::Event::FingerLifted { id, position } => {
-                let held = state.touch.tick(Instant::now());
+                let held = state.touch.held(Instant::now(), state.is_focused.is_some());
                 self.apply_touch(tree, held, shell);
                 let state = self::state::<Renderer>(tree);
                 let at = state.touch.follow(position);
@@ -901,8 +942,11 @@ where
         let index = |state: &State<Renderer::Paragraph>, at: Point| index_at(state, &shown, at.x);
 
         match outcome {
-            // A drag on a single line scrolls whatever holds it.
             Outcome::None | Outcome::Scroll(_) => return,
+            Outcome::Hold => {
+                shell.capture_event();
+                return;
+            }
             Outcome::Unfocus => {
                 state.is_focused = None;
                 state.touch.hide();
@@ -1048,6 +1092,10 @@ impl<P: text::Paragraph, Message> touch_selection::Target<Message> for TouchTarg
 
     fn selection(&self) -> text::editor::Selection {
         touch_selection_of(self.state, &self.shown, self.line_height)
+    }
+
+    fn is_secret(&self) -> bool {
+        self.is_secure
     }
 
     fn request(&mut self, request: touch_selection::Request, shell: &mut Shell<'_, Message>) {
@@ -1257,6 +1305,16 @@ where
 
             if let Some(text) = publish_primary(&mut state.primary, selected) {
                 shell.write_primary(text);
+            }
+        }
+
+        if state::<Renderer>(tree).dragged.is_some() {
+            let shown = self.shown_value();
+            let text_bounds = layout.children().next().unwrap().bounds();
+            let state = state::<Renderer>(tree);
+
+            if dragged(text_bounds, &shown, state).is_none() {
+                state.dragged = None;
             }
         }
 
@@ -2072,6 +2130,7 @@ where
                     }
                 }
                 input_method::Event::DeleteSurrounding { before, after } => {
+                    let told = self.told_value();
                     let state = state::<Renderer>(tree);
 
                     if let Some(focus) = &mut state.is_focused {
@@ -2083,9 +2142,9 @@ where
                         }
 
                         let caret = state.cursor.end(&self.value);
-                        let byte = self.value.byte_offset(caret);
-                        let start = index_at_byte(&self.value, byte.saturating_sub(*before), false);
-                        let end = index_at_byte(&self.value, byte.saturating_add(*after), true);
+                        let byte = told.byte_offset(caret);
+                        let start = index_at_byte(&told, byte.saturating_sub(*before), false);
+                        let end = index_at_byte(&told, byte.saturating_add(*after), true);
                         if start == end {
                             return;
                         }
@@ -2114,11 +2173,12 @@ where
                     }
                 }
                 input_method::Event::Select { cursor, anchor } => {
+                    let told = self.told_value();
                     let state = state::<Renderer>(tree);
 
                     if let Some(focus) = &mut state.is_focused {
-                        let cursor = index_at_byte(&self.value, *cursor, false);
-                        let anchor = index_at_byte(&self.value, *anchor, false);
+                        let cursor = index_at_byte(&told, *cursor, false);
+                        let anchor = index_at_byte(&told, *anchor, false);
 
                         state.cursor.select_range(anchor, cursor);
                         focus.updated_at = Instant::now();
@@ -2147,20 +2207,20 @@ where
             Event::Window(window::Event::RedrawRequested(now)) => {
                 let state = state::<Renderer>(tree);
 
-                if state.is_focused.is_some() {
-                    let held = state.touch.tick(*now);
-                    self.apply_touch(tree, held, shell);
+                let held = state.touch.held(*now, state.is_focused.is_some());
+                self.apply_touch(tree, held, shell);
 
-                    if let Some(at) = self::state::<Renderer>(tree).touch.wake(*now) {
-                        shell.request_redraw_at(at);
-                    }
-                }
                 let state = self::state::<Renderer>(tree);
+                if let Some(at) = state.touch.wake(*now) {
+                    shell.request_redraw_at(at);
+                }
 
                 if let Some(focus) = &mut state.is_focused
                     && focus.is_window_focused
                 {
-                    if matches!(state.cursor.state(&self.value), cursor::State::Index(_)) {
+                    if !touch_selection::platform_draws()
+                        && matches!(state.cursor.state(&self.value), cursor::State::Index(_))
+                    {
                         focus.now = *now;
 
                         let millis_until_redraw = CURSOR_BLINK_INTERVAL_MILLIS
@@ -2389,7 +2449,18 @@ pub struct State<P: text::Paragraph> {
     /// The text last published as the primary selection.
     primary: Option<String>,
     eased: Eased<Style>,
+    /// Where a finger scrolled the text to. Otherwise the caret says what shows.
+    dragged: Option<Dragged>,
     // TODO: Add stateful horizontal scrolling offset
+}
+
+/// A text scrolled by a finger, which stays there until the caret goes out of view.
+#[derive(Debug, Clone, Copy)]
+struct Dragged {
+    offset: f32,
+    /// The caret and the focus at the time.
+    cursor: Cursor,
+    is_focused: bool,
 }
 
 /// Whether these modifiers name an editing shortcut a focused input owns.
@@ -2585,8 +2656,49 @@ impl<P: text::Paragraph> operation::TextInput for State<P> {
     }
 }
 
+/// How far the text can scroll, with room for the caret after it.
+fn furthest<P: text::Paragraph>(text_bounds: Rectangle, state: &State<P>) -> f32 {
+    let width = state.value.raw().min_width();
+
+    if width > text_bounds.width {
+        width + CARET_ROOM - text_bounds.width
+    } else {
+        0.0
+    }
+}
+
+/// Where a finger scrolled the text to, while that stands.
+fn dragged<P: text::Paragraph>(
+    text_bounds: Rectangle,
+    value: &Value,
+    state: &State<P>,
+) -> Option<f32> {
+    let dragged = state.dragged?;
+    let offset = dragged.offset.min(furthest(text_bounds, state));
+
+    let is_untouched = dragged.cursor == state.cursor && dragged.is_focused == state.is_focused();
+
+    let shows_caret = || {
+        let caret = match state.cursor.state(value) {
+            cursor::State::Index(index) => index,
+            cursor::State::Selection { end, .. } => end,
+        };
+        let x = state
+            .value
+            .raw()
+            .grapheme_position(0, caret)
+            .map_or(0.0, |position| position.x);
+
+        x >= offset && x <= offset + text_bounds.width
+    };
+
+    (is_untouched || (state.is_focused() && shows_caret())).then_some(offset)
+}
+
 fn offset<P: text::Paragraph>(text_bounds: Rectangle, value: &Value, state: &State<P>) -> f32 {
-    if state.is_focused() {
+    if let Some(dragged) = dragged(text_bounds, value, state) {
+        dragged
+    } else if state.is_focused() {
         let cursor = state.cursor();
 
         let focus_position = match cursor.state(value) {
@@ -2671,12 +2783,16 @@ fn text_layout<P: text::Paragraph>(
     boxes.push(rectangle(x(count), 0.0));
 
     input_method::TextLayout {
+        tint: Color::default(),
         area: text_bounds,
         touch: text_bounds,
         covers: Vec::new(),
         boxes,
     }
 }
+
+/// What stays free after the caret at the end of the field.
+const CARET_ROOM: f32 = 5.0;
 
 fn measure_cursor_and_scroll_offset(
     paragraph: &impl text::Paragraph,
@@ -2687,7 +2803,7 @@ fn measure_cursor_and_scroll_offset(
         .grapheme_position(0, cursor_index)
         .unwrap_or(Point::ORIGIN);
 
-    let offset = ((grapheme_position.x + 5.0) - text_bounds.width).max(0.0);
+    let offset = ((grapheme_position.x + CARET_ROOM) - text_bounds.width).max(0.0);
 
     (grapheme_position.x, offset)
 }

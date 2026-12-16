@@ -283,18 +283,7 @@ impl State {
                         continue;
                     }
 
-                    // Use explicit rasterize_size if provided, otherwise use display bounds.
-                    // This allows SVGs to be rasterized once at a fixed size and GPU-scaled
-                    // during animations, avoiding re-rasterization every frame.
-                    let rasterize_size = svg
-                        .rasterize_size
-                        .map(|s| {
-                            Size::new(
-                                (s.width * scale).ceil() as u32,
-                                (s.height * scale).ceil() as u32,
-                            )
-                        })
-                        .unwrap_or_else(|| Size::new(bounds.width as u32, bounds.height as u32));
+                    let rasterize_size = rasterize_size(svg, bounds, scale);
 
                     if let Some((atlas_entry, bind_group)) = cache.upload_vector(
                         device,
@@ -709,6 +698,20 @@ fn add_instance(
     };
 
     instances.push(instance);
+}
+
+/// The size an SVG is rasterized at to draw into `bounds`, in physical pixels: the one it asks
+/// for, so that it can be scaled by the GPU while it moves, or its box.
+#[cfg(feature = "svg")]
+fn rasterize_size(svg: &crate::core::svg::Svg, bounds: Rectangle, scale: f32) -> Size<u32> {
+    svg.rasterize_size
+        .map(|size| {
+            Size::new(
+                (size.width * scale).ceil() as u32,
+                (size.height * scale).ceil() as u32,
+            )
+        })
+        .unwrap_or_else(|| Size::new(bounds.width as u32, bounds.height as u32))
 }
 
 #[cfg(test)]
