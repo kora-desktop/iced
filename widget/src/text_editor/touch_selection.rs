@@ -84,6 +84,21 @@ pub(crate) enum Aim {
     Outside(Point),
 }
 
+/// Whether the platform draws the caret and the selection of the focused field, which then draws
+/// none: iOS's follow the space bar and the magnifier, and it draws them in any case.
+pub(crate) fn platform_draws() -> bool {
+    SYSTEM || input_method::platform_selects()
+}
+
+/// The colour of a field's caret and selection where the platform draws them: its `caret`'s own,
+/// or that of its `selection` without the transparency, which the platform adds.
+pub(crate) fn tint(caret: Option<Color>, selection: Color) -> Color {
+    caret.unwrap_or(Color {
+        a: 1.0,
+        ..selection
+    })
+}
+
 /// How long a finger must stay still to select the word under it.
 pub const LONG_PRESS: Duration = Duration::from_millis(500);
 
@@ -286,10 +301,15 @@ impl Touch {
         self.faded = 0.0;
     }
 
-    /// When the caret's handle next needs a redraw, to fade out or to go: the
-    /// time it has been idle for [`CARET_IDLE`], then each frame of the fade.
-    /// Nothing once the handle is hidden or while it is not due to fade.
+    /// When the next redraw is due: when a finger that is down has been held for long enough, or
+    /// the caret's handle fades out or goes, which is when it has been idle for [`CARET_IDLE`],
+    /// then each frame of the fade. Nothing once the handle is hidden or while it is not due to
+    /// fade.
     pub fn wake(&self, now: Instant) -> Option<RedrawRequest> {
+        if let Phase::Pressed { since, .. } = self.phase {
+            let held = since + LONG_PRESS;
+            return (now < held).then_some(RedrawRequest::At(held));
+        }
         let since = self.idle_since()?;
         let deadline = since + CARET_IDLE;
         Some(if now < deadline {
@@ -411,6 +431,26 @@ impl Touch {
                 self.caret_only = false;
                 self.faded = 0.0;
                 Outcome::SelectWord(from)
+            }
+            _ => Outcome::None,
+        }
+    }
+
+    /// [`Self::tick`] for a field that is `focused` or not. Where the platform selects text, it
+    /// does so only in the focused field: a hold on another one focuses it.
+    pub(crate) fn held(&mut self, now: Instant, focused: bool) -> Outcome {
+        if SYSTEM {
+            self.focus_held(now, focused)
+        } else {
+            self.tick(now)
+        }
+    }
+
+    fn focus_held(&mut self, now: Instant, focused: bool) -> Outcome {
+        match self.phase {
+            Phase::Pressed { from, since, .. } if !focused && now >= since + LONG_PRESS => {
+                self.phase = Phase::Idle;
+                Outcome::Click(from)
             }
             _ => Outcome::None,
         }
@@ -1021,6 +1061,37 @@ mod tests {
         );
         assert!(touch.has_handles());
         assert!(!touch.has_menu());
+    }
+
+    #[test]
+    fn where_the_platform_selects_a_hold_only_focuses() {
+        let at = Point::new(10.0, 5.0);
+        let (mut touch, now) = pressed(at);
+        let early = now + Duration::from_millis(100);
+        assert_eq!(touch.focus_held(early, false), Outcome::None);
+        assert_eq!(
+            touch.focus_held(now + LONG_PRESS, false),
+            Outcome::Click(at)
+        );
+        assert_eq!(touch.lifted(F, now + LONG_PRESS), Outcome::None, "once");
+
+        let (mut touch, now) = pressed(at);
+        assert_eq!(touch.focus_held(now + LONG_PRESS, true), Outcome::None);
+    }
+
+    #[test]
+    fn a_frame_during_a_press_keeps_the_hold_due() {
+        let (touch, now) = pressed(Point::new(10.0, 5.0));
+        let due = Some(RedrawRequest::At(now + LONG_PRESS));
+        assert_eq!(touch.wake(now + Duration::from_millis(100)), due);
+        assert_eq!(touch.wake(now + LONG_PRESS), None);
+    }
+
+    #[test]
+    fn the_platform_draws_in_the_fields_colours() {
+        let selection = Color::from_rgba(0.1, 0.2, 0.9, 0.3);
+        assert_eq!(tint(None, selection), Color::from_rgb(0.1, 0.2, 0.9));
+        assert_eq!(tint(Some(Color::WHITE), selection), Color::WHITE);
     }
 
     #[test]
