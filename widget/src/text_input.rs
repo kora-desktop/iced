@@ -574,6 +574,7 @@ where
             preedit: state.preedit.as_ref().map(input_method::Preedit::as_ref),
             surrounding: (!self.is_secure || touch_selection::SYSTEM).then(|| {
                 input_method::Surrounding {
+                    history: state.history(),
                     layout: touch_selection::SYSTEM
                         .then(|| text_layout(state, value, text_bounds, alignment_offset)),
                     ..surrounding(value, &state.cursor)
@@ -1146,6 +1147,8 @@ where
         if self.on_input.is_none() {
             state.is_pasting = None;
         }
+
+        state.keep_history_of(&self.value);
     }
 
     fn size(&self) -> Size<Length> {
@@ -1289,7 +1292,9 @@ where
             state::<Renderer>(tree).touch.hide();
         }
 
-        let update_cache = |state, value| {
+        // Called after each edit.
+        let update_cache = |state: &mut State<Renderer::Paragraph>, value: &Value| {
+            state.edited = Some((value.clone(), true));
             replace_paragraph(
                 renderer,
                 state,
@@ -1588,109 +1593,25 @@ where
                             shell.capture_event();
                             return;
                         }
-                        Some('z') if is_editing_shortcut(modifiers) => {
-                            // Undo
-                            let Some(on_input) = &self.on_input else {
-                                return;
-                            };
-
-                            // Commit any pending edit before undo
-                            commit_pending_impl(
-                                &mut state.pending_entry,
-                                &mut state.pending_edit_kind,
-                                &mut state.undo_stack,
-                            );
-
-                            if let Some(entry) = state.undo_stack.pop() {
-                                // Save current state to redo stack
-                                state.redo_stack.push(HistoryEntry {
-                                    value: self.value.clone(),
-                                    cursor: state.cursor,
-                                });
-
-                                // Restore previous state
-                                self.value = entry.value;
-                                state.cursor = entry.cursor;
-
-                                let message = (on_input)(self.value.to_string());
-                                shell.publish(message);
-                                shell.capture_event();
-
-                                focus.updated_at = Instant::now();
-                                update_cache(state, &self.value);
-                            }
-                            return;
-                        }
-                        Some('z')
-                            if state.keyboard_modifiers.command()
-                                && state.keyboard_modifiers.shift() =>
-                        {
-                            // Redo (Ctrl+Shift+Z)
-                            let Some(on_input) = &self.on_input else {
-                                return;
-                            };
-
-                            // Commit any pending edit before redo
-                            commit_pending_impl(
-                                &mut state.pending_entry,
-                                &mut state.pending_edit_kind,
-                                &mut state.undo_stack,
-                            );
-
-                            if let Some(entry) = state.redo_stack.pop() {
-                                // Save current state to undo stack
-                                state.undo_stack.push(HistoryEntry {
-                                    value: self.value.clone(),
-                                    cursor: state.cursor,
-                                });
-
-                                // Restore redo state
-                                self.value = entry.value;
-                                state.cursor = entry.cursor;
-
-                                let message = (on_input)(self.value.to_string());
-                                shell.publish(message);
-                                shell.capture_event();
-
-                                focus.updated_at = Instant::now();
-                                update_cache(state, &self.value);
-                            }
-                            return;
-                        }
-                        Some('y') if is_editing_shortcut(modifiers) => {
-                            // Redo (Ctrl+Y)
-                            let Some(on_input) = &self.on_input else {
-                                return;
-                            };
-
-                            // Commit any pending edit before redo
-                            commit_pending_impl(
-                                &mut state.pending_entry,
-                                &mut state.pending_edit_kind,
-                                &mut state.undo_stack,
-                            );
-
-                            if let Some(entry) = state.redo_stack.pop() {
-                                // Save current state to undo stack
-                                state.undo_stack.push(HistoryEntry {
-                                    value: self.value.clone(),
-                                    cursor: state.cursor,
-                                });
-
-                                // Restore redo state
-                                self.value = entry.value;
-                                state.cursor = entry.cursor;
-
-                                let message = (on_input)(self.value.to_string());
-                                shell.publish(message);
-                                shell.capture_event();
-
-                                focus.updated_at = Instant::now();
-                                update_cache(state, &self.value);
-                            }
-                            return;
-                        }
                         _ => {}
+                    }
+
+                    if let Some(step) = Step::asked(key, *physical_key, modifiers) {
+                        let Some(on_input) = &self.on_input else {
+                            return;
+                        };
+
+                        if let Some(value) = state.step(step, &self.value) {
+                            self.value = value;
+                            shell.publish((on_input)(self.value.to_string()));
+                            shell.capture_event();
+
+                            if let Some(focus) = &mut state.is_focused {
+                                focus.updated_at = Instant::now();
+                            }
+                            update_cache(state, &self.value);
+                        }
+                        return;
                     }
 
                     if let Some(text) = text {
@@ -2376,6 +2297,35 @@ pub(crate) fn publish_primary(
 /// Debounce timeout for grouping edits - if user pauses longer than this, start new undo group
 const UNDO_DEBOUNCE_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// A step in the history of a [`TextInput`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Undo,
+    Redo,
+}
+
+impl Step {
+    /// The step a key asks for, if any.
+    fn asked(
+        key: &keyboard::Key,
+        physical_key: keyboard::key::Physical,
+        modifiers: keyboard::Modifiers,
+    ) -> Option<Self> {
+        match key {
+            keyboard::Key::Named(key::Named::Undo) => return Some(Self::Undo),
+            keyboard::Key::Named(key::Named::Redo) => return Some(Self::Redo),
+            _ => {}
+        }
+
+        match key.to_latin(physical_key)? {
+            'z' if is_editing_shortcut(modifiers) => Some(Self::Undo),
+            'z' if modifiers.command() && modifiers.shift() => Some(Self::Redo),
+            'y' if is_editing_shortcut(modifiers) => Some(Self::Redo),
+            _ => None,
+        }
+    }
+}
+
 /// The state of a [`TextInput`].
 #[derive(Debug, Default, Clone)]
 pub struct State<P: text::Paragraph> {
@@ -2397,6 +2347,8 @@ pub struct State<P: text::Paragraph> {
     pending_edit_kind: Option<EditKind>,
     /// Timestamp of last edit for time-based debouncing
     last_edit_at: Option<Instant>,
+    /// The value the last edit led to, and whether the application has yet to show it.
+    edited: Option<(Value, bool)>,
     /// Set by [`operation::Focusable::press`] when a gamepad Confirm reaches
     /// this field; consumed in the next `update()` to publish `on_press`.
     press_pending: bool,
@@ -2504,6 +2456,67 @@ impl<P: text::Paragraph> State<P> {
     /// Selects the given range of the content of the [`TextInput`].
     pub fn select_range(&mut self, start: usize, end: usize) {
         self.cursor.select_range(start, end);
+    }
+}
+
+impl<P: text::Paragraph> State<P> {
+    fn history(&self) -> input_method::History {
+        input_method::History {
+            undo: !self.undo_stack.is_empty() || self.pending_entry.is_some(),
+            redo: !self.redo_stack.is_empty(),
+        }
+    }
+
+    /// Takes a step in the history from `value`, and returns the value it leads to.
+    fn step(&mut self, step: Step, value: &Value) -> Option<Value> {
+        commit_pending_impl(
+            &mut self.pending_entry,
+            &mut self.pending_edit_kind,
+            &mut self.undo_stack,
+        );
+
+        let (from, to) = match step {
+            Step::Undo => (&mut self.undo_stack, &mut self.redo_stack),
+            Step::Redo => (&mut self.redo_stack, &mut self.undo_stack),
+        };
+        let entry = from.pop()?;
+
+        to.push(HistoryEntry {
+            value: value.clone(),
+            cursor: self.cursor,
+        });
+        self.cursor = entry.cursor;
+
+        Some(entry.value)
+    }
+
+    /// Forgets the history when the application emptied the input, as it does with a message
+    /// it sent, or put another text in it. `value` is the one it shows now.
+    fn keep_history_of(&mut self, value: &Value) {
+        let Some((edited, due)) = &mut self.edited else {
+            return;
+        };
+
+        if edited == value {
+            *due = false;
+            return;
+        }
+
+        if !value.is_empty() && *due {
+            // Its answer to the edit: the text before it, for now, or another form of the text.
+            let before = self.pending_entry.as_ref().or(self.undo_stack.last());
+
+            if before.is_none_or(|before| before.value != *value) {
+                self.edited = Some((value.clone(), false));
+            }
+            return;
+        }
+
+        self.edited = None;
+        self.pending_entry = None;
+        self.pending_edit_kind = None;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
     }
 }
 
@@ -2646,7 +2659,7 @@ fn surrounding(value: &Value, cursor: &Cursor) -> input_method::Surrounding {
         text: value.to_string(),
         cursor: value.byte_offset(caret),
         anchor: value.byte_offset(anchor),
-        layout: None,
+        ..input_method::Surrounding::default()
     }
 }
 
