@@ -2,8 +2,12 @@
 use crate::cached_draw::Cached;
 use crate::core::{Point, Rectangle, Size, Transformation, border};
 use crate::graphics::mesh;
+use crate::graphics::opacity::Region;
 use crate::layer::Layer;
 use crate::{image, quad, text, triangle};
+
+/// How far past what a group draws its composited edge can reach, in physical pixels.
+const GROUP_EDGE: f32 = 2.0;
 
 /// A layer as the last frame drew it, kept to compare the next frame's with.
 #[derive(Debug)]
@@ -13,13 +17,27 @@ pub struct Shot {
     quads: quad::Batch,
     overlay_quads: quad::Batch,
     text: Vec<TextShot>,
-    /// Where its images drew. An image can look different with the same primitive, once
-    /// its upload lands or it is uploaded at another size, so they are not compared.
-    images: Vec<Rectangle>,
+    images: Vec<ImageShot>,
     meshes: Vec<MeshShot>,
     cached: Option<Cached>,
     /// Around everything it draws, inside its bounds.
     pub reach: Option<Rectangle>,
+}
+
+/// An image and what it was drawn with. The same one can look different, once its upload lands
+/// or it is uploaded at another size.
+#[derive(Debug)]
+struct ImageShot {
+    image: image::Image,
+    area: Rectangle,
+    /// What the cache held for it; `None` while its pixels are still to come.
+    drawn: Option<usize>,
+}
+
+impl ImageShot {
+    fn same(&self, other: &Self) -> bool {
+        self.drawn.is_some() && self.drawn == other.drawn && self.image == other.image
+    }
 }
 
 /// A text item and, for each of its texts, where its glyphs are drawn.
@@ -98,12 +116,13 @@ impl MeshShot {
 
 impl Shot {
     /// What `layer` draws at `scale_factor`, its texts measured by `state` where they are not
-    /// those of `previous`.
+    /// those of `previous`. `drawn` tells what the cache holds for an image.
     pub fn of(
         layer: &Layer,
         previous: Option<&Self>,
         state: &mut text::State,
         scale_factor: f32,
+        drawn: impl Fn(&image::Image) -> Option<usize>,
     ) -> Self {
         let text = layer
             .text
@@ -122,7 +141,17 @@ impl Shot {
             quads: layer.quads.clone(),
             overlay_quads: layer.overlay_quads.clone(),
             text,
-            images: layer.images.iter().filter_map(image_area).collect(),
+            images: layer
+                .images
+                .iter()
+                .filter_map(|image| {
+                    Some(ImageShot {
+                        area: image_area(image)?,
+                        drawn: drawn(image),
+                        image: image.clone(),
+                    })
+                })
+                .collect(),
             meshes: layer.triangles.iter().map(MeshShot::of).collect(),
             cached: layer.cached.clone(),
         };
@@ -139,9 +168,19 @@ impl Shot {
             .areas()
             .chain(self.overlay_quads.areas())
             .chain(self.text.iter().flat_map(TextShot::drawn))
-            .chain(self.images.iter().copied())
+            .chain(self.images.iter().map(|image| image.area))
             .chain(self.meshes.iter().filter_map(MeshShot::area))
             .chain(self.cached.as_ref().map(Cached::area))
+    }
+
+    /// Forgets what its images were drawn with where the cache holds something else by now, so
+    /// that the next frame draws them again.
+    pub fn settle(&mut self, drawn: impl Fn(&image::Image) -> Option<usize>) {
+        for image in &mut self.images {
+            if image.drawn != drawn(&image.image) {
+                image.drawn = None;
+            }
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -270,8 +309,15 @@ fn layer(previous: &Shot, current: &Shot, damage: &mut Vec<Rectangle>) {
         }
     }
 
-    changed.extend(&previous.images);
-    changed.extend(&current.images);
+    for index in 0..previous.images.len().max(current.images.len()) {
+        let (before, image) = (previous.images.get(index), current.images.get(index));
+        if !before
+            .zip(image)
+            .is_some_and(|(before, image)| before.same(image))
+        {
+            changed.extend(before.into_iter().chain(image).map(|image| image.area));
+        }
+    }
 
     for index in 0..previous.meshes.len().max(current.meshes.len()) {
         let (before, mesh) = (previous.meshes.get(index), current.meshes.get(index));
@@ -477,4 +523,23 @@ pub struct Key {
 pub struct History {
     pub key: Key,
     pub layers: Vec<Shot>,
+    pub groups: Vec<Region>,
+}
+
+/// Whether the opacity groups look as they did in the last frame, and none of them reaches into
+/// `union`, in physical pixels: their pixels can stay. A changed one is composited again, and
+/// only a frame drawn whole does that. `reach` is where each layer draws, in physical pixels.
+pub fn groups_stay(
+    previous: &[Region],
+    current: &[Region],
+    reach: impl Fn(usize) -> Option<Rectangle>,
+    union: Rectangle,
+) -> bool {
+    let stays = |group: &Region| {
+        group.start > 0
+            && (group.start..group.end)
+                .filter_map(&reach)
+                .all(|reach| !reach.expand(GROUP_EDGE).intersects(&union))
+    };
+    previous == current && (union.area() <= 0.0 || current.iter().all(stays))
 }
