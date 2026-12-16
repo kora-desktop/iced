@@ -40,7 +40,7 @@ pub struct BackdropBlur {
 }
 
 /// A backdrop blur region with layer indices for tracking which layers to render.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BlurRegion {
     /// The blur configuration
     pub blur: BackdropBlur,
@@ -1232,7 +1232,7 @@ impl Pipeline {
 }
 
 /// Represents content that should be rendered after blur effects.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PostBlurContent {
     /// The bounds of this post-blur layer
     pub bounds: Rectangle,
@@ -1240,6 +1240,36 @@ pub struct PostBlurContent {
     pub start_layer: usize,
     /// The layer index where this content ends (exclusive)
     pub end_layer: Option<usize>,
+}
+
+/// The glass of a frame: what it blurs, and the layers drawn over that.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Glass {
+    pub regions: Vec<BlurRegion>,
+    pub content: Vec<PostBlurContent>,
+}
+
+impl Glass {
+    /// Whether drawing `part` again, in physical pixels, changes what a blur reads or what is
+    /// drawn over one. `levels` is how often a blur halves what it reads, and `reach` where a
+    /// layer draws, in physical pixels.
+    pub fn is_reached(
+        &self,
+        part: Rectangle,
+        viewport: &Viewport,
+        levels: impl Fn(&BackdropBlur) -> usize,
+        reach: impl Fn(usize) -> Option<Rectangle>,
+        layers: usize,
+    ) -> bool {
+        self.regions.iter().any(|region| {
+            reads(&region.blur, levels(&region.blur), viewport)
+                .is_some_and(|strip| Rectangle::<f32>::from(strip).intersects(&part))
+        }) || self.content.iter().any(|content| {
+            (content.start_layer..content.end_layer.unwrap_or(layers))
+                .filter_map(&reach)
+                .any(|reach| reach.intersects(&part))
+        })
+    }
 }
 
 /// State for managing blur rendering.
@@ -1285,6 +1315,14 @@ impl State {
     /// Takes all pending regions, clearing the state.
     pub fn take_regions(&mut self) -> Vec<BlurRegion> {
         std::mem::take(&mut self.regions)
+    }
+
+    /// The pending blur regions, and the content that goes over them.
+    pub fn glass(&self) -> Glass {
+        Glass {
+            regions: self.regions.clone(),
+            content: self.post_blur_content.clone(),
+        }
     }
 
     /// Returns true if there are pending blur regions.

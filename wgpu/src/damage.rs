@@ -544,6 +544,10 @@ pub struct History {
     pub key: Key,
     pub layers: Vec<Shot>,
     pub groups: Vec<Region>,
+    pub glass: crate::blur::Glass,
+    /// Whether the kept texture holds the frame. One with glass that still moves is drawn
+    /// straight to the window, which saves copying it there.
+    pub held: bool,
 }
 
 /// Whether the opacity groups look as they did in the last frame, and none of them reaches into

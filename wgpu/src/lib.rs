@@ -505,9 +505,10 @@ impl Renderer {
 
         // A frame kept for the next one is drawn into the kept texture, and copied onto
         // the window's.
-        let window = (keep == Some(damage::Target::Window) && self.history.is_some())
-            .then(|| self.kept.clone())
-            .flatten();
+        let window = (keep == Some(damage::Target::Window)
+            && self.history.as_ref().is_some_and(|history| history.held))
+        .then(|| self.kept.clone())
+        .flatten();
         let window_view = window
             .as_ref()
             .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()));
@@ -955,12 +956,13 @@ impl Renderer {
         // transform did not: opacity was scaled per primitive then, and
         // everything that went through layer indices had quietly stopped
         // applying.
-        let effects = self.blur_state.has_post_blur_content()
-            || self.blur_state.has_regions()
-            || self.cached_scale_state.tracks_layers()
+        let effects = self.cached_scale_state.tracks_layers()
             || self.cached_draw_state.tracks_layers()
             || self.gradient_fade.tracks_layers();
-        let tracks_layers = effects || self.groups.tracks_layers();
+        let tracks_layers = effects
+            || self.blur_state.has_post_blur_content()
+            || self.blur_state.has_regions()
+            || self.groups.tracks_layers();
         log::trace!(
             "PREPARE: tracks_layers={}, post_blur_content={}, blur_regions={}, cached_scale={}, \
              cached_draw={}, gradient_fade={}",
@@ -1006,6 +1008,7 @@ impl Renderer {
                         self.parts = parts;
                         // None of them is in the parts.
                         self.groups.clear();
+                        self.blur_state.clear();
                     }
                     None => self.parts.clear(),
                 }
@@ -1309,6 +1312,24 @@ impl Renderer {
             Some(parts)
         });
 
+        // What a blur reads, and what goes over it, cannot be drawn in part.
+        let glass = self.blur_state.glass();
+        let parts = parts.filter(|parts| {
+            previous.as_ref().is_some_and(|last| last.glass == glass)
+                && !parts.iter().any(|part| {
+                    glass.is_reached(
+                        *part,
+                        viewport,
+                        |blur| self.blur_levels(blur, viewport),
+                        |layer| Some(shots.get(layer)?.reach? * scale_factor),
+                        shots.len(),
+                    )
+                })
+        });
+        let held =
+            target == damage::Target::Offscreen || glass.regions.is_empty() || parts.is_some();
+        let parts = parts.filter(|_| previous.as_ref().is_some_and(|last| last.held));
+
         self.reach = shots
             .iter()
             .map(|shot| shot.reach.map(|reach| reach * scale_factor))
@@ -1317,6 +1338,8 @@ impl Renderer {
             key,
             layers: shots,
             groups: self.groups.regions().to_vec(),
+            glass,
+            held,
         });
         if parts.is_some()
             && let Some(first) = self.layers.as_mut_slice().first_mut()
