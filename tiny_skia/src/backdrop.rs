@@ -131,7 +131,7 @@ pub fn draw(
 }
 
 /// A pixel with `filtered` in place of as much of it as `weight` says.
-pub fn mix(
+fn mix(
     pixel: tiny_skia::PremultipliedColorU8,
     filtered: Pixel,
     weight: f32,

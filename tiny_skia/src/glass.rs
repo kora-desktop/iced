@@ -151,7 +151,7 @@ fn look<'a>(
     }
 }
 
-/// Puts the filtered pixels where the glass is, in place of what is there.
+/// Puts the filtered pixels where the glass is, over what is there.
 fn put(
     target: &mut tiny_skia::PixmapMut<'_>,
     clip: &mut Clip<'_>,
@@ -203,7 +203,7 @@ fn put(
         None => clip.rectangle(area),
     };
     let mask = mask.data();
-    let target = target.pixels_mut();
+    let target = target.data_mut();
     let width = size.width as usize;
     let columns = area.x.floor() as usize..(area.x + area.width).ceil() as usize;
     for y in area.y.floor() as usize..(area.y + area.height).ceil() as usize {
@@ -212,7 +212,8 @@ fn put(
             let from = (y - top as usize) * width + x - left as usize;
             let weight = f32::from(shape.data()[from]) * f32::from(mask[at]) / (255.0 * 255.0);
             if weight > 0.0 {
-                target[at] = crate::backdrop::mix(target[at], filtered[from], weight);
+                let color = filtered[from].map(|value| value * weight);
+                crate::group::over(&mut target[at * 4..][..4], color);
             }
         }
     }

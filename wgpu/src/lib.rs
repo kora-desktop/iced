@@ -2447,7 +2447,7 @@ impl Renderer {
         regions: &[blur::BlurRegion],
         post_blur_content: &[blur::PostBlurContent],
     ) {
-        debug_assert!(regions.len() > 1);
+        debug_assert!(!regions.is_empty());
 
         let physical_size = viewport.physical_size();
         let layer_count = self.layers.as_slice().len();

@@ -534,7 +534,6 @@ impl Uniforms {
 #[derive(Debug, Clone)]
 pub struct Pipeline {
     look: wgpu::RenderPipeline,
-    cut: wgpu::RenderPipeline,
     fill: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -612,23 +611,11 @@ impl Pipeline {
                 cache: crate::pipeline_cache::get(device).as_ref(),
             })
         };
-        let both = |src_factor, dst_factor| {
-            let component = wgpu::BlendComponent {
-                src_factor,
-                dst_factor,
-                operation: wgpu::BlendOperation::Add,
-            };
-            wgpu::BlendState {
-                color: component,
-                alpha: component,
-            }
-        };
-        use wgpu::BlendFactor::{One, OneMinusSrcAlpha, Zero};
+        let over = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
 
         Self {
-            look: pipeline("fs_look", both(One, OneMinusSrcAlpha)),
-            cut: pipeline("fs_cut", both(Zero, OneMinusSrcAlpha)),
-            fill: pipeline("fs_fill", both(One, One)),
+            look: pipeline("fs_look", over),
+            fill: pipeline("fs_fill", over),
             layout,
             sampler,
         }
@@ -694,7 +681,7 @@ impl Pipeline {
         pass.draw(0..3, 0..1);
     }
 
-    /// Puts the filtered `source` where the glass is, in place of what `pass` drew there,
+    /// Puts the filtered `source` where the glass is, over what `pass` drew there,
     /// within `scissor`.
     pub fn put(
         &self,
@@ -743,10 +730,8 @@ impl Pipeline {
         let bindings = self.bind(compositor.device, source, &uniforms);
         pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
         pass.set_bind_group(0, &bindings, &[]);
-        for pipeline in [&self.cut, &self.fill] {
-            pass.set_pipeline(pipeline);
-            pass.draw(0..3, 0..1);
-        }
+        pass.set_pipeline(&self.fill);
+        pass.draw(0..3, 0..1);
     }
 }
 
