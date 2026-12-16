@@ -93,6 +93,9 @@ impl Shelves {
 
 pub type Batch = Vec<Item>;
 
+/// The steps a pixel has where the rasterizer puts corners.
+const SUBPIXELS: f32 = 256.0;
+
 #[derive(Debug)]
 pub enum Item {
     Group {
@@ -141,6 +144,7 @@ impl Storage {
         staged: &mut Staged,
         cache: &mesh::Cache,
         new_transformation: Transformation,
+        grid: [f32; 2],
     ) {
         match self.uploads.entry(cache.id()) {
             hash_map::Entry::Occupied(entry) => {
@@ -151,7 +155,12 @@ impl Storage {
                         || upload.transformation != new_transformation)
                 {
                     upload.layer.draws.clear();
-                    staged.stage(&mut upload.layer.draws, cache.batch(), new_transformation);
+                    staged.stage(
+                        &mut upload.layer.draws,
+                        cache.batch(),
+                        new_transformation,
+                        grid,
+                    );
                     upload
                         .layer
                         .upload(device, encoder, belt, solid, gradient, staged);
@@ -164,7 +173,7 @@ impl Storage {
             hash_map::Entry::Vacant(entry) => {
                 let mut layer = Layer::new(device, solid, gradient);
 
-                staged.stage(&mut layer.draws, cache.batch(), new_transformation);
+                staged.stage(&mut layer.draws, cache.batch(), new_transformation, grid);
                 layer.upload(device, encoder, belt, solid, gradient, staged);
 
                 let _ = entry.insert(Upload {
@@ -267,12 +276,17 @@ impl State {
         target_size: Size<u32>,
     ) {
         self.frame = target_size;
-        let projection =
-            if let Some((state, pipeline)) = self.msaa.as_mut().zip(pipeline.msaa.as_ref()) {
-                state.prepare(device, encoder, belt, pipeline, target_size) * scale
-            } else {
-                Transformation::orthographic(target_size.width, target_size.height) * scale
-            };
+        let (projection, page) = if let Some((state, pipeline)) =
+            self.msaa.as_mut().zip(pipeline.msaa.as_ref())
+        {
+            let projection = state.prepare(device, encoder, belt, pipeline, target_size);
+            (projection, pipeline.size())
+        } else {
+            let projection = Transformation::orthographic(target_size.width, target_size.height);
+            (projection, target_size)
+        };
+        let projection = projection * scale;
+        let grid = [page.width, page.height].map(|pixels| pixels as f32 / 2.0 * SUBPIXELS);
 
         let _ = self
             .starts
@@ -290,7 +304,7 @@ impl State {
 
                     self.groups.push(fresh.draws.len());
                     self.staged
-                        .stage(&mut fresh.draws, meshes, projection * *transformation);
+                        .stage(&mut fresh.draws, meshes, projection * *transformation, grid);
                 }
                 Item::Cached {
                     transformation,
@@ -305,6 +319,7 @@ impl State {
                         &mut self.cached,
                         cache,
                         projection * *transformation,
+                        grid,
                     );
                 }
             }
@@ -952,7 +967,13 @@ impl Staged {
     }
 
     /// Adds `meshes`, and where each one goes to `draws`.
-    fn stage(&mut self, draws: &mut Vec<Draw>, meshes: &[Mesh], transformation: Transformation) {
+    fn stage(
+        &mut self,
+        draws: &mut Vec<Draw>,
+        meshes: &[Mesh],
+        transformation: Transformation,
+        grid: [f32; 2],
+    ) {
         for mesh in meshes {
             let clip_bounds = mesh.clip_bounds() * transformation;
             let snap_distance = clip_bounds
@@ -993,7 +1014,7 @@ impl Staged {
             };
 
             // Most meshes of a canvas are placed alike.
-            let transform = Uniforms::new(transform);
+            let transform = Uniforms::new(transform, grid);
             if uniforms
                 .last()
                 .is_none_or(|last| last.transform != transform.transform)
@@ -1223,16 +1244,19 @@ fn multisample_state(antialiasing: Option<Antialiasing>) -> wgpu::MultisampleSta
 #[repr(C)]
 pub struct Uniforms {
     transform: [f32; 16],
+    /// How many steps of the rasterizer's grid half of the page has.
+    grid: [f32; 2],
     /// Uniform values must be 256-aligned;
     /// see: [`wgpu::Limits`] `min_uniform_buffer_offset_alignment`.
-    _padding: [f32; 48],
+    _padding: [f32; 46],
 }
 
 impl Uniforms {
-    pub fn new(transform: Transformation) -> Self {
+    pub fn new(transform: Transformation, grid: [f32; 2]) -> Self {
         Self {
             transform: transform.into(),
-            _padding: [0.0; 48],
+            grid,
+            _padding: [0.0; 46],
         }
     }
 

@@ -911,6 +911,60 @@ mod meshes {
         }
     }
 
+    /// The rasterizer puts corners on a grid, and a shape drawn elsewhere on a page must not round
+    /// to another step of it than in its place.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn a_shape_moved_on_its_page_covers_the_same_samples() {
+        let size = Size::new(1600, 900);
+        let whole = Rectangle::with_size(Size::new(1600.0, 900.0));
+        let scene = |moves: bool| {
+            let mut renderer = renderer(false);
+            renderer.reset(whole);
+            quad(&mut renderer, whole, 0.0, Color::BLACK);
+            // Two over each other in each cell, anywhere between the pixels.
+            for index in 0..2400_u16 {
+                let (column, row) = (index / 2 % 40, index / 80);
+                let part = |step: f32| (f32::from(index) * step).fract();
+                let bounds = Rectangle::new(
+                    [
+                        f32::from(column) * 40.0 + 8.0 * part(0.618),
+                        f32::from(row) * 30.0 + 6.0 * part(0.414),
+                    ]
+                    .into(),
+                    Size::new(24.0 + 6.0 * part(0.732), 18.0 + 4.0 * part(0.236)),
+                );
+                renderer.with_layer(whole, |renderer| {
+                    let dot = Rectangle::new(bounds.center(), Size::new(1.0, 1.0));
+                    quad(renderer, dot, 0.0, Color::WHITE);
+                    wedge(renderer, bounds, shade(index.into()));
+                });
+            }
+            // Only a frame that is never drawn in part moves shapes.
+            if moves {
+                let corner = Rectangle::with_size(Size::new(8.0, 8.0));
+                renderer.with_opacity(corner, 0.5, |renderer| {
+                    quad(renderer, corner, 0.0, Color::WHITE);
+                    quad(renderer, corner, 2.0, Color::BLACK);
+                });
+            }
+            let viewport = Viewport::with_physical_size(size, 1.0);
+            let pixels = renderer.screenshot(&viewport, Color::WHITE);
+            assert_eq!(renderer.triangle.moved > 1000, moves);
+            pixels
+        };
+        let (stays, moved) = (scene(false), scene(true));
+
+        // Past the rows the group is in.
+        let first = 8 * size.width as usize * 4;
+        let apart = stays[first..]
+            .chunks_exact(4)
+            .zip(moved[first..].chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(apart, 0, "pixels differ");
+    }
+
     /// The pile again, every shape blurred on its own, as a canvas's filter does.
     #[cfg(feature = "css")]
     fn blurred_pile(renderer: &mut Renderer) {
