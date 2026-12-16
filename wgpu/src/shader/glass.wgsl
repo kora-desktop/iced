@@ -83,14 +83,7 @@ fn fs_look(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     return select(vec4<f32>(0.0), sampled(pixel), held) * clip_at(position.xy);
 }
 
-// The room the glass takes from what is there.
-@fragment
-fn fs_cut(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let at = glass_at(position.xy);
-    return vec4<f32>(coverage(at, u.shape, u.shape_radii, u.source[0].w) * clip_at(position.xy));
-}
-
-// The glass, in that room.
+// The glass, over what is there.
 @fragment
 fn fs_fill(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let at = glass_at(position.xy);
