@@ -31,6 +31,7 @@ mod vector;
 
 #[cfg(feature = "geometry")]
 pub mod geometry;
+mod glass;
 
 use iced_debug as debug;
 pub use iced_graphics as graphics;
@@ -199,6 +200,42 @@ impl Renderer {
     }
 }
 
+/// Keeps the picture of a group with each of its layers, so damage tracking sees it change.
+fn keep_picture(
+    layers: &mut [Layer],
+    region: graphics::opacity::Region,
+    picture: &graphics::group::Picture,
+) {
+    let end = region.end.min(layers.len());
+    for layer in &mut layers[region.start.min(end)..end] {
+        if let Some(pictures) = layer.pictures.get_mut() {
+            pictures.push(picture.clone());
+        }
+    }
+}
+
+/// The parts to draw for `damage`: glass is drawn again whole when something under it is,
+/// since every pixel of it can show that.
+fn with_glass(layers: &[Layer], mut damage: Vec<Rectangle>) -> Vec<Rectangle> {
+    let glass: Vec<_> = layers.iter().filter_map(Layer::glass_area).collect();
+    if glass.is_empty() {
+        return damage;
+    }
+    for part in &mut damage {
+        loop {
+            let grown = glass
+                .iter()
+                .filter(|glass| glass.intersects(&part.expand(1.0)))
+                .fold(*part, |part, glass| part.union(glass));
+            if grown == *part {
+                break;
+            }
+            *part = grown;
+        }
+    }
+    damage
+}
+
 /// Draws `layers` onto `pixels`, within `damage`.
 #[allow(clippy::too_many_arguments)]
 fn draw_layers(
@@ -241,6 +278,7 @@ fn draw_layers(
                     .all(|layer| warp::drawable(layer, flat))
             },
             |_| false,
+            false,
         );
         let mut direct = vec![None; pictures.len()];
         for (region, found) in groups.regions().iter().zip(found) {
@@ -357,7 +395,11 @@ fn draw_layers(
                     )
                 };
 
-                if let Some(area) = area {
+                // Glass draws nothing on a canvas of its own.
+                let glass = region
+                    .picture()
+                    .is_some_and(|at| pictures[at].glass.is_some());
+                if let Some(area) = area.filter(|_| !glass) {
                     clear(&mut canvases.get_mut(depth).pixmap.as_mut(), area);
                 }
                 open.push(OpenGroup {
@@ -439,6 +481,23 @@ fn draw_layers(
                     continue;
                 }
                 let below = open.last().map_or(damage_bounds, |group| group.damage);
+                if let Some(picture) = group.region.picture()
+                    && pictures[picture].glass.is_some()
+                {
+                    glass::draw(
+                        canvases,
+                        pixels,
+                        &mut clip_mask,
+                        &pictures[picture],
+                        &open
+                            .iter()
+                            .map(|group| group.region.picture().map(|at| &pictures[at]))
+                            .collect::<Vec<_>>(),
+                        scale_factor,
+                        below,
+                    );
+                    continue;
+                }
                 let outline = group.region.picture().and_then(|_| {
                     outline(
                         layers,
@@ -546,7 +605,6 @@ fn draw_layer(
         backdrop::draw(
             pixels,
             filter,
-            &layer.backdrop_steps,
             *opacity,
             scale_factor,
             layer_bounds,
@@ -1022,34 +1080,17 @@ impl core::Renderer for Renderer {
         border_radius: [f32; 4],
         filters: &[renderer::Filter],
     ) {
-        if self.groups.in_picture() {
-            return;
-        }
-        self.groups.mark_backdrop();
-        let transformation = self.layers.transformation();
-        let scale = transformation.scale_factor();
-        let steps = graphics::filter::steps(filters, scale);
-        if steps.is_empty() {
-            return;
-        }
-        let filter = renderer::BackdropFilter {
-            bounds: graphics::snap_to_pixels(bounds * transformation),
-            radius: 0.0,
-            border_radius: border_radius.map(|radius| radius * scale),
-            fade_direction: 0,
-            fade_start: 1.0,
-            fade_end: 1.0,
-            saturation: 1.0,
-            software: true,
-            snap: true,
-        };
-        self.split_layer();
-        let layer = &mut self.layers.current_mut().0;
-        layer.backdrop = Some((filter, 1.0));
-        layer.backdrop_steps = steps;
-        self.split_layer();
-        self.pending_backdrop = true;
         self.cached.blurs();
+        let scale_factor = self.scale_factor.unwrap_or(1.0);
+        if let Some((region, picture)) = self.groups.draw_glass(
+            &mut self.layers,
+            bounds,
+            border_radius,
+            filters,
+            scale_factor,
+        ) {
+            keep_picture(self.layers.as_mut_slice(), region, picture);
+        }
     }
 
     fn draw_backdrop_blur(
@@ -1277,13 +1318,7 @@ impl core::Renderer for Renderer {
     #[cfg(feature = "css")]
     fn end_group(&mut self) {
         if let Some((region, picture)) = self.groups.end_group(&mut self.layers) {
-            let layers = self.layers.as_mut_slice();
-            let end = region.end.min(layers.len());
-            for layer in &mut layers[region.start.min(end)..end] {
-                if let Some(pictures) = layer.pictures.get_mut() {
-                    pictures.push(picture.clone());
-                }
-            }
+            keep_picture(self.layers.as_mut_slice(), region, picture);
         }
     }
 

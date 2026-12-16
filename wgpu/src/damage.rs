@@ -133,8 +133,12 @@ impl Shot {
         shot
     }
 
+    pub fn bounds(&self) -> Rectangle {
+        self.bounds
+    }
+
     /// Where each thing it holds draws.
-    fn areas(&self) -> impl Iterator<Item = Rectangle> + '_ {
+    pub fn areas(&self) -> impl Iterator<Item = Rectangle> + '_ {
         self.quads
             .areas()
             .chain(self.overlay_quads.areas())
@@ -225,7 +229,7 @@ pub fn diff(previous: &[Shot], current: &[Shot]) -> Vec<Rectangle> {
     let mut damage = Vec::new();
 
     for (previous, current) in previous.iter().zip(current) {
-        layer(previous, current, &mut damage);
+        layer(previous, current, true, &mut damage);
     }
 
     let (fewer, more) = if previous.len() < current.len() {
@@ -243,7 +247,8 @@ pub fn diff(previous: &[Shot], current: &[Shot]) -> Vec<Rectangle> {
     damage
 }
 
-fn layer(previous: &Shot, current: &Shot, damage: &mut Vec<Rectangle>) {
+/// Where one layer differs. Its images do unless what calls this compared them.
+pub fn layer(previous: &Shot, current: &Shot, images: bool, damage: &mut Vec<Rectangle>) {
     if previous.bounds != current.bounds || previous.radius != current.radius {
         damage.extend(
             [previous, current]
@@ -270,8 +275,10 @@ fn layer(previous: &Shot, current: &Shot, damage: &mut Vec<Rectangle>) {
         }
     }
 
-    changed.extend(&previous.images);
-    changed.extend(&current.images);
+    if images {
+        changed.extend(&previous.images);
+        changed.extend(&current.images);
+    }
 
     for index in 0..previous.meshes.len().max(current.meshes.len()) {
         let (before, mesh) = (previous.meshes.get(index), current.meshes.get(index));

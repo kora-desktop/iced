@@ -1,14 +1,12 @@
 //! Ordered, opt-in filtering of the pixels already behind a widget.
 
-use crate::core::{Rectangle, Size, renderer::BackdropFilter};
-use crate::graphics::filter::{self, Step};
+use crate::core::{Rectangle, renderer::BackdropFilter};
 
-type Pixel = [f32; 4];
+pub type Pixel = [f32; 4];
 
 pub fn draw(
     pixels: &mut tiny_skia::PixmapMut<'_>,
     filter: &BackdropFilter,
-    steps: &[Step],
     opacity: f32,
     scale: f32,
     clip: Rectangle,
@@ -68,17 +66,7 @@ pub fn draw(
     let sample_bottom = bottom.saturating_add(padding).min(height);
     let sample_width = sample_right - sample_left;
     let sample_height = sample_bottom - sample_top;
-    let (sample_left, sample_top, sample_width) = if steps.is_empty() {
-        (sample_left, sample_top, sample_width)
-    } else {
-        (left, top, right - left)
-    };
-    let blurred = if !steps.is_empty() {
-        let Some(filtered) = run(pixels, (left, top, right, bottom), steps, scale) else {
-            return;
-        };
-        Some(filtered)
-    } else if radius == 0 {
+    let blurred = if radius == 0 {
         None
     } else {
         let Some(mut source) =
@@ -113,11 +101,7 @@ pub fn draw(
     };
 
     let opacity = opacity.clamp(0.0, 1.0);
-    let saturation = if steps.is_empty() {
-        filter.saturation.max(0.0)
-    } else {
-        1.0
-    };
+    let saturation = filter.saturation.max(0.0);
     for y in top..bottom {
         for x in left..right {
             let index = y * width + x;
@@ -140,65 +124,27 @@ pub fn draw(
                     *channel = (luma + (*channel - luma) * saturation).clamp(0.0, alpha);
                 }
             }
-            let alpha = (original[3] + (filtered[3] - original[3]) * weight).clamp(0.0, 255.0);
-            let color: [u8; 3] = std::array::from_fn(|channel| {
-                (original[channel] + (filtered[channel] - original[channel]) * weight)
-                    .clamp(0.0, alpha)
-                    .round() as u8
-            });
-            pixels.pixels_mut()[index] = tiny_skia::PremultipliedColorU8::from_rgba(
-                color[0],
-                color[1],
-                color[2],
-                alpha.round() as u8,
-            )
-            .unwrap_or(tiny_skia::PremultipliedColorU8::TRANSPARENT);
+            let pixel = &mut pixels.pixels_mut()[index];
+            *pixel = mix(*pixel, filtered, weight);
         }
     }
 }
 
-/// What is behind `left..right` by `top..bottom` through `steps`. As in Firefox, a filter that
-/// reaches past the region finds its edge pixels repeated.
-fn run(
-    pixels: &tiny_skia::PixmapMut<'_>,
-    (left, top, right, bottom): (usize, usize, usize, usize),
-    steps: &[Step],
-    scale: f32,
-) -> Option<Vec<Pixel>> {
-    let (width, height) = (right - left, bottom - top);
-    let pad = (filter::reach(steps) * scale).ceil().clamp(0.0, 4096.0) as usize + 1;
-    let (padded_width, padded_height) = (width + 2 * pad, height + 2 * pad);
-    let mut pixmap = tiny_skia::Pixmap::new(
-        u32::try_from(padded_width).ok()?,
-        u32::try_from(padded_height).ok()?,
-    )?;
-    let stride = pixels.width() as usize;
-    let source = pixels.as_ref().data();
-    for (y, row) in pixmap
-        .data_mut()
-        .chunks_exact_mut(padded_width * 4)
-        .enumerate()
-    {
-        let from_y = top + y.saturating_sub(pad).min(height - 1);
-        for (x, out) in row.chunks_exact_mut(4).enumerate() {
-            let from_x = left + x.saturating_sub(pad).min(width - 1);
-            let at = (from_y * stride + from_x) * 4;
-            out.copy_from_slice(&source[at..at + 4]);
-        }
-    }
-    let size = Size::new(padded_width as u32, padded_height as u32);
-    crate::filter::apply(&mut pixmap, size, steps, scale, None);
-    let mut out = Vec::new();
-    out.try_reserve_exact(width * height).ok()?;
-    for row in pixmap
-        .pixels()
-        .chunks_exact(padded_width)
-        .skip(pad)
-        .take(height)
-    {
-        out.extend(row[pad..pad + width].iter().copied().map(channels));
-    }
-    Some(out)
+/// A pixel with `filtered` in place of as much of it as `weight` says.
+pub fn mix(
+    pixel: tiny_skia::PremultipliedColorU8,
+    filtered: Pixel,
+    weight: f32,
+) -> tiny_skia::PremultipliedColorU8 {
+    let original = channels(pixel);
+    let alpha = (original[3] + (filtered[3] - original[3]) * weight).clamp(0.0, 255.0);
+    let color: [u8; 3] = std::array::from_fn(|channel| {
+        (original[channel] + (filtered[channel] - original[channel]) * weight)
+            .clamp(0.0, alpha)
+            .round() as u8
+    });
+    tiny_skia::PremultipliedColorU8::from_rgba(color[0], color[1], color[2], alpha.round() as u8)
+        .unwrap_or(tiny_skia::PremultipliedColorU8::TRANSPARENT)
 }
 
 fn valid(bounds: Rectangle) -> bool {
@@ -216,7 +162,7 @@ fn valid(bounds: Rectangle) -> bool {
         .all(f32::is_finite)
 }
 
-fn channels(pixel: tiny_skia::PremultipliedColorU8) -> Pixel {
+pub fn channels(pixel: tiny_skia::PremultipliedColorU8) -> Pixel {
     [pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()].map(f32::from)
 }
 
