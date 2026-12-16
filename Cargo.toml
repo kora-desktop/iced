@@ -267,7 +267,7 @@ web-sys = "0.3.69"
 web-time = "1.1"
 wgpu = { git = "https://github.com/kora-desktop/wgpu.git", rev = "ea00735bb0a8a79cb9ea030a9a306ee8483c2c1e", default-features = false, features = ["std", "wgsl"] }
 #winit = { path = "../winit", default-features = false, features = ["rwh_06"] }
-winit = { git = "https://github.com/kora-desktop/winit.git", rev = "ba1e08bfe90e8c58f97b0da1ec964876351ad65a", default-features = false, features = ["rwh_06"] }
+winit = { git = "https://github.com/kora-desktop/winit.git", rev = "7e274a0bf8c23beb9333a3769e8b80bebb14a7ee", default-features = false, features = ["rwh_06"] }
 wl-clipboard-rs = "0.9"
 
 [workspace.lints.rust]
