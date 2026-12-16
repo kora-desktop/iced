@@ -21,7 +21,7 @@ checksum = "366ffbaa4442f4684d91e2cd7c5ea7c4ed8add41959a31447066e279e432b618"
 [[package]]
 name = "accesskit"
 version = "0.25.2"
-source = "git+https://github.com/kora-desktop/accesskit?rev=6852040552e08991e221491c07399b590c5fba89#6852040552e08991e221491c07399b590c5fba89"
+source = "git+https://github.com/kora-desktop/accesskit?rev=bcd9b1af53dd95f4916fe20b8ad5c4ea3c51d9cd#bcd9b1af53dd95f4916fe20b8ad5c4ea3c51d9cd"
 dependencies = [
  "uuid",
 ]
@@ -29,7 +29,7 @@ dependencies = [
 [[package]]
 name = "accesskit_android"
 version = "0.9.1"
-source = "git+https://github.com/kora-desktop/accesskit?rev=6852040552e08991e221491c07399b590c5fba89#6852040552e08991e221491c07399b590c5fba89"
+source = "git+https://github.com/kora-desktop/accesskit?rev=bcd9b1af53dd95f4916fe20b8ad5c4ea3c51d9cd#bcd9b1af53dd95f4916fe20b8ad5c4ea3c51d9cd"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -40,7 +40,7 @@ dependencies = [
 [[package]]
 name = "accesskit_atspi_common"
 version = "0.21.1"
-source = "git+https://github.com/kora-desktop/accesskit?rev=6852040552e08991e221491c07399b590c5fba89#6852040552e08991e221491c07399b590c5fba89"
+source = "git+https://github.com/kora-desktop/accesskit?rev=bcd9b1af53dd95f4916fe20b8ad5c4ea3c51d9cd#bcd9b1af53dd95f4916fe20b8ad5c4ea3c51d9cd"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -53,7 +53,7 @@ dependencies = [
 [[package]]
 name = "accesskit_consumer"
 version = "0.39.2"
-source = "git+https://github.com/kora-desktop/accesskit?rev=6852040552e08991e221491c07399b590c5fba89#6852040552e08991e221491c07399b590c5fba89"
+source = "git+https://github.com/kora-desktop/accesskit?rev=bcd9b1af53dd95f4916fe20b8ad5c4ea3c51d9cd#bcd9b1af53dd95f4916fe20b8ad5c4ea3c51d9cd"
 dependencies = [
  "accesskit",
  "hashbrown 0.17.1",
@@ -62,10 +62,11 @@ dependencies = [
 [[package]]
 name = "accesskit_ios"
 version = "0.2.2"
-source = "git+https://github.com/kora-desktop/accesskit?rev=6852040552e08991e221491c07399b590c5fba89#6852040552e08991e221491c07399b590c5fba89"
+source = "git+https://github.com/kora-desktop/accesskit?rev=bcd9b1af53dd95f4916fe20b8ad5c4ea3c51d9cd#bcd9b1af53dd95f4916fe20b8ad5c4ea3c51d9cd"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
+ "block2 0.5.1",
  "hashbrown 0.17.1",
  "objc2 0.5.2",
  "objc2-foundation 0.2.2",
@@ -75,7 +76,7 @@ dependencies = [
 [[package]]
 name = "accesskit_unix"
 version = "0.24.1"
-source = "git+https://github.com/kora-desktop/accesskit?rev=6852040552e08991e221491c07399b590c5fba89#6852040552e08991e221491c07399b590c5fba89"
+source = "git+https://github.com/kora-desktop/accesskit?rev=bcd9b1af53dd95f4916fe20b8ad5c4ea3c51d9cd#bcd9b1af53dd95f4916fe20b8ad5c4ea3c51d9cd"
 dependencies = [
  "accesskit",
  "accesskit_atspi_common",
