@@ -415,7 +415,7 @@ where
                 let held = state.touch.held(Instant::now(), state.focus.is_some());
                 self.apply_touch(state, held, renderer, shell);
                 let at = state.touch.follow(position);
-                state.touch.moved(id, at - origin)
+                state.touch.moved(id, at - origin, |by| self.has_room(by))
             }
             touch::Event::FingerLifted { id, position } => {
                 let held = state.touch.held(Instant::now(), state.focus.is_some());
@@ -443,6 +443,15 @@ where
         self.apply_touch(state, outcome, renderer, shell);
     }
 
+    /// Whether the text can scroll under a finger dragging it `by` this much.
+    fn has_room(&self, by: Vector) -> bool {
+        let editor = &self.content.0.borrow().editor;
+
+        by.y.abs() >= by.x.abs()
+            && editor.bounds().height < i32::MAX as f32
+            && editor.can_scroll(by.y)
+    }
+
     /// Applies what the touch gestures ask for.
     fn apply_touch(
         &self,
@@ -457,6 +466,10 @@ where
 
         match outcome {
             touch_selection::Outcome::None => return,
+            touch_selection::Outcome::Hold => {
+                shell.capture_event();
+                return;
+            }
             touch_selection::Outcome::Unfocus => {
                 state.focus = None;
                 state.drag_click = None;
@@ -476,13 +489,10 @@ where
             touch_selection::Outcome::Drag(at) => {
                 shell.publish(on_edit(Action::Drag(at)));
             }
-            touch_selection::Outcome::Scroll(pixels) => {
-                if self.content.0.borrow().editor.bounds().height >= i32::MAX as f32 {
-                    return;
-                }
+            touch_selection::Outcome::Scroll(by) => {
                 let text_size = self.text_size.unwrap_or_else(|| renderer.default_size());
                 let line_height: f32 = self.line_height.to_absolute(text_size).into();
-                let lines = pixels / line_height + state.partial_scroll;
+                let lines = by.y / line_height + state.partial_scroll;
                 state.partial_scroll = lines.fract();
                 if lines as i32 != 0 {
                     shell.publish(on_edit(Action::Scroll {
