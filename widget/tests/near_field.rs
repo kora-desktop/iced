@@ -48,8 +48,12 @@ impl<'a> Hand<'a> {
 
     /// Presses at `from` and lifts at `to`, 50 from the left. Returns the focused field.
     fn drag(&mut self, from: f32, to: f32) -> Option<Id> {
+        self.drag_at(50.0, from, to)
+    }
+
+    fn drag_at(&mut self, x: f32, from: f32, to: f32) -> Option<Id> {
         let id = FINGER;
-        let [from, to] = [from, to].map(|y| Point::new(50.0, y));
+        let [from, to] = [from, to].map(|y| Point::new(x, y));
         self.sends(touch::Event::FingerPressed { id, position: from });
         if from != to {
             self.sends(touch::Event::FingerMoved { id, position: to });
@@ -63,6 +67,11 @@ impl<'a> Hand<'a> {
 
     fn tap(&mut self, y: f32) -> Option<Id> {
         self.drag(y, y)
+    }
+
+    /// Taps far right of the text: a focused field's caret handle takes a finger near it.
+    fn tap_off_the_caret(&mut self, y: f32) -> Option<Id> {
+        self.drag_at(300.0, y, y)
     }
 }
 
@@ -136,7 +145,11 @@ fn a_button_just_beside_a_field_keeps_its_press() {
         assert_eq!(hand.tap(95.0), None, "the button above");
         assert_eq!(hand.tap(125.0), None, "the button below");
         assert_eq!(hand.tap(110.0), field(), "the field");
-        assert_eq!(hand.tap(125.0), None, "a button's tap drops the focus");
+        assert_eq!(
+            hand.tap_off_the_caret(125.0),
+            None,
+            "a button's tap drops the focus"
+        );
     }
 }
 
@@ -165,8 +178,8 @@ fn the_nearer_of_two_fields_takes_the_press_between_them() {
     let page = column![space(100.0), input("above"), space(10.0), input("below")];
     let mut hand = Hand::on(page);
     assert_eq!(hand.tap(123.0), Some(Id::new("above")));
-    assert_eq!(hand.tap(127.0), Some(Id::new("below")));
-    assert_eq!(hand.tap(123.0), Some(Id::new("above")));
+    assert_eq!(hand.tap_off_the_caret(127.0), Some(Id::new("below")));
+    assert_eq!(hand.tap_off_the_caret(123.0), Some(Id::new("above")));
 }
 
 #[test]
