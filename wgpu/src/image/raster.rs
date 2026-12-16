@@ -71,6 +71,15 @@ impl Cache {
         self.map.insert(handle.id(), memory)
     }
 
+    pub fn peek(&self, id: image::Id) -> Option<&Memory> {
+        self.map.get(&id)
+    }
+
+    /// Keeps the image for another frame, as drawing it does.
+    pub fn keep(&mut self, id: image::Id) {
+        let _ = self.hits.insert(id);
+    }
+
     pub fn contains(&self, handle: &image::Handle) -> bool {
         self.map.contains_key(&handle.id())
     }
