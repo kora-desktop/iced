@@ -1064,6 +1064,10 @@ impl<P: text::Paragraph, Message> touch_selection::Target<Message> for TouchTarg
         touch_selection_of(self.state, &self.shown, self.line_height)
     }
 
+    fn is_secret(&self) -> bool {
+        self.is_secure
+    }
+
     fn request(&mut self, request: touch_selection::Request, shell: &mut Shell<'_, Message>) {
         use touch_selection::Request;
 
