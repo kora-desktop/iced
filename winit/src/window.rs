@@ -1,4 +1,8 @@
+#[cfg(target_os = "ios")]
+mod layer;
 mod state;
+#[cfg(target_os = "ios")]
+mod still;
 
 use state::State;
 
@@ -90,7 +94,13 @@ where
         let state = State::new(program, id, &window, system_theme);
         let surface_size = state.physical_size();
         let surface_version = state.surface_version();
+        #[cfg(target_os = "ios")]
+        let before = layer::all(&window);
         let surface = create_surface(compositor, &window, surface_size.width, surface_size.height);
+        #[cfg(target_os = "ios")]
+        let surface_layer = layer::added(&window, &before);
+        #[cfg(target_os = "ios")]
+        still::never_stretch(&window);
         let renderer = compositor.create_renderer();
 
         let _ = self.aliases.insert(window.id(), id);
@@ -103,6 +113,12 @@ where
                 exit_on_close_request,
                 frames: transition::Frames::default(),
                 surface: Some(surface),
+                #[cfg(target_os = "ios")]
+                surface_layer,
+                #[cfg(target_os = "ios")]
+                still: None,
+                #[cfg(target_os = "ios")]
+                drawn: None,
                 surface_version,
                 surface_errors: SurfaceErrors::default(),
                 safe_area: crate::core::Padding::ZERO,
@@ -210,6 +226,15 @@ where
     pub mouse_interaction: mouse::Interaction,
     /// `None` while the app is suspended: Android destroys the native window then.
     pub surface: Option<C::Surface>,
+    /// The Metal layer wgpu added to the view for `surface`.
+    #[cfg(target_os = "ios")]
+    surface_layer: Option<layer::Layer>,
+    /// What lies over that layer while its frame has another shape than the window.
+    #[cfg(target_os = "ios")]
+    still: Option<still::Still>,
+    /// The size and ground of the last frame on that layer.
+    #[cfg(target_os = "ios")]
+    drawn: Option<(Size<u32>, Color)>,
     pub surface_version: u64,
     pub surface_errors: SurfaceErrors,
     /// The last safe area the program was told about, in logical pixels.
@@ -314,6 +339,85 @@ where
             // The oldest frame still undrawn: asking again doesn't restart it
             // (see `iced_automation::frame_due`).
             let _ = self.redraw_requested_at.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// Draws into a new surface from now on.
+    ///
+    /// On iOS the old one's layer leaves the view with it: wgpu leaves it there, over what the
+    /// app put under its own layer, with the last picture it showed.
+    pub fn replace_surface(&mut self, compositor: &mut C, width: u32, height: u32) {
+        #[cfg(target_os = "ios")]
+        let before = layer::all(&self.raw);
+
+        self.surface = Some(create_surface(compositor, &self.raw, width, height));
+
+        #[cfg(target_os = "ios")]
+        if let Some(added) = layer::added(&self.raw, &before)
+            && let Some(old) = self.surface_layer.replace(added)
+        {
+            layer::remove(&old);
+        }
+
+        #[cfg(target_os = "ios")]
+        still::never_stretch(&self.raw);
+    }
+
+    /// Covers a frame of another shape with the still of this one, after the window was sized.
+    /// Returns whether a still has to be drawn: the app is in the background, where iOS takes a
+    /// picture of the window in this shape and the GPU is out of reach.
+    #[cfg(target_os = "ios")]
+    pub fn needs_still(&self) -> bool {
+        let size = self.state.physical_size();
+        let drawn = self.drawn.is_some_and(|(drawn, _)| drawn == size);
+        let kept = self
+            .still
+            .as_ref()
+            .is_some_and(|still| still.size() == size);
+
+        if let Some(still) = &self.still {
+            still.show(kept && !drawn);
+        }
+
+        self.occluded
+            && !drawn
+            && !kept
+            && size.width > 0
+            && size.height > 0
+            && still::in_background()
+    }
+
+    /// Shows `pixels`, premultiplied RGBA of the window's size, until the GPU draws again.
+    #[cfg(target_os = "ios")]
+    pub fn set_still(&mut self, pixels: &[u8]) {
+        if let Some(still) = self.still.take() {
+            still.remove();
+        }
+
+        self.still = still::Still::new(
+            &self.raw,
+            pixels,
+            self.state.physical_size(),
+            self.state.scale_factor(),
+        );
+    }
+
+    /// Notes that the GPU drew a frame of the window's size, which ends a still.
+    #[cfg(target_os = "ios")]
+    pub fn drew(&mut self) {
+        let drawn = (self.state.physical_size(), self.state.background_color());
+
+        if self.drawn.is_none_or(|(_, ground)| ground != drawn.1) {
+            still::ground(&self.raw, drawn.1);
+        }
+        self.drawn = Some(drawn);
+
+        if let Some(still) = self.still.take() {
+            if still.size() == drawn.0 {
+                still.fade();
+            } else {
+                still.remove();
+            }
         }
     }
 
@@ -444,6 +548,11 @@ where
                     .map(conversion::ime_text_layout)
                     .as_ref(),
             );
+            input_method::set_platform_selects(
+                surrounding
+                    .as_ref()
+                    .is_some_and(|surrounding| surrounding.layout.is_some()),
+            );
 
             self.ime_surrounding = surrounding;
         }
@@ -453,6 +562,7 @@ where
         if self.ime_state.is_some() {
             self.raw.set_ime_allowed(false);
             self.ime_state = None;
+            input_method::set_platform_selects(false);
         }
 
         self.ime_surrounding = None;
@@ -647,6 +757,10 @@ impl SurfaceErrors {
     /// How many times in a row an outdated surface is recovered at once.
     const OUTDATED_IN_A_ROW: u32 = 5;
 
+    /// The time between two recoveries of a surface that keeps failing. A failure that is not
+    /// recovered at once must ask for a frame after it, or nothing draws the window again.
+    pub const PAUSE: Duration = Duration::from_secs(1);
+
     /// Whether to recover a surface that failed to present with `error`, and draw again.
     ///
     /// A window that changed under its surface gets a new frame at once, a few times in a
@@ -660,7 +774,7 @@ impl SurfaceErrors {
 
         let due = self
             .recovered_at
-            .is_none_or(|last| now.saturating_duration_since(last) > Duration::from_secs(1));
+            .is_none_or(|last| now.saturating_duration_since(last) >= Self::PAUSE);
 
         if due {
             self.recovered_at = Some(now);
@@ -719,6 +833,27 @@ mod tests {
                 [0, 63, 126, 189],
                 "{error:?}"
             );
+        }
+    }
+
+    /// The frame asked for after a failure that was not recovered finds the surface due, so a
+    /// failing surface costs two frames a second and is never given up.
+    #[test]
+    fn the_frame_after_the_pause_recovers_the_surface() {
+        for error in [
+            SurfaceError::Panicked,
+            SurfaceError::Lost,
+            SurfaceError::Other,
+        ] {
+            let mut errors = SurfaceErrors::default();
+            let mut now = Instant::now();
+
+            for _ in 0..5 {
+                assert!(errors.recover(&error, now), "{error:?}");
+                now += Duration::from_millis(16);
+                assert!(!errors.recover(&error, now), "{error:?}");
+                now += SurfaceErrors::PAUSE;
+            }
         }
     }
 

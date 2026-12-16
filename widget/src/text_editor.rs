@@ -375,6 +375,7 @@ where
         state: &mut State<Highlighter>,
         event: &touch::Event,
         bounds: Rectangle,
+        cursor: mouse::Cursor,
         renderer: &Renderer,
         shell: &mut Shell<'_, Message>,
     ) {
@@ -382,11 +383,30 @@ where
 
         let outcome = match *event {
             touch::Event::FingerPressed { id, position } => {
-                if bounds.contains(position) {
-                    let now = Instant::now();
-                    shell.request_redraw_at(state.touch.press(id, position - origin, now));
-                } else if state.focus.is_some() {
-                    state.touch.press_outside(id, position - origin);
+                match touch_selection::Touch::aim(position, cursor, bounds) {
+                    touch_selection::Aim::Field(at) => {
+                        let now = Instant::now();
+                        state.touch.anchor(position, at);
+                        shell.request_redraw_at(state.touch.press(id, at - origin, now));
+                    }
+                    touch_selection::Aim::Near(at, distance) => {
+                        let now = Instant::now();
+                        let reach = shell.reach(distance);
+                        let is_focused = state.focus.is_some();
+                        state.touch.anchor(position, at);
+                        shell.request_redraw_at(state.touch.press_near(
+                            id,
+                            at - origin,
+                            now,
+                            reach,
+                            is_focused,
+                        ));
+                    }
+                    touch_selection::Aim::Outside(at) if state.focus.is_some() => {
+                        state.touch.anchor(position, at);
+                        state.touch.press_outside(id, at - origin);
+                    }
+                    touch_selection::Aim::Outside(_) | touch_selection::Aim::Cover => {}
                 }
                 touch_selection::Outcome::None
             }
@@ -394,11 +414,14 @@ where
                 // A finger held past the long press selects even if no redraw came.
                 let held = state.touch.tick(Instant::now());
                 self.apply_touch(state, held, renderer, shell);
-                state.touch.moved(id, position - origin)
+                let at = state.touch.follow(position);
+                state.touch.moved(id, at - origin)
             }
-            touch::Event::FingerLifted { id, .. } => {
+            touch::Event::FingerLifted { id, position } => {
                 let held = state.touch.tick(Instant::now());
                 self.apply_touch(state, held, renderer, shell);
+                let at = state.touch.follow(position);
+                let systems = state.focus.is_some() && touch_selection::takes_tap(bounds, at);
                 let now = Instant::now();
                 let outcome = state.touch.lifted(id, now);
 
@@ -406,7 +429,10 @@ where
                 if let Some(at) = state.touch.wake(now) {
                     shell.request_redraw_at(at);
                 }
-                outcome
+                match outcome {
+                    touch_selection::Outcome::Click(_) if systems => touch_selection::Outcome::None,
+                    outcome => outcome,
+                }
             }
             touch::Event::FingerLost { id, .. } => {
                 state.touch.lost(id);
@@ -436,12 +462,6 @@ where
                 state.drag_click = None;
                 state.touch.hide();
                 shell.request_redraw();
-                return;
-            }
-            // The platform places the caret in a focused editor.
-            touch_selection::Outcome::Click(_)
-                if touch_selection::SYSTEM && state.focus.is_some() =>
-            {
                 return;
             }
             touch_selection::Outcome::Click(at) => {
@@ -678,6 +698,8 @@ fn whole_surrounding(
 
     let layout = (boxes.len() == text.chars().count() + 1).then_some(input_method::TextLayout {
         area: text_bounds,
+        touch: text_bounds,
+        covers: Vec::new(),
         boxes,
     });
 
@@ -1200,7 +1222,7 @@ where
 
         // Fingers select as on phones; see `touch_selection`.
         let is_touch = if let Event::Touch(event) = event {
-            self.update_touch(state, event, layout.bounds(), renderer, shell);
+            self.update_touch(state, event, layout.bounds(), cursor, renderer, shell);
             true
         } else {
             false
@@ -1606,6 +1628,8 @@ where
                     cursor: self.cursor_area(&selection, text_bounds, renderer),
                     text: text_bounds,
                     visible: text_bounds,
+                    field: layout.bounds(),
+                    touch: touch_selection::touch_area(layout.bounds()),
                 }
                 .clip(*viewport),
             );
@@ -1734,6 +1758,10 @@ where
     ) -> mouse::Interaction {
         let is_disabled = self.on_edit.is_none();
         let state = tree.state.downcast_ref::<State<Highlighter>>();
+
+        if state.focus.is_some() {
+            touch_selection::probe(layout.bounds(), cursor);
+        }
 
         if state.drag.drop_point().is_some() {
             mouse::Interaction::Grabbing

@@ -35,6 +35,12 @@ pub trait Renderer: core::Renderer {
 
     /// Draws the given [`Self::Geometry`].
     fn draw_geometry(&mut self, geometry: Self::Geometry);
+
+    /// Whether this renderer can draw `geometry`. A renderer with more than one backend cannot
+    /// draw what another backend made, which a [`Cache`] may still hold.
+    fn accepts(&self, _geometry: &Self::Geometry) -> bool {
+        true
+    }
 }
 
 #[cfg(debug_assertions)]

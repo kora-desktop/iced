@@ -67,7 +67,16 @@ pub struct Stack<T: Layer> {
     current: usize,
     active_count: usize,
     split_on_pop: bool,
-    input: Option<input_method::Place>,
+    input: Input,
+}
+
+/// The focused input of a frame.
+#[derive(Debug, Clone, Default)]
+pub struct Input {
+    /// Where it is drawn, if there is one.
+    pub place: Option<input_method::Place>,
+    /// The boxes painted over it since.
+    pub painted: Vec<Rectangle>,
 }
 
 impl<T: Layer> Stack<T> {
@@ -80,31 +89,49 @@ impl<T: Layer> Stack<T> {
             current: 0,
             active_count: 1,
             split_on_pop: false,
-            input: None,
+            input: Input::default(),
         }
     }
 
     /// Records where the focused input is drawn, in the lengths of the current
     /// [`Transformation`].
     pub fn place_input(&mut self, place: input_method::Place) {
-        self.input = Some(
-            place
-                .transform(self.transformation())
-                .clip(self.layers[self.current].bounds()),
-        );
+        self.input = Input {
+            place: Some(
+                place
+                    .transform(self.transformation())
+                    .clip(self.layers[self.current].bounds()),
+            ),
+            painted: Vec::new(),
+        };
+    }
+
+    /// Records a box painted at `bounds`, in the lengths of the current [`Transformation`], if
+    /// it may lie over the focused input.
+    pub fn paint_over_input(&mut self, bounds: Rectangle) {
+        let Some(place) = &self.input.place else {
+            return;
+        };
+        let bounds = (bounds * self.transformation())
+            .intersection(&self.layers[self.current].bounds())
+            .filter(|bounds| bounds.intersects(&place.touch));
+
+        self.input.painted.extend(bounds);
+    }
+
+    /// The boxes painted over the focused input.
+    pub fn painted_over_input(&self) -> &[Rectangle] {
+        &self.input.painted
     }
 
     /// Where the focused input recorded last is.
     pub fn input_place(&self) -> Option<input_method::Place> {
-        self.input
+        self.input.place
     }
 
-    /// Changes where the focused input recorded last is. Returns where it was.
-    pub fn set_input_place(
-        &mut self,
-        place: Option<input_method::Place>,
-    ) -> Option<input_method::Place> {
-        std::mem::replace(&mut self.input, place)
+    /// Changes the focused input recorded last. Returns what it was.
+    pub fn replace_input(&mut self, input: Input) -> Input {
+        std::mem::replace(&mut self.input, input)
     }
 
     /// Returns a mutable reference to the current [`Layer`] of the [`Stack`], together with
@@ -388,7 +415,7 @@ impl<T: Layer> Stack<T> {
         self.active_count = 1;
         self.previous.clear();
         self.split_on_pop = false;
-        self.input = None;
+        self.input = Input::default();
     }
 }
 
@@ -472,6 +499,8 @@ mod tests {
             cursor: text,
             text,
             visible: text,
+            field: text,
+            touch: text,
         };
 
         let mut stack = Stack::<Test>::new();

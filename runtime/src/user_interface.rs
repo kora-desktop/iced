@@ -1,5 +1,6 @@
 //! Implement your own event loop to drive a user interface.
 use crate::core::event::{self, Event};
+use crate::core::input_method;
 use crate::core::keyboard;
 use crate::core::layout;
 use crate::core::mouse;
@@ -235,6 +236,16 @@ where
                     &mut shell,
                 );
 
+                if let Some(reach) = shell.take_reach()
+                    && is_free(overlay.mouse_interaction(
+                        Layout::new(&layout),
+                        finger_cursor(event, cursor),
+                        renderer,
+                    ))
+                {
+                    reach.grant();
+                }
+
                 event_statuses.push(shell.event_status());
                 redraw_request = redraw_request.min(shell.redraw_request());
                 input_method.merge(shell.input_method());
@@ -369,6 +380,18 @@ where
                     &mut shell,
                     &viewport,
                 );
+
+                if let Some(reach) = shell.take_reach()
+                    && is_free(self.root.as_widget().mouse_interaction(
+                        &self.state,
+                        Layout::new(&self.base),
+                        event_cursor,
+                        &viewport,
+                        renderer,
+                    ))
+                {
+                    reach.grant();
+                }
 
                 if shell.event_status() == event::Status::Captured {
                     self.overlay = None;
@@ -542,6 +565,7 @@ where
         (
             if outdated {
                 State::Outdated {
+                    input_method,
                     clipboard,
                     auto_focus_pending,
                 }
@@ -557,6 +581,28 @@ where
             },
             event_statuses,
         )
+    }
+
+    /// Brings the [`UserInterface`] up to date for a draw, without an event.
+    ///
+    /// Widgets ask for the input method again at every redraw, so an update without one would
+    /// report none and close an on-screen keyboard. `input_method` is what they last asked for.
+    pub fn settle(
+        &mut self,
+        input_method: InputMethod,
+        cursor: mouse::Cursor,
+        renderer: &mut Renderer,
+        messages: &mut Vec<Message>,
+    ) -> State {
+        let (mut state, _) = self.update(&[], cursor, renderer, messages);
+        if let State::Updated {
+            input_method: asked,
+            ..
+        } = &mut state
+        {
+            *asked = input_method;
+        }
+        state
     }
 
     /// Draws the [`UserInterface`] with the provided [`Renderer`].
@@ -700,6 +746,56 @@ where
                 overlay.draw(renderer, theme, style, Layout::new(layout), cursor);
             }
         }
+    }
+
+    /// What lies over the focused input in the frame that was just drawn with `renderer`: parts
+    /// of it where a hit test, the one of a mouse, finds something else.
+    pub fn input_covers(&mut self, renderer: &Renderer) -> Vec<Rectangle> {
+        let Some(place) = renderer.input_place() else {
+            return Vec::new();
+        };
+
+        let viewport = Rectangle::with_size(self.bounds);
+        let Self {
+            overlay,
+            root,
+            base,
+            state,
+            ..
+        } = self;
+
+        place.covers(renderer.painted_over_input(), |point| {
+            let cursor = mouse::Cursor::Available(point);
+
+            input_method::probe(|| {
+                let over = overlay.as_ref().and_then(|Overlay { layout, .. }| {
+                    let overlay = root.as_widget_mut().overlay(
+                        state,
+                        Layout::new(base),
+                        renderer,
+                        &viewport,
+                        Vector::ZERO,
+                    )?;
+
+                    Some(overlay::Nested::new(overlay).mouse_interaction(
+                        Layout::new(layout),
+                        cursor,
+                        renderer,
+                    ))
+                });
+
+                match over.unwrap_or_default() {
+                    mouse::Interaction::None => root.as_widget().mouse_interaction(
+                        state,
+                        Layout::new(base),
+                        cursor,
+                        &viewport,
+                        renderer,
+                    ),
+                    over => over,
+                }
+            })
+        })
     }
 
     /// Applies a [`widget::Operation`] to the [`UserInterface`].
@@ -851,6 +947,8 @@ pub enum State {
     /// Clipboard requests from the update cycle are still preserved so they
     /// can be processed even when the widget tree needs rebuilding.
     Outdated {
+        /// What its widgets asked of the [`InputMethod`] before they were outdated.
+        input_method: InputMethod,
         /// The set of [`Clipboard`] requests that the user interface has produced.
         clipboard: Clipboard,
         /// Whether an auto-focus operation should be run after the tree is rebuilt.
@@ -915,6 +1013,14 @@ fn finger_position(event: &Event) -> Option<Point> {
     }
 }
 
+/// Whether nothing takes a press where the cursor has this `interaction`.
+fn is_free(interaction: mouse::Interaction) -> bool {
+    matches!(
+        interaction,
+        mouse::Interaction::None | mouse::Interaction::Idle
+    )
+}
+
 /// The cursor a widget sees for an event.
 ///
 /// A finger's cursor levitates, so nothing hovers under it. It lands for the finger's
@@ -929,7 +1035,7 @@ fn finger_cursor(event: &Event, cursor: mouse::Cursor) -> mouse::Cursor {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cache, UserInterface};
+    use super::{Cache, State, UserInterface};
 
     use crate::core;
     use crate::core::layout;
@@ -937,7 +1043,7 @@ mod tests {
     use crate::core::renderer;
     use crate::core::widget;
     use crate::core::window;
-    use crate::core::{Element, Event, Length, Rectangle, Shell, Size};
+    use crate::core::{Element, Event, InputMethod, Length, Rectangle, Shell, Size};
 
     type Renderer = ();
 
@@ -1071,7 +1177,7 @@ mod tests {
         assert_eq!(messages.len(), 1);
     }
 
-    /// Publishes one message per redraw, after the draw or before it.
+    /// Publishes one message per redraw, after the draw or before it, and holds the keyboard.
     struct Publisher {
         after_draw: bool,
     }
@@ -1118,8 +1224,42 @@ mod tests {
                 } else {
                     shell.publish(());
                 }
+                shell.request_input_method(&writing());
             }
         }
+    }
+
+    fn writing() -> InputMethod {
+        InputMethod::Enabled {
+            cursor: Rectangle::with_size(Size::new(1.0, 20.0)),
+            purpose: core::input_method::Purpose::Normal,
+            preedit: None,
+            surrounding: None,
+        }
+    }
+
+    /// A window stops after a few rounds of messages and draws what it has.
+    #[test]
+    fn a_settled_interface_keeps_the_keyboard_open() {
+        let mut renderer = ();
+        let mut messages = Vec::new();
+        let cursor = core::mouse::Cursor::Unavailable;
+        let mut user_interface = UserInterface::build(
+            Element::new(Publisher { after_draw: false }),
+            window::Settings::default().size,
+            Cache::default(),
+            &mut renderer,
+        );
+        let redraw = Event::Window(window::Event::RedrawRequested(core::time::Instant::now()));
+
+        let (state, _) = user_interface.update(&[redraw], cursor, &mut renderer, &mut messages);
+        let State::Updated { input_method, .. } = state else {
+            panic!("the redraw changed no widget");
+        };
+        assert_eq!(input_method, writing());
+
+        let state = user_interface.settle(input_method, cursor, &mut renderer, &mut messages);
+        assert!(matches!(state, State::Updated { input_method, .. } if input_method == writing()));
     }
 
     fn redraw(root: Element<'_, (), core::Theme, Renderer>) -> (usize, bool) {

@@ -1050,6 +1050,69 @@ enum Control {
     SetAutomaticWindowTabbing(bool),
 }
 
+/// Draws `ui` in the size `window` has now without the GPU, for the picture iOS takes of an app in
+/// the background (see `window::still`).
+#[cfg(target_os = "ios")]
+fn draw_still<'a, P, C>(
+    window: &mut window::Window<P, C>,
+    ui: UserInterface<'a, P::Message, P::Theme, P::Renderer>,
+    settings: graphics::Settings,
+    messages: &mut Vec<P::Message>,
+) -> UserInterface<'a, P::Message, P::Theme, P::Renderer>
+where
+    P: Program,
+    C: Compositor<Renderer = P::Renderer>,
+    P::Theme: theme::Base,
+{
+    use crate::core::renderer::Headless;
+    use crate::futures::futures::FutureExt;
+
+    let start = Instant::now();
+    let software = <P::Renderer as Headless>::new(
+        settings.default_font,
+        settings.default_text_size,
+        Some("tiny-skia"),
+    );
+    // Without the software renderer the last frame stays, in its own shape.
+    let Some(mut renderer) = software.now_or_never().flatten() else {
+        return ui;
+    };
+    #[cfg(feature = "hinting")]
+    core::Renderer::hint(&mut renderer, window.state.scale_factor());
+
+    let mut ui = ui.relayout(window.state.logical_size(), &mut renderer);
+    let cursor = window.state.cursor();
+    let redraw = core::Event::Window(window::Event::RedrawRequested(window.frame_time()));
+    let _ = ui.update(slice::from_ref(&redraw), cursor, &mut renderer, messages);
+
+    window.frames.begin(window.state.theme());
+    ui.draw(
+        &mut renderer,
+        window.state.theme(),
+        &renderer::Style {
+            text_color: window.state.text_color(),
+        },
+        cursor,
+    );
+    let _ = core::animation::transition::take_frame_request();
+
+    let size = window.state.physical_size();
+    let pixels = renderer.screenshot(
+        size,
+        window.state.scale_factor(),
+        window.state.background_color(),
+    );
+    window.set_still(&pixels);
+    log::info!(
+        "A still of {}x{} for the app switcher took {:?}",
+        size.width,
+        size.height,
+        start.elapsed()
+    );
+
+    ui
+}
+
 async fn run_instance<P>(
     mut program: program::Instance<P>,
     mut runtime: Runtime<P::Executor, Proxy<P::Message>, Action<P::Message>>,
@@ -1879,10 +1942,16 @@ async fn run_instance<P>(
                             }
                             // Move clipboard out of state before dropping it
                             let auto_focus_from_state = state.is_auto_focus_pending();
-                            let mut intermediate_clipboard = match state {
-                                user_interface::State::Updated { clipboard: cb, .. }
-                                | user_interface::State::Outdated { clipboard: cb, .. } => cb,
-                            };
+                            let (user_interface::State::Updated {
+                                clipboard: mut intermediate_clipboard,
+                                input_method,
+                                ..
+                            }
+                            | user_interface::State::Outdated {
+                                clipboard: mut intermediate_clipboard,
+                                input_method,
+                                ..
+                            }) = state;
                             accumulated_clipboard.merge(&mut intermediate_clipboard);
 
                             // A pass that goes round again asks for no frame of its own.
@@ -1896,13 +1965,12 @@ async fn run_instance<P>(
 
                                 // Build a minimal state to break with, carrying
                                 // accumulated clipboard requests.
-                                let (final_state, _) = interface.update(
-                                    &[],
+                                break interface.settle(
+                                    input_method,
                                     cursor,
                                     &mut window.renderer,
                                     &mut messages,
                                 );
-                                break final_state;
                             }
 
                             redraw_count += 1;
@@ -2091,7 +2159,13 @@ async fn run_instance<P>(
 
                             window.request_redraw(redraw_request, "draw");
                             // Widgets report it before the draw that shows where it is.
-                            input_method.place(core::Renderer::input_place(&window.renderer));
+                            let covers = if input_method.has_text_layout() {
+                                interface.input_covers(&window.renderer)
+                            } else {
+                                Vec::new()
+                            };
+                            input_method
+                                .place(core::Renderer::input_place(&window.renderer), covers);
                             window.request_input_method(input_method);
 
                             // Only update the parent window's cursor if no popup
@@ -2200,6 +2274,8 @@ async fn run_instance<P>(
                                 window.surface_errors.reset_outdated();
                                 launch::presented(&window.raw);
                                 first_present();
+                                #[cfg(target_os = "ios")]
+                                window.drew();
                                 frame_log::frame(
                                     frame_start,
                                     frame_events,
@@ -2397,12 +2473,11 @@ async fn run_instance<P>(
                                                         );
                                                     }
                                                 } else {
-                                                    window.surface = Some(window::create_surface(
+                                                    window.replace_surface(
                                                         current_compositor,
-                                                        &window.raw,
                                                         physical_size.width,
                                                         physical_size.height,
-                                                    ));
+                                                    );
                                                 }
                                             }),
                                         );
@@ -2421,12 +2496,14 @@ async fn run_instance<P>(
                                         }
 
                                         window.request_frame("surface recover");
-                                    } else if error == compositor::SurfaceError::Outdated {
+                                    } else {
+                                        // Without a frame nothing recovers the surface until
+                                        // something else asks for one, so the window freezes.
                                         window.request_redraw(
                                             crate::core::window::RedrawRequest::At(
-                                                now + Duration::from_secs(1),
+                                                now + window::SurfaceErrors::PAUSE,
                                             ),
-                                            "surface outdated",
+                                            "surface failing",
                                         );
                                     }
                                 }
@@ -2559,6 +2636,15 @@ async fn run_instance<P>(
 
                             if window.state.update(&program, &window.raw, &window_event) {
                                 window.request_frame("window event");
+                            }
+
+                            #[cfg(target_os = "ios")]
+                            if matches!(window_event, winit::event::WindowEvent::Resized(_))
+                                && window.needs_still()
+                                && let Some(ui) = user_interfaces.remove(&id)
+                            {
+                                let ui = draw_still(window, ui, graphics_settings, &mut messages);
+                                let _ = user_interfaces.insert(id, ui);
                             }
 
                             // winit tells every other platform's widgets itself.

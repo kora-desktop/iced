@@ -15,6 +15,7 @@
 //! [`Action::Click`]: crate::text_editor::Action::Click
 use crate::core::alignment;
 use crate::core::border;
+use crate::core::input_method;
 use crate::core::layout::{self, Layout};
 use crate::core::mouse;
 use crate::core::overlay;
@@ -24,12 +25,64 @@ use crate::core::text::{self, LineHeight, Text, Wrapping};
 use crate::core::time::{Duration, Instant};
 use crate::core::touch::{self, Finger};
 use crate::core::window::RedrawRequest;
-use crate::core::{Color, Event, Pixels, Point, Rectangle, Shadow, Shell, Size, Vector};
+use crate::core::{
+    Color, Event, Padding, Pixels, Point, Reach, Rectangle, Shadow, Shell, Size, Vector,
+};
 
 /// Whether the platform selects text itself, with its own handles, magnifier and edit
 /// menu: iOS, through the text's layout given to the input method. A focused field then
 /// leaves taps and long presses to it, and shows no handles or menu of its own.
 pub const SYSTEM: bool = cfg!(target_os = "ios");
+
+/// Whether the platform places the caret for a tap at `position` in the focused field at
+/// `bounds`. It does not where it was told no layout: in a password, or with the caret covered.
+pub(crate) fn takes_tap(bounds: Rectangle, position: Point) -> bool {
+    SYSTEM && input_method::platform_selects() && bounds.contains(position)
+}
+
+/// The least height of what a finger is meant to press.
+const FINGER: f32 = 44.0;
+
+/// Where a finger's press is meant for a field at `bounds`, unless something else takes it
+/// there: a low field also has a margin above and below it.
+pub(crate) fn touch_area(bounds: Rectangle) -> Rectangle {
+    let margin = ((FINGER - bounds.height) / 2.0).max(0.0);
+
+    bounds.expand(Padding::ZERO.vertical(margin))
+}
+
+/// Tells iced's search for what covers the focused field, at `bounds`, whether `cursor` is on it.
+pub(crate) fn probe(bounds: Rectangle, cursor: mouse::Cursor) {
+    if cursor.is_over(bounds) {
+        input_method::found(input_method::Found::Input);
+    } else if cursor.is_over(touch_area(bounds)) {
+        input_method::found(input_method::Found::Margin);
+    }
+}
+
+/// The point of `bounds` nearest to `at`.
+fn nearest(at: Point, bounds: Rectangle) -> Point {
+    // `Rectangle::contains` leaves out the far edges.
+    const INSET: f32 = 0.01;
+
+    Point::new(
+        at.x.min(bounds.x + bounds.width - INSET).max(bounds.x),
+        at.y.min(bounds.y + bounds.height - INSET).max(bounds.y),
+    )
+}
+
+/// What a finger's press means to a field; see [`Touch::aim`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Aim {
+    /// It is on the field, at this point.
+    Field(Point),
+    /// It is this far beside the field, whose nearest point this is.
+    Near(Point, f32),
+    /// It is on something drawn over the field, which takes it.
+    Cover,
+    /// It is elsewhere, at this point.
+    Outside(Point),
+}
 
 /// How long a finger must stay still to select the word under it.
 pub const LONG_PRESS: Duration = Duration::from_millis(500);
@@ -157,9 +210,46 @@ pub struct Touch {
     touched_at: Option<Instant>,
     /// How far the caret's handle has faded, from 0 (shown) to 1 (gone).
     faded: f32,
+    /// From where the window has the pressed finger to where the field sees it.
+    shift: Vector,
+    /// The press beside the field that waits to be given to it.
+    near: Option<Near>,
+}
+
+/// A press beside a field; see [`Touch::press_near`].
+#[derive(Debug, Clone)]
+struct Near {
+    reach: Reach,
+    is_focused: bool,
 }
 
 impl Touch {
+    /// Where a finger's press at `position` is for a field at `bounds` that sees `cursor`.
+    ///
+    /// What holds a field moves or hides the cursor, never the event's position.
+    pub(crate) fn aim(position: Point, cursor: mouse::Cursor, bounds: Rectangle) -> Aim {
+        match cursor.position() {
+            Some(at) if bounds.contains(at) => Aim::Field(at),
+            Some(at) if touch_area(bounds).contains(at) => {
+                let nearest = nearest(at, bounds);
+                Aim::Near(nearest, at.distance(nearest))
+            }
+            None if bounds.contains(position) => Aim::Cover,
+            at => Aim::Outside(at.unwrap_or(position)),
+        }
+    }
+
+    /// Takes the press of a finger at `position` in the window, which the field sees at `at`:
+    /// [`follow`](Self::follow) then finds the rest of its way.
+    pub(crate) fn anchor(&mut self, position: Point, at: Point) {
+        self.shift = at - position;
+    }
+
+    /// Where the field sees the pressed finger once it is at `position` in the window.
+    pub(crate) fn follow(&self, position: Point) -> Point {
+        position + self.shift
+    }
+
     /// Whether the handles show.
     pub fn has_handles(&self) -> bool {
         self.handles
@@ -241,6 +331,7 @@ impl Touch {
 
     /// A finger went down on the text at `at`. Returns when to call [`Self::tick`].
     pub fn press(&mut self, finger: Finger, at: Point, now: Instant) -> Instant {
+        self.near = None;
         self.phase = Phase::Pressed {
             finger,
             from: at,
@@ -249,8 +340,40 @@ impl Touch {
         now + LONG_PRESS
     }
 
+    /// A finger went down beside the field, whose nearest point is `at`. The press counts
+    /// as one on the field if `reach` is granted, and as one outside it otherwise.
+    pub(crate) fn press_near(
+        &mut self,
+        finger: Finger,
+        at: Point,
+        now: Instant,
+        reach: Reach,
+        is_focused: bool,
+    ) -> Instant {
+        let wake = self.press(finger, at, now);
+        self.near = Some(Near { reach, is_focused });
+        wake
+    }
+
+    /// Gives up a press beside the field that something else took.
+    fn settle(&mut self) {
+        let Some(Near { is_focused, .. }) = self.near.take_if(|near| !near.reach.is_granted())
+        else {
+            return;
+        };
+
+        if let Phase::Pressed { finger, from, .. } = self.phase {
+            self.phase = if is_focused {
+                Phase::Outside { finger, from }
+            } else {
+                Phase::Idle
+            };
+        }
+    }
+
     /// A finger went down outside the editor, at `at`.
     pub fn press_outside(&mut self, finger: Finger, at: Point) {
+        self.near = None;
         self.phase = Phase::Outside { finger, from: at };
     }
 
@@ -270,6 +393,7 @@ impl Touch {
     /// Time passed; a finger held still long enough selects its word.
     pub fn tick(&mut self, now: Instant) -> Outcome {
         self.fade_caret(now);
+        self.settle();
 
         match self.phase {
             Phase::Pressed {
