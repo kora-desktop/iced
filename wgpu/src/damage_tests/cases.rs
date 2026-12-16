@@ -337,13 +337,13 @@ fn raw_text_changes_where_it_is_moved_to() {
 }
 
 /// A window, as `present` draws it: into a texture that can be copied onto.
-struct Window {
+pub struct Window {
     chain: Vec<wgpu::Texture>,
     next: usize,
 }
 
 impl Window {
-    fn new(r: &Renderer, size: Size<u32>, format: wgpu::TextureFormat, images: usize) -> Self {
+    pub fn new(r: &Renderer, size: Size<u32>, format: wgpu::TextureFormat, images: usize) -> Self {
         let chain = (0..images)
             .map(|_| {
                 r.engine.device.create_texture(&wgpu::TextureDescriptor {
@@ -370,7 +370,7 @@ impl Window {
 
     /// The frame presented, read back; `None` when it is dropped before it is submitted, as
     /// `present` does when memory ran out.
-    fn present(
+    pub fn present(
         &mut self,
         r: &mut Renderer,
         v: &Viewport,

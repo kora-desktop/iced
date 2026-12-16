@@ -1261,6 +1261,7 @@ pub fn ime_text_layout(layout: &input_method::TextLayout) -> winit::window::ImeT
         touch: rect(&layout.touch),
         covers: layout.covers.iter().map(rect).collect(),
         boxes: layout.boxes.iter().map(rect).collect(),
+        tint: Some([layout.tint.r, layout.tint.g, layout.tint.b, layout.tint.a]),
     }
 }
 

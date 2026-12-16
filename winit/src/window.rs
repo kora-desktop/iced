@@ -532,7 +532,10 @@ where
             self.ime_state = Some((cursor, purpose));
         }
 
-        let surrounding = surrounding.filter(|_| purpose != input_method::Purpose::Secure);
+        // Where the platform selects text, a password field tells the bullets it draws.
+        let surrounding = surrounding.filter(|surrounding| {
+            purpose != input_method::Purpose::Secure || surrounding.layout.is_some()
+        });
 
         if self.ime_surrounding != surrounding {
             self.raw.set_ime_surrounding_text(

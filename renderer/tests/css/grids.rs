@@ -557,7 +557,7 @@ const BLENDS: [(&str, Blend); 16] = [
 
 /// What tile `index` repeats.
 fn tile_picture(index: usize) -> Gradient {
-    if index % 2 == 0 {
+    if index.is_multiple_of(2) {
         let mut linear = gradient::Linear::new(Degrees(90.0));
         linear.stops = stops([
             (0.0, hex(BLUE)),

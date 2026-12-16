@@ -1,6 +1,6 @@
 //! Listen to input method events.
 use crate::mouse;
-use crate::{Matrix, Pixels, Point, Rectangle, Size, Transformation, Vector};
+use crate::{Color, Matrix, Pixels, Point, Rectangle, Size, Transformation, Vector};
 
 use std::cell::Cell;
 use std::ops::Range;
@@ -122,6 +122,8 @@ pub struct TextLayout {
     /// one. A line break's box is the caret at the end of its line; a char out of sight may
     /// have an empty box at the edge of `area`.
     pub boxes: Vec<Rectangle>,
+    /// The [`Color`] of the caret, the handles and the selection, which the platform draws.
+    pub tint: Color,
 }
 
 impl TextLayout {
@@ -155,6 +157,7 @@ impl TextLayout {
 
         self.area = place.visible;
         self.touch = place.touch;
+        self.tint = place.tint;
         self.covers = covers;
         self
     }
@@ -178,6 +181,8 @@ pub struct Place {
     pub field: Rectangle,
     /// The part of the window where a touch is the input's: `field`, and the margin around it.
     pub touch: Rectangle,
+    /// The [`Color`] of the caret and the selection, where the platform draws them.
+    pub tint: Color,
 }
 
 impl Place {
@@ -189,6 +194,7 @@ impl Place {
             visible: self.visible * transformation,
             field: self.field * transformation,
             touch: self.touch * transformation,
+            ..self
         }
     }
 
@@ -200,6 +206,7 @@ impl Place {
             visible: matrix.bounds(self.visible)?,
             field: matrix.bounds(self.field)?,
             touch: matrix.bounds(self.touch)?,
+            ..self
         })
     }
 
@@ -620,6 +627,7 @@ mod tests {
                         rectangle(20.0, 300.0, 10.0, 20.0),
                         rectangle(30.0, 300.0, 0.0, 20.0),
                     ],
+                    tint: Color::BLACK,
                 }),
             }),
         }
@@ -640,6 +648,7 @@ mod tests {
             visible: rectangle(20.0, 300.0, 200.0, 80.0),
             field: rectangle(10.0, 290.0, 220.0, 100.0),
             touch: rectangle(10.0, 290.0, 220.0, 100.0),
+            tint: Color::WHITE,
         }
         .transform(Transformation::translate(0.0, -213.0))
         .clip(rectangle(0.0, 100.0, 400.0, 300.0));
@@ -671,6 +680,7 @@ mod tests {
             assert_eq!(layout.area, rectangle(20.0, 100.0, 200.0, 67.0));
             assert_eq!(layout.touch, rectangle(10.0, 100.0, 220.0, 77.0));
             assert_eq!(layout.boxes[1], rectangle(30.0, 87.0, 0.0, 20.0));
+            assert_eq!(layout.tint, Color::WHITE, "the colour it is drawn in");
         }
     }
 
@@ -687,6 +697,7 @@ mod tests {
             visible: rectangle(20.0, 300.0, 200.0, 80.0),
             field: rectangle(10.0, 290.0, 220.0, 100.0),
             touch: rectangle(10.0, 290.0, 220.0, 100.0),
+            tint: Color::WHITE,
         }
         .clip(rectangle(0.0, 0.0, 400.0, 200.0));
         input_method.place(Some(hidden), Vec::new());
@@ -702,6 +713,7 @@ mod tests {
             visible: rectangle(20.0, 300.0, 200.0, 80.0),
             field: rectangle(10.0, 290.0, 220.0, 100.0),
             touch: rectangle(10.0, 290.0, 220.0, 100.0),
+            tint: Color::WHITE,
         }
     }
 

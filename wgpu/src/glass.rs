@@ -108,9 +108,6 @@ struct History {
 #[derive(Debug)]
 struct Drawn {
     shot: Shot,
-    images: Vec<Image>,
-    /// Whether some image can look different in the next frame.
-    unsettled: bool,
     /// Where its custom primitives draw, which are never the same.
     primitives: Vec<Rectangle>,
 }
@@ -159,7 +156,7 @@ impl State {
         regions: &[Region],
         pictures: &[Picture],
         text: &mut crate::text::State,
-        pending: impl Fn(&Image) -> bool,
+        loaded: impl Fn(&Image) -> Option<usize>,
         late: impl Fn(usize) -> bool,
         background: Option<Color>,
         viewport: &Viewport,
@@ -196,9 +193,13 @@ impl State {
             .map(|(index, layer)| {
                 let before = before.as_ref().and_then(|before| before.layers.get(index));
                 Drawn {
-                    shot: Shot::of(layer, before.map(|before| &before.shot), text, scale_factor),
-                    unsettled: layer.images.iter().any(&pending),
-                    images: layer.images.iter().cloned().collect(),
+                    shot: Shot::of(
+                        layer,
+                        before.map(|before| &before.shot),
+                        text,
+                        scale_factor,
+                        &loaded,
+                    ),
                     primitives: layer
                         .primitives
                         .iter()
@@ -481,8 +482,7 @@ fn changes(
         if index >= whole {
             break;
         }
-        let settled = !now.unsettled && !then.unsettled && now.images == then.images;
-        damage::layer(&then.shot, &now.shot, !settled, &mut damage);
+        damage::layer(&then.shot, &now.shot, &mut damage);
         damage.extend(now.primitives.iter().chain(&then.primitives));
         changes.extend(
             damage

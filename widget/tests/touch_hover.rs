@@ -9,7 +9,7 @@ use iced_widget::core::time::{Duration, Instant};
 use iced_widget::core::{Element, Event, Point, Settings, Size, Theme, touch, window};
 use iced_widget::{Space, button, column, hover, mouse_area, scrollable, text, tooltip};
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::rc::Rc;
 
 type Renderer = iced_renderer::Renderer;
@@ -110,22 +110,24 @@ fn a_tooltip_opens_for_the_mouse_and_not_for_a_finger() {
 
 #[test]
 fn a_button_under_a_finger_is_pressed_and_never_hovered() {
-    let status = Rc::new(Cell::new(button::Status::Active));
-    let seen = status.clone();
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    let seen = asked.clone();
     let mut ui = simulator(scrollable(column![
         button(Space::new())
             .width(100)
             .height(40)
             .on_press(Message::Base)
             .style(move |theme: &Theme, status| {
-                seen.set(status);
+                seen.borrow_mut().push(status);
                 button::primary(theme, status)
             }),
         Space::new().height(2000),
     ]));
+    // Easing asks for the look it left too, but for the one to draw first.
     let drawn = |ui: &mut Ui| {
+        asked.borrow_mut().clear();
         let _ = ui.snapshot(&Theme::Dark);
-        status.get()
+        asked.borrow()[0]
     };
 
     press(&mut ui, AT);
