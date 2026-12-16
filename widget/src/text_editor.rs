@@ -412,13 +412,13 @@ where
             }
             touch::Event::FingerMoved { id, position } => {
                 // A finger held past the long press selects even if no redraw came.
-                let held = state.touch.tick(Instant::now());
+                let held = state.touch.held(Instant::now(), state.focus.is_some());
                 self.apply_touch(state, held, renderer, shell);
                 let at = state.touch.follow(position);
                 state.touch.moved(id, at - origin)
             }
             touch::Event::FingerLifted { id, position } => {
-                let held = state.touch.tick(Instant::now());
+                let held = state.touch.held(Instant::now(), state.focus.is_some());
                 self.apply_touch(state, held, renderer, shell);
                 let at = state.touch.follow(position);
                 let systems = state.focus.is_some() && touch_selection::takes_tap(bounds, at);
@@ -697,6 +697,7 @@ fn whole_surrounding(
     }
 
     let layout = (boxes.len() == text.chars().count() + 1).then_some(input_method::TextLayout {
+        tint: Color::default(),
         area: text_bounds,
         touch: text_bounds,
         covers: Vec::new(),
@@ -1180,6 +1181,7 @@ where
             Event::Window(window::Event::RedrawRequested(now)) => {
                 if let Some(focus) = &mut state.focus
                     && focus.is_window_focused
+                    && !touch_selection::platform_draws()
                 {
                     focus.now = *now;
 
@@ -1192,7 +1194,7 @@ where
                     );
                 }
 
-                let outcome = state.touch.tick(*now);
+                let outcome = state.touch.held(*now, state.focus.is_some());
                 self.apply_touch(state, outcome, renderer, shell);
 
                 if let Some(at) = state.touch.wake(*now) {
@@ -1630,11 +1632,13 @@ where
                     visible: text_bounds,
                     field: layout.bounds(),
                     touch: touch_selection::touch_area(layout.bounds()),
+                    tint: touch_selection::tint(style.caret, style.selection),
                 }
                 .clip(*viewport),
             );
 
             match selection {
+                _ if touch_selection::platform_draws() => {}
                 Selection::Caret(position) if focus.is_cursor_visible() => {
                     let cursor = Rectangle::new(
                         position + translation,
