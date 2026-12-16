@@ -526,6 +526,7 @@ where
         let text = state.value.raw();
         let (cursor_x, scroll_offset) =
             measure_cursor_and_scroll_offset(text, text_bounds, caret_index);
+        let scroll_offset = dragged(text_bounds, value, state).unwrap_or(scroll_offset);
 
         let alignment_offset =
             alignment_offset(text_bounds.width, text.min_width(), self.alignment);
@@ -740,6 +741,8 @@ where
 
         let cursor = cursor.filter(|_| !touch_selection::platform_draws());
 
+        let offset = dragged(text_bounds, value, state).unwrap_or(offset);
+
         let draw = |renderer: &mut Renderer, viewport| {
             let paragraph = if text.is_empty()
                 && state
@@ -864,9 +867,33 @@ where
                 // A finger held past the long press selects even if no redraw came.
                 let held = state.touch.held(Instant::now(), state.is_focused.is_some());
                 self.apply_touch(tree, held, shell);
-                let touch = &mut self::state::<Renderer>(tree).touch;
-                let at = touch.follow(position);
-                touch.moved(id, at - origin)
+                let state = self::state::<Renderer>(tree);
+                let at = state.touch.follow(position);
+                let scroll = offset(text_bounds, &shown, state);
+                let furthest = furthest(text_bounds, state);
+
+                let outcome = state.touch.moved(id, at - origin, |by| {
+                    // Less than a pixel is rounding, not text out of view.
+                    furthest > 0.0
+                        && by.x.abs() > by.y.abs()
+                        && ((by.x < 0.0 && scroll >= 1.0)
+                            || (by.x > 0.0 && furthest - scroll >= 1.0))
+                });
+
+                if let touch_selection::Outcome::Scroll(by) = outcome {
+                    let to = (scroll + by.x).clamp(0.0, furthest);
+
+                    state.touch.scrolled(Vector::new(to - scroll, 0.0));
+                    state.dragged = Some(Dragged {
+                        offset: to,
+                        cursor: state.cursor,
+                        is_focused: state.is_focused(),
+                    });
+                    shell.capture_event();
+                    shell.request_redraw();
+                }
+
+                outcome
             }
             touch::Event::FingerLifted { id, position } => {
                 let held = state.touch.held(Instant::now(), state.is_focused.is_some());
@@ -915,8 +942,11 @@ where
         let index = |state: &State<Renderer::Paragraph>, at: Point| index_at(state, &shown, at.x);
 
         match outcome {
-            // A drag on a single line scrolls whatever holds it.
             Outcome::None | Outcome::Scroll(_) => return,
+            Outcome::Hold => {
+                shell.capture_event();
+                return;
+            }
             Outcome::Unfocus => {
                 state.is_focused = None;
                 state.touch.hide();
@@ -1275,6 +1305,16 @@ where
 
             if let Some(text) = publish_primary(&mut state.primary, selected) {
                 shell.write_primary(text);
+            }
+        }
+
+        if state::<Renderer>(tree).dragged.is_some() {
+            let shown = self.shown_value();
+            let text_bounds = layout.children().next().unwrap().bounds();
+            let state = state::<Renderer>(tree);
+
+            if dragged(text_bounds, &shown, state).is_none() {
+                state.dragged = None;
             }
         }
 
@@ -2409,7 +2449,18 @@ pub struct State<P: text::Paragraph> {
     /// The text last published as the primary selection.
     primary: Option<String>,
     eased: Eased<Style>,
+    /// Where a finger scrolled the text to. Otherwise the caret says what shows.
+    dragged: Option<Dragged>,
     // TODO: Add stateful horizontal scrolling offset
+}
+
+/// A text scrolled by a finger, which stays there until the caret goes out of view.
+#[derive(Debug, Clone, Copy)]
+struct Dragged {
+    offset: f32,
+    /// The caret and the focus at the time.
+    cursor: Cursor,
+    is_focused: bool,
 }
 
 /// Whether these modifiers name an editing shortcut a focused input owns.
@@ -2605,8 +2656,49 @@ impl<P: text::Paragraph> operation::TextInput for State<P> {
     }
 }
 
+/// How far the text can scroll, with room for the caret after it.
+fn furthest<P: text::Paragraph>(text_bounds: Rectangle, state: &State<P>) -> f32 {
+    let width = state.value.raw().min_width();
+
+    if width > text_bounds.width {
+        width + CARET_ROOM - text_bounds.width
+    } else {
+        0.0
+    }
+}
+
+/// Where a finger scrolled the text to, while that stands.
+fn dragged<P: text::Paragraph>(
+    text_bounds: Rectangle,
+    value: &Value,
+    state: &State<P>,
+) -> Option<f32> {
+    let dragged = state.dragged?;
+    let offset = dragged.offset.min(furthest(text_bounds, state));
+
+    let is_untouched = dragged.cursor == state.cursor && dragged.is_focused == state.is_focused();
+
+    let shows_caret = || {
+        let caret = match state.cursor.state(value) {
+            cursor::State::Index(index) => index,
+            cursor::State::Selection { end, .. } => end,
+        };
+        let x = state
+            .value
+            .raw()
+            .grapheme_position(0, caret)
+            .map_or(0.0, |position| position.x);
+
+        x >= offset && x <= offset + text_bounds.width
+    };
+
+    (is_untouched || (state.is_focused() && shows_caret())).then_some(offset)
+}
+
 fn offset<P: text::Paragraph>(text_bounds: Rectangle, value: &Value, state: &State<P>) -> f32 {
-    if state.is_focused() {
+    if let Some(dragged) = dragged(text_bounds, value, state) {
+        dragged
+    } else if state.is_focused() {
         let cursor = state.cursor();
 
         let focus_position = match cursor.state(value) {
@@ -2699,6 +2791,9 @@ fn text_layout<P: text::Paragraph>(
     }
 }
 
+/// What stays free after the caret at the end of the field.
+const CARET_ROOM: f32 = 5.0;
+
 fn measure_cursor_and_scroll_offset(
     paragraph: &impl text::Paragraph,
     text_bounds: Rectangle,
@@ -2708,7 +2803,7 @@ fn measure_cursor_and_scroll_offset(
         .grapheme_position(0, cursor_index)
         .unwrap_or(Point::ORIGIN);
 
-    let offset = ((grapheme_position.x + 5.0) - text_bounds.width).max(0.0);
+    let offset = ((grapheme_position.x + CARET_ROOM) - text_bounds.width).max(0.0);
 
     (grapheme_position.x, offset)
 }
