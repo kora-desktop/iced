@@ -2,7 +2,7 @@
 //! `cargo test -p iced_wgpu -- --ignored blur_tests` on a machine with one, and
 //! with `WGPU_BACKEND=gl` for the GL backend.
 use crate::Renderer;
-use crate::blur;
+use crate::blur::Halving;
 use crate::core::renderer::{Headless, Quad};
 use crate::core::{Color, Font, Pixels, Rectangle, Renderer as _, Size};
 use crate::graphics::Viewport;
@@ -168,7 +168,11 @@ fn a_tint_under_two_blurred_surfaces_stays_under_them() {
 /// or not.
 fn wide_blur(downsample: bool) -> Vec<u8> {
     let mut renderer = renderer();
-    renderer.blur_halvings = if downsample { blur::MAX_LEVELS } else { 0 };
+    renderer.blur_halving = if downsample {
+        Halving::Fully
+    } else {
+        Halving::Never
+    };
     stripes(&mut renderer);
     renderer.draw_backdrop_blur(
         Rectangle::new([16.0, 4.0].into(), Size::new(32.0, 24.0)),
@@ -333,7 +337,7 @@ fn glass_drawn_in_place_matches_the_window_copied_for_each() {
 
     let mut counts = Vec::new();
     let mut within = true;
-    for halved in [true, false] {
+    for halving in [Halving::Fully, Halving::Once, Halving::Never] {
         for scale in [1.0, 2.0, 3.0] {
             let viewport = Viewport::with_physical_size(
                 Size::new(
@@ -346,10 +350,9 @@ fn glass_drawn_in_place_matches_the_window_copied_for_each() {
                 let mut place = renderer();
                 let mut apart = renderer();
                 let mut full = renderer();
-                let halvings = if halved { blur::MAX_LEVELS } else { 0 };
-                place.blur_halvings = halvings;
-                apart.blur_halvings = halvings;
-                full.blur_halvings = 0;
+                place.blur_halving = halving;
+                apart.blur_halving = halving;
+                full.blur_halving = Halving::Never;
                 for offset in [0.0, 3.5, 120.0] {
                     let drawn = |renderer: &mut Renderer, usage| {
                         renderer.reset(Rectangle::with_size(viewport.logical_size()));
@@ -366,19 +369,24 @@ fn glass_drawn_in_place_matches_the_window_copied_for_each() {
                     assert_eq!(
                         off(&pixels, &expected),
                         Some(0),
-                        "{name} at {scale}, scrolled {offset}, halved {halved}"
+                        "{name} at {scale}, scrolled {offset}, halved {halving:?}"
                     );
-                    if halved {
+                    if halving != Halving::Never {
                         let fine = drawn(&mut full, wgpu::TextureUsages::COPY_SRC);
+                        let off = off(&pixels, &fine).unwrap_or_default();
                         eprintln!(
-                            "HALVED {name} at {scale}, scrolled {offset}: off by {:?}",
-                            off(&pixels, &fine)
+                            "HALVED {halving:?} {name} at {scale}, scrolled {offset}: off by {off}"
+                        );
+                        // Halved once, the eye cannot tell.
+                        assert!(
+                            halving == Halving::Fully || off <= 3,
+                            "{name} at {scale} is off by {off}"
                         );
                     }
                     if scale == 2.0 && offset == 0.0 {
-                        eprintln!("PASSES halved {halved} {name}: {taken}, before {before}");
+                        eprintln!("PASSES halved {halving:?} {name}: {taken}, before {before}");
                         counts.push((*name, taken, before));
-                        within &= !halved || taken <= *passes;
+                        within &= halving != Halving::Fully || taken <= *passes;
                     }
                 }
             }

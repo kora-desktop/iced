@@ -358,7 +358,7 @@ fn build_uniforms(
 const LEVEL_SIGMA: f32 = 8.0;
 
 /// The most times a backdrop is halved.
-pub(crate) const MAX_LEVELS: usize = 4;
+const MAX_LEVELS: usize = 4;
 
 /// How many times the backdrop of a blur of `sigma` device pixels is halved before it is
 /// blurred: until halving again would leave less than [`LEVEL_SIGMA`].
@@ -372,6 +372,37 @@ pub(crate) fn levels(sigma: f32) -> usize {
         levels += 1;
     }
     levels
+}
+
+/// Which blurs are drawn on a halved backdrop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Halving {
+    /// None: each is blurred at full resolution.
+    Never,
+    /// One that a single halving is enough for, and that lies inside the window. The eye cannot
+    /// tell it from full resolution, which it can from the others.
+    Once,
+    /// Each, as often as [`levels`] says.
+    Fully,
+}
+
+impl Halving {
+    /// How many times the backdrop of `blur` is halved.
+    pub fn levels(self, blur: &BackdropBlur, viewport: &Viewport) -> usize {
+        let scale_factor = viewport.scale_factor();
+        let levels = levels(blur.radius * scale_factor);
+        let inside = || {
+            let window = Rectangle::with_size(viewport.physical_size());
+            blur.physical_bounds(scale_factor)
+                .is_within(&Rectangle::<f32>::from(window).expand(1.0))
+        };
+
+        match self {
+            Self::Never => 0,
+            Self::Once => usize::from(levels == 1 && inside()),
+            Self::Fully => levels,
+        }
+    }
 }
 
 /// The size of a backdrop halved `level` times.
