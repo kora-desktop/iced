@@ -348,6 +348,26 @@ fn layer(previous: &Shot, current: &Shot, damage: &mut Vec<Rectangle>) {
     );
 }
 
+/// Where `layer` can draw, without measuring its texts; `None` when it draws nothing.
+pub fn reach(layer: &Layer) -> Option<Rectangle> {
+    if !layer.text.is_empty() || !layer.primitives.is_empty() || layer.cached.is_some() {
+        return Some(layer.bounds);
+    }
+    layer
+        .quads
+        .areas()
+        .chain(layer.overlay_quads.areas())
+        .chain(layer.images.iter().filter_map(image_area))
+        .chain(
+            layer
+                .triangles
+                .iter()
+                .filter_map(|item| MeshShot::of(item).area()),
+        )
+        .reduce(|a, b| a.union(&b))?
+        .intersection(&layer.bounds)
+}
+
 fn image_area(image: &image::Image) -> Option<Rectangle> {
     image.visible_bounds().map(|bounds| bounds.expand(1.0))
 }
@@ -524,6 +544,10 @@ pub struct History {
     pub key: Key,
     pub layers: Vec<Shot>,
     pub groups: Vec<Region>,
+    pub glass: crate::blur::Glass,
+    /// Whether the kept texture holds the frame. One with glass that still moves is drawn
+    /// straight to the window, which saves copying it there.
+    pub held: bool,
 }
 
 /// Whether the opacity groups look as they did in the last frame, and none of them reaches into
