@@ -497,3 +497,69 @@ fn a_backdrop_blur_repeats_the_edge_of_what_is_behind() {
     assert_eq!(rgba(&pixels, 47, 47), [0, 0, 0, 255]);
     assert_eq!(rgba(&pixels, 4, 4), [255, 255, 255, 255]);
 }
+
+/// Two pieces of glass, one that overlaps the other and one apart, over a mark at `mark`.
+#[cfg(feature = "css")]
+fn glasses(renderer: &mut Renderer, mark: Rectangle) {
+    use crate::core::renderer::Filter;
+    renderer.reset(rect(0.0, 0.0, 96.0, 48.0));
+    renderer.with_css(|renderer| {
+        stripes(renderer, 96, 48, 0);
+        quad(renderer, mark, Color::from_rgb(1.0, 0.0, 0.0));
+        for glass in [
+            rect(4.0, 4.0, 30.0, 30.0),
+            rect(24.0, 20.0, 24.0, 24.0),
+            rect(64.0, 8.0, 24.0, 24.0),
+        ] {
+            renderer.draw_backdrop_filters(glass, [6.0; 4], &[Filter::Blur(4.0)]);
+            quad(
+                renderer,
+                rect(glass.x + 8.0, glass.y + 8.0, 4.0, 4.0),
+                Color::BLACK,
+            );
+        }
+    });
+}
+
+#[cfg(feature = "css")]
+#[test]
+fn a_partial_redraw_of_glass_is_the_whole_one() {
+    let screen = rect(0.0, 0.0, 96.0, 48.0);
+    let apart = rect(64.0, 8.0, 24.0, 24.0);
+    let marks = [
+        (rect(6.0, 6.0, 4.0, 4.0), false),
+        (rect(8.0, 10.0, 4.0, 4.0), false),
+        (rect(40.0, 36.0, 4.0, 4.0), false),
+        (rect(52.0, 2.0, 4.0, 4.0), false),
+        (rect(70.0, 12.0, 4.0, 4.0), true),
+        (rect(76.0, 20.0, 4.0, 4.0), true),
+    ];
+    let mut tested = renderer(96.0, 48.0);
+    glasses(&mut tested, marks[0].0);
+    let mut reused = render(&mut tested, 96, 48, 1.0);
+    let mut under_apart = marks[0].1;
+    for (mark, under) in marks {
+        let previous = tested.layers().to_vec();
+        glasses(&mut tested, mark);
+        let damage = crate::graphics::damage::diff(
+            &previous,
+            tested.layers(),
+            |layer| vec![layer.drawn_area()],
+            crate::Layer::damage,
+        );
+        let damage = crate::graphics::damage::group(damage, screen);
+        let damage = crate::with_glass(tested.layers(), damage);
+        if !under && !under_apart {
+            assert!(
+                !damage.iter().any(|part| part.intersects(&apart)),
+                "{mark:?} is not under the glass apart: {damage:?}"
+            );
+        }
+        under_apart = under;
+        if !damage.is_empty() {
+            frame(&mut tested, &mut reused, 1.0, &damage);
+        }
+        let expected = render(&mut tested, 96, 48, 1.0);
+        assert_eq!(reused.data(), expected.data(), "{mark:?}");
+    }
+}

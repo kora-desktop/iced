@@ -145,13 +145,14 @@ impl State {
     }
 
     /// How many pieces of the last frame used what an earlier one filtered.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "css"))]
     pub fn reused(&self) -> usize {
         self.reused
     }
 
     /// Finds when each piece of glass in `layers` looks at what is below it. A frame without
-    /// glass only lets go of what an earlier one held.
+    /// glass only lets go of what an earlier one held. A `late` layer is drawn after the frame's
+    /// own pass, on what that and the widgets' blurs left.
     pub fn plan(
         &mut self,
         layers: &[Layer],
@@ -159,6 +160,7 @@ impl State {
         pictures: &[Picture],
         text: &mut crate::text::State,
         pending: impl Fn(&Image) -> bool,
+        late: impl Fn(usize) -> bool,
         background: Option<Color>,
         viewport: &Viewport,
         pool: &mut Pool,
@@ -196,7 +198,7 @@ impl State {
                 Drawn {
                     shot: Shot::of(layer, before.map(|before| &before.shot), text, scale_factor),
                     unsettled: layer.images.iter().any(&pending),
-                    images: layer.images.to_vec(),
+                    images: layer.images.iter().cloned().collect(),
                     primitives: layer
                         .primitives
                         .iter()
@@ -226,6 +228,7 @@ impl State {
         let mut filtered: Vec<(usize, Rectangle)> = Vec::new();
         let mut turn = None;
         for (region, index) in glass {
+            let late = late(region.start);
             let picture = &pictures[index];
             let mut around: Vec<&(Region, Option<Picture>)> = all
                 .iter()
@@ -243,10 +246,11 @@ impl State {
                 .unwrap_or_default()
                 .expand(1.0);
 
-            let still = !changes
-                .iter()
-                .chain(&filtered)
-                .any(|(layer, area)| *layer < region.start && area.intersects(&foot));
+            let still = !late
+                && !changes
+                    .iter()
+                    .chain(&filtered)
+                    .any(|(layer, area)| *layer < region.start && area.intersects(&foot));
             let same = |kept: &Kept| {
                 still
                     && kept.seen == seen
@@ -263,21 +267,24 @@ impl State {
                 filtered.push((region.start, foot));
                 // What reached it since the last look, or lands then: a group open at the look
                 // that has ended since.
-                let seen_then = turn.is_some_and(|turn: usize| {
-                    let from = all
-                        .iter()
-                        .filter(|(group, _)| {
-                            group.start <= turn && turn < group.end && group.end <= region.start
-                        })
-                        .map(|(group, _)| group.start)
-                        .min()
-                        .unwrap_or(turn);
-                    !areas[from..region.start]
-                        .iter()
-                        .flatten()
-                        .any(|area| area.intersects(&foot))
-                });
-                if !seen_then {
+                let seen_then = !late
+                    && turn.is_some_and(|turn: usize| {
+                        let from = all
+                            .iter()
+                            .filter(|(group, _)| {
+                                group.start <= turn && turn < group.end && group.end <= region.start
+                            })
+                            .map(|(group, _)| group.start)
+                            .min()
+                            .unwrap_or(turn);
+                        !areas[from..region.start]
+                            .iter()
+                            .flatten()
+                            .any(|area| area.intersects(&foot))
+                    });
+                if late {
+                    turn = None;
+                } else if !seen_then {
                     turn = Some(region.start);
                 }
             }
