@@ -6,6 +6,8 @@ use crate::graphics::opacity::Region;
 use crate::layer::Layer;
 use crate::{image, quad, text, triangle};
 
+use std::sync::Arc;
+
 /// How far past what a group draws its composited edge can reach, in physical pixels.
 const GROUP_EDGE: f32 = 2.0;
 
@@ -47,11 +49,20 @@ struct TextShot {
     areas: Vec<Option<Rectangle>>,
 }
 
+/// The most vertices of meshes recorded anew each frame that are kept to compare; past it,
+/// copying them costs more than drawing them again saves.
+const MAX_VERTICES: usize = 1 << 14;
+
 /// Meshes as the last frame drew them.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 enum MeshShot {
-    /// Meshes recorded anew each frame, which are not compared: where they drew.
-    Fresh(Option<Rectangle>),
+    /// Meshes recorded anew each frame, as a canvas without a cache does.
+    Fresh {
+        transformation: Transformation,
+        /// `None` when there are too many to compare.
+        meshes: Option<Arc<[mesh::Mesh]>>,
+        area: Option<Rectangle>,
+    },
     Cached {
         id: mesh::Id,
         version: usize,
@@ -61,18 +72,27 @@ enum MeshShot {
 }
 
 impl MeshShot {
-    fn of(item: &triangle::Item) -> Self {
-        let area = |transformation: Transformation, meshes: &[crate::graphics::Mesh]| {
-            meshes
-                .iter()
-                .map(|mesh| mesh.clip_bounds() * transformation)
-                .reduce(|a, b| a.union(&b))
-        };
+    /// What `item` draws, sharing the meshes of `previous` where they are the same.
+    fn of(item: &triangle::Item, previous: Option<&Self>) -> Self {
         match item {
             triangle::Item::Group {
                 transformation,
                 meshes,
-            } => Self::Fresh(area(*transformation, meshes)),
+            } => Self::Fresh {
+                transformation: *transformation,
+                meshes: match previous {
+                    Some(Self::Fresh {
+                        meshes: Some(before),
+                        ..
+                    }) if before[..] == meshes[..] => Some(before.clone()),
+                    _ => {
+                        let count = mesh::attribute_count_of(meshes);
+                        let vertices = count.solid_vertices + count.gradient_vertices;
+                        (vertices <= MAX_VERTICES).then(|| meshes.as_slice().into())
+                    }
+                },
+                area: mesh_area(item),
+            },
             triangle::Item::Cached {
                 transformation,
                 cache,
@@ -80,19 +100,31 @@ impl MeshShot {
                 id: cache.id(),
                 version: cache.version(),
                 transformation: *transformation,
-                area: area(*transformation, cache.batch()),
+                area: mesh_area(item),
             },
         }
     }
 
     fn area(&self) -> Option<Rectangle> {
         match self {
-            Self::Fresh(area) | Self::Cached { area, .. } => *area,
+            Self::Fresh { area, .. } | Self::Cached { area, .. } => *area,
         }
     }
 
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
+            (
+                Self::Fresh {
+                    transformation,
+                    meshes: Some(meshes),
+                    ..
+                },
+                Self::Fresh {
+                    transformation: other_transformation,
+                    meshes: Some(other_meshes),
+                    ..
+                },
+            ) => transformation == other_transformation && Arc::ptr_eq(meshes, other_meshes),
             (
                 Self::Cached {
                     id,
@@ -152,7 +184,14 @@ impl Shot {
                     })
                 })
                 .collect(),
-            meshes: layer.triangles.iter().map(MeshShot::of).collect(),
+            meshes: layer
+                .triangles
+                .iter()
+                .enumerate()
+                .map(|(index, item)| {
+                    MeshShot::of(item, previous.and_then(|last| last.meshes.get(index)))
+                })
+                .collect(),
             cached: layer.cached.clone(),
         };
         shot.reach = shot
@@ -358,14 +397,27 @@ pub fn reach(layer: &Layer) -> Option<Rectangle> {
         .areas()
         .chain(layer.overlay_quads.areas())
         .chain(layer.images.iter().filter_map(image_area))
-        .chain(
-            layer
-                .triangles
-                .iter()
-                .filter_map(|item| MeshShot::of(item).area()),
-        )
+        .chain(layer.triangles.iter().filter_map(mesh_area))
         .reduce(|a, b| a.union(&b))?
         .intersection(&layer.bounds)
+}
+
+/// Where `item` draws.
+fn mesh_area(item: &triangle::Item) -> Option<Rectangle> {
+    let (transformation, meshes): (_, &[mesh::Mesh]) = match item {
+        triangle::Item::Group {
+            transformation,
+            meshes,
+        } => (*transformation, meshes),
+        triangle::Item::Cached {
+            transformation,
+            cache,
+        } => (*transformation, cache.batch()),
+    };
+    meshes
+        .iter()
+        .map(|mesh| mesh.clip_bounds() * transformation)
+        .reduce(|a, b| a.union(&b))
 }
 
 fn image_area(image: &image::Image) -> Option<Rectangle> {
