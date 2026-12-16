@@ -358,7 +358,7 @@ fn build_uniforms(
 const LEVEL_SIGMA: f32 = 8.0;
 
 /// The most times a backdrop is halved.
-const MAX_LEVELS: usize = 4;
+pub(crate) const MAX_LEVELS: usize = 4;
 
 /// How many times the backdrop of a blur of `sigma` device pixels is halved before it is
 /// blurred: until halving again would leave less than [`LEVEL_SIGMA`].
@@ -431,6 +431,58 @@ fn build_level_uniforms(
     all.push(last);
 
     all
+}
+
+/// A region's blurred backdrop, ready for [`Pipeline::composite`].
+#[derive(Debug)]
+pub struct Composite {
+    constants: wgpu::BindGroup,
+    stride: u32,
+    /// Whether the second block puts back what the fades leave of the scene.
+    restores: bool,
+    /// The block that adds the blur.
+    last: u32,
+    scene: wgpu::BindGroup,
+    blurred: wgpu::BindGroup,
+}
+
+/// What the blur of `blur` reads, in whole physical pixels of the window.
+pub fn reads(blur: &BackdropBlur, levels: usize, viewport: &Viewport) -> Option<Rectangle<u32>> {
+    let window = Rectangle::with_size(Size::new(
+        viewport.physical_width() as f32,
+        viewport.physical_height() as f32,
+    ));
+    // A halved copy averages texels that can lie past its edge.
+    let edge = (2u32 << levels) as f32;
+    let reach = blur.radius * viewport.scale_factor() * 3.0 + edge;
+    blur.physical_bounds(viewport.scale_factor())
+        .expand(reach)
+        .intersection(&window)?
+        .snap()
+}
+
+fn begin_pass<'a>(
+    encoder: &'a mut wgpu::CommandEncoder,
+    target: &wgpu::TextureView,
+) -> wgpu::RenderPass<'a> {
+    #[cfg(test)]
+    crate::pass_tests::began();
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("iced_wgpu.blur.render_pass"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: target,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    })
 }
 
 /// Which pipeline/blend mode to use for a blur pass.
@@ -676,6 +728,8 @@ impl Pipeline {
         target_height: f32,
         mode: BlurPassMode,
     ) {
+        #[cfg(test)]
+        crate::pass_tests::began();
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("iced_wgpu.blur.render_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -936,54 +990,73 @@ impl Pipeline {
         blur: &BackdropBlur,
         viewport: &Viewport,
     ) {
-        let geometry = PassGeometry::new(blur, viewport);
-        let alpha = blur.alpha.clamp(0.0, 1.0);
+        let blurred = self.blur_levels(device, encoder, source_texture, levels, &[blur], viewport);
+
+        let mut pass = begin_pass(encoder, target);
+        for composite in &blurred {
+            self.composite(&mut pass, composite);
+        }
+    }
+
+    /// Blurs what `blurs` show of `source` on halved copies of it, all in the same passes: they
+    /// must not reach each other, or be blurred as much.
+    pub fn blur_levels(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &wgpu::TextureView,
+        levels: &[&Level],
+        blurs: &[&BackdropBlur],
+        viewport: &Viewport,
+    ) -> Vec<Composite> {
         let (chain, spare) = levels.split_at(levels.len() - 1);
         let sizes: Vec<_> = chain.iter().map(|level| level.size).collect();
-
-        let uniforms = build_level_uniforms(
-            &geometry,
-            &sizes,
-            blur.fade_direction,
-            blur.fade_start,
-            blur.fade_end,
-            alpha,
-            blur.saturation.max(0.0),
-            self.srgb_flag(),
-        );
-        let (constant_bg, stride) = self.create_packed_uniforms(device, &uniforms);
-        let source_bg = self.create_texture_bind_group(device, source_texture);
+        let source_bg = self.create_texture_bind_group(device, source);
         let level_bgs: Vec<_> = levels
             .iter()
             .map(|level| self.create_texture_bind_group(device, &level.view))
             .collect();
+        let smallest = chain.len() - 1;
 
-        let mut idx: u32 = 0;
-        let mut pass = |source: &wgpu::BindGroup,
-                        target: &wgpu::TextureView,
-                        size: Size<f32>,
-                        mode: BlurPassMode| {
-            let Size { width, height } = size;
-            self.blur_pass(
-                encoder,
-                &constant_bg,
-                idx * stride,
-                source,
-                target,
-                width,
-                height,
-                mode,
+        // Each region's uniform blocks, and where its copies start among them.
+        let regions: Vec<_> = blurs
+            .iter()
+            .map(|blur| {
+                let uniforms = build_level_uniforms(
+                    &PassGeometry::new(blur, viewport),
+                    &sizes,
+                    blur.fade_direction,
+                    blur.fade_start,
+                    blur.fade_end,
+                    blur.alpha.clamp(0.0, 1.0),
+                    blur.saturation.max(0.0),
+                    self.srgb_flag(),
+                );
+                let copies = uniforms.len() - chain.len() - 7;
+                let (constants, stride) = self.create_packed_uniforms(device, &uniforms);
+                (constants, stride, copies as u32, uniforms.len() as u32)
+            })
+            .collect();
+
+        let mut step = 0;
+        let mut draw = |from: &wgpu::BindGroup, to: &Level| {
+            let mut pass = begin_pass(encoder, &to.view);
+            pass.set_viewport(
+                0.0,
+                0.0,
+                to.size.width as f32,
+                to.size.height as f32,
+                0.0,
+                1.0,
             );
-            idx += 1;
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(1, from, &[]);
+            for (constants, stride, copies, _) in &regions {
+                pass.set_bind_group(0, constants, &[(copies + step) * stride]);
+                pass.draw(0..6, 0..1);
+            }
+            step += 1;
         };
-        let full = Size::new(geometry.tex_width, geometry.tex_height);
-        let level_size =
-            |level: &Level| Size::new(level.size.width as f32, level.size.height as f32);
-
-        pass(&source_bg, target, full, BlurPassMode::Erase);
-        if restores(blur.fade_start, blur.fade_end, alpha) {
-            pass(&source_bg, target, full, BlurPassMode::Additive);
-        }
 
         for (i, level) in chain.iter().enumerate() {
             let from = if i == 0 {
@@ -991,32 +1064,54 @@ impl Pipeline {
             } else {
                 &level_bgs[i - 1]
             };
-            pass(
-                from,
-                &level.view,
-                level_size(level),
-                BlurPassMode::Intermediate,
-            );
+            draw(from, level);
         }
 
         // Ping-pong between the smallest level and the spare, ending on the level.
-        let smallest = chain.len() - 1;
-        let spare_bg = &level_bgs[chain.len()];
         for direction in 0..6 {
-            let (from, to) = if direction % 2 == 0 {
-                (&level_bgs[smallest], &spare[0].view)
+            if direction % 2 == 0 {
+                draw(&level_bgs[smallest], spare[0]);
             } else {
-                (spare_bg, &chain[smallest].view)
-            };
-            pass(
-                from,
-                to,
-                level_size(chain[smallest]),
-                BlurPassMode::Intermediate,
-            );
+                draw(&level_bgs[chain.len()], chain[smallest]);
+            }
         }
 
-        pass(&level_bgs[smallest], target, full, BlurPassMode::Additive);
+        regions
+            .into_iter()
+            .map(|(constants, stride, copies, count)| Composite {
+                constants,
+                stride,
+                restores: copies == 2,
+                last: count - 1,
+                scene: source_bg.clone(),
+                blurred: level_bgs[smallest].clone(),
+            })
+            .collect()
+    }
+
+    /// Draws a blurred backdrop in place of what is under it: the region is erased, what its
+    /// fades leave of the scene is put back, and the blur is added.
+    pub fn composite(&self, pass: &mut wgpu::RenderPass<'_>, composite: &Composite) {
+        let Composite {
+            constants,
+            stride,
+            restores,
+            last,
+            scene,
+            blurred,
+        } = composite;
+        let mut draw = |pipeline: &wgpu::RenderPipeline, index: u32, source: &wgpu::BindGroup| {
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, constants, &[index * stride]);
+            pass.set_bind_group(1, source, &[]);
+            pass.draw(0..6, 0..1);
+        };
+
+        draw(&self.pipeline_erase, 0, scene);
+        if *restores {
+            draw(&self.pipeline_additive, 1, scene);
+        }
+        draw(&self.pipeline_additive, *last, blurred);
     }
 
     /// Copies (blits) content from source to destination using viewport.
