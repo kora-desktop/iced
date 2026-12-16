@@ -2,7 +2,9 @@ use crate::core::{Rectangle, Size, Transformation};
 use crate::graphics::cache;
 use crate::graphics::color;
 use crate::graphics::text::cache::{self as text_cache, Cache as BufferCache};
-use crate::graphics::text::{Editor, Paragraph, Version, anchored, font_system, placed, to_color};
+use crate::graphics::text::{
+    Editor, Paragraph, Version, anchored, font_system, opened, placed, to_color,
+};
 
 use rustc_hash::FxHashMap;
 use std::collections::hash_map;
@@ -564,15 +566,15 @@ fn prepare(
 ) -> Result<(), cryoglyph::PrepareError> {
     // A text that draws in `region` is prepared as for the whole frame: the atlas leaves out
     // lines by their box, and a glyph can reach into the region from a line outside of it.
-    let sections: Vec<&Text> = sections
+    // Its ink lets a text's clip draw the letters that reach past its lines.
+    let inked: Vec<(&Text, Option<Rectangle>)> = sections
         .iter()
-        .filter(|text| {
-            region.is_none_or(|region| {
-                text.ink(buffer_cache, layer_transformation)
-                    .is_some_and(|ink| ink.intersects(&region))
-            })
+        .map(|text| (text, text.ink(buffer_cache, layer_transformation)))
+        .filter(|(_, ink)| {
+            region.is_none_or(|region| ink.is_some_and(|ink| ink.intersects(&region)))
         })
         .collect();
+    let sections: Vec<&Text> = inked.iter().map(|(text, _)| *text).collect();
 
     let mut font_system = font_system().write().expect("Write font system");
     let font_system = font_system.raw();
@@ -630,7 +632,8 @@ fn prepare(
     let text_areas = sections
         .iter()
         .zip(allocations.iter())
-        .filter_map(|(section, allocation)| {
+        .zip(inked.iter().map(|(_, ink)| *ink))
+        .filter_map(|((section, allocation), ink)| {
             let (buffer, hint_factor, position, color, clip_bounds, transformation, browser) =
                 match *section {
                     Text::Paragraph {
@@ -726,8 +729,9 @@ fn prepare(
                     }
                 };
 
-            let clip_bounds = layer_bounds
-                .intersection(&(clip_bounds * transformation * layer_transformation))?;
+            let clip_bounds = clip_bounds * transformation * layer_transformation;
+            let clip_bounds = ink.map_or(clip_bounds, |ink| opened(clip_bounds, ink));
+            let clip_bounds = layer_bounds.intersection(&clip_bounds)?;
 
             let (position, scale) = placed(
                 buffer,
