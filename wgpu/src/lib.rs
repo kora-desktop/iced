@@ -1033,6 +1033,13 @@ impl Renderer {
                 .and_then(Rectangle::snap)
                 .is_none()
             {
+                // Left as the last frame drew it, it is still on the screen.
+                #[cfg(any(feature = "svg", feature = "image"))]
+                if self.region.is_some() && !layer.images.is_empty() {
+                    self.image_cache
+                        .borrow_mut()
+                        .keep(&layer.images, scale_factor);
+                }
                 continue;
             }
 
@@ -1150,6 +1157,14 @@ impl Renderer {
             }
         }
 
+        #[cfg(any(feature = "svg", feature = "image"))]
+        if let Some(history) = &mut self.history {
+            let images = self.image_cache.borrow();
+            for shot in &mut history.layers {
+                shot.settle(|image| images.drawn(image));
+            }
+        }
+
         let device = &self.engine.device;
         self.quad.upload(device, encoder, &mut self.staging_belt);
         self.overlay_quad
@@ -1219,6 +1234,12 @@ impl Renderer {
         let mut underlay = None;
         let previous = self.history.take().filter(|history| history.key == key);
         let layers = self.layers.as_slice();
+        #[cfg(any(feature = "svg", feature = "image"))]
+        let images = self.image_cache.borrow();
+        #[cfg(any(feature = "svg", feature = "image"))]
+        let drawn = |image: &graphics::Image| images.drawn(image);
+        #[cfg(not(any(feature = "svg", feature = "image")))]
+        let drawn = |_: &graphics::Image| None;
 
         let shots: Vec<_> = layers
             .iter()
@@ -1227,7 +1248,7 @@ impl Renderer {
                 let before = previous
                     .as_ref()
                     .and_then(|previous| previous.layers.get(index));
-                damage::Shot::of(layer, before, &mut self.text, scale_factor)
+                damage::Shot::of(layer, before, &mut self.text, scale_factor, drawn)
             })
             .collect();
 
