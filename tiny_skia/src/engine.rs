@@ -550,9 +550,10 @@ impl Engine {
                 transformation: local_transformation,
             } => {
                 let transformation = transformation * *local_transformation;
-                let Some(clip_bounds) =
-                    visible.intersection(&(*local_clip_bounds * transformation))
-                else {
+                let Some(clip_bounds) = visible.intersection(&crate::graphics::text::opened(
+                    *local_clip_bounds * transformation,
+                    ink,
+                )) else {
                     return;
                 };
 
@@ -576,9 +577,10 @@ impl Engine {
             } => {
                 let transformation = transformation * *local_transformation;
 
-                let Some(clip_bounds) =
-                    visible.intersection(&(*local_clip_bounds * transformation))
-                else {
+                let Some(clip_bounds) = visible.intersection(&crate::graphics::text::opened(
+                    *local_clip_bounds * transformation,
+                    ink,
+                )) else {
                     return;
                 };
 
@@ -608,9 +610,10 @@ impl Engine {
                 letter_spacing,
                 clip_bounds: local_clip_bounds,
             } => {
-                let Some(clip_bounds) =
-                    visible.intersection(&(*local_clip_bounds * transformation))
-                else {
+                let Some(clip_bounds) = visible.intersection(&crate::graphics::text::opened(
+                    *local_clip_bounds * transformation,
+                    ink,
+                )) else {
                     return;
                 };
 

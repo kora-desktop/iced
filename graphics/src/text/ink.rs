@@ -19,6 +19,15 @@ type Glyph = (
     cosmic_text::CacheKeyFlags,
 );
 
+/// Where a buffer draws, in its own units from its top left corner.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Ink {
+    /// Around the pixels of its glyphs, and what it draws through and under them.
+    pub glyphs: Rectangle,
+    /// Around the lines its glyphs are laid out on.
+    pub lines: Rectangle,
+}
+
 /// The measures of the glyphs seen so far.
 #[derive(Debug, Default)]
 pub(super) struct Inks(FxHashMap<Glyph, Option<Rectangle>>);
@@ -29,9 +38,10 @@ impl Inks {
         &mut self,
         font_system: &mut cosmic_text::FontSystem,
         buffer: &cosmic_text::Buffer,
-    ) -> Option<Rectangle> {
+    ) -> Option<Ink> {
         let mut swash = None;
         let mut all: Option<Rectangle> = None;
+        let mut lines: Option<Rectangle> = None;
         let mut add = |area: Rectangle| {
             all = Some(all.map_or(area, |all| all.union(&area)));
         };
@@ -39,6 +49,11 @@ impl Inks {
         for run in buffer.layout_runs() {
             for glyph in run.glyphs {
                 let size = glyph.font_size;
+                let line = Rectangle::new(
+                    Point::new(glyph.x, run.line_top),
+                    Size::new(glyph.w, run.line_height),
+                );
+                lines = Some(lines.map_or(line, |lines| lines.union(&line)));
 
                 if let Some(ink) = self.glyph(font_system, &mut swash, glyph) {
                     let origin = Point::new(
@@ -68,7 +83,10 @@ impl Inks {
             }
         }
 
-        all
+        Some(Ink {
+            glyphs: all?,
+            lines: lines?,
+        })
     }
 
     /// Around the pixels of `glyph`, in ems from its origin on the baseline; `None` when it
@@ -110,17 +128,65 @@ impl Inks {
 }
 
 /// Around what a buffer of this `ink` covers, drawn from `position` at `scale`, in device
-/// pixels inside `clip`.
-pub(super) fn drawn(
-    ink: Rectangle,
-    position: Point,
-    scale: f32,
-    clip: Rectangle,
-) -> Option<Rectangle> {
-    (ink * scale + (position - Point::ORIGIN))
-        .expand(SLACK)
-        // A clip is rounded to whole pixels.
-        .intersection(&clip.expand(1.0))
+/// pixels inside `clip`. A clip cuts lines, not letters: where the lines stay inside it, the
+/// glyphs that reach past them, as a descender on a tight line, are drawn whole.
+pub(super) fn drawn(ink: Ink, position: Point, scale: f32, clip: Rectangle) -> Option<Rectangle> {
+    let offset = position - Point::ORIGIN;
+    let glyphs = (ink.glyphs * scale + offset).expand(SLACK);
+    let lines = ink.lines * scale + offset;
+    // A clip is rounded to whole pixels.
+    let clip = clip.expand(1.0);
+
+    glyphs.intersection(&reach(clip, lines, glyphs))
+}
+
+/// Where a text with this `ink`, as [`Text::ink`](super::Text::ink) measures it, may draw
+/// within its `clip`: further only where its letters reach past lines inside the clip. Elsewhere
+/// its ink stops a rounded pixel past the clip, which the clip keeps.
+pub fn opened(clip: Rectangle, ink: Rectangle) -> Rectangle {
+    let past = |by: f32| by > 1.0;
+    let left = if past(clip.x - ink.x) { ink.x } else { clip.x };
+    let top = if past(clip.y - ink.y) { ink.y } else { clip.y };
+    let right = (clip.x + clip.width, ink.x + ink.width);
+    let right = if past(right.1 - right.0) {
+        right.1
+    } else {
+        right.0
+    };
+    let bottom = (clip.y + clip.height, ink.y + ink.height);
+    let bottom = if past(bottom.1 - bottom.0) {
+        bottom.1
+    } else {
+        bottom.0
+    };
+
+    Rectangle::new(Point::new(left, top), Size::new(right - left, bottom - top))
+}
+
+/// `clip`, opened up to `glyphs` on each side where `lines` stay inside it.
+fn reach(clip: Rectangle, lines: Rectangle, glyphs: Rectangle) -> Rectangle {
+    let left = if lines.x >= clip.x {
+        clip.x.min(glyphs.x)
+    } else {
+        clip.x
+    };
+    let top = if lines.y >= clip.y {
+        clip.y.min(glyphs.y)
+    } else {
+        clip.y
+    };
+    let right = if lines.x + lines.width <= clip.x + clip.width {
+        (clip.x + clip.width).max(glyphs.x + glyphs.width)
+    } else {
+        clip.x + clip.width
+    };
+    let bottom = if lines.y + lines.height <= clip.y + clip.height {
+        (clip.y + clip.height).max(glyphs.y + glyphs.height)
+    } else {
+        clip.y + clip.height
+    };
+
+    Rectangle::new(Point::new(left, top), Size::new(right - left, bottom - top))
 }
 
 #[cfg(test)]
@@ -289,7 +355,7 @@ mod tests {
             .ink(&mut Cache::new(), Transformation::IDENTITY)
         };
         let all = Rectangle::with_size(Size::new(1e3, 1e3));
-        let clip = Rectangle::with_size(Size::new(30.0, 10.0));
+        let clip = Rectangle::new(Point::new(2.0, 2.0), Size::new(30.0, 10.0));
 
         assert_eq!(
             ink(&paragraph, clip).map(|ink| ink.is_within(&clip.expand(1.0))),
@@ -301,6 +367,34 @@ mod tests {
         paragraph.resize(Size::new(90.0, 400.0));
         let narrow = ink(&paragraph, all).expect("it draws");
         assert!(narrow.height > wide.height * 1.5, "{narrow:?} {wide:?}");
+    }
+
+    /// A clip cuts the lines where they leave it, and never the letters that reach past lines
+    /// inside it, as a descender below a tight line in a box that clips to it.
+    #[test]
+    fn a_clip_cuts_lines_not_the_letters_past_them() {
+        use super::{Ink, SLACK, drawn};
+
+        let rectangle =
+            |x, y, width, height| Rectangle::new(Point::new(x, y), Size::new(width, height));
+        let ink = Ink {
+            glyphs: rectangle(-1.0, -2.0, 52.0, 26.0),
+            lines: rectangle(0.0, 0.0, 50.0, 20.0),
+        };
+        let glyphs = ink.glyphs.expand(SLACK);
+        let drawn = |clip| drawn(ink, Point::ORIGIN, 1.0, clip).expect("it draws");
+
+        assert_eq!(drawn(ink.lines), glyphs, "around its lines");
+        assert_eq!(
+            drawn(rectangle(0.0, 0.0, 30.0, 20.0)),
+            rectangle(glyphs.x, glyphs.y, 31.0 - glyphs.x, glyphs.height),
+            "cut where the lines leave it, on the right"
+        );
+        assert_eq!(
+            drawn(rectangle(0.0, 5.0, 50.0, 15.0)),
+            rectangle(glyphs.x, 4.0, glyphs.width, glyphs.y + glyphs.height - 4.0),
+            "cut where the lines leave it, above"
+        );
     }
 
     #[test]
