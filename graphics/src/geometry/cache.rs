@@ -87,7 +87,11 @@ where
             cache::State::Empty { previous } => previous.as_ref().map(|data| data.geometry.clone()),
             cache::State::Filled { current } => {
                 if current.bounds == bounds {
-                    return Cached::load(&current.geometry);
+                    let geometry = Cached::load(&current.geometry);
+
+                    if renderer.accepts(&geometry) {
+                        return geometry;
+                    }
                 }
 
                 Some(current.geometry.clone())

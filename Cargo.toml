@@ -267,7 +267,7 @@ web-sys = "0.3.69"
 web-time = "1.1"
 wgpu = { git = "https://github.com/playtron-os/wgpu.git", rev = "82968e51ddd2688192d2ee68c9211cfd05119488", default-features = false, features = ["std", "wgsl"] }
 #winit = { path = "../winit", default-features = false, features = ["rwh_06"] }
-winit = { git = "https://github.com/playtron-os/winit.git", rev = "cad21ecc8eb13c812186ca5cb8cbbb678c213f2c", default-features = false, features = ["rwh_06"] }
+winit = { git = "https://github.com/playtron-os/winit.git", rev = "aaa207b3bfaf6c7df2f7da9afa5c5786f367ba07", default-features = false, features = ["rwh_06"] }
 wl-clipboard-rs = "0.9"
 
 [workspace.lints.rust]

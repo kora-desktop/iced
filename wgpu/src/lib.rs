@@ -99,6 +99,8 @@ mod opacity_tests;
 #[cfg(test)]
 mod pass_tests;
 #[cfg(test)]
+mod quad_buffer_tests;
+#[cfg(test)]
 mod text_clip_tests;
 #[cfg(test)]
 mod warm_tests;
@@ -1044,8 +1046,6 @@ impl Renderer {
                 self.quad.prepare(
                     &self.engine.quad_pipeline,
                     &self.engine.device,
-                    &mut self.staging_belt,
-                    encoder,
                     &layer.quads,
                     viewport.projection(),
                     scale_factor,
@@ -1133,8 +1133,6 @@ impl Renderer {
                 self.overlay_quad.prepare(
                     &self.engine.quad_pipeline,
                     &self.engine.device,
-                    &mut self.staging_belt,
-                    encoder,
                     &layer.overlay_quads,
                     viewport.projection(),
                     scale_factor,
@@ -1145,6 +1143,13 @@ impl Renderer {
                 prepare_span.finish();
             }
         }
+
+        let device = &self.engine.device;
+        self.quad.upload(device, encoder, &mut self.staging_belt);
+        self.overlay_quad
+            .upload(device, encoder, &mut self.staging_belt);
+        #[cfg(any(feature = "svg", feature = "image"))]
+        self.image.upload(device, encoder, &mut self.staging_belt);
 
         self.prepare_primitives(physical_bounds, viewport);
     }
@@ -3877,7 +3882,15 @@ impl core::Renderer for Renderer {
         self.layers.input_place()
     }
 
+    fn painted_over_input(&self) -> &[Rectangle] {
+        self.layers.painted_over_input()
+    }
+
     fn fill_quad(&mut self, mut quad: core::renderer::Quad, background: impl Into<Background>) {
+        let background = background.into();
+        if !matches!(background, Background::Color(color) if color.a == 0.0) {
+            self.layers.paint_over_input(quad.bounds);
+        }
         let in_picture = self.groups.in_composited_picture();
         // A browser lines up nothing that lands turned.
         quad.snap &= !self.groups.in_turned_picture();
@@ -3895,12 +3908,7 @@ impl core::Renderer for Renderer {
             quad
         };
         let css = self.css.get().is_some_and(|depth| *depth > 0);
-        layer.draw_quad(
-            quad,
-            background.into(),
-            transformation,
-            core::css::Only::new(css),
-        );
+        layer.draw_quad(quad, background, transformation, core::css::Only::new(css));
     }
 
     #[cfg(feature = "css")]
@@ -3919,6 +3927,7 @@ impl core::Renderer for Renderer {
 
     #[cfg(feature = "css")]
     fn fill_panel(&mut self, panel: core::renderer::Panel) {
+        self.layers.paint_over_input(panel.bounds);
         let scale_factor = self.scale_factor.unwrap_or(1.0);
         // A picture that may be drawn through its matrix lands its boxes then.
         let drawn_through = self.groups.in_picture() && !self.groups.in_composited_picture();
@@ -4255,6 +4264,7 @@ impl core::Renderer for Renderer {
         if opacity <= 0.0 {
             return;
         }
+        self.layers.paint_over_input(bounds);
         self.groups.fill_picture();
         self.layers.split_in_place();
         let (layer, transformation) = self.layers.current_mut();
@@ -4319,6 +4329,8 @@ impl core::Renderer for Renderer {
         if self.cached_draw_state.is_apart() {
             return;
         }
+
+        self.layers.paint_over_input(bounds);
 
         // A group around the blur is scaled rather than composited, and
         // scales the region's strength when it ends (see `scale_group`).
@@ -4666,7 +4678,7 @@ impl renderer::Headless for Renderer {
                     features
                 },
                 required_limits: wgpu::Limits {
-                    max_bind_groups: 2,
+                    max_bind_groups: window::compositor::bind_groups(&adapter.limits()),
                     ..wgpu::Limits::default()
                 },
                 memory_hints: wgpu::MemoryHints::MemoryUsage,

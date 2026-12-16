@@ -37,8 +37,17 @@ pub struct Layer {
     pub primitives: Vec<Item<Primitive>>,
     pub images: Vec<Image>,
     pub text: Vec<Item<Text>>,
+    inks: Inks,
     /// Content captured earlier, drawn in a layer of its own.
     pub cached: Option<Cached>,
+}
+
+/// Where each text of a [`Layer`] draws its glyphs at a scale factor, in logical pixels. Kept
+/// with the layer: the texts of a past frame may be gone when the next is compared with it.
+#[derive(Debug, Clone, Default)]
+struct Inks {
+    scale_factor: f32,
+    items: Vec<Vec<Option<Rectangle>>>,
 }
 
 /// A quad whose border and shadow are `scale` times as large.
@@ -316,22 +325,73 @@ impl Layer {
             .reduce(|a, b| a.union(&b))
     }
 
+    /// Measures where the texts draw their glyphs at `scale_factor`, laid out with `cache`.
+    pub fn measure(&mut self, cache: &mut graphics::text::Cache, scale_factor: f32) {
+        if self.inks.scale_factor == scale_factor && self.inks.items.len() == self.text.len() {
+            return;
+        }
+
+        let items = self.text.iter().map(|item| {
+            let transformation = Transformation::scale(scale_factor) * item.transformation();
+            item.as_slice()
+                .iter()
+                .map(|text| Some(text.ink(cache, transformation)? * (1.0 / scale_factor)))
+                .collect()
+        });
+        self.inks = Inks {
+            items: items.collect(),
+            scale_factor,
+        };
+    }
+
+    /// Where the text at `index` of the text item at `item` draws its glyphs, in logical
+    /// pixels: the box it is laid out in when the layer is not measured.
+    pub fn ink(&self, item: usize, index: usize) -> Option<Rectangle> {
+        if let Some(inks) = self.inks.items.get(item) {
+            return inks.get(index).copied().flatten();
+        }
+
+        let item = self.text.get(item)?;
+        let bounds = item.as_slice().get(index)?.visible_bounds()?;
+        Some((bounds * item.transformation()).expand(2.0))
+    }
+
+    /// Each quad and panel, in the order they are drawn.
+    fn boxes(&self) -> Vec<Shape<'_>> {
+        let mut panels = self.panels().iter().peekable();
+        let mut boxes = Vec::with_capacity(self.quads.len() + self.panels().len());
+
+        for index in 0..=self.quads.len() {
+            while let Some((_, panel, snap)) = panels.next_if(|(below, ..)| *below <= index) {
+                boxes.push(Shape::Panel(panel, *snap));
+            }
+            if let Some(quad) = self.quads.get(index) {
+                boxes.push(Shape::Quad(quad, self.is_css(index)));
+            }
+        }
+
+        boxes
+    }
+
+    /// Each text, with how it is placed and where it draws its glyphs, in logical pixels.
+    fn texts(&self) -> Vec<(Transformation, &Text, Option<Rectangle>)> {
+        let items = self.text.iter().enumerate();
+
+        items
+            .flat_map(|(item, group)| {
+                let transformation = group.transformation();
+                let texts = group.as_slice().iter().enumerate();
+                texts.map(move |(index, text)| (transformation, text, self.ink(item, index)))
+            })
+            .collect()
+    }
+
     /// The area this layer draws on, as damage tracking measures it; `None`
     /// when it draws nothing.
     pub fn content_bounds(&self) -> Option<Rectangle> {
         let layer_bounds = self.bounds.expand(1.0);
 
-        let quads = self.quads.iter().map(|(quad, _)| {
-            let bounds = quad.bounds.expand(1.0);
-            if quad.shadow.color.a > 0.0 {
-                bounds.expand(
-                    quad.shadow.offset.x.abs().max(quad.shadow.offset.y.abs())
-                        + crate::shadow::reach(&quad.shadow),
-                )
-            } else {
-                bounds
-            }
-        });
+        let quads = self.quads.iter().map(|(quad, _)| reach(quad));
 
         // Only `css` draws panels; without it the code goes.
         #[cfg(feature = "css")]
@@ -342,15 +402,7 @@ impl Layer {
         #[cfg(not(feature = "css"))]
         let panels = std::iter::empty();
 
-        // Glyphs can overhang the laid out bounds by a little.
-        let text = self.text.iter().flat_map(|item| {
-            let transformation = item.transformation();
-            item.as_slice()
-                .iter()
-                .filter_map(Text::visible_bounds)
-                .map(move |bounds| (bounds * transformation).expand(2.0))
-                .collect::<Vec<_>>()
-        });
+        let text = self.texts().into_iter().filter_map(|(_, _, ink)| ink);
 
         let primitives = self.primitives.iter().flat_map(|item| match item {
             Item::Live(primitive) => vec![primitive.ink_bounds(Transformation::IDENTITY)],
@@ -362,7 +414,7 @@ impl Layer {
             Item::Cached(_primitives, bounds, _transformation) => vec![*bounds],
         });
 
-        let images = self.images.iter().map(|image| image.bounds().expand(1.0));
+        let images = self.images.iter().map(image_reach);
 
         let backdrop = self
             .backdrop
@@ -408,7 +460,7 @@ impl Layer {
     }
 
     fn content_damage(previous: &Self, current: &Self) -> Vec<Rectangle> {
-        if previous.bounds != current.bounds {
+        if previous.bounds != current.bounds || previous.bounds_radius != current.bounds_radius {
             return vec![previous.bounds, current.bounds];
         }
 
@@ -427,47 +479,28 @@ impl Layer {
         let layer_bounds = current.bounds.expand(1.0);
 
         let mut damage = damage::list(
-            &previous.quads,
-            &current.quads,
-            |(quad, _)| {
-                // The shadow of a quad outside the layer can still reach into it.
-                let mut bounds = quad.bounds.expand(1.0);
-                if quad.shadow.color.a > 0.0 {
-                    bounds = bounds.expand(
-                        quad.shadow.offset.x.abs().max(quad.shadow.offset.y.abs())
-                            + crate::shadow::reach(&quad.shadow),
-                    );
-                }
-
-                bounds.intersection(&layer_bounds).into_iter().collect()
+            &previous.boxes(),
+            &current.boxes(),
+            |item| {
+                let reach = match item {
+                    Shape::Quad((quad, _), _) => reach(quad),
+                    Shape::Panel(panel, _) => panel.bounds.expand(1.0),
+                };
+                reach.intersection(&layer_bounds).into_iter().collect()
             },
-            |(quad_a, background_a), (quad_b, background_b)| {
-                quad_a == quad_b && background_a == background_b
-            },
+            Shape::eq,
         );
 
-        let text = damage::diff(
-            &previous.text,
-            &current.text,
-            |item| {
-                item.as_slice()
-                    .iter()
-                    .filter_map(Text::visible_bounds)
-                    .map(|bounds| bounds * item.transformation())
+        let text = damage::list(
+            &previous.texts(),
+            &current.texts(),
+            |(_, _, ink)| {
+                ink.and_then(|ink| ink.intersection(&layer_bounds))
+                    .into_iter()
                     .collect()
             },
-            |text_a, text_b| {
-                damage::list(
-                    text_a.as_slice(),
-                    text_b.as_slice(),
-                    |text| {
-                        text.visible_bounds()
-                            .into_iter()
-                            .map(|bounds| bounds * text_a.transformation())
-                            .collect()
-                    },
-                    |text_a, text_b| text_a == text_b,
-                )
+            |(transformation_a, text_a, _), (transformation_b, text_b, _)| {
+                transformation_a == transformation_b && text_a == text_b
             },
         );
 
@@ -502,31 +535,15 @@ impl Layer {
         let images = damage::list(
             &previous.images,
             &current.images,
-            |image| vec![image.bounds().expand(1.0)],
+            |image| vec![image_reach(image)],
             Image::eq,
         );
 
-        #[cfg(feature = "css")]
-        damage.extend(damage::list(
-            previous.panels(),
-            current.panels(),
-            |(_, panel, _)| {
-                panel
-                    .bounds
-                    .expand(1.0)
-                    .intersection(&layer_bounds)
-                    .into_iter()
-                    .collect()
-            },
-            |panel_a, panel_b| panel_a == panel_b,
-        ));
         damage.extend(text);
         damage.extend(primitives);
         damage.extend(images);
         if previous.backdrop != current.backdrop
             || previous.backdrop_steps != current.backdrop_steps
-            || ((previous.backdrop.is_some() || current.backdrop.is_some())
-                && previous.bounds_radius != current.bounds_radius)
         {
             damage.extend(
                 previous
@@ -537,14 +554,46 @@ impl Layer {
             );
         }
         let cached = || previous.cached.iter().chain(&current.cached);
-        if previous.cached != current.cached
-            || (cached().next().is_some() && previous.bounds_radius != current.bounds_radius)
-        {
+        if previous.cached != current.cached {
             // Where it was and where it is, each as large as it is drawn.
             damage.extend(cached().filter_map(|cached| cached.area().intersection(&layer_bounds)));
         }
         damage
     }
+}
+
+/// A quad or a panel of a [`Layer`].
+#[derive(Clone, Copy, PartialEq)]
+enum Shape<'a> {
+    /// With whether it is drawn as a CSS box.
+    Quad(&'a (Quad, Background), bool),
+    /// With whether it lands on whole pixels.
+    Panel(&'a Panel, bool),
+}
+
+/// Everywhere `quad` can draw: a box outside its layer can still cast a shadow into it.
+fn reach(quad: &Quad) -> Rectangle {
+    // Antialiasing and snapping reach a pixel past it.
+    let bounds = quad.bounds.expand(1.0);
+
+    if quad.shadow.color.a > 0.0 {
+        bounds.expand(
+            quad.shadow.offset.x.abs().max(quad.shadow.offset.y.abs())
+                + crate::shadow::reach(&quad.shadow),
+        )
+    } else {
+        bounds
+    }
+}
+
+/// Everywhere `image` can draw.
+fn image_reach(image: &Image) -> Rectangle {
+    image.bounds().expand(match image {
+        Image::Raster { .. } => 1.0,
+        // Its corner and its size are each cut to whole pixels, which moves the centre it
+        // is turned on too.
+        Image::Vector { .. } => 2.0,
+    })
 }
 
 impl Default for Layer {
@@ -563,6 +612,7 @@ impl Default for Layer {
             primitives: Vec::new(),
             text: Vec::new(),
             images: Vec::new(),
+            inks: Inks::default(),
             cached: None,
         }
     }
@@ -607,6 +657,7 @@ impl graphics::Layer for Layer {
         }
         self.primitives.clear();
         self.text.clear();
+        self.inks = Inks::default();
         self.images.clear();
         self.cached = None;
     }

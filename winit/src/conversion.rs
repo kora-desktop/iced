@@ -1258,6 +1258,8 @@ pub fn ime_text_layout(layout: &input_method::TextLayout) -> winit::window::ImeT
 
     winit::window::ImeTextLayout {
         area: rect(&layout.area),
+        touch: rect(&layout.touch),
+        covers: layout.covers.iter().map(rect).collect(),
         boxes: layout.boxes.iter().map(rect).collect(),
     }
 }

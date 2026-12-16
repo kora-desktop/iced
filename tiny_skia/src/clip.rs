@@ -1,6 +1,8 @@
 //! The clip mask layers draw through, rebuilt only when their clip changes.
 use crate::core::Rectangle;
 use crate::core::border::Radius;
+#[cfg(feature = "svg")]
+use crate::core::{Point, Size};
 use crate::engine::rounded_rectangle;
 
 /// What cuts a frame that is drawn only in part.
@@ -83,6 +85,83 @@ impl Damage {
             bytes = rest;
         }
     }
+}
+
+/// How far from a whole pixel an edge still counts as on it, in pixels: two sums for the same
+/// edge can round apart by this much some 10,000 pixels down a scrolled page.
+#[cfg(feature = "svg")]
+const HAIR: f32 = 0.002;
+
+/// The whole pixel that something from `edge` on starts at: the one that holds `edge`.
+///
+/// An SVG is placed and sized by it, and a layer shows its SVGs from it on. Both must use it:
+/// an SVG that fills its layer would otherwise lose its first pixel, or draw it outside.
+#[cfg(feature = "svg")]
+pub fn first_pixel(edge: f32) -> f32 {
+    (edge + HAIR.copysign(edge)).trunc()
+}
+
+/// What cuts the pictures and texts of a layer, in physical pixels.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(feature = "svg"), allow(dead_code))]
+pub struct LayerClip {
+    /// The bounds of the layer, and the radius of its corners if they are rounded.
+    pub bounds: Rectangle,
+    pub radius: Option<Radius>,
+    /// The part of the frame that is drawn, in whole pixels.
+    pub part: Rectangle,
+}
+
+impl LayerClip {
+    /// The part of the layer that is drawn.
+    pub fn visible(&self) -> Option<Rectangle> {
+        self.part.intersection(&self.bounds)
+    }
+
+    /// The whole pixels of the layer that are drawn.
+    #[cfg(feature = "svg")]
+    pub fn pixels(&self) -> Option<Rectangle> {
+        let visible = self.visible()?;
+        let end = |edge: f32| (edge - HAIR).ceil();
+        let (left, top) = (first_pixel(visible.x), first_pixel(visible.y));
+        let width = end(visible.x + visible.width) - left;
+        let height = end(visible.y + visible.height) - top;
+
+        (width > 0.0 && height > 0.0).then_some(Rectangle {
+            x: left,
+            y: top,
+            width,
+            height,
+        })
+    }
+
+    /// Whether the layer shows all of `bounds`.
+    #[cfg(feature = "svg")]
+    pub fn shows(&self, bounds: Rectangle) -> bool {
+        bounds.is_within(&self.bounds.expand(HAIR))
+            && !self
+                .radius
+                .is_some_and(|radius| is_in_a_corner(bounds.expand(2.0), self.bounds, radius))
+    }
+}
+
+/// Whether `bounds` reaches into one of the corners that `radius` rounds off `container`.
+#[cfg(feature = "svg")]
+fn is_in_a_corner(bounds: Rectangle, container: Rectangle, radius: Radius) -> bool {
+    let (right, bottom) = (
+        container.x + container.width,
+        container.y + container.height,
+    );
+    let corner = |radius: f32, x: f32, y: f32| {
+        radius > 0.0
+            && bounds.intersects(&Rectangle::new(Point::new(x, y), Size::new(radius, radius)))
+    };
+    let [top_left, top_right, bottom_right, bottom_left] = <[f32; 4]>::from(radius);
+
+    corner(top_left, container.x, container.y)
+        || corner(top_right, right - top_right, container.y)
+        || corner(bottom_right, right - bottom_right, bottom - bottom_right)
+        || corner(bottom_left, container.x, bottom - bottom_left)
 }
 
 /// The pixels [`Damage::cut`] puts back, in memory kept between frames: a new buffer for
@@ -218,19 +297,49 @@ impl<'a> Clip<'a> {
             && within.y <= area.top as f32
             && within.x + within.width >= area.right as f32
             && within.y + within.height >= area.bottom as f32;
-        if !holds
-            && let Some(within) =
-                tiny_skia::Rect::from_xywh(within.x, within.y, within.width, within.height)
-        {
-            self.mask.intersect_path(
-                &tiny_skia::PathBuilder::from_rect(within),
-                tiny_skia::FillRule::EvenOdd,
-                false,
-                tiny_skia::Transform::default(),
-            );
+        if !holds {
+            self.cut(area, within);
         }
         self.hold(shape, bounds);
         self.mask
+    }
+
+    /// Leaves of the mask, which covers no more than `area`, what is `within`.
+    fn cut(&mut self, area: Area, within: Rectangle) {
+        let (right, bottom) = (within.x + within.width, within.y + within.height);
+        let is_whole = |edge: f32| edge.fract() == 0.0;
+
+        // Between pixels, tiny-skia decides which ones are in.
+        if ![within.x, within.y, right, bottom]
+            .into_iter()
+            .all(is_whole)
+        {
+            if let Some(within) =
+                tiny_skia::Rect::from_xywh(within.x, within.y, within.width, within.height)
+            {
+                self.mask.intersect_path(
+                    &tiny_skia::PathBuilder::from_rect(within),
+                    tiny_skia::FillRule::EvenOdd,
+                    false,
+                    tiny_skia::Transform::default(),
+                );
+            }
+            return;
+        }
+
+        let width = self.mask.width() as usize;
+        let columns = |x: f32| (x.max(0.0) as usize).clamp(area.left, area.right.max(area.left));
+        let (left, right) = (columns(within.x), columns(right));
+        let data = self.mask.data_mut();
+        for row in area.top..area.bottom {
+            let line = &mut data[row * width..(row + 1) * width];
+            if (row as f32) < within.y || row as f32 >= bottom {
+                line[area.left..area.right.max(area.left)].fill(0);
+            } else {
+                line[area.left..left].fill(0);
+                line[right..area.right.max(right)].fill(0);
+            }
+        }
     }
 
     /// The mask to change in place; what it holds is then unknown.

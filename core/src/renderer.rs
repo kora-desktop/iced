@@ -116,6 +116,11 @@ pub trait Renderer {
         None
     }
 
+    /// The boxes painted over the focused input since it was placed, on the screen.
+    fn painted_over_input(&self) -> &[Rectangle] {
+        &[]
+    }
+
     /// Starts recording a new opacity group.
     ///
     /// All primitives drawn until [`end_opacity`](Self::end_opacity) is called

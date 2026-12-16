@@ -153,6 +153,14 @@ impl Renderer {
         self.layers.split();
     }
 
+    /// Measures where each text draws its glyphs at `scale_factor`.
+    pub(crate) fn measure(&mut self, scale_factor: f32) {
+        self.layers.flush();
+        for layer in self.layers.as_mut_slice() {
+            layer.measure(&mut self.engine.text_cache(), scale_factor);
+        }
+    }
+
     pub fn layers(&mut self) -> &[Layer] {
         self.layers.flush();
         self.layers.as_slice()
@@ -167,7 +175,7 @@ impl Renderer {
         background_color: Color,
     ) {
         let scale_factor = viewport.scale_factor();
-        self.layers.flush();
+        self.measure(scale_factor);
         let layers = self.layers.as_slice();
         cached::rasterize(&mut self.engine, layers, scale_factor);
         draw_layers(
@@ -244,23 +252,17 @@ fn draw_layers(
     };
     let size = Size::new(pixels.width(), pixels.height());
 
-    // Whole pixels: the background below is cleared without anti-aliasing, so a pixel the
-    // damage only partly covers would keep last frame's colour under the new drawing.
-    let whole_pixels = |damage: Rectangle| {
-        let damage = damage * scale_factor;
-        let (left, top) = (damage.x.floor(), damage.y.floor());
-        Rectangle::new(
-            Point::new(left, top),
-            Size::new(
-                (damage.x + damage.width).ceil() - left,
-                (damage.y + damage.height).ceil() - top,
-            ),
-        )
-    };
-    let whole = whole_pixels(full[0]);
+    let whole = Rectangle::with_size(Size::new(size.width as f32, size.height as f32));
 
     for &damage_bounds in damage {
-        let damage_bounds = whole_pixels(damage_bounds);
+        // Whole pixels: the background below is cleared without anti-aliasing, so a pixel the
+        // damage only partly covers would keep last frame's colour under the new drawing.
+        // A sum rounded past the frame's edge would not clip there, as a full redraw does.
+        let Some(damage_bounds) =
+            engine::whole_pixels(damage_bounds * scale_factor).intersection(&whole)
+        else {
+            continue;
+        };
 
         let path = tiny_skia::PathBuilder::from_rect(
             tiny_skia::Rect::from_xywh(
@@ -516,13 +518,10 @@ fn draw_layer(
     // right place, cut to the area this redraw cleared: a quad reaching past
     // the damage would cover what the redraw leaves as it was.
     let rounded_clip = layer.bounds_radius;
-    // A layer that draws nothing, or only boxes well inside a plain clip, never reads the
-    // mask. Each of a page's many small layers refilled a mask as large as the clip.
+    // Canvases, pictures and texts set the mask they need, and boxes well inside a plain clip
+    // read none. Each of a page's many small layers refilled a mask as large as the clip.
     let unread = layer.backdrop.is_none()
         && (layer.cached.is_none() || rounded_clip.is_none())
-        && layer.primitives.is_empty()
-        && layer.images.is_empty()
-        && layer.text.is_empty()
         && layer.panels().is_empty()
         && (layer.quads.is_empty()
             || rounded_clip.is_none()
@@ -532,11 +531,15 @@ fn draw_layer(
                             .expand(1.0)
                             .is_within(&layer_bounds)
                 }));
-    if unread {
-    } else if let Some(radius) = rounded_clip {
-        let _ = clip.rounded(physical_bounds, radius * scale_factor, damage_bounds);
-    } else {
-        let _ = clip.rectangle(layer_bounds);
+    let clip_to_layer = |clip: &mut Clip<'_>| {
+        if let Some(radius) = rounded_clip {
+            let _ = clip.rounded(physical_bounds, radius * scale_factor, damage_bounds);
+        } else {
+            let _ = clip.rectangle(layer_bounds);
+        }
+    };
+    if !unread {
+        clip_to_layer(clip);
     }
 
     if let Some((filter, opacity)) = &layer.backdrop {
@@ -625,24 +628,27 @@ fn draw_layer(
                 .filter(|whole| !whole.is_within(&damage_bounds))
                 .unwrap_or(group_bounds);
 
-            let _ = clip.rectangle(group_bounds);
-
             for primitive in group.as_slice() {
                 engine.draw_primitive(
                     primitive,
                     Transformation::scale(scale_factor) * group.transformation(),
                     pixels,
-                    clip.mask(),
+                    clip,
                     group_bounds,
                     whole_bounds,
+                    damage_bounds,
                 );
             }
-
-            let _ = clip.rectangle(layer_bounds);
         }
 
         render_span.finish();
     }
+
+    let layer_clip = clip::LayerClip {
+        bounds: physical_bounds,
+        radius: rounded_clip.map(|radius| radius * scale_factor),
+        part: damage_bounds,
+    };
 
     if !layer.images.is_empty() {
         let render_span = debug::render(debug::Primitive::Image);
@@ -653,7 +659,7 @@ fn draw_layer(
                 Transformation::scale(scale_factor),
                 pixels,
                 clip,
-                layer_bounds,
+                &layer_clip,
             );
         }
 
@@ -663,15 +669,20 @@ fn draw_layer(
     if !layer.text.is_empty() {
         let render_span = debug::render(debug::Primitive::Image);
 
-        for group in &layer.text {
-            for text in group.as_slice() {
-                engine.draw_text(
-                    text,
-                    Transformation::scale(scale_factor) * group.transformation(),
-                    pixels,
-                    clip,
-                    layer_bounds,
-                );
+        for (item, group) in layer.text.iter().enumerate() {
+            let transformation = Transformation::scale(scale_factor) * group.transformation();
+
+            for (index, text) in group.as_slice().iter().enumerate() {
+                if let Some(ink) = layer.ink(item, index) {
+                    engine.draw_text(
+                        text,
+                        transformation,
+                        pixels,
+                        clip,
+                        &layer_clip,
+                        ink * scale_factor,
+                    );
+                }
             }
         }
 
@@ -1214,6 +1225,10 @@ impl core::Renderer for Renderer {
         self.layers.input_place()
     }
 
+    fn painted_over_input(&self) -> &[Rectangle] {
+        self.layers.painted_over_input()
+    }
+
     fn start_opacity(&mut self, _bounds: Rectangle, opacity: f32) {
         match self.groups.start(opacity) {
             graphics::opacity::Start::Pass => {}
@@ -1311,6 +1326,10 @@ impl core::Renderer for Renderer {
     }
 
     fn fill_quad(&mut self, mut quad: renderer::Quad, background: impl Into<Background>) {
+        let background = background.into();
+        if !matches!(background, Background::Color(color) if color.a == 0.0) {
+            self.layers.paint_over_input(quad.bounds);
+        }
         let in_group = self.groups.in_group();
         let in_picture = self.groups.in_composited_picture();
         // A browser lines up nothing that lands turned.
@@ -1329,7 +1348,7 @@ impl core::Renderer for Renderer {
         } else {
             quad
         };
-        layer.draw_quad(quad, background.into(), transformation);
+        layer.draw_quad(quad, background, transformation);
         #[cfg(feature = "css")]
         if self.css.get().is_some_and(|depth| *depth > 0) {
             layer.mark_css();
@@ -1352,6 +1371,7 @@ impl core::Renderer for Renderer {
 
     #[cfg(feature = "css")]
     fn fill_panel(&mut self, panel: renderer::Panel) {
+        self.layers.paint_over_input(panel.bounds);
         let scale_factor = self.scale_factor.unwrap_or(1.0);
         // A picture that may be drawn through its matrix lands its boxes then.
         let drawn_through = self.groups.in_picture() && !self.groups.in_composited_picture();

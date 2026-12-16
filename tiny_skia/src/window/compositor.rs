@@ -165,6 +165,8 @@ pub fn present(
     crate::graphics::frame_stats::set(0, acquire_start.elapsed());
     let record_start = crate::core::time::Instant::now();
 
+    renderer.measure(viewport.scale_factor());
+
     let last_frame = {
         let age = buffer.age();
 
@@ -294,6 +296,7 @@ pub fn screenshot(
             && shot.scale_factor == viewport.scale_factor()
             && shot.background == background_color
     });
+    renderer.measure(viewport.scale_factor());
     let damage = match &last {
         Some(last) => damage::diff(
             &last.layers,
