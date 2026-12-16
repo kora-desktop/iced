@@ -30,6 +30,7 @@ pub(crate) fn resumed() {
 }
 
 /// The passes that went on since the last call.
+#[cfg(feature = "css")]
 pub(crate) fn take_resumed() -> u32 {
     RESUMED.with(|resumed| resumed.replace(0))
 }

@@ -230,3 +230,39 @@ fn what_glass_holds_stays_flat_and_goes_with_it() {
     }
     assert_eq!(renderer.group_pool.pixels() + renderer.glass.held(), 0);
 }
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn glass_over_a_widgets_blur_sees_what_is_under_it() {
+    let screen = rect(0.0, 0.0, WIDTH as f32, HEIGHT as f32);
+    let card = rect(100.0, 100.0, 200.0, 200.0);
+    let draw = |glassy: bool| {
+        move |renderer: &mut Renderer| {
+            glass(renderer, rect(350.0, 50.0, 100.0, 100.0));
+            renderer.draw_backdrop_blur(screen, 8.0, [0.0; 4], 1.0, 1.0);
+            renderer.with_post_blur_layer(screen, |renderer| {
+                for bar in 0..10 {
+                    let color = [Color::BLACK, Color::WHITE][bar % 2];
+                    let x = card.x + bar as f32 * 20.0;
+                    quad(renderer, rect(x, card.y, 20.0, card.height), color);
+                }
+                if glassy {
+                    let low = rect(card.x, 200.0, card.width, 100.0);
+                    renderer.draw_backdrop_filters(low, [0.0; 4], &[Filter::Blur(12.0)]);
+                }
+            });
+        }
+    };
+    let bars = |pixels: &[u8], y: u32| {
+        let at = |x: u32| pixels[((y * WIDTH + x) * 4) as usize];
+        at(190).abs_diff(at(210))
+    };
+    let mut tested = renderer();
+    for _ in 0..3 {
+        let (_, pixels) = frame(&mut tested, draw(true));
+        assert!(bars(&pixels, 150) > 200, "{}", bars(&pixels, 150));
+        assert!(bars(&pixels, 250) < 60, "{}", bars(&pixels, 250));
+    }
+    let (_, pixels) = frame(&mut tested, draw(false));
+    assert!(bars(&pixels, 250) > 200, "{}", bars(&pixels, 250));
+}

@@ -605,6 +605,8 @@ impl Renderer {
     }
 
     fn trim_frame(&mut self) {
+        self.glass
+            .keep(self.groups.pictures(), &mut self.group_pool);
         self.quad.trim();
         self.overlay_quad.trim();
         self.triangle.trim();
@@ -1694,6 +1696,7 @@ impl Renderer {
                 }
                 _ => false,
             },
+            |layer| self.blur_state.is_layer_in_post_blur(layer),
             clear_color,
             viewport,
             &mut self.group_pool,
@@ -2290,9 +2293,6 @@ impl Renderer {
             ),
             encoder,
         );
-        self.glass
-            .keep(self.groups.pictures(), &mut self.group_pool);
-
         // Apply any remaining gradient fade regions whose layers were at
         // the end of the stack (no later layers triggered inline application).
         for (i, region) in fade_regions.iter().enumerate() {
@@ -2563,6 +2563,24 @@ impl Renderer {
         self.apply_gradient_fades(encoder, &scene_view, viewport);
 
         match regions.as_slice() {
+            [] if self.groups.reads_frame() => {
+                if !post_blur_content.is_empty() {
+                    self.render_post_blur_layers(
+                        encoder,
+                        &scene_view,
+                        viewport,
+                        &post_blur_content,
+                        &[],
+                    );
+                }
+                self.engine.blur_pipeline().blit_full(
+                    &self.engine.device,
+                    encoder,
+                    &scene_view,
+                    target,
+                    physical_size,
+                );
+            }
             [] => {
                 self.engine.blur_pipeline().blit_full(
                     &self.engine.device,
@@ -2581,7 +2599,8 @@ impl Renderer {
                     );
                 }
             }
-            [region] => self.render_single_backdrop_blur(
+            // What is drawn over the blur can look at the frame again.
+            [region] if !self.groups.reads_frame() => self.render_single_backdrop_blur(
                 encoder,
                 target,
                 viewport,
@@ -2761,8 +2780,10 @@ impl Renderer {
                 multiview_mask: None,
             }));
 
+        // Then every target these layers are drawn on is one of ours, which can be sampled.
+        let sampled = self.groups.reads_frame();
         let mut groups =
-            group::Pass::new(self.groups.regions(), frame, false, viewport, &self.glass);
+            group::Pass::new(self.groups.regions(), frame, sampled, viewport, &self.glass);
         let mut target = frame.clone();
 
         for (layer_index, layer) in self.layers.as_slice().iter().enumerate() {

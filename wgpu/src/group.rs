@@ -95,7 +95,7 @@ impl Pool {
     }
 
     /// How many pixels the free textures hold.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "css"))]
     pub fn pixels(&self) -> u64 {
         self.free.iter().map(Target::area).sum()
     }
