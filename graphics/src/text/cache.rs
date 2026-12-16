@@ -1,5 +1,5 @@
 //! Cache text.
-use crate::core::{Font, Rectangle, Size};
+use crate::core::{Font, Size};
 use crate::text;
 
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
@@ -169,12 +169,12 @@ pub struct Entry {
     pub buffer: cosmic_text::Buffer,
     /// The minimum bounds of the text.
     pub min_bounds: Size,
-    ink: OnceLock<Option<Rectangle>>,
+    ink: OnceLock<Option<super::ink::Ink>>,
 }
 
 impl Entry {
     /// Around everything the text draws, in its own units from its top left corner.
-    pub(super) fn ink(&self, font_system: &mut text::FontSystem) -> Option<Rectangle> {
+    pub(super) fn ink(&self, font_system: &mut text::FontSystem) -> Option<super::ink::Ink> {
         *self.ink.get_or_init(|| font_system.ink(&self.buffer))
     }
 }
