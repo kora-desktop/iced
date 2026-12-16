@@ -216,6 +216,12 @@ pub struct Renderer {
     keep: Option<damage::Target>,
     /// What the frame in a kept texture was drawn from.
     history: Option<damage::History>,
+    /// The glass of the kept frame without what is over it, while that frame stays.
+    backdrops: Option<blur::Backdrops>,
+    /// Whether this frame is drawn whole and kept, with its glass.
+    keeps_backdrops: bool,
+    /// The region whose content alone this frame draws again, and its layers.
+    over_glass: Option<(usize, Vec<std::ops::Range<usize>>)>,
     /// Around where the frame being drawn is drawn again, in physical pixels; all of it
     /// when `None`.
     region: Option<Rectangle>,
@@ -374,6 +380,9 @@ impl Renderer {
             kept: None,
             keep: None,
             history: None,
+            backdrops: None,
+            keeps_backdrops: false,
+            over_glass: None,
             region: None,
             parts: Vec::new(),
             reach: Vec::new(),
@@ -546,6 +555,13 @@ impl Renderer {
             } else {
                 // Render to the swapchain (gradient fades applied inline at
                 // the correct z-position during render), then blur.
+                if let Some((region, _)) = &self.over_glass
+                    && let Some((backdrops, texture)) = self.backdrops.as_ref().zip(target_texture)
+                {
+                    for part in self.parts.iter().filter_map(|part| part.snap()) {
+                        backdrops.put_back(*region, part, texture, &mut encoder);
+                    }
+                }
                 self.render(&mut encoder, target, clear_color, viewport);
                 self.apply_backdrop_blurs(&mut encoder, target, target_texture, viewport);
             }
@@ -584,7 +600,8 @@ impl Renderer {
             format: frame.format(),
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC,
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
             texture_binding_view_dimension: None,
         }));
@@ -992,6 +1009,8 @@ impl Renderer {
         let warps = self.warps(tracks_layers, viewport);
 
         self.region = None;
+        self.over_glass = None;
+        self.keeps_backdrops = false;
         if let Some(target) = keep {
             let plain = !effects
                 && warps.iter().all(Option::is_none)
@@ -1015,6 +1034,7 @@ impl Renderer {
                 }
             } else {
                 self.history = None;
+                self.backdrops = None;
             }
         }
         let physical_bounds = self.region.unwrap_or(physical_bounds);
@@ -1313,23 +1333,42 @@ impl Renderer {
             Some(parts)
         });
 
-        // What a blur reads, and what goes over it, cannot be drawn in part.
+        // What a blur reads cannot be drawn in part. What goes over one can, on the kept glass.
         let glass = self.blur_state.glass();
-        let parts = parts.filter(|parts| {
-            previous.as_ref().is_some_and(|last| last.glass == glass)
-                && !parts.iter().any(|part| {
-                    glass.is_reached(
-                        *part,
-                        viewport,
-                        |blur| self.blur_levels(blur, viewport),
-                        |layer| Some(shots.get(layer)?.reach? * scale_factor),
-                        shots.len(),
-                    )
-                })
+        let reach = |layer: usize| Some(shots.get(layer)?.reach? * scale_factor);
+        let parts = parts.filter(|_| previous.as_ref().is_some_and(|last| last.glass == glass));
+        let away = parts.as_ref().is_some_and(|parts| {
+            !parts.iter().any(|part| {
+                let levels = |blur: &blur::BackdropBlur| self.blur_levels(blur, viewport);
+                glass.is_reached(*part, viewport, levels, reach, shots.len())
+            })
         });
-        let held =
-            target == damage::Target::Offscreen || glass.regions.is_empty() || parts.is_some();
-        let parts = parts.filter(|_| previous.as_ref().is_some_and(|last| last.held));
+        let over = parts.as_ref().filter(|_| !away).and_then(|parts| {
+            let changed = damage::changed(&previous.as_ref()?.layers, &shots)?;
+            glass.holds(
+                parts,
+                &changed,
+                viewport,
+                |blur| self.blur_levels(blur, viewport),
+                reach,
+                shots.len(),
+            )
+        });
+        let held = target == damage::Target::Offscreen
+            || glass.regions.is_empty()
+            || away
+            || over.is_some();
+        let stays = previous.as_ref().is_some_and(|last| last.held)
+            && (away || over.is_some() && self.backdrops.is_some());
+        let parts = parts.filter(|_| stays);
+        self.keeps_backdrops = held && parts.is_none() && !glass.regions.is_empty();
+        if parts.is_none() && !self.keeps_backdrops {
+            self.backdrops = None;
+        }
+        if let Some(over) = over.filter(|_| stays) {
+            underlay = None;
+            self.over_glass = Some(over);
+        }
 
         self.reach = shots
             .iter()
@@ -1952,7 +1991,17 @@ impl Renderer {
                 .iter()
                 .any(|r| layer_index >= r.start_layer && layer_index < r.end_layer);
 
-            if in_fade || in_cached_scale || self.cached_draw_state.holds_apart(0, layer_index) {
+            // Under what is drawn again on glass, the rest stays as it is.
+            let stays = self
+                .over_glass
+                .as_ref()
+                .is_some_and(|(_, over)| !over.iter().any(|layers| layers.contains(&layer_index)));
+
+            if in_fade
+                || in_cached_scale
+                || stays
+                || self.cached_draw_state.holds_apart(0, layer_index)
+            {
                 // Still need to count primitives so offsets are correct,
                 // but only if prepare() actually processed this layer
                 // (prepare skips layers with no physical bounds intersection)
@@ -2655,6 +2704,14 @@ impl Renderer {
                 .clone()
         };
         let source = scene_copy.create_view(&wgpu::TextureViewDescriptor::default());
+        self.backdrops = if std::mem::take(&mut self.keeps_backdrops)
+            && texture.usage().contains(wgpu::TextureUsages::COPY_DST)
+        {
+            let last = self.backdrops.take();
+            blur::Backdrops::new(last, &regions, texture, viewport, &self.engine.device)
+        } else {
+            None
+        };
 
         // The layers that go over each region, and those before it that no region has, such as
         // a modal's tint with no blur of its own, which go under it.
@@ -2796,7 +2853,16 @@ impl Renderer {
                 if index > 0 && !under.is_empty() {
                     self.render_post_blur_layers(encoder, target, viewport, under, skip, None);
                 }
-                let blurred = blurred.get(index);
+                let mut blurred = blurred.get(index);
+                if self.backdrops.is_some() {
+                    if blurred.is_some() {
+                        self.render_post_blur_layers(encoder, target, viewport, &[], &[], blurred);
+                        blurred = None;
+                    }
+                    if let Some(backdrops) = &self.backdrops {
+                        backdrops.keep(next + index, texture, encoder);
+                    }
+                }
                 if blurred.is_some() || !own.is_empty() {
                     self.render_post_blur_layers(encoder, target, viewport, own, &[], blurred);
                 }
