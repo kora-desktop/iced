@@ -151,6 +151,14 @@ impl Item {
         }
     }
 
+    /// The entries offered, without those that take the text out where it `is_secret`.
+    fn allowed(is_range: bool, is_secret: bool) -> impl Iterator<Item = Item> {
+        Self::offered(is_range)
+            .iter()
+            .copied()
+            .filter(move |item| !is_secret || !matches!(item, Item::Cut | Item::Copy))
+    }
+
     /// The label shown, in the platform's words.
     pub fn label(self) -> &'static str {
         match self {
@@ -669,6 +677,11 @@ pub(crate) trait Target<Message> {
     /// The caret or the selection, in the text's own space.
     fn selection(&self) -> Selection;
 
+    /// Whether the text is a password, which is never copied.
+    fn is_secret(&self) -> bool {
+        false
+    }
+
     /// Does what the handles or the menu ask.
     fn request(&mut self, request: Request, shell: &mut Shell<'_, Message>);
 }
@@ -740,8 +753,7 @@ where
             return Vec::new();
         };
 
-        let widths: Vec<_> = Item::offered(is_range)
-            .iter()
+        let widths: Vec<_> = Item::allowed(is_range, self.target.is_secret())
             .map(|item| {
                 let label = Renderer::Paragraph::with_text(Text {
                     content: item.label(),
@@ -757,7 +769,7 @@ where
                     hint_factor: renderer.scale_factor(),
                     letter_spacing: None,
                 });
-                (*item, label.min_width().ceil() + Self::MENU_PADDING * 2.0)
+                (item, label.min_width().ceil() + Self::MENU_PADDING * 2.0)
             })
             .collect();
 
@@ -1085,6 +1097,13 @@ mod tests {
         let due = Some(RedrawRequest::At(now + LONG_PRESS));
         assert_eq!(touch.wake(now + Duration::from_millis(100)), due);
         assert_eq!(touch.wake(now + LONG_PRESS), None);
+    }
+
+    #[test]
+    fn a_password_offers_neither_cut_nor_copy() {
+        let items = |secret| Item::allowed(true, secret).collect::<Vec<_>>();
+        assert_eq!(items(true), [Item::Paste, Item::SelectAll]);
+        assert_eq!(items(false), Item::offered(true));
     }
 
     #[test]
