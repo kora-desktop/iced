@@ -719,7 +719,15 @@ fn whole_surrounding(
         cursor,
         anchor,
         layout,
+        history: history(editor),
     })
+}
+
+fn history(editor: &impl text::Editor) -> input_method::History {
+    input_method::History {
+        undo: editor.can_undo(),
+        redo: editor.can_redo(),
+    }
 }
 
 /// The position of byte `offset` of the editor's text, its lines joined by `\n`.
@@ -761,6 +769,7 @@ fn surrounding(editor: &impl text::Editor) -> Option<input_method::Surrounding> 
         cursor,
         anchor,
         layout: None,
+        history: history(editor),
     })
 }
 
@@ -1995,7 +2004,11 @@ impl<Message> Binding<Message> {
             Some('z') if is_editing_shortcut(modifiers) => Some(Self::Undo),
             Some('z') if modifiers.command() && modifiers.shift() => Some(Self::Redo),
             Some('y') if is_editing_shortcut(modifiers) => Some(Self::Redo),
-            _ => None,
+            _ => match key {
+                keyboard::Key::Named(key::Named::Undo) => Some(Self::Undo),
+                keyboard::Key::Named(key::Named::Redo) => Some(Self::Redo),
+                _ => None,
+            },
         };
 
         if let Some(binding) = combination {
@@ -2455,7 +2468,7 @@ mod tests {
             text: text.to_owned(),
             cursor,
             anchor,
-            layout: None,
+            ..input_method::Surrounding::default()
         })
     }
 
