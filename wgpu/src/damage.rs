@@ -375,6 +375,19 @@ fn image_area(image: &image::Image) -> Option<Rectangle> {
 /// The most parts a frame is drawn again in; past it, their union is.
 const MAX_PARTS: usize = 64;
 
+/// The layers that differ from the last frame's; `None` when there are more or fewer of them.
+pub fn changed(previous: &[Shot], current: &[Shot]) -> Option<Vec<usize>> {
+    (previous.len() == current.len()).then(|| {
+        (0..current.len())
+            .filter(|&index| {
+                let mut damage = Vec::new();
+                layer(&previous[index], &current[index], &mut damage);
+                !damage.is_empty()
+            })
+            .collect()
+    })
+}
+
 /// Where to draw a frame again, in physical pixels: rectangles out to even pixels that do
 /// not overlap, so nothing is drawn twice; none when nothing changed. `None` when they
 /// cover most of the frame, and drawing all of it costs as much.

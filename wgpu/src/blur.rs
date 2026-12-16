@@ -1301,6 +1301,183 @@ impl Glass {
                 .any(|reach| reach.intersects(&part))
         })
     }
+
+    /// The region whose own content holds all that changed, and the layers of that content:
+    /// `parts` lie on its glass, and no other glass reads or covers them. `changed` are the
+    /// layers that differ from the last frame's.
+    pub fn holds(
+        &self,
+        parts: &[Rectangle],
+        changed: &[usize],
+        viewport: &Viewport,
+        levels: impl Fn(&BackdropBlur) -> usize,
+        reach: impl Fn(usize) -> Option<Rectangle>,
+        layers: usize,
+    ) -> Option<(usize, Vec<std::ops::Range<usize>>)> {
+        let range = |content: &PostBlurContent| {
+            content.start_layer..content.end_layer.unwrap_or(layers).min(layers)
+        };
+
+        self.regions.iter().enumerate().find_map(|(index, region)| {
+            let own: Vec<_> = if self.regions.len() == 1 {
+                self.content.iter().map(range).collect()
+            } else {
+                crate::content_for_blur_region(region, &self.content, layers)
+                    .iter()
+                    .map(range)
+                    .collect()
+            };
+            let is_own = |layer: &usize| own.iter().any(|layers| layers.contains(layer));
+            let bounds = region.blur.physical_bounds(viewport.scale_factor());
+            let clear = |part: &Rectangle| {
+                part.is_within(&bounds)
+                    && !self.regions.iter().enumerate().any(|(other, region)| {
+                        other != index
+                            && reads(&region.blur, levels(&region.blur), viewport)
+                                .is_some_and(|strip| Rectangle::<f32>::from(strip).intersects(part))
+                    })
+                    && !self
+                        .content
+                        .iter()
+                        .flat_map(range)
+                        .filter(|layer| !is_own(layer))
+                        .filter_map(&reach)
+                        .any(|reach| reach.intersects(part))
+            };
+
+            (changed.iter().all(is_own) && parts.iter().all(clear)).then(|| (index, own.clone()))
+        })
+    }
+}
+
+/// Each bar of glass as a frame left it, before what goes over it was drawn, one under another
+/// in a texture: a caret on the glass is drawn again over this, and nothing is blurred.
+#[derive(Debug)]
+pub struct Backdrops {
+    texture: wgpu::Texture,
+    /// Where each region is in the frame, and how far down the texture.
+    strips: Vec<(Rectangle<u32>, u32)>,
+}
+
+impl Backdrops {
+    /// Room for `regions` of a frame, in `last` when it fits. `None` without a region to keep, or
+    /// with more of them than a texture holds.
+    pub fn new(
+        last: Option<Self>,
+        regions: &[BlurRegion],
+        frame: &wgpu::Texture,
+        viewport: &Viewport,
+        device: &wgpu::Device,
+    ) -> Option<Self> {
+        let window = Rectangle::<f32>::from(Rectangle::with_size(viewport.physical_size()));
+        let mut size = Size::new(0, 0);
+        let strips: Vec<_> = regions
+            .iter()
+            .map(|region| {
+                let strip = region
+                    .blur
+                    .physical_bounds(viewport.scale_factor())
+                    .intersection(&window)
+                    .and_then(Rectangle::snap)
+                    .unwrap_or_default();
+                let down = size.height;
+                size = Size::new(size.width.max(strip.width), down + strip.height);
+                (strip, down)
+            })
+            .collect();
+        let most = device.limits().max_texture_dimension_2d;
+        if size.width == 0 || size.height == 0 || size.height > most {
+            return None;
+        }
+
+        let texture = last
+            .map(|last| last.texture)
+            .filter(|texture| {
+                texture.format() == frame.format()
+                    && texture.width() == size.width
+                    && texture.height() == size.height
+            })
+            .unwrap_or_else(|| {
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("iced_wgpu.blur.backdrops"),
+                    size: wgpu::Extent3d {
+                        width: size.width,
+                        height: size.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: frame.format(),
+                    usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                })
+            });
+
+        Some(Self { texture, strips })
+    }
+
+    /// Keeps region `index` as `frame` has it now.
+    pub fn keep(&self, index: usize, frame: &wgpu::Texture, encoder: &mut wgpu::CommandEncoder) {
+        if let Some((strip, down)) = self.strips.get(index) {
+            self.copy(
+                frame,
+                (strip.x, strip.y),
+                &self.texture,
+                (0, *down),
+                strip,
+                encoder,
+            );
+        }
+    }
+
+    /// Puts `part` of region `index` back into `frame`.
+    pub fn put_back(
+        &self,
+        index: usize,
+        part: Rectangle<u32>,
+        frame: &wgpu::Texture,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        if let Some((strip, down)) = self.strips.get(index)
+            && let Some(part) = Rectangle::<f32>::from(part)
+                .intersection(&Rectangle::from(*strip))
+                .and_then(Rectangle::snap)
+        {
+            let from = (part.x - strip.x, part.y - strip.y + down);
+            self.copy(&self.texture, from, frame, (part.x, part.y), &part, encoder);
+        }
+    }
+
+    fn copy(
+        &self,
+        from: &wgpu::Texture,
+        (from_x, from_y): (u32, u32),
+        to: &wgpu::Texture,
+        (to_x, to_y): (u32, u32),
+        size: &Rectangle<u32>,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        let at = |texture, x, y| wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d { x, y, z: 0 },
+            aspect: wgpu::TextureAspect::All,
+        };
+        encoder.copy_texture_to_texture(
+            at(from, from_x, from_y),
+            at(to, to_x, to_y),
+            wgpu::Extent3d {
+                width: size.width,
+                height: size.height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
 }
 
 /// State for managing blur rendering.

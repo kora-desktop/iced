@@ -66,6 +66,11 @@ fn a_change_away_from_glass_is_drawn_alone() {
         typed: true,
         ..STILL
     };
+    let both = Page {
+        typed: true,
+        caret: Some(200.0),
+        ..STILL
+    };
     let wider = Page {
         blur: 16.0,
         ..STILL
@@ -88,10 +93,18 @@ fn a_change_away_from_glass_is_drawn_alone() {
         (caret(64.0), Drawn::Whole),
         (caret(64.0), Drawn::Whole),
         (caret(64.0), Drawn::Nothing),
-        // On the glass.
-        (typed, Drawn::Whole),
-        (typed, Drawn::Whole),
+        // On the glass: over what was kept of it.
+        (typed, Drawn::Part),
         (typed, Drawn::Nothing),
+        (caret(64.0), Drawn::Whole),
+        (typed, Drawn::Whole),
+        (STILL, Drawn::Whole),
+        (typed, Drawn::Part),
+        (STILL, Drawn::Part),
+        (typed, Drawn::Part),
+        (both, Drawn::Whole),
+        (both, Drawn::Whole),
+        (both, Drawn::Nothing),
         // A scroll, and the page at rest after it.
         (scrolled(3.0), Drawn::Whole),
         (scrolled(6.0), Drawn::Whole),
