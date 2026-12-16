@@ -199,8 +199,7 @@ pub struct Renderer {
     /// Backdrop blur texture cache
     blur_cache: blur::TextureCache,
     /// Whether wide blurs run on a halved backdrop (see [`blur::levels`]).
-    /// How many times a wide blur's backdrop may be halved.
-    blur_halvings: usize,
+    blur_halving: blur::Halving,
 
     staging_belt: wgpu::util::StagingBelt,
     /// The belt's chunks went out with a frame the raster thread submits, and are recalled
@@ -353,11 +352,13 @@ impl Renderer {
 
             blur_state: blur::State::new(),
             blur_cache: blur::TextureCache::new(),
-            // Only where a full-resolution blur was measured too slow: a phone's GL driver.
-            blur_halvings: if cfg!(target_os = "android") {
-                blur::MAX_LEVELS
+            // Only where a full-resolution blur was measured too slow: on a phone.
+            blur_halving: if cfg!(target_os = "android") {
+                blur::Halving::Fully
+            } else if cfg!(target_os = "ios") {
+                blur::Halving::Once
             } else {
-                0
+                blur::Halving::Never
             },
 
             // TODO: Resize belt smartly (?)
@@ -2334,7 +2335,7 @@ impl Renderer {
 
     /// How many times the backdrop of `blur` is halved before it is blurred.
     fn blur_levels(&self, blur: &blur::BackdropBlur, viewport: &Viewport) -> usize {
-        blur::levels(blur.radius * viewport.scale_factor()).min(self.blur_halvings)
+        self.blur_halving.levels(blur, viewport)
     }
 
     fn render_single_backdrop_blur(
