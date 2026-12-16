@@ -455,6 +455,8 @@ impl Touch {
     }
 
     fn focus_held(&mut self, now: Instant, focused: bool) -> Outcome {
+        self.settle();
+
         match self.phase {
             Phase::Pressed { from, since, .. } if !focused && now >= since + LONG_PRESS => {
                 self.phase = Phase::Idle;
@@ -1089,6 +1091,29 @@ mod tests {
 
         let (mut touch, now) = pressed(at);
         assert_eq!(touch.focus_held(now + LONG_PRESS, true), Outcome::None);
+    }
+
+    #[test]
+    fn where_the_platform_selects_a_press_beside_the_field_can_be_anothers() {
+        let at = Point::new(10.0, 5.0);
+        for is_granted in [true, false] {
+            let mut messages: Vec<()> = Vec::new();
+            let reach = Shell::new(&mut messages).reach(4.0);
+            if is_granted {
+                reach.grant();
+            }
+            let mut touch = Touch::default();
+            let now = Instant::now();
+            let _ = touch.press_near(F, at, now, reach, false);
+            let _ = touch.focus_held(now, false);
+
+            let tap = if is_granted {
+                Outcome::Click(at)
+            } else {
+                Outcome::None
+            };
+            assert_eq!(touch.lifted(F, now), tap);
+        }
     }
 
     #[test]
