@@ -299,7 +299,15 @@ fn sibling_and_nested_filters_keep_the_recorded_order_even_after_layer_merging()
     let parent = filter(rect(8.0, 4.0, 48.0, 40.0));
     tested.draw_backdrop_filter(parent);
     tested.start_post_blur_layer(parent.bounds);
-    draw(&mut reference.as_mut(), &parent, 1.0, 1.0, bounds, &mask);
+    draw(
+        &mut reference.as_mut(),
+        &parent,
+        &[],
+        1.0,
+        1.0,
+        bounds,
+        &mask,
+    );
     let green = Color::from_rgb(0.0, 1.0, 0.0);
     let green_bounds = rect(12.0, 10.0, 40.0, 28.0);
     quad(&mut tested, green_bounds, green);
@@ -311,7 +319,15 @@ fn sibling_and_nested_filters_keep_the_recorded_order_even_after_layer_merging()
     };
     tested.draw_backdrop_filter(nested);
     tested.start_post_blur_layer(nested.bounds);
-    draw(&mut reference.as_mut(), &nested, 1.0, 1.0, bounds, &mask);
+    draw(
+        &mut reference.as_mut(),
+        &nested,
+        &[],
+        1.0,
+        1.0,
+        bounds,
+        &mask,
+    );
     let red = Color::from_rgb(1.0, 0.0, 0.0);
     let red_bounds = rect(24.0, 14.0, 8.0, 8.0);
     quad(&mut tested, red_bounds, red);
@@ -329,7 +345,15 @@ fn sibling_and_nested_filters_keep_the_recorded_order_even_after_layer_merging()
     };
     tested.draw_backdrop_filter(sibling);
     tested.start_post_blur_layer(sibling.bounds);
-    draw(&mut reference.as_mut(), &sibling, 1.0, 1.0, bounds, &mask);
+    draw(
+        &mut reference.as_mut(),
+        &sibling,
+        &[],
+        1.0,
+        1.0,
+        bounds,
+        &mask,
+    );
     let yellow = Color::from_rgb(1.0, 1.0, 0.0);
     let yellow_bounds = rect(44.0, 12.0, 8.0, 8.0);
     quad(&mut tested, yellow_bounds, yellow);
