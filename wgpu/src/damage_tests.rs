@@ -12,6 +12,7 @@ use crate::graphics::Viewport;
 
 mod cases;
 mod easing;
+mod glass;
 #[cfg(all(feature = "image", feature = "svg"))]
 mod pictures;
 mod random;
