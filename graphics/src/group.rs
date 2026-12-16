@@ -5,7 +5,7 @@
 //! picture of their own, no larger than the frame, that holds only what can
 //! show. Every renderer then draws them as it draws a frame, and composites
 //! the picture with [`Picture::matrix`].
-use crate::core::renderer::{Blend, Group, Panel, Quad, Tile};
+use crate::core::renderer::{Blend, Filter, Group, Panel, Quad, Tile};
 use crate::core::{Matrix, Point, Rectangle, Size, Transformation, Vector, border};
 use crate::filter;
 
@@ -46,12 +46,76 @@ pub struct Picture {
     /// Where each point of the picture is in the group's own lengths, before
     /// its transform.
     pub unscale: Transformation,
+    /// Whether glass in it sees nothing further out.
+    pub root: bool,
+    /// The glass it is, if it holds what is below it rather than what its
+    /// layers draw.
+    pub glass: Option<Glass>,
     /// How far the box moves to put its corner on the pixel grid when it is
     /// drawn straight through its matrix, as a browser places it.
     pub to_grid: Vector,
 }
 
+/// The shape of glass: a rounded rectangle, in the lengths of its picture.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Glass {
+    /// Its box, which may reach past the picture.
+    pub bounds: Rectangle,
+    /// The radii of its corners, clockwise from the top left.
+    pub radii: [f32; 4],
+}
+
+/// One of the targets glass sees, and where each point of the glass's
+/// picture is on it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Seen {
+    /// Which of the groups around the glass draws it, outermost first; none
+    /// for the frame.
+    pub group: Option<usize>,
+    /// Where each point of the glass's picture is on the target.
+    pub matrix: Matrix,
+    /// What the target is cut to on the one below it, when that is seen
+    /// too: where each point of the glass's picture is there, the clip, and
+    /// the radii of its corners.
+    pub clip: Option<(Matrix, Rectangle, [f32; 4])>,
+}
+
 impl Picture {
+    /// What this glass sees, from the bottom up, in the pictures `around` it,
+    /// outermost first. A group with no picture of its own draws where it
+    /// lands.
+    pub fn sees(&self, around: &[Option<&Picture>]) -> Vec<Seen> {
+        let first = around
+            .iter()
+            .rposition(|picture| picture.is_some_and(|picture| picture.root));
+        let last = around.len();
+        let start = first.map_or(0, |root| root + 1);
+
+        // Target `n` is drawn by group `n - 1`, and target 0 is the frame.
+        let mut matrices = vec![self.matrix];
+        for at in (start..last).rev() {
+            let inner = matrices[matrices.len() - 1];
+            matrices.push(around[at].map_or(inner, |picture| picture.matrix * inner));
+        }
+        matrices.reverse();
+
+        (start..=last)
+            .zip(&matrices)
+            .enumerate()
+            .map(|(place, (target, matrix))| Seen {
+                group: target.checked_sub(1),
+                matrix: *matrix,
+                clip: (place > 0)
+                    .then(|| around[target - 1])
+                    .flatten()
+                    .map(|picture| {
+                        let radii = picture.clip_radius.map_or([0.0; 4], <[f32; 4]>::from);
+                        (matrices[place - 1], picture.clip, radii)
+                    }),
+            })
+            .collect()
+    }
+
     /// Everywhere the picture can draw below.
     pub fn area(&self) -> Rectangle {
         // A mask also clears what is around it.
@@ -77,6 +141,7 @@ impl Picture {
             && self.blend == Blend::Normal
             && self.tile.is_none()
             && !self.full
+            && self.glass.is_none()
     }
 
     /// Whether the picture is put down as it is but for its opacity, so that
@@ -93,15 +158,20 @@ impl Picture {
     /// Whether every pixel of the picture lands on one pixel below, at the
     /// given scale factor. Returns where its corner lands.
     pub fn aligned(&self, scale_factor: f32) -> Option<(i32, i32)> {
-        let transformation = self.matrix.as_transformation()?;
-        if (transformation.scale_factor() - 1.0).abs() > 1.0e-5 {
-            return None;
-        }
-        let at = transformation.translation() * scale_factor;
-        let (x, y) = (at.x.round(), at.y.round());
-
-        ((at.x - x).abs() < 1.0e-2 && (at.y - y).abs() < 1.0e-2).then_some((x as i32, y as i32))
+        whole_pixels(self.matrix, scale_factor)
     }
+}
+
+/// How far `matrix` moves what it draws, in pixels, when it only moves it by whole ones.
+pub fn whole_pixels(matrix: Matrix, scale_factor: f32) -> Option<(i32, i32)> {
+    let transformation = matrix.as_transformation()?;
+    if (transformation.scale_factor() - 1.0).abs() > 1.0e-5 {
+        return None;
+    }
+    let at = transformation.translation() * scale_factor;
+    let (x, y) = (at.x.round(), at.y.round());
+
+    ((at.x - x).abs() < 1.0e-2 && (at.y - y).abs() < 1.0e-2).then_some((x as i32, y as i32))
 }
 
 /// Where the contents of a group are recorded.
@@ -215,6 +285,7 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
         && group.filters.is_empty()
         && group.blend == Blend::Normal
         && !group.isolated
+        && !group.backdrop_root
         && group.tile.is_none()
         && let Some(transformation) = moved
     {
@@ -349,6 +420,8 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
             },
             tile: stretched.map_or(tile, |(_, _, tile)| Some(tile)),
             full: false,
+            root: group.backdrop_root,
+            glass: None,
             unscale: Transformation::translate(region.x, region.y)
                 * Transformation::scale(1.0 / scale),
             // A resampled picture's matrix has it already.
@@ -362,6 +435,68 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
         },
         to_picture * transformation,
     )
+}
+
+/// The picture of what is behind `bounds` through `filters`, for glass with
+/// corners of `radii`. Like a browser's, it holds no more than the part of the
+/// glass that shows: a filter finds the edge pixels repeated past that.
+pub fn glass(
+    bounds: Rectangle,
+    radii: [f32; 4],
+    filters: &[Filter],
+    at: &Place,
+    budget: &mut Budget,
+) -> Option<Picture> {
+    let scale = at.transformation.scale_factor();
+    let filters = filter::steps(filters, scale);
+    if filters.is_empty() {
+        return None;
+    }
+    let bounds = crate::snap_to_pixels(bounds * at.transformation * at.scale_factor);
+    let pixels = bounds
+        .intersection(&(at.clip * at.scale_factor))?
+        .intersection(&(at.frame * at.scale_factor))?;
+    let first = |start: f32| (start + 1.0e-2).floor();
+    let past = |end: f32| (end - 1.0e-2).ceil();
+    let (left, top) = (first(pixels.x), first(pixels.y));
+    let size = Size::new(
+        past(pixels.x + pixels.width) - left,
+        past(pixels.y + pixels.height) - top,
+    );
+    if size.width < 1.0 || size.height < 1.0 {
+        return None;
+    }
+    let pixel = 1.0 / at.scale_factor;
+    let shown = Rectangle::new(Point::new(left, top), size) * pixel;
+
+    // It is read once, and drawn once more for every filter.
+    let area = shown.area();
+    if !budget.take(
+        area,
+        area * (1 + filters.len()) as f32,
+        at.frame.area().max(1.0),
+    ) {
+        return None;
+    }
+
+    Some(Picture {
+        size: shown.size(),
+        matrix: Matrix::translate(shown.x, shown.y),
+        clip: at.clip,
+        clip_radius: at.clip_radius,
+        filters,
+        opacity: 1.0,
+        blend: Blend::Normal,
+        tile: None,
+        full: false,
+        root: false,
+        glass: Some(Glass {
+            bounds: bounds * pixel - Vector::new(shown.x, shown.y),
+            radii: radii.map(|radius| radius * scale),
+        }),
+        unscale: Transformation::IDENTITY,
+        to_grid: Vector::ZERO,
+    })
 }
 
 /// Repeats a tile as a browser repeats a background: it draws the tile once

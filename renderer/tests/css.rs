@@ -17,6 +17,8 @@
 #![cfg(feature = "css")]
 #[path = "css/firefox.rs"]
 mod firefox;
+#[path = "css/glass.rs"]
+mod glass;
 #[path = "css/grids.rs"]
 mod grids;
 #[path = "css/scenes.rs"]

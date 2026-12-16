@@ -17,8 +17,6 @@ pub struct Layer {
     /// When `Some`, the clip is rounded by these per-corner radii (in physical pixels).
     pub bounds_radius: Option<core::border::Radius>,
     pub backdrop: Option<(core::renderer::BackdropFilter, f32)>,
-    /// The filters `backdrop` runs in place of its blur and saturation, in order.
-    pub backdrop_steps: Vec<graphics::filter::Step>,
     /// The opacity of the composited groups this layer is drawn in, multiplied;
     /// kept so damage tracking sees a group fade.
     pub group_opacity: f32,
@@ -452,6 +450,23 @@ impl Layer {
         self.pictures.get().map_or(&[], Vec::as_slice)
     }
 
+    /// Where the glass this layer holds the place of is on the frame, if it is one.
+    pub fn glass_area(&self) -> Option<Rectangle> {
+        let (glass, around) = self.pictures().split_first()?;
+        let _ = glass.glass?;
+        around.iter().try_fold(glass.area(), |area, picture| {
+            let landed = match picture.tile {
+                Some(_) => None,
+                None => picture
+                    .matrix
+                    .bounds(area.expand(graphics::filter::reach(&picture.filters))),
+            };
+            landed.map_or(Some(picture.clip), |landed| {
+                landed.intersection(&picture.clip)
+            })
+        })
+    }
+
     /// Everywhere this layer can draw on the frame.
     pub fn drawn_area(&self) -> Rectangle {
         self.pictures()
@@ -542,9 +557,7 @@ impl Layer {
         damage.extend(text);
         damage.extend(primitives);
         damage.extend(images);
-        if previous.backdrop != current.backdrop
-            || previous.backdrop_steps != current.backdrop_steps
-        {
+        if previous.backdrop != current.backdrop {
             damage.extend(
                 previous
                     .backdrop
@@ -602,7 +615,6 @@ impl Default for Layer {
             bounds: Rectangle::INFINITE,
             bounds_radius: None,
             backdrop: None,
-            backdrop_steps: Vec::new(),
             group_opacity: 1.0,
             group_stretch: None,
             pictures: core::css::Only::default(),
@@ -642,7 +654,6 @@ impl graphics::Layer for Layer {
         self.bounds_radius = None;
 
         self.backdrop = None;
-        self.backdrop_steps.clear();
         self.group_opacity = 1.0;
         self.group_stretch = None;
         if let Some(pictures) = self.pictures.get_mut() {
