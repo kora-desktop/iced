@@ -201,6 +201,7 @@ impl Renderer {
 }
 
 /// Keeps the picture of a group with each of its layers, so damage tracking sees it change.
+#[cfg(feature = "css")]
 fn keep_picture(
     layers: &mut [Layer],
     region: graphics::opacity::Region,
@@ -605,6 +606,7 @@ fn draw_layer(
         backdrop::draw(
             pixels,
             filter,
+            &layer.backdrop_steps,
             *opacity,
             scale_factor,
             layer_bounds,
@@ -1074,6 +1076,7 @@ impl core::Renderer for Renderer {
         self.cached.blurs();
     }
 
+    #[cfg(feature = "css")]
     fn draw_backdrop_filters(
         &mut self,
         bounds: Rectangle,
@@ -1091,6 +1094,44 @@ impl core::Renderer for Renderer {
         ) {
             keep_picture(self.layers.as_mut_slice(), region, picture);
         }
+    }
+
+    // Without pictures to draw glass in, the filters run where its layer is drawn.
+    #[cfg(not(feature = "css"))]
+    fn draw_backdrop_filters(
+        &mut self,
+        bounds: Rectangle,
+        border_radius: [f32; 4],
+        filters: &[renderer::Filter],
+    ) {
+        if self.groups.in_picture() {
+            return;
+        }
+        self.groups.mark_backdrop();
+        let transformation = self.layers.transformation();
+        let scale = transformation.scale_factor();
+        let steps = graphics::filter::steps(filters, scale);
+        if steps.is_empty() {
+            return;
+        }
+        let filter = renderer::BackdropFilter {
+            bounds: graphics::snap_to_pixels(bounds * transformation),
+            radius: 0.0,
+            border_radius: border_radius.map(|radius| radius * scale),
+            fade_direction: 0,
+            fade_start: 1.0,
+            fade_end: 1.0,
+            saturation: 1.0,
+            software: true,
+            snap: true,
+        };
+        self.split_layer();
+        let layer = &mut self.layers.current_mut().0;
+        layer.backdrop = Some((filter, 1.0));
+        layer.backdrop_steps = steps;
+        self.split_layer();
+        self.pending_backdrop = true;
+        self.cached.blurs();
     }
 
     fn draw_backdrop_blur(
