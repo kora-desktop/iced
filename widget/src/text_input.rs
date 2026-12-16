@@ -576,6 +576,7 @@ where
             surrounding: (!self.is_secure || touch_selection::SYSTEM).then(|| {
                 input_method::Surrounding {
                     history: state.history(),
+                    takes_files: false,
                     layout: touch_selection::SYSTEM
                         .then(|| text_layout(state, value, text_bounds, alignment_offset)),
                     ..surrounding(value, &state.cursor)
