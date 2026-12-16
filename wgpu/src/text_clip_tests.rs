@@ -138,3 +138,61 @@ fn text_inside_its_clip_is_drawn_whole() {
         draw(Rectangle::INFINITE),
     );
 }
+
+/// A line of letters that reach below it, as a label in a box that clips to its line. The
+/// clip cuts the line where it runs out of the box, never the letters below it. The twin of
+/// tiny-skia's test of the same name.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn letters_below_a_line_at_the_edge_of_its_clip_are_drawn_whole() {
+    use crate::core::text::Paragraph as _;
+    use crate::graphics::text::Paragraph;
+
+    let paragraph = Paragraph::with_text(Text {
+        content: "jgyp jgyp jgyp",
+        bounds: Size::INFINITE,
+        size: Pixels(16.0),
+        line_height: LineHeight::Relative(0.8),
+        font: Font::DEFAULT,
+        align_x: Alignment::Default,
+        align_y: alignment::Vertical::Top,
+        shaping: Shaping::Advanced,
+        wrapping: Wrapping::None,
+        ellipsis: Ellipsis::None,
+        hint_factor: None,
+        letter_spacing: None,
+    });
+    let position = Point::new(10.0, 20.0);
+    let clip = Rectangle::new(position, Size::new(40.0, paragraph.min_bounds().height));
+
+    for scale in [1.0, 2.0] {
+        let size = Size::new(
+            (WIDTH as f32 * scale) as u32,
+            (HEIGHT as f32 * scale) as u32,
+        );
+        let mut renderer = renderer();
+        renderer.fill_paragraph(&paragraph, position, Color::BLACK, clip);
+        let pixels = renderer.screenshot(
+            &Viewport::with_physical_size(size, scale),
+            Color::TRANSPARENT,
+        );
+        let inked = |rows: std::ops::Range<u32>, columns: std::ops::Range<u32>| {
+            rows.flat_map(|y| columns.clone().map(move |x| (x, y)))
+                .filter(|(x, y)| pixels[((y * size.width + x) * 4 + 3) as usize] > 0)
+                .count()
+        };
+        let physical = clip * scale;
+        let bottom = (physical.y + physical.height).ceil() as u32 + 1;
+        let right = (physical.x + physical.width).ceil() as u32 + 1;
+
+        assert!(
+            inked(bottom..size.height, 0..size.width) > 0,
+            "the letters below the line are drawn at scale {scale}"
+        );
+        assert_eq!(
+            inked(0..size.height, right..size.width),
+            0,
+            "the line is cut where it runs out of its box at scale {scale}"
+        );
+    }
+}
