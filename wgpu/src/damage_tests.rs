@@ -13,6 +13,8 @@ use crate::graphics::Viewport;
 mod cases;
 mod easing;
 mod glass;
+#[cfg(feature = "geometry")]
+mod meshes;
 #[cfg(all(feature = "image", feature = "svg"))]
 mod pictures;
 mod random;
