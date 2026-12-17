@@ -19,6 +19,46 @@ pub const OVER: wgpu::BlendState = wgpu::BlendState {
     },
 };
 
+/// [`OVER`] for colours that are not premultiplied.
+pub const STRAIGHT_OVER: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::SrcAlpha,
+        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    },
+    alpha: OVER.alpha,
+};
+
+/// Destination-out: what is under is kept by `1 - src` alpha. The alpha is written as
+/// `dst - src * dst` so that, as in [`OVER`], every pixel reads the one under it.
+pub const ERASE: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Zero,
+        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    },
+    alpha: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::DstAlpha,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::ReverseSubtract,
+    },
+};
+
+/// Destination-in: what is under is kept by `src` alpha, with the alpha written as
+/// `src * dst` so that, as in [`OVER`], every pixel reads the one under it.
+pub const MASK: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Zero,
+        dst_factor: wgpu::BlendFactor::SrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    },
+    alpha: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::DstAlpha,
+        dst_factor: wgpu::BlendFactor::Zero,
+        operation: wgpu::BlendOperation::Add,
+    },
+};
+
 #[cfg(test)]
 mod tests {
     use crate::Renderer;
