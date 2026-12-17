@@ -41,7 +41,7 @@ struct Internal {
     /// may be found again in [`shared`].
     shape: Option<Arc<shared::Shape>>,
     /// Around everything it draws, once asked for.
-    ink: OnceLock<Option<Rectangle>>,
+    ink: OnceLock<Option<super::ink::Ink>>,
 }
 
 #[derive(Clone)]
@@ -69,7 +69,7 @@ impl Paragraph {
 
     /// Around everything the [`Paragraph`] draws, in its buffer's units from its top left
     /// corner.
-    pub(super) fn ink(&self) -> Option<Rectangle> {
+    pub(super) fn ink(&self) -> Option<super::ink::Ink> {
         *self.internal().ink.get_or_init(|| {
             text::font_system()
                 .write()

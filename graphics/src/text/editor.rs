@@ -34,7 +34,7 @@ struct Internal {
     /// Whether nothing changed since `update` laid it out.
     settled: bool,
     /// Around everything it draws, once asked for.
-    ink: OnceLock<Option<Rectangle>>,
+    ink: OnceLock<Option<super::ink::Ink>>,
 }
 
 impl Editor {
@@ -50,7 +50,7 @@ impl Editor {
 
     /// Around everything the [`Editor`] draws, in its buffer's units from its top left
     /// corner.
-    pub(super) fn ink(&self) -> Option<Rectangle> {
+    pub(super) fn ink(&self) -> Option<super::ink::Ink> {
         *self.internal().ink.get_or_init(|| {
             text::font_system()
                 .write()
