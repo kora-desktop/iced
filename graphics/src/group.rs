@@ -111,6 +111,9 @@ pub enum Placement {
     Direct(Transformation),
     /// In a picture of their own, with this as the whole transformation.
     Picture(Picture, Transformation),
+    /// In place, moved, because the frame has no room left for their picture: still cut to
+    /// the clip the picture would have been cut to.
+    Held(Transformation),
 }
 
 /// Where a group starts.
@@ -315,11 +318,11 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
         area * (1 + filters.len()) as f32,
         at.frame.area().max(1.0),
     ) {
-        return Placement::Direct(if group.blend.erases() {
-            nowhere()
+        return if group.blend.erases() {
+            Placement::Direct(nowhere())
         } else {
-            approximate(group, bounds)
-        });
+            Placement::Held(approximate(group, bounds))
+        };
     }
 
     // A tile fills its picture from the corner, wherever the first one lands.
