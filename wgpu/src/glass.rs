@@ -611,7 +611,7 @@ impl Pipeline {
                 cache: crate::pipeline_cache::get(device).as_ref(),
             })
         };
-        let over = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
+        let over = crate::blend::OVER;
 
         Self {
             look: pipeline("fs_look", over),
