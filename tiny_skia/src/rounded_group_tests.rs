@@ -78,6 +78,57 @@ fn a_rounded_box_keeps_its_corners_in_a_picture_of_its_own() {
     assert_eq!(green(&pixels, 9, 20), 255, "the side is cut");
 }
 
+/// Opens pictures as large as the frame, which take all the room there is, then draws.
+fn without_room(renderer: &mut Renderer, draw: impl FnOnce(&mut Renderer)) {
+    for _ in 0..4 {
+        renderer.start_group(frame(), &isolated());
+    }
+    draw(renderer);
+    for _ in 0..4 {
+        renderer.end_group();
+    }
+}
+
+/// A square box holding a rounded one that reaches past it.
+fn rounded_past_a_square(renderer: &mut Renderer) {
+    let held = Rectangle::new([10.0, 10.0].into(), Size::new(20.0, 20.0));
+    renderer.start_layer(held);
+    renderer.start_group(held, &isolated());
+    let inner = Rectangle::new([20.0, 20.0].into(), Size::new(20.0, 20.0));
+    renderer.start_layer_rounded(inner, Radius::from(8.0));
+    fill(renderer, inner, Color::from_rgb(1.0, 0.0, 0.0));
+    renderer.end_layer();
+    renderer.end_group();
+    renderer.end_layer();
+}
+
+#[test]
+fn a_rounded_clip_cut_by_a_group_without_room_rounds_only_its_own_corners() {
+    let mut picture = renderer();
+    fill(&mut picture, frame(), Color::WHITE);
+    rounded_past_a_square(&mut picture);
+    let picture = render(&mut picture);
+
+    let mut held = renderer();
+    fill(&mut held, frame(), Color::WHITE);
+    without_room(&mut held, rounded_past_a_square);
+    let held = render(&mut held);
+
+    for (x, y) in [(20, 20), (27, 20), (29, 20), (20, 27), (29, 29), (35, 35)] {
+        assert_eq!(
+            green(&held, x, y),
+            green(&picture, x, y),
+            "({x}, {y}) as in a picture"
+        );
+    }
+    assert_eq!(green(&held, 20, 20), 255, "its own corner is round");
+    assert_eq!(
+        green(&held, 29, 20),
+        0,
+        "the corner the cut makes is square"
+    );
+}
+
 #[test]
 fn a_rounded_box_keeps_its_corners_when_the_frame_has_no_room_for_its_picture() {
     let mut renderer = renderer();
