@@ -4218,13 +4218,11 @@ fn rounded_clip(layer: &Layer, scale_factor: f32) -> quad::Clip {
         return quad::Clip::NONE;
     };
     let bounds = layer.bounds * scale_factor;
-    // Clamp each corner to half the smaller side so a small clip surface can't
-    // distort (mirrors the tiny_skia mask).
-    let max_radius = (bounds.width.min(bounds.height) / 2.0).max(0.0);
 
     quad::Clip {
         bounds: [bounds.x, bounds.y, bounds.width, bounds.height],
-        radius: <[f32; 4]>::from(radius * scale_factor).map(|radius| radius.min(max_radius)),
+        // As the tiny-skia mask does.
+        radius: graphics::layer::fitted_radii((radius * scale_factor).into(), bounds.size()),
     }
 }
 

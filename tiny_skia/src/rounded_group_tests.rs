@@ -122,6 +122,12 @@ fn a_rounded_clip_cut_by_a_group_without_room_rounds_only_its_own_corners() {
         );
     }
     assert_eq!(green(&held, 20, 20), 255, "its own corner is round");
+    // An 8 px corner on a 10 px box stays 8 px: (21, 22) is past its curve, not a 5 px one's.
+    assert!(
+        green(&held, 21, 22) > 200,
+        "its own corner keeps its radius"
+    );
+    assert!(green(&picture, 21, 22) > 200, "as in a picture");
     assert_eq!(
         green(&held, 29, 20),
         0,
