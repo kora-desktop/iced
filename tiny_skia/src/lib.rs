@@ -1610,6 +1610,10 @@ mod rounded_damage_tests;
 #[path = "opacity_tests.rs"]
 mod opacity_tests;
 
+#[cfg(all(test, feature = "css"))]
+#[path = "rounded_group_tests.rs"]
+mod rounded_group_tests;
+
 #[cfg(test)]
 #[path = "headless_damage_tests.rs"]
 mod headless_damage_tests;

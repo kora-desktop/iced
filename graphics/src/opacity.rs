@@ -110,6 +110,9 @@ enum Open {
     },
     /// A group recorded in place, under a transformation.
     Moved,
+    /// A group recorded in place, under a transformation, with every clip in it cut to the
+    /// one it started in.
+    Held,
     /// A group recorded in a picture of its own.
     Picture {
         start: usize,
@@ -204,7 +207,7 @@ impl Groups {
     /// Ends the innermost group.
     pub fn end(&mut self) -> End {
         match self.open.last() {
-            None | Some(Open::Pass | Open::Moved | Open::Picture { .. }) => {
+            None | Some(Open::Pass | Open::Moved | Open::Held | Open::Picture { .. }) => {
                 let _ = self.open.pop();
                 End::Pass
             }
@@ -312,6 +315,11 @@ impl Groups {
                 layers.push_transformation(transformation);
                 self.open.push(Open::Moved);
             }
+            Placement::Held(transformation) => {
+                layers.push_transformation(transformation);
+                layers.hold_clip();
+                self.open.push(Open::Held);
+            }
             Placement::Picture(picture, transformation) => {
                 self.open.push(Open::Picture {
                     input: layers.replace_input(layer::Input::default()),
@@ -373,6 +381,11 @@ impl Groups {
                 layers.pop_transformation();
                 None
             }
+            Open::Held => {
+                layers.release_clip();
+                layers.pop_transformation();
+                None
+            }
             Open::Pass | Open::Split | Open::Composite { .. } => None,
         }
     }
@@ -407,7 +420,7 @@ impl Groups {
             && self
                 .open
                 .iter()
-                .any(|open| matches!(open, Open::Moved | Open::Picture { .. }))
+                .any(|open| matches!(open, Open::Moved | Open::Held | Open::Picture { .. }))
     }
 
     /// Whether what is drawn now goes into a group's picture.
