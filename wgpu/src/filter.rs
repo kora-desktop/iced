@@ -18,6 +18,7 @@ struct Uniforms {
     source: [f32; 4],
     params: [f32; 4],
     within: [f32; 4],
+    edge: [f32; 4],
 }
 
 const COPY: f32 = 0.0;
@@ -123,6 +124,8 @@ pub struct Filters<'a, 'b> {
     pub pool: &'a mut Pool,
     pub compositor: Compositor<'b>,
     pub encoder: &'a mut wgpu::CommandEncoder,
+    /// Whether the edge pixels repeat past the source, rather than nothing.
+    pub repeats: bool,
 }
 
 impl Filters<'_, '_> {
@@ -261,6 +264,7 @@ impl Filters<'_, '_> {
         let pipeline = self.compositor.engine.filter_pipeline();
         let target = self.pool.acquire(self.compositor, size, false, true);
 
+        uniforms.edge[0] = f32::from(u8::from(self.repeats));
         uniforms.source[0] = source_size.width as f32;
         uniforms.source[1] = source_size.height as f32;
         let uniforms = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {

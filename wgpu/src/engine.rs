@@ -3,6 +3,7 @@ use crate::cached_draw;
 use crate::cached_scale;
 use crate::debug::trace;
 use crate::filter;
+use crate::glass;
 use crate::gradient_fade;
 use crate::graphics::{Antialiasing, Shell};
 use crate::group;
@@ -166,6 +167,11 @@ impl Engine {
         self.lazy.group(&self.device, self.format)
     }
 
+    pub(crate) fn glass_pipeline(&self) -> &glass::Pipeline {
+        pipeline_cache::used(pipeline_cache::GLASS);
+        self.lazy.glass(&self.device, self.format)
+    }
+
     pub(crate) fn blur_pipeline(&self) -> &blur::Pipeline {
         pipeline_cache::used(pipeline_cache::BLUR);
         self.lazy.blur(&self.device, self.format)
@@ -326,6 +332,7 @@ struct Lazy {
     blur: OnceLock<blur::Pipeline>,
     filter: OnceLock<filter::Pipeline>,
     group: OnceLock<group::Pipeline>,
+    glass: OnceLock<glass::Pipeline>,
 }
 
 impl Lazy {
@@ -380,6 +387,12 @@ impl Lazy {
         })
     }
 
+    fn glass(&self, device: &wgpu::Device, format: wgpu::TextureFormat) -> &glass::Pipeline {
+        build(&self.glass, "glass pipeline", device, || {
+            glass::Pipeline::new(device, format)
+        })
+    }
+
     /// Builds the pipeline a launch recorded as `name`, if it is one of these.
     #[cfg(not(target_arch = "wasm32"))]
     fn build(&self, name: &str, device: &wgpu::Device, format: wgpu::TextureFormat) {
@@ -401,6 +414,9 @@ impl Lazy {
             }
             pipeline_cache::GROUP if crate::core::css::ENABLED => {
                 let _ = self.group(device, format);
+            }
+            pipeline_cache::GLASS if crate::core::css::ENABLED => {
+                let _ = self.glass(device, format);
             }
             _ => {}
         }

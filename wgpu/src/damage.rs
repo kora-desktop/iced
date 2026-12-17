@@ -201,8 +201,12 @@ impl Shot {
         shot
     }
 
+    pub fn bounds(&self) -> Rectangle {
+        self.bounds
+    }
+
     /// Where each thing it holds draws.
-    fn areas(&self) -> impl Iterator<Item = Rectangle> + '_ {
+    pub fn areas(&self) -> impl Iterator<Item = Rectangle> + '_ {
         self.quads
             .areas()
             .chain(self.overlay_quads.areas())
@@ -321,7 +325,8 @@ pub fn diff(previous: &[Shot], current: &[Shot]) -> Vec<Rectangle> {
     damage
 }
 
-fn layer(previous: &Shot, current: &Shot, damage: &mut Vec<Rectangle>) {
+/// Where one layer differs.
+pub fn layer(previous: &Shot, current: &Shot, damage: &mut Vec<Rectangle>) {
     if previous.bounds != current.bounds || previous.radius != current.radius {
         damage.extend(
             [previous, current]
