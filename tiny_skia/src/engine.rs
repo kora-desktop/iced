@@ -1926,6 +1926,71 @@ mod tests {
         }
     }
 
+    /// A gradient drawn again from the cache, whole or in part, between pixels
+    /// and at odd places, is the same bytes as one worked out afresh.
+    #[cfg(feature = "css")]
+    #[test]
+    fn a_gradient_from_the_cache_draws_the_same_pixels() {
+        let quad = Quad {
+            bounds: Rectangle {
+                x: 13.37,
+                y: 7.21,
+                width: 151.3,
+                height: 97.7,
+            },
+            border: Border {
+                radius: 9.5.into(),
+                ..Border::default()
+            },
+            ..Quad::default()
+        };
+        let red = Color::from_rgba(0.9, 0.2, 0.1, 0.8);
+        let background = Background::Gradient(Gradient::Conic(
+            crate::core::gradient::Conic::new(Point::new(0.3, 0.7), 0.4)
+                .add_stop(0.0, red)
+                .add_stop(0.6, Color::from_rgba(0.1, 0.3, 0.9, 0.6))
+                .add_stop(1.0, red),
+        ));
+        let transformation = Transformation::translate(3.3, 5.7) * Transformation::scale(1.37);
+        let whole = Rectangle::new(Point::ORIGIN, Size::new(320.0, 240.0));
+        let draw = |engine: &mut Engine, clip: Rectangle| {
+            let mut pixmap = tiny_skia::Pixmap::new(320, 240).unwrap();
+            let mut mask = tiny_skia::Mask::new(320, 240).unwrap();
+            adjust_clip_mask(&mut mask, clip);
+            engine.draw_quad(
+                &quad,
+                &background,
+                transformation,
+                &mut pixmap.as_mut(),
+                &mask,
+                clip,
+                false,
+                None,
+                crate::core::css::Only::new(true),
+                None,
+            );
+            engine.trim();
+            pixmap
+        };
+
+        let mut kept = Engine::new();
+        let first = draw(&mut kept, whole);
+        assert!(first.pixels().iter().any(|pixel| pixel.alpha() > 0));
+        for clip in [
+            whole,
+            Rectangle::new(Point::new(37.0, 21.0), Size::new(61.0, 43.0)),
+            Rectangle::new(Point::new(101.5, 66.25), Size::new(47.0, 31.0)),
+            Rectangle::new(Point::new(0.0, 90.0), Size::new(320.0, 17.0)),
+        ] {
+            let again = draw(&mut kept, clip);
+            assert!(
+                again.data() == draw(&mut Engine::new(), clip).data(),
+                "{clip:?}"
+            );
+        }
+        assert_eq!(kept.gradients.sampled, 1);
+    }
+
     /// Border widths snap to device pixels as Chrome snaps them: a hairline is
     /// one pixel, anything wider is floored to whole pixels.
     #[test]
