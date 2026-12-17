@@ -1165,7 +1165,7 @@ enum Kind {
 fn color_target_state(format: wgpu::TextureFormat) -> [Option<wgpu::ColorTargetState>; 1] {
     [Some(wgpu::ColorTargetState {
         format,
-        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+        blend: Some(crate::blend::OVER),
         write_mask: wgpu::ColorWrites::ALL,
     })]
 }

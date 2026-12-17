@@ -35,6 +35,7 @@ pub mod window;
 #[cfg(feature = "geometry")]
 pub mod geometry;
 
+mod blend;
 mod buffer;
 mod color;
 #[cfg(feature = "css")]
