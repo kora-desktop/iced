@@ -4,6 +4,7 @@ use crate::core::css;
 use crate::core::gradient::{ColorStop, Conic, Gradient, Mix, Mode, Tile};
 use crate::core::{Color, Point, Rectangle, Size, Transformation, Vector};
 
+use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::Arc;
 
@@ -109,19 +110,11 @@ pub fn sample(
     let wanted = Area::new(left, top, width, height)?;
     let key = Key::new(gradient, bounds, placed, snap, transformation, warp, css);
     let on_canvas = through.is_some();
-    let kept = match cache.find(&key, wanted) {
+    match cache.find(&key, wanted) {
         Found::All(sampled) => return Some(sampled),
         Found::Within(kept, area) => return cut(&kept, area, wanted, to_quad, on_canvas),
-        Found::Beside(area) => area,
-        Found::Nothing => wanted,
-    };
-    // Work out the part kept before too, so the parts damage takes in turn all
-    // come from the cache.
-    let area = kept
-        .union(wanted)
-        .filter(|area| area.bytes() <= MOST_BYTES / 2);
-    let area = area.unwrap_or(wanted);
-    let (left, top, width, height) = (area.left as f32, area.top as f32, area.width, area.height);
+        Found::Nothing => {}
+    }
     let mut pixmap = tiny_skia::Pixmap::new(width, height)?;
 
     let stops: Vec<ColorStop> = stops.iter().copied().flatten().collect();
@@ -229,12 +222,9 @@ pub fn sample(
         transform: tiny_skia::Transform::from_translate(left, top).post_concat(to_quad),
         on_canvas,
     });
-    cache.keep(key, area, Arc::clone(&sampled));
-    if area == wanted {
-        Some(sampled)
-    } else {
-        cut(&sampled, area, wanted, to_quad, on_canvas)
-    }
+    cache.keep(key, wanted, Arc::clone(&sampled));
+
+    Some(sampled)
 }
 
 /// The pixels of `wanted`, cut from those worked out over `area`, placed as if
@@ -268,29 +258,34 @@ const MOST_BYTES: usize = 32 << 20;
 /// enough for one that a slow animation, as a blink every few seconds, repaints.
 const FRAMES_KEPT: u64 = 600;
 
+/// How many parts of one gradient a [`Cache`] keeps, as the places damage
+/// takes in turn.
+const PARTS: usize = 4;
+
 /// The gradients worked out in the last frames, so that a box drawn again as it
 /// was, as damage around it repaints it, is not worked out pixel by pixel again.
 #[derive(Default)]
 pub struct Cache {
-    entries: Vec<Entry>,
+    parts: HashMap<Key, Vec<Part>>,
     frame: u64,
     bytes: usize,
-    /// How many gradients were worked out pixel by pixel.
+    /// How many times, and over which area last, a gradient was worked out.
     #[cfg(test)]
-    sampled: usize,
+    pub(crate) sampled: usize,
+    #[cfg(test)]
+    last: Option<Area>,
 }
 
 impl std::fmt::Debug for Cache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Cache")
-            .field("entries", &self.entries.len())
+            .field("gradients", &self.parts.len())
             .field("bytes", &self.bytes)
             .finish()
     }
 }
 
-struct Entry {
-    key: Key,
+struct Part {
     area: Area,
     sampled: Arc<Sampled>,
     used: u64,
@@ -301,68 +296,98 @@ enum Found {
     All(Arc<Sampled>),
     /// Kept over this area, which holds the one wanted.
     Within(Arc<Sampled>, Area),
-    /// Kept over this area, which misses some of the one wanted.
-    Beside(Area),
     Nothing,
 }
 
 impl Cache {
     fn find(&mut self, key: &Key, wanted: Area) -> Found {
-        let Some(entry) = self.entries.iter_mut().find(|entry| entry.key == *key) else {
+        let Some(parts) = self.parts.get_mut(key) else {
             return Found::Nothing;
         };
-        entry.used = self.frame;
-        if entry.area == wanted {
-            Found::All(Arc::clone(&entry.sampled))
-        } else if entry.area.holds(wanted) {
-            Found::Within(Arc::clone(&entry.sampled), entry.area)
-        } else {
-            Found::Beside(entry.area)
+        if let Some(part) = parts.iter_mut().find(|part| part.area.holds(wanted)) {
+            part.used = self.frame;
+            return if part.area == wanted {
+                Found::All(Arc::clone(&part.sampled))
+            } else {
+                Found::Within(Arc::clone(&part.sampled), part.area)
+            };
         }
+        // Only what is wanted is worked out, never more than without the cache,
+        // and kept beside the other parts.
+        Found::Nothing
     }
 
     fn keep(&mut self, key: Key, area: Area, sampled: Arc<Sampled>) {
         #[cfg(test)]
         {
             self.sampled += 1;
+            self.last = Some(area);
         }
-        self.entries.retain(|entry| entry.key != key);
         #[allow(clippy::eq_op)] // A NaN in it would never find it again.
         if area.bytes() > MOST_BYTES / 2 || key != key {
-            self.bytes = self.entries.iter().map(|entry| entry.area.bytes()).sum();
             return;
         }
-        self.entries.push(Entry {
-            key,
+        let frame = self.frame;
+        let parts = self.parts.entry(key).or_default();
+        parts.retain(|part| !area.holds(part.area));
+        parts.push(Part {
             area,
             sampled,
-            used: self.frame,
+            used: frame,
         });
-        self.bytes = self.entries.iter().map(|entry| entry.area.bytes()).sum();
-        while self.bytes > MOST_BYTES {
-            let oldest = self
-                .entries
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, entry)| entry.used)
-                .map(|(index, _)| index)
-                .expect("an entry while over the limit");
-            self.bytes -= self.entries.swap_remove(oldest).area.bytes();
+        if parts.len() > PARTS
+            && let Some(oldest) = (0..parts.len()).min_by_key(|index| parts[*index].used)
+        {
+            let _ = parts.swap_remove(oldest);
         }
+        self.count();
+        while self.bytes > MOST_BYTES {
+            let Some((key, index)) = self
+                .parts
+                .iter()
+                .flat_map(|(key, parts)| {
+                    parts
+                        .iter()
+                        .enumerate()
+                        .map(move |(index, part)| (part.used, key, index))
+                })
+                .min_by_key(|(used, _, _)| *used)
+                .map(|(_, key, index)| (*key, index))
+            else {
+                break;
+            };
+            if let Some(parts) = self.parts.get_mut(&key) {
+                self.bytes -= parts.swap_remove(index).area.bytes();
+                if parts.is_empty() {
+                    let _ = self.parts.remove(&key);
+                }
+            }
+        }
+    }
+
+    fn count(&mut self) {
+        self.bytes = self
+            .parts
+            .values()
+            .flatten()
+            .map(|part| part.area.bytes())
+            .sum();
     }
 
     /// Ends a frame, and lets go of the gradients not drawn for a while.
     pub fn trim(&mut self) {
         self.frame += 1;
         let frame = self.frame;
-        self.entries
-            .retain(|entry| frame - entry.used <= FRAMES_KEPT);
-        self.bytes = self.entries.iter().map(|entry| entry.area.bytes()).sum();
+        self.parts.retain(|_, parts| {
+            parts.retain(|part| frame - part.used <= FRAMES_KEPT);
+            !parts.is_empty()
+        });
+        self.count();
     }
 }
 
 /// What decides each pixel of a sampled gradient, but the part that shows.
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 struct Key {
     gradient: Gradient,
     /// The bits of `bounds`, `placed`, the transformation and the warp, so a
@@ -371,6 +396,28 @@ struct Key {
     snap: bool,
     warped: bool,
     css: bool,
+}
+
+// A key with a NaN in it is never kept, so the rest are equal to themselves.
+impl Eq for Key {}
+
+impl std::hash::Hash for Key {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.geometry.hash(state);
+        (self.snap, self.warped, self.css).hash(state);
+        let stops = match &self.gradient {
+            Gradient::Linear(linear) => &linear.stops,
+            Gradient::Radial(radial) => &radial.stops,
+            Gradient::Conic(conic) => &conic.stops,
+        };
+        for stop in stops.iter().flatten() {
+            let ColorStop { offset, color } = *stop;
+            for value in [offset, color.r, color.g, color.b, color.a] {
+                // Adding zero makes -0 into 0, which compare equal.
+                (value + 0.0).to_bits().hash(state);
+            }
+        }
+    }
 }
 
 impl Key {
@@ -445,19 +492,6 @@ impl Area {
             && self.top <= other.top
             && other.right() <= self.right()
             && other.bottom() <= self.bottom()
-    }
-
-    fn union(self, other: Self) -> Option<Self> {
-        let (left, top) = (self.left.min(other.left), self.top.min(other.top));
-        let right = self.right().max(other.right());
-        let bottom = self.bottom().max(other.bottom());
-
-        Some(Self {
-            left,
-            top,
-            width: u32::try_from(right - i64::from(left)).ok()?,
-            height: u32::try_from(bottom - i64::from(top)).ok()?,
-        })
     }
 
     fn bytes(self) -> usize {
@@ -823,7 +857,7 @@ mod tests {
             let left = Rectangle::new(Point::new(30.5, 60.0), Size::new(70.0, 21.3));
             let right = Rectangle::new(Point::new(300.0, 100.7), Size::new(90.0, 40.0));
 
-            // A damaged part first, then another beside it: both are kept as one.
+            // A damaged part first, then another far from it: both are kept.
             for (clip, sampled) in [(left, 1), (right, 2), (left, 2), (right, 2)] {
                 let part = sample_in(&mut cache, gradient, scale, clip);
                 assert_eq!(cache.sampled, sampled);
@@ -872,6 +906,31 @@ mod tests {
         }
 
         #[test]
+        fn a_part_moving_over_a_large_gradient_works_out_a_bounded_area() {
+            let mut cache = Cache::default();
+            let gradient = wheel(Color::WHITE);
+            let scale = Transformation::scale(6.0);
+            for step in 0..200 {
+                let at = Point::new(130.0 + 4.5 * step as f32, 100.0 + 1.25 * step as f32);
+                let clip = Rectangle::new(at, Size::new(40.0, 40.0));
+                let sampled = cache.sampled;
+                let part = sample_in(&mut cache, gradient, scale, clip);
+                cache.trim();
+                let wanted = Area::new(at.x.floor() - 1.0, at.y.floor() - 1.0, 1, 1).unwrap();
+                if cache.sampled > sampled {
+                    let last = cache.last.unwrap();
+                    // About 43 by 43 pixels wanted, and no more worked out.
+                    assert!(last.bytes() <= 44 * 44 * 4, "{step}: {last:?}");
+                    assert!(last.left <= wanted.left && last.top <= wanted.top, "{step}");
+                }
+                if step % 37 == 0 {
+                    assert!(same(&part, &fresh(gradient, scale, clip)), "{step}");
+                }
+            }
+            assert!(cache.parts.values().all(|parts| parts.len() <= PARTS));
+        }
+
+        #[test]
         fn the_cache_lets_go_of_what_is_not_drawn_and_stays_small() {
             let mut cache = Cache::default();
             let big = Transformation::scale(6.0);
@@ -885,12 +944,12 @@ mod tests {
                 );
                 assert!(cache.bytes <= MOST_BYTES, "{} bytes", cache.bytes);
             }
-            assert!(!cache.entries.is_empty());
+            assert!(!cache.parts.is_empty());
 
             for _ in 0..=FRAMES_KEPT {
                 cache.trim();
             }
-            assert!(cache.entries.is_empty());
+            assert!(cache.parts.is_empty());
             assert_eq!(cache.bytes, 0);
         }
     }
