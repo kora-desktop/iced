@@ -269,10 +269,7 @@ impl<'a> Clip<'a> {
         radius: Radius,
         within: Rectangle,
     ) -> &tiny_skia::Mask {
-        let mut radii = <[f32; 4]>::from(radius);
-        for r in &mut radii {
-            *r = (*r).min(bounds.width / 2.0).min(bounds.height / 2.0);
-        }
+        let radii = crate::graphics::layer::fitted_radii(radius.into(), bounds.size());
         let shape = Shape::Rounded(bounds, radii, within);
         if self.held.shape == Some(shape) {
             return self.mask;
