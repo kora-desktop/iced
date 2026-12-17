@@ -651,14 +651,23 @@ fn probe_plain_wgpu() {
     let batched = std::env::var("PROBE_BATCHED").is_ok();
     let renderer = renderer();
     let device = &renderer.engine.device;
-    let format = renderer.engine.format;
+    let format = match std::env::var("PROBE_FORMAT").as_deref() {
+        Ok("rgba8") => wgpu::TextureFormat::Rgba8Unorm,
+        Ok("bgra8") => wgpu::TextureFormat::Bgra8Unorm,
+        Ok("rgba8s") => wgpu::TextureFormat::Rgba8UnormSrgb,
+        Ok("bgra8s") => wgpu::TextureFormat::Bgra8UnormSrgb,
+        Ok("rgb10a2") => wgpu::TextureFormat::Rgb10a2Unorm,
+        _ => renderer.engine.format,
+    };
+    eprintln!("PROBE format {format:?}");
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,
         source: wgpu::ShaderSource::Wgsl(
             format!(
-                "const BATCHED: bool = {batched};\n{}",
+                "const BATCHED: bool = {batched};\nconst WIDTH: u32 = {}u;\n{}",
+                PAGE.width,
                 r#"
-struct Out { @builtin(position) position: vec4<f32>, @location(0) color: vec4<f32> }
+struct Out { @builtin(position) position: vec4<f32>, @location(0) color: vec4<f32>, @location(1) pos: vec2<f32>, @location(2) size: vec2<f32>, @location(3) radius: vec4<f32>, @location(4) widths: vec4<f32>, @location(5) border_color: vec4<f32> }
 @vertex fn vs(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Out {
     let n = select(i / 2u, i % 60u, BATCHED);
     let row = f32(n);
@@ -674,10 +683,66 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) color: vec4<f3
     let p = mix(vec2(x0, y0), vec2(x1, y1), corner);
     var out: Out;
     out.position = vec4(p.x / 180.0 - 1.0, 1.0 - p.y / 320.0, 0.0, 1.0);
-    out.color = vec4(hue, 1.0 - hue, 0.3, 1.0);
+    out.color = vec4(hue, 1.0 - hue, 0.3, 1.0 - f32(i) * 1e-9);
+    out.pos = vec2(hue * 90.0, top);
+    out.size = vec2(200.0, 9.0);
+    out.radius = vec4(0.0);
+    out.widths = vec4(0.0);
+    out.border_color = vec4(0.0);
     return out;
 }
 @fragment fn fs(input: Out) -> @location(0) vec4<f32> { return input.color; }
+fn sdf(p: vec2<f32>, size: vec2<f32>, corners: vec4<f32>) -> f32 {
+    var box_half = select(corners.yz, corners.xw, p.x > 0.0);
+    var corner = select(box_half.y, box_half.x, p.y > 0.0);
+    var q = abs(p) - size + corner;
+    return min(max(q.x, q.y), 0.0) + length(max(q, vec2(0.0))) - corner;
+}
+@fragment fn fs_pos_rgb(input: Out) -> @location(0) vec4<f32> {
+    return vec4(input.color.rgb * clamp(input.pos.y + 9.5 - input.position.y, 0.0, 1.0), 1.0);
+}
+@fragment fn fs_pos_alpha(input: Out) -> @location(0) vec4<f32> {
+    return vec4(input.color.rgb, clamp(input.pos.y + 9.5 - input.position.y, 0.0, 1.0));
+}
+@fragment fn fs_099(input: Out) -> @location(0) vec4<f32> {
+    return vec4(input.color.rgb * 0.99, 0.99);
+}
+@fragment fn fs_mixed(input: Out) -> @location(0) vec4<f32> {
+    let a = select(1.0, 0.99, input.position.y > input.pos.y + 8.5);
+    return vec4(input.color.rgb * a, a);
+}
+@fragment fn fs_cov_capped(input: Out) -> @location(0) vec4<f32> {
+    return input.color * min(clamp(input.pos.y + 9.5 - input.position.y, 0.0, 1.0), 0.999);
+}
+@fragment fn fs_mixed05(input: Out) -> @location(0) vec4<f32> {
+    let a = select(1.0, 0.5, input.position.y > input.pos.y + 8.5);
+    return vec4(input.color.rgb * a, a);
+}
+@fragment fn fs_half(input: Out) -> @location(0) vec4<f32> {
+    return vec4(input.color.rgb * 0.5, 0.5);
+}
+@group(0) @binding(0) var<storage, read_write> counts: array<atomic<u32>>;
+@fragment fn fs_count(input: Out) -> @location(0) vec4<f32> {
+    atomicAdd(&counts[u32(input.position.y) * WIDTH + u32(input.position.x)], 1u);
+    return vec4(input.color.rgb, clamp(input.pos.y + 9.5 - input.position.y, 0.0, 1.0));
+}
+@fragment fn fs_one(input: Out) -> @location(0) vec4<f32> {
+    return vec4(input.color.rgb, 1.0);
+}
+@fragment fn fs_cov(input: Out) -> @location(0) vec4<f32> {
+    return input.color * clamp(input.pos.y + 9.5 - input.position.y, 0.0, 1.0);
+}
+@fragment fn fs_sdf(input: Out) -> @location(0) vec4<f32> {
+    let at = input.position.xy;
+    let dist = sdf(-(at - input.pos - input.size * 0.5) * 2.0, input.size, input.radius * 2.0) / 2.0;
+    var color = input.color;
+    let bw = input.widths;
+    if max(max(bw.x, bw.y), max(bw.z, bw.w)) > 0.0 {
+        color = mix(color, input.border_color, clamp(dist + bw.x + 0.5, 0.0, 1.0));
+    }
+    let clip = clamp(0.5 - sdf(-(at - vec2(5000.0)) * 2.0, vec2(20000.0), vec4(0.0)) / 2.0, 0.0, 1.0);
+    return color * clamp(0.5 - dist, 0.0, 1.0) * clip;
+}
 "#
             )
             .into(),
@@ -695,7 +760,9 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) color: vec4<f3
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some("fs"),
+                entry_point: Some(
+                    std::env::var("PROBE_FS").map_or("fs", |name| String::leak(name)),
+                ),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
@@ -710,10 +777,79 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) color: vec4<f3
             cache: None,
         })
     };
-    let opaque = pipeline(None);
-    let blended = pipeline(Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING));
+    let opaque = pipeline(
+        std::env::var("PROBE_ALLBLEND")
+            .is_ok()
+            .then_some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+    );
+    let no_middle = std::env::var("PROBE_NOMIDDLE").is_ok();
+    let clear = std::env::var("PROBE_CLEAR")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .map_or(wgpu::Color::WHITE, |v| wgpu::Color {
+            r: v,
+            g: v,
+            b: v,
+            a: 1.0,
+        });
+    let mut blend = if std::env::var("PROBE_BLEND_ALPHA").is_ok() {
+        wgpu::BlendState::ALPHA_BLENDING
+    } else {
+        wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING
+    };
+    match std::env::var("PROBE_ALPHA_OP").as_deref() {
+        Ok("max") => {
+            blend.alpha = wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Max,
+            }
+        }
+        Ok("under") => {
+            blend.alpha = wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            }
+        }
+        Ok("add") => {
+            blend.alpha = wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            }
+        }
+        _ => {}
+    }
+    let blended = pipeline(Some(blend));
     let mut first: Option<Vec<u8>> = None;
     let mut fails = 0;
+    let counting = std::env::var("PROBE_FS").as_deref() == Ok("fs_count");
+    let count_bytes = u64::from(PAGE.width * PAGE.height * 4);
+    let counts = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: count_bytes,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let counts_read = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: count_bytes,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let counts_group = counting.then(|| {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &blended.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: counts.as_entire_binding(),
+            }],
+        })
+    });
     for run in 0..runs {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
@@ -732,6 +868,7 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) color: vec4<f3
         });
         let view = texture.create_view(&Default::default());
         let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.clear_buffer(&counts, 0, None);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
@@ -740,7 +877,7 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) color: vec4<f3
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                        load: wgpu::LoadOp::Clear(clear),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -750,9 +887,14 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) color: vec4<f3
                 multiview_mask: None,
             });
             if batched {
-                pass.set_pipeline(&opaque);
-                pass.draw(0..6, 0..60);
+                if !no_middle {
+                    pass.set_pipeline(&opaque);
+                    pass.draw(0..6, 0..60);
+                }
                 pass.set_pipeline(if one_pipeline { &opaque } else { &blended });
+                if let Some(group) = &counts_group {
+                    pass.set_bind_group(0, group, &[]);
+                }
                 pass.draw(0..6, 60..120);
             } else {
                 for row in 0..50u32 {
@@ -763,7 +905,18 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) color: vec4<f3
                 }
             }
         }
+        encoder.copy_buffer_to_buffer(&counts, 0, &counts_read, 0, count_bytes);
         let got = probe_read(&renderer, &texture, Some(encoder));
+        let shaded: Vec<u32> = if counting {
+            let slice = counts_read.slice(..);
+            slice.map_async(wgpu::MapMode::Read, |_| {});
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            let words = bytemuck::cast_slice(&slice.get_mapped_range().unwrap()).to_vec();
+            counts_read.unmap();
+            words
+        } else {
+            Vec::new()
+        };
         let Some(first) = &first else {
             first = Some(got);
             continue;
@@ -773,9 +926,10 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) color: vec4<f3
                 fails += 1;
                 if fails < 8 {
                     eprintln!(
-                        "PROBE frame {run} at {},{}: {p:?} first {q:?}",
+                        "PROBE frame {run} at {},{}: {p:?} first {q:?} shaded {:?}",
                         i as u32 % PAGE.width,
-                        i as u32 / PAGE.width
+                        i as u32 / PAGE.width,
+                        shaded.get(i)
                     );
                 }
             }

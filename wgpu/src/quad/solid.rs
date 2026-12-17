@@ -134,7 +134,7 @@ impl Pipeline {
             &layout,
             &shader,
             "solid_vs_split",
-            "solid_fs_plain",
+            std::env::var("PROBE_EDGES_FS").map_or("solid_fs_plain", |name| String::leak(name)),
             true,
         );
 
@@ -250,10 +250,15 @@ impl Pipeline {
             } else {
                 &self.fill_blended
             };
-            render_pass.set_pipeline(fill);
-            render_pass.draw(48..54, instances.clone());
-            render_pass.set_pipeline(&self.edges);
-            render_pass.draw(0..48, instances);
+            if std::env::var("PROBE_ONE_DRAW").is_ok() {
+                render_pass.set_pipeline(&self.edges);
+                render_pass.draw(0..54, instances);
+            } else {
+                render_pass.set_pipeline(fill);
+                render_pass.draw(48..54, instances.clone());
+                render_pass.set_pipeline(&self.edges);
+                render_pass.draw(0..48, instances);
+            }
 
             start = end;
         }

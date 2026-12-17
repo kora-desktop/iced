@@ -350,3 +350,95 @@ fn solid_fs_fill(input: SolidVertexOutput) -> @location(0) vec4<f32> {
     // css:end
     // css:off     return input.color;
 }
+
+// PROBE: which factor of solid_fs_plain goes to zero in a hole.
+@fragment
+fn solid_fs_probe_a(input: SolidVertexOutput) -> @location(0) vec4<f32> {
+    let local_pos = to_local(input.position.xy);
+    let dist = rounded_box_sdf(-(local_pos - input.pos - input.scale * 0.5) * 2.0, input.scale, input.border_radius * 2.0) / 2.0;
+    return vec4(edge_coverage(dist), layer_clip_alpha(local_pos), clamp(-dist / 8.0, 0.0, 1.0), 1.0);
+}
+
+@fragment
+fn solid_fs_probe_b(input: SolidVertexOutput) -> @location(0) vec4<f32> {
+    return vec4(fract(input.pos / 64.0), fract(input.scale.x / 256.0), 1.0);
+}
+
+@fragment
+fn solid_fs_probe_c(input: SolidVertexOutput) -> @location(0) vec4<f32> {
+    let local_pos = to_local(input.position.xy);
+    return vec4(fract(local_pos / 64.0), fract(input.scale.y / 16.0), 1.0);
+}
+
+@fragment
+fn solid_fs_probe_d(input: SolidVertexOutput) -> @location(0) vec4<f32> {
+    return vec4(input.color.rgb, 1.0);
+}
+
+fn probe_plain_body(input: SolidVertexOutput) -> vec4<f32> {
+    let local_pos = to_local(input.position.xy);
+    var dist = rounded_box_sdf(-(local_pos - input.pos - input.scale * 0.5) * 2.0, input.scale, input.border_radius * 2.0) / 2.0;
+    let bw = input.border_widths;
+    let max_border_width = max(max(bw.x, bw.y), max(bw.z, bw.w));
+    let all_equal = bw.x == bw.y && bw.y == bw.z && bw.z == bw.w;
+    var mixed_color = input.color;
+    if max_border_width > 0.0 {
+        var padding_dist = dist + bw.x;
+        if !all_equal {
+            padding_dist = padding_edge_distance(local_pos, input.pos, input.scale, input.border_radius, bw);
+        }
+        mixed_color = border_over(input.color, input.border_color, border_fraction(dist, padding_dist) * 1.0);
+    }
+    return vec4(edge_coverage(dist), layer_clip_alpha(local_pos), select(0.25, 0.75, max_border_width > 0.0), mixed_color.g);
+}
+
+// The body of solid_fs_plain, its factors shown opaque.
+@fragment
+fn solid_fs_probe_e(input: SolidVertexOutput) -> @location(0) vec4<f32> {
+    return vec4(probe_plain_body(input).xyz, 1.0);
+}
+
+// The colour solid_fs_plain returns, made opaque.
+@fragment
+fn solid_fs_probe_f(input: SolidVertexOutput) -> @location(0) vec4<f32> {
+    let f = probe_plain_body(input);
+    let c = input.color * f.x * f.y;
+    return vec4(c.rgb, 1.0);
+}
+
+// Every varying solid_fs_plain reads, folded into the output.
+@fragment
+fn solid_fs_probe_g(input: SolidVertexOutput) -> @location(0) vec4<f32> {
+    let s = dot(input.border_color, vec4(1.0)) + dot(input.border_widths, vec4(1.0)) + dot(input.border_radius, vec4(1.0));
+    return vec4(fract(input.pos.x / 64.0), fract(s + input.scale.y / 16.0), input.color.g, 1.0);
+}
+
+// solid_fs_plain itself, a copy.
+@fragment
+fn solid_fs_probe_h(input: SolidVertexOutput) -> @location(0) vec4<f32> {
+    let f = probe_plain_body(input);
+    return input.color * f.x * f.y;
+}
+
+// The alpha solid_fs_plain computes, shown in red, opaque.
+@fragment
+fn solid_fs_probe_i(input: SolidVertexOutput) -> @location(0) vec4<f32> {
+    let f = probe_plain_body(input);
+    let c = input.color * f.x * f.y;
+    return vec4(c.a, c.g, c.b, 1.0);
+}
+
+// solid_fs_plain with the alpha from coverage alone.
+@fragment
+fn solid_fs_probe_j(input: SolidVertexOutput) -> @location(0) vec4<f32> {
+    let f = probe_plain_body(input);
+    let c = input.color * f.x * f.y;
+    return vec4(c.rgb, f.x * f.y);
+}
+
+// The colour's alpha alone, in red, opaque.
+@fragment
+fn solid_fs_probe_k(input: SolidVertexOutput) -> @location(0) vec4<f32> {
+    let f = probe_plain_body(input);
+    return vec4(input.color.a, input.color.g * f.x * f.y, 0.5, 1.0);
+}
