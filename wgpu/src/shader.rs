@@ -49,6 +49,7 @@ mod tests {
             CACHED_SCALE,
             GRADIENT_FADE,
             FILTER,
+            GLASS,
             GROUP,
             IMAGE,
             QUAD_SOLID,

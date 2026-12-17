@@ -55,6 +55,7 @@ mod direct {
 mod damage;
 mod engine;
 mod filter;
+mod glass;
 mod group;
 mod metal;
 mod pipeline_cache;
@@ -80,6 +81,8 @@ mod cached_tests;
 mod capture_tests;
 #[cfg(test)]
 mod damage_tests;
+#[cfg(test)]
+mod glass_tests;
 #[cfg(test)]
 mod ground_tests;
 #[cfg(test)]
@@ -166,6 +169,8 @@ pub struct Renderer {
     direct: Vec<Option<Rectangle<u32>>>,
     /// For each picture, around what its layers draw, in its lengths.
     outlines: Vec<Option<Rectangle>>,
+    /// The glass of the frame, and what the next ones reuse of it.
+    glass: glass::State,
     /// The layouts of cached text the outlines measure.
     #[cfg(feature = "css")]
     outline_text: graphics::text::Cache,
@@ -251,6 +256,7 @@ fn compositor<'a>(
     groups: &'a graphics::opacity::Groups,
     direct: &'a [Option<Rectangle<u32>>],
     outlines: &'a [Option<Rectangle>],
+    glass: &'a glass::State,
     viewport: &'a Viewport,
 ) -> group::Compositor<'a> {
     group::Compositor {
@@ -260,6 +266,7 @@ fn compositor<'a>(
         pictures: groups.pictures(),
         direct,
         outlines,
+        glass,
         viewport,
     }
 }
@@ -335,6 +342,7 @@ impl Renderer {
             group_pool: group::Pool::default(),
             direct: Vec::new(),
             outlines: Vec::new(),
+            glass: glass::State::default(),
             #[cfg(feature = "css")]
             outline_text: graphics::text::Cache::new(),
 
@@ -414,6 +422,7 @@ impl Renderer {
         self.recall_belt = false;
         self.blur_cache = blur::TextureCache::new();
         self.group_pool = group::Pool::default();
+        self.glass = glass::State::default();
         self.cached_draw_state.release();
         self.forget_frame();
         self.kept = None;
@@ -476,7 +485,7 @@ impl Renderer {
     ) -> wgpu::CommandEncoder {
         // Writes to the queue now would go out with the frame in flight.
         self.engine.raster.wait();
-        self.group_pool.trim();
+        self.group_pool.trim(self.glass.held());
         self.cached_draw_state.trim();
 
         if std::mem::take(&mut self.recall_belt) {
@@ -534,7 +543,7 @@ impl Renderer {
         // - WASM: render to offscreen texture, blur from that (no COPY_SRC on swapchain)
         #[cfg(target_arch = "wasm32")]
         {
-            if self.blur_state.has_regions() || self.groups.blends_frame() {
+            if self.blur_state.has_regions() || self.groups.reads_frame() {
                 // WASM path: render background to scene_copy, blur, then render to swapchain
                 self.draw_with_offscreen_blur(&mut encoder, target, clear_color, viewport);
             } else {
@@ -548,7 +557,7 @@ impl Renderer {
             // A frame that cannot be a copy source (any GL surface) is blurred
             // offscreen, as on WebGL; copying from it is a validation error.
             // So is one that a group blends with, which is sampled too.
-            let blends = self.groups.blends_frame();
+            let blends = self.groups.reads_frame();
             let copyable = target_texture
                 .is_some_and(|texture| texture.usage().contains(wgpu::TextureUsages::COPY_SRC));
             if (self.blur_state.has_regions() && !copyable) || blends {
@@ -623,6 +632,8 @@ impl Renderer {
     }
 
     fn trim_frame(&mut self) {
+        self.glass
+            .keep(self.groups.pictures(), &mut self.group_pool);
         self.quad.trim();
         self.overlay_quad.trim();
         self.triangle.trim();
@@ -1023,7 +1034,7 @@ impl Renderer {
                     .regions()
                     .iter()
                     .all(|group| group.picture().is_none() && group.stretch.is_none())
-                && !self.groups.blends_frame()
+                && !self.groups.reads_frame()
                 && self.layers.iter().all(|layer| layer.primitives.is_empty());
             if plain {
                 match self.damaged(target, viewport, background) {
@@ -1480,7 +1491,7 @@ impl Renderer {
         let keeps = self.keeps_groups();
         let regions = self.groups.regions();
         // An effect, or a group that blends with the frame, reads what is under it.
-        if keeps || self.groups.blends_frame() || self.blur_state.has_regions() {
+        if keeps || self.groups.reads_frame() || self.blur_state.has_regions() {
             return (Vec::new(), Vec::new(), regions.to_vec());
         }
 
@@ -1643,6 +1654,7 @@ impl Renderer {
                     &self.groups,
                     &self.direct,
                     &self.outlines,
+                    &self.glass,
                     viewport,
                 ),
                 viewport.physical_size(),
@@ -1792,6 +1804,22 @@ impl Renderer {
             scale,
         );
 
+        #[cfg(any(feature = "svg", feature = "image"))]
+        let drawn = |image: &graphics::Image| self.image_cache.borrow().drawn(image);
+        #[cfg(not(any(feature = "svg", feature = "image")))]
+        let drawn = |_: &graphics::Image| None;
+        self.glass.plan(
+            self.layers.as_slice(),
+            self.groups.regions(),
+            self.groups.pictures(),
+            &mut self.text,
+            drawn,
+            |layer| self.blur_state.is_layer_in_post_blur(layer),
+            clear_color,
+            viewport,
+            &mut self.group_pool,
+        );
+
         // Before the frame, which can place them already.
         for capture in &captures {
             self.render_capture(encoder, capture, &fade_regions, &scale_regions, viewport);
@@ -1812,7 +1840,14 @@ impl Renderer {
 
         // Composited opacity groups: each draws into its own texture, which
         // is composited once onto the target below it when the group ends.
-        let mut groups = group::Pass::new(&regions, frame, self.groups.blends_frame(), viewport);
+        let mut groups = group::Pass::new(
+            &regions,
+            frame,
+            self.groups.reads_frame(),
+            viewport,
+            &self.glass,
+        )
+        .keeping();
         let mut current = frame.clone();
 
         // The first layer's ground becomes the clear color, unless an effect draws that layer
@@ -1821,7 +1856,7 @@ impl Renderer {
             fade_regions.iter().all(|region| region.start_layer > 0)
                 && scale_regions.iter().all(|region| region.start_layer > 0)
                 && captures.iter().all(|capture| capture.start_layer > 0)
-                && !self.groups.blends_frame()
+                && !self.groups.reads_frame()
                 && !groups.opens_at(0)
                 && lifted.iter().all(|group| group.region.start > 0)
         });
@@ -1936,6 +1971,7 @@ impl Renderer {
                         &self.groups,
                         &self.direct,
                         &self.outlines,
+                        &self.glass,
                         viewport,
                     ),
                     encoder,
@@ -2091,6 +2127,7 @@ impl Renderer {
                         &self.groups,
                         &self.direct,
                         &self.outlines,
+                        &self.glass,
                         viewport,
                     ),
                 )
@@ -2104,11 +2141,28 @@ impl Renderer {
                         &self.groups,
                         &self.direct,
                         &self.outlines,
+                        &self.glass,
                         viewport,
                     ),
+                    encoder,
                 );
                 current = groups.target().clone();
                 render_pass = ManuallyDrop::new(groups.begin(encoder));
+            }
+            if groups.puts_at(layer_index) {
+                groups.put(
+                    layer_index,
+                    &mut self.group_pool,
+                    compositor(
+                        &self.engine,
+                        &self.groups,
+                        &self.direct,
+                        &self.outlines,
+                        &self.glass,
+                        viewport,
+                    ),
+                    &mut render_pass,
+                );
             }
 
             let Some(physical_bounds) =
@@ -2364,11 +2418,11 @@ impl Renderer {
                 &self.groups,
                 &self.direct,
                 &self.outlines,
+                &self.glass,
                 viewport,
             ),
             encoder,
         );
-
         // Apply any remaining gradient fade regions whose layers were at
         // the end of the stack (no later layers triggered inline application).
         for (i, region) in fade_regions.iter().enumerate() {
@@ -2457,7 +2511,7 @@ impl Renderer {
         regions: &[blur::BlurRegion],
         post_blur_content: &[blur::PostBlurContent],
     ) {
-        debug_assert!(regions.len() > 1);
+        debug_assert!(!regions.is_empty());
 
         let physical_size = viewport.physical_size();
         let layer_count = self.layers.as_slice().len();
@@ -2650,7 +2704,8 @@ impl Renderer {
                     physical_size,
                 );
             }
-            [region] => self.render_single_backdrop_blur(
+            // What is drawn over the blur can look at the frame again.
+            [region] if !self.groups.reads_frame() => self.render_single_backdrop_blur(
                 encoder,
                 target,
                 viewport,
@@ -2949,7 +3004,10 @@ impl Renderer {
                 .composite(&mut render_pass, blurred);
         }
 
-        let mut groups = group::Pass::new(self.groups.regions(), frame, false, viewport);
+        // Then every target these layers are drawn on is one of ours, which can be sampled.
+        let sampled = self.groups.reads_frame();
+        let mut groups =
+            group::Pass::new(self.groups.regions(), frame, sampled, viewport, &self.glass);
         let mut target = frame.clone();
 
         for (layer_index, layer) in self.layers.as_slice().iter().enumerate() {
@@ -2995,6 +3053,7 @@ impl Renderer {
                     &self.groups,
                     &self.direct,
                     &self.outlines,
+                    &self.glass,
                     viewport,
                 ),
             );
@@ -3009,12 +3068,28 @@ impl Renderer {
                         &self.groups,
                         &self.direct,
                         &self.outlines,
+                        &self.glass,
                         viewport,
                     ),
                     encoder,
                 );
                 target = groups.target().clone();
                 render_pass = std::mem::ManuallyDrop::new(groups.begin(encoder));
+            }
+            if groups.puts_at(layer_index) {
+                groups.put(
+                    layer_index,
+                    &mut self.group_pool,
+                    compositor(
+                        &self.engine,
+                        &self.groups,
+                        &self.direct,
+                        &self.outlines,
+                        &self.glass,
+                        viewport,
+                    ),
+                    &mut render_pass,
+                );
             }
 
             log::trace!(
@@ -3258,6 +3333,7 @@ impl Renderer {
                 &self.groups,
                 &self.direct,
                 &self.outlines,
+                &self.glass,
                 viewport,
             ),
             encoder,
@@ -3404,8 +3480,13 @@ impl Renderer {
             #[cfg(any(feature = "svg", feature = "image"))]
             let mut image_layer = image_offset;
 
-            let mut groups =
-                group::Pass::new(self.groups.regions(), offscreen_view, true, viewport);
+            let mut groups = group::Pass::new(
+                self.groups.regions(),
+                offscreen_view,
+                true,
+                viewport,
+                &self.glass,
+            );
 
             for (layer_index, layer) in layers_slice
                 .iter()
@@ -3420,6 +3501,7 @@ impl Renderer {
                         &self.groups,
                         &self.direct,
                         &self.outlines,
+                        &self.glass,
                         viewport,
                     ),
                 );
@@ -3434,11 +3516,27 @@ impl Renderer {
                             &self.groups,
                             &self.direct,
                             &self.outlines,
+                            &self.glass,
                             viewport,
                         ),
                         encoder,
                     );
                     render_pass = ManuallyDrop::new(groups.begin(encoder));
+                }
+                if groups.puts_at(layer_index) {
+                    groups.put(
+                        layer_index,
+                        &mut self.group_pool,
+                        compositor(
+                            &self.engine,
+                            &self.groups,
+                            &self.direct,
+                            &self.outlines,
+                            &self.glass,
+                            viewport,
+                        ),
+                        &mut render_pass,
+                    );
                 }
 
                 let Some(layer_physical_bounds) =
@@ -3642,8 +3740,13 @@ impl Renderer {
             #[cfg(any(feature = "svg", feature = "image"))]
             let mut image_layer = image_offset;
 
-            let mut groups =
-                group::Pass::new(self.groups.regions(), offscreen_view, true, viewport);
+            let mut groups = group::Pass::new(
+                self.groups.regions(),
+                offscreen_view,
+                true,
+                viewport,
+                &self.glass,
+            );
 
             for (layer_index, layer) in layers_slice
                 .iter()
@@ -3658,6 +3761,7 @@ impl Renderer {
                         &self.groups,
                         &self.direct,
                         &self.outlines,
+                        &self.glass,
                         viewport,
                     ),
                 );
@@ -3672,11 +3776,27 @@ impl Renderer {
                             &self.groups,
                             &self.direct,
                             &self.outlines,
+                            &self.glass,
                             viewport,
                         ),
                         encoder,
                     );
                     render_pass = ManuallyDrop::new(groups.begin(encoder));
+                }
+                if groups.puts_at(layer_index) {
+                    groups.put(
+                        layer_index,
+                        &mut self.group_pool,
+                        compositor(
+                            &self.engine,
+                            &self.groups,
+                            &self.direct,
+                            &self.outlines,
+                            &self.glass,
+                            viewport,
+                        ),
+                        &mut render_pass,
+                    );
                 }
 
                 let Some(layer_physical_bounds) =
@@ -3843,7 +3963,7 @@ impl Renderer {
         let mut image_layer = 0;
 
         let regions = self.groups.regions().to_vec();
-        let mut groups = group::Pass::new(&regions, &view, true, viewport);
+        let mut groups = group::Pass::new(&regions, &view, true, viewport, &self.glass);
         let mut current = view.clone();
 
         for index in 0..=end {
@@ -3895,6 +4015,7 @@ impl Renderer {
                         &self.groups,
                         &self.direct,
                         &self.outlines,
+                        &self.glass,
                         viewport,
                     ),
                 );
@@ -3908,12 +4029,28 @@ impl Renderer {
                             &self.groups,
                             &self.direct,
                             &self.outlines,
+                            &self.glass,
                             viewport,
                         ),
                         encoder,
                     );
                     current = groups.target().clone();
                     render_pass = ManuallyDrop::new(groups.begin(encoder));
+                }
+                if groups.puts_at(index) {
+                    groups.put(
+                        index,
+                        &mut self.group_pool,
+                        compositor(
+                            &self.engine,
+                            &self.groups,
+                            &self.direct,
+                            &self.outlines,
+                            &self.glass,
+                            viewport,
+                        ),
+                        &mut render_pass,
+                    );
                 }
             }
 
@@ -4050,6 +4187,7 @@ impl Renderer {
                 &self.groups,
                 &self.direct,
                 &self.outlines,
+                &self.glass,
                 viewport,
             ),
             encoder,
@@ -4536,6 +4674,28 @@ impl core::Renderer for Renderer {
             fade_start,
             1.0,
             saturation,
+        );
+    }
+
+    #[cfg(feature = "css")]
+    fn draw_backdrop_filters(
+        &mut self,
+        bounds: Rectangle,
+        border_radius: [f32; 4],
+        filters: &[core::renderer::Filter],
+    ) {
+        self.cached_draw_state.blurs();
+        // What is drawn apart from the frame has nothing under it to filter.
+        if self.cached_draw_state.is_apart() {
+            return;
+        }
+        self.layers.paint_over_input(bounds);
+        let _ = self.groups.draw_glass(
+            &mut self.layers,
+            bounds,
+            border_radius,
+            filters,
+            self.scale_factor.unwrap_or(1.0),
         );
     }
 

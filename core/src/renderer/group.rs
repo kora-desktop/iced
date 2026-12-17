@@ -18,6 +18,12 @@ pub struct Group {
     /// Whether the groups inside blend only with one another, as with CSS's
     /// `isolation: isolate`. Any other effect does this too.
     pub isolated: bool,
+    /// Whether glass inside sees nothing further out than the group: CSS's
+    /// backdrop root. Glass is what
+    /// [`Renderer::draw_backdrop_filters`](super::Renderer::draw_backdrop_filters)
+    /// draws. The group is drawn as a picture, as if it were
+    /// [`isolated`](Self::isolated).
+    pub backdrop_root: bool,
     /// Where it is repeated, if it is.
     pub tile: Option<Tile>,
     /// Whether the corner of its bounds goes on the pixel grid before its
@@ -48,6 +54,7 @@ impl Default for Group {
             filters: Vec::new(),
             blend: Blend::Normal,
             isolated: false,
+            backdrop_root: false,
             tile: None,
             snap: true,
         }
