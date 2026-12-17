@@ -209,10 +209,17 @@ impl<T: Layer> Stack<T> {
     /// fall back to the rectangular clip.
     pub fn push_clip_rounded(&mut self, bounds: Rectangle, radius: Radius) {
         let scale = self.transformation().scale_factor();
+        let own = bounds * self.transformation();
         self.push_clip(bounds);
-        let held = self.layers[self.current].clip_radius();
-        let radius = held.map_or(radius * scale, |held| largest(held, radius * scale));
-        self.layers[self.current].set_clip_radius(radius);
+        let layer = &mut self.layers[self.current];
+        // Cut to a held clip, it keeps only the corners the cut leaves where they were.
+        let radius = if matches!(self.held.last(), Some(Some(_))) {
+            let kept = shared_corners(layer.bounds(), own, radius * scale);
+            layer.clip_radius().map_or(kept, |held| largest(held, kept))
+        } else {
+            radius * scale
+        };
+        layer.set_clip_radius(radius);
     }
 
     /// The bounds with each edge moved to the nearest whole pixel at the given
@@ -629,6 +636,34 @@ mod tests {
         stack.release_clip();
         stack.push_clip(Rectangle::new(Point::ORIGIN, Size::new(150.0, 150.0)));
         assert_eq!(stack.current_mut().0.bounds.width, 150.0, "released");
+    }
+
+    #[test]
+    fn a_rounded_clip_cut_by_a_held_one_rounds_only_the_corners_it_keeps() {
+        let mut stack = Stack::<Test>::new();
+        stack.push_clip(Rectangle::new(
+            Point::new(10.0, 10.0),
+            Size::new(20.0, 20.0),
+        ));
+        stack.hold_clip();
+        stack.push_clip_rounded(
+            Rectangle::new(Point::new(20.0, 20.0), Size::new(20.0, 20.0)),
+            Radius::from(8.0),
+        );
+        let (layer, _) = stack.current_mut();
+        assert_eq!(
+            layer.bounds,
+            Rectangle::new(Point::new(20.0, 20.0), Size::new(10.0, 10.0))
+        );
+        assert_eq!(
+            layer.radius,
+            Some(Radius {
+                top_left: 8.0,
+                top_right: 0.0,
+                bottom_right: 0.0,
+                bottom_left: 0.0,
+            })
+        );
     }
 
     const QUAD: usize = 1;
