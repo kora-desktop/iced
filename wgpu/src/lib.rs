@@ -2695,25 +2695,6 @@ impl Renderer {
         self.apply_gradient_fades(encoder, &scene_view, viewport);
 
         match regions.as_slice() {
-            [] if self.groups.reads_frame() => {
-                if !post_blur_content.is_empty() {
-                    self.render_post_blur_layers(
-                        encoder,
-                        &scene_view,
-                        viewport,
-                        &post_blur_content,
-                        &[],
-                        None,
-                    );
-                }
-                self.engine.blur_pipeline().blit_full(
-                    &self.engine.device,
-                    encoder,
-                    &scene_view,
-                    target,
-                    physical_size,
-                );
-            }
             [] => {
                 self.engine.blur_pipeline().blit_full(
                     &self.engine.device,
