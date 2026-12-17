@@ -958,17 +958,9 @@ impl Pipeline {
         let compose = |src, dst| pipeline("vs_main", "fs_main", Some(both(component(src, dst))));
 
         Self {
-            over: pipeline(
-                "vs_main",
-                "fs_main",
-                Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-            ),
+            over: pipeline("vs_main", "fs_main", Some(crate::blend::OVER)),
             lighter: pipeline("vs_main", "fs_main", Some(both(component(One, One)))),
-            tiles: pipeline(
-                "vs_mask",
-                "fs_tiles",
-                Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-            ),
+            tiles: pipeline("vs_mask", "fs_tiles", Some(crate::blend::OVER)),
             mask: pipeline("vs_mask", "fs_mask", Some(both(component(Zero, SrcAlpha)))),
             destination_out: compose(Zero, OneMinusSrcAlpha),
             xor: compose(OneMinusDstAlpha, OneMinusSrcAlpha),
