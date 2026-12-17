@@ -959,7 +959,7 @@ impl Pipeline {
             over: pipeline("vs_main", "fs_main", Some(crate::blend::OVER)),
             lighter: pipeline("vs_main", "fs_main", Some(both(component(One, One)))),
             tiles: pipeline("vs_mask", "fs_tiles", Some(crate::blend::OVER)),
-            mask: pipeline("vs_mask", "fs_mask", Some(crate::blend::MASK)),
+            mask: pipeline("vs_mask", "fs_mask", Some(crate::blend::ERASE)),
             destination_out: pipeline("vs_main", "fs_main", Some(crate::blend::ERASE)),
             xor: compose(OneMinusDstAlpha, OneMinusSrcAlpha),
             source_atop: compose(DstAlpha, OneMinusSrcAlpha),
