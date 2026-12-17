@@ -3,7 +3,7 @@
 use crate::core::{Rectangle, Size, renderer::BackdropFilter};
 use crate::graphics::filter::{self, Step};
 
-type Pixel = [f32; 4];
+pub type Pixel = [f32; 4];
 
 pub fn draw(
     pixels: &mut tiny_skia::PixmapMut<'_>,
@@ -216,7 +216,7 @@ fn valid(bounds: Rectangle) -> bool {
         .all(f32::is_finite)
 }
 
-fn channels(pixel: tiny_skia::PremultipliedColorU8) -> Pixel {
+pub fn channels(pixel: tiny_skia::PremultipliedColorU8) -> Pixel {
     [pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()].map(f32::from)
 }
 

@@ -205,6 +205,7 @@ pub fn present(
         });
 
         let damage = damage::group(damage, Rectangle::with_size(viewport.logical_size()));
+        let damage = crate::with_glass(renderer.layers(), damage);
 
         let mut pixels = tiny_skia::PixmapMut::from_bytes(
             bytemuck::cast_slice_mut(&mut buffer),
@@ -321,6 +322,7 @@ pub fn screenshot(
     if !damage.is_empty() {
         shot.layers = renderer.layers().to_vec();
         let damage = drawn_as(damage::group(damage, full), full);
+        let damage = crate::with_glass(renderer.layers(), damage);
         renderer.draw(
             &mut tiny_skia::PixmapMut::from_bytes(
                 bytemuck::cast_slice_mut(&mut shot.pixels),
