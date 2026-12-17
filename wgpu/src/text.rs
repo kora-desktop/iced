@@ -755,6 +755,7 @@ fn prepare(
                 scale,
                 bounds,
                 default_color: to_color(color),
+                rounded: None,
             })
         });
 
