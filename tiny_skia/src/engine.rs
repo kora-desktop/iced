@@ -18,6 +18,7 @@ pub struct Engine {
     /// it cached finer than the pixels it lands on.
     pub(crate) css_exact_widths: bool,
     saved: Saved,
+    gradients: gradient::Cache,
 
     #[cfg(feature = "image")]
     pub(crate) raster_pipeline: crate::raster::Pipeline,
@@ -37,6 +38,7 @@ impl Engine {
             css_axes: None,
             css_exact_widths: false,
             saved: Saved::default(),
+            gradients: gradient::Cache::default(),
             #[cfg(feature = "image")]
             raster_pipeline: crate::raster::Pipeline::new(),
             #[cfg(feature = "svg")]
@@ -241,6 +243,7 @@ impl Engine {
                 warp,
                 clip_bounds,
                 css,
+                &mut self.gradients,
             ),
             Background::Color(_) => None,
         };
@@ -841,6 +844,7 @@ impl Engine {
     pub fn trim(&mut self) {
         self.text_pipeline.trim_cache();
         self.saved.trim();
+        self.gradients.trim();
 
         #[cfg(feature = "image")]
         self.raster_pipeline.trim_cache();
