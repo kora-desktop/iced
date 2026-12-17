@@ -487,6 +487,24 @@ fn shared_corners(bounds: Rectangle, clip: Rectangle, radius: Radius) -> Radius 
     }
 }
 
+/// The corners of a rounded clip of `size`, from the top left clockwise, made smaller as CSS
+/// makes them: all by one factor, and only when two on one side reach past each other.
+pub fn fitted_radii(radii: [f32; 4], size: Size) -> [f32; 4] {
+    let [top_left, top_right, bottom_right, bottom_left] = radii.map(|radius| radius.max(0.0));
+    let fits = |side: f32, a: f32, b: f32| {
+        if a + b > side {
+            side.max(0.0) / (a + b)
+        } else {
+            1.0
+        }
+    };
+    let factor = fits(size.width, top_left, top_right)
+        .min(fits(size.width, bottom_left, bottom_right))
+        .min(fits(size.height, top_left, bottom_left))
+        .min(fits(size.height, top_right, bottom_right));
+    [top_left, top_right, bottom_right, bottom_left].map(|radius| radius * factor)
+}
+
 /// Each corner as round as the rounder of the two.
 fn largest(a: Radius, b: Radius) -> Radius {
     Radius {
@@ -663,6 +681,24 @@ mod tests {
                 bottom_right: 0.0,
                 bottom_left: 0.0,
             })
+        );
+    }
+
+    #[test]
+    fn corners_shrink_only_when_two_on_a_side_reach_past_each_other() {
+        let square = Size::new(10.0, 10.0);
+        assert_eq!(
+            fitted_radii([8.0, 0.0, 0.0, 0.0], square),
+            [8.0, 0.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            fitted_radii([8.0, 8.0, 0.0, 0.0], square),
+            [5.0, 5.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            fitted_radii([999.0; 4], Size::new(100.0, 40.0)),
+            [20.0; 4],
+            "a pill"
         );
     }
 
