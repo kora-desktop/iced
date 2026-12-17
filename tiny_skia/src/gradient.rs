@@ -261,10 +261,12 @@ fn cut(
     }))
 }
 
-/// The most bytes of pixels a [`Cache`] keeps; it keeps none past half of it.
-const MOST_BYTES: usize = 24 << 20;
-/// How many frames a gradient that is not drawn stays in a [`Cache`].
-const FRAMES_KEPT: u64 = 120;
+/// The most bytes of pixels a [`Cache`] keeps; it keeps none past half of it,
+/// which holds a whole window of 2560 by 1600 pixels.
+const MOST_BYTES: usize = 32 << 20;
+/// How many frames a gradient that is not drawn stays in a [`Cache`]: long
+/// enough for one that a slow animation, as a blink every few seconds, repaints.
+const FRAMES_KEPT: u64 = 600;
 
 /// The gradients worked out in the last frames, so that a box drawn again as it
 /// was, as damage around it repaints it, is not worked out pixel by pixel again.
