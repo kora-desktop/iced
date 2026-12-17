@@ -819,7 +819,7 @@ impl Layer {
 fn fragment_target(texture_format: wgpu::TextureFormat) -> wgpu::ColorTargetState {
     wgpu::ColorTargetState {
         format: texture_format,
-        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+        blend: Some(crate::blend::OVER),
         write_mask: wgpu::ColorWrites::ALL,
     }
 }
