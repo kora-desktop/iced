@@ -157,7 +157,11 @@ pub trait Renderer {
     /// it only moves or scales evenly. Nested groups share a limited amount of
     /// memory: past it, a group is drawn without the rest of its effects.
     ///
-    /// A backdrop blur inside a group does not blur.
+    /// [`draw_backdrop_blur`](Self::draw_backdrop_blur) and
+    /// [`draw_backdrop_filter`](Self::draw_backdrop_filter) inside a group
+    /// draw nothing. [`draw_backdrop_filters`](Self::draw_backdrop_filters)
+    /// sees through the group to what is below it, up to the first
+    /// [`Group::backdrop_root`] around it.
     ///
     /// Needs the `css` feature.
     #[cfg(feature = "css")]
@@ -358,6 +362,10 @@ pub trait Renderer {
 
     /// Draws what is behind `bounds` through `filters`, in order, as CSS `backdrop-filter`
     /// does, cut to the rounded rectangle of `border_radius`.
+    ///
+    /// It is drawn in its turn: it filters all that was drawn before it, what is drawn
+    /// after it goes on top, and the layers and groups it is in cut and move it as they
+    /// do anything else.
     ///
     /// Renderers that cannot run every filter draw its first blur and its saturation.
     fn draw_backdrop_filters(

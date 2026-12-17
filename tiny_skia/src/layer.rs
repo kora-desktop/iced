@@ -17,7 +17,8 @@ pub struct Layer {
     /// When `Some`, the clip is rounded by these per-corner radii (in physical pixels).
     pub bounds_radius: Option<core::border::Radius>,
     pub backdrop: Option<(core::renderer::BackdropFilter, f32)>,
-    /// The filters `backdrop` runs in place of its blur and saturation, in order.
+    /// The filters `backdrop` runs in place of its blur and saturation, in order; only
+    /// without the `css` feature, which draws them as glass in paint order.
     pub backdrop_steps: Vec<graphics::filter::Step>,
     /// The opacity of the composited groups this layer is drawn in, multiplied;
     /// kept so damage tracking sees a group fade.
@@ -450,6 +451,23 @@ impl Layer {
 
     fn pictures(&self) -> &[graphics::group::Picture] {
         self.pictures.get().map_or(&[], Vec::as_slice)
+    }
+
+    /// Where the glass this layer holds the place of is on the frame, if it is one.
+    pub fn glass_area(&self) -> Option<Rectangle> {
+        let (glass, around) = self.pictures().split_first()?;
+        let _ = glass.glass?;
+        around.iter().try_fold(glass.area(), |area, picture| {
+            let landed = match picture.tile {
+                Some(_) => None,
+                None => picture
+                    .matrix
+                    .bounds(area.expand(graphics::filter::reach(&picture.filters))),
+            };
+            landed.map_or(Some(picture.clip), |landed| {
+                landed.intersection(&picture.clip)
+            })
+        })
     }
 
     /// Everywhere this layer can draw on the frame.
