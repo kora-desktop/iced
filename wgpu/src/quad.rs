@@ -459,7 +459,10 @@ impl State {
                     }
                 }
                 match kind {
-                    Kind::Solid if layer.unclipped => {
+                    Kind::Solid
+                        if layer.unclipped
+                            && !NO_SPLIT.load(std::sync::atomic::Ordering::Relaxed) =>
+                    {
                         let solids = &quads.solids[solid_offset..solid_offset + count];
                         let mut start = 0;
 
@@ -1458,3 +1461,9 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+pub(crate) static NO_SPLIT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(not(test))]
+const NO_SPLIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

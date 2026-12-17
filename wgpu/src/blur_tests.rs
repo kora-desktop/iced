@@ -394,3 +394,393 @@ fn glass_drawn_in_place_matches_the_window_copied_for_each() {
     }
     assert!(within, "passes now and before: {counts:?}");
 }
+
+#[allow(clippy::type_complexity)]
+fn probe_scenes() -> Vec<(&'static str, Vec<(Rectangle, f32, (u8, f32, f32))>)> {
+    let rect = |x: f32, y: f32, width: f32, height: f32| {
+        Rectangle::new([x, y].into(), Size::new(width, height))
+    };
+    let (even, faded) = ((0, 1.0, 0.0), (1, 0.0, 1.0));
+    let header = (rect(0.0, 0.0, 360.0, 60.0), 12.0, faded);
+    let tabs = (rect(40.0, 560.0, 280.0, 56.0), 12.0, even);
+    vec![
+        ("a header", vec![header]),
+        ("a header and tabs", vec![header, tabs]),
+        (
+            "glass on glass",
+            vec![tabs, (rect(60.0, 570.0, 60.0, 30.0), 12.0, even), header],
+        ),
+    ]
+}
+
+#[test]
+#[ignore = "probe"]
+fn probe_second_frame() {
+    let runs: usize = std::env::var("PROBE_RUNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(20);
+    let viewport = Viewport::with_physical_size(Size::new(PAGE.width, PAGE.height), 1.0);
+    let drawn = |renderer: &mut Renderer, offset: f32, bars: &[_], usage| {
+        renderer.reset(Rectangle::with_size(viewport.logical_size()));
+        glass(renderer, offset, bars);
+        renderer.screenshot_from(&viewport, Color::WHITE, usage)
+    };
+    let diff = |a: &[u8], b: &[u8]| {
+        let (mut x0, mut y0, mut x1, mut y1, mut max, mut n) = (u32::MAX, u32::MAX, 0, 0, 0u8, 0);
+        let mut worst = (0, 0, [0u8; 4], [0u8; 4]);
+        for (i, (p, q)) in a.chunks(4).zip(b.chunks(4)).enumerate() {
+            let d = p.iter().zip(q).map(|(p, q)| p.abs_diff(*q)).max().unwrap();
+            if d > 0 {
+                let (x, y) = (i as u32 % PAGE.width, i as u32 / PAGE.width);
+                n += 1;
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+                if d > max {
+                    max = d;
+                    worst = (x, y, p.try_into().unwrap(), q.try_into().unwrap());
+                }
+            }
+        }
+        (max > 0).then(|| format!("max {max} px {n} box {x0},{y0}..{x1},{y1} worst {worst:?}"))
+    };
+    let mut fails = 0;
+    for run in 0..runs {
+        for halving in [Halving::Fully, Halving::Once, Halving::Never] {
+            for (name, bars) in probe_scenes() {
+                for (mode, usage) in [
+                    ("place", wgpu::TextureUsages::COPY_SRC),
+                    ("apart", wgpu::TextureUsages::empty()),
+                ] {
+                    let mut fresh = renderer();
+                    fresh.blur_halving = halving;
+                    let reference = drawn(&mut fresh, 3.5, &bars, usage);
+                    let mut second = renderer();
+                    second.blur_halving = halving;
+                    let _ = drawn(&mut second, 0.0, &bars, usage);
+                    let got = drawn(&mut second, 3.5, &bars, usage);
+                    if let Some(d) = diff(&got, &reference) {
+                        fails += 1;
+                        eprintln!("PROBE run {run} {halving:?} {name} {mode}: second vs fresh {d}");
+                    }
+                    let again = drawn(&mut fresh, 3.5, &bars, usage);
+                    if let Some(d) = diff(&again, &reference) {
+                        fails += 1;
+                        eprintln!("PROBE run {run} {halving:?} {name} {mode}: same twice {d}");
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(fails, 0);
+}
+
+#[test]
+#[ignore = "probe"]
+fn probe_rows_only() {
+    let runs: usize = std::env::var("PROBE_RUNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(200);
+    if std::env::var("PROBE_NOSPLIT").is_ok() {
+        crate::quad::NO_SPLIT.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    let offset: f32 = std::env::var("PROBE_OFFSET")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3.5);
+    let viewport = Viewport::with_physical_size(Size::new(PAGE.width, PAGE.height), 1.0);
+    let mut renderer = renderer();
+    let mut first: Option<Vec<u8>> = None;
+    let mut fails = 0;
+    let mut digests = Vec::new();
+    for run in 0..runs {
+        renderer.reset(Rectangle::with_size(viewport.logical_size()));
+        glass(&mut renderer, offset, &[]);
+        crate::buffer::PROBE_DIGEST.with(|d| d.set(0xcbf29ce484222325));
+        let got = renderer.screenshot_from(&viewport, Color::WHITE, wgpu::TextureUsages::COPY_SRC);
+        let digest = crate::buffer::PROBE_DIGEST.with(std::cell::Cell::get);
+        digests.push(digest);
+        let Some(first) = &first else {
+            first = Some(got);
+            continue;
+        };
+        if got != *first {
+            eprintln!(
+                "PROBE hole frame {run} digest {digest:x} first {:x}",
+                digests[0]
+            );
+        }
+        for (i, (p, q)) in got.chunks(4).zip(first.chunks(4)).enumerate() {
+            if p != q {
+                fails += 1;
+                if fails < 12 {
+                    eprintln!(
+                        "PROBE frame {run} at {},{}: {p:?} first {q:?}",
+                        i as u32 % PAGE.width,
+                        i as u32 / PAGE.width
+                    );
+                }
+            }
+        }
+    }
+    digests.sort_unstable();
+    digests.dedup();
+    eprintln!(
+        "PROBE pixels off: {fails}, distinct digests {}",
+        digests.len()
+    );
+    assert_eq!(fails, 0);
+}
+
+fn probe_read(
+    renderer: &Renderer,
+    texture: &wgpu::Texture,
+    encoder: Option<wgpu::CommandEncoder>,
+) -> Vec<u8> {
+    let device = &renderer.engine.device;
+    let size = texture.size();
+    let row = (size.width * 4).div_ceil(256) * 256;
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: (row * size.height) as u64,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = encoder.unwrap_or_else(|| device.create_command_encoder(&Default::default()));
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row),
+                rows_per_image: None,
+            },
+        },
+        size,
+    );
+    let index = renderer.engine.queue.submit([encoder.finish()]);
+    let slice = buffer.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    let _ = device.poll(wgpu::PollType::Wait {
+        submission_index: index,
+        timeout: None,
+    });
+    let mapped = slice.get_mapped_range().unwrap();
+    mapped
+        .chunks(row as usize)
+        .flat_map(|r| r[..(size.width * 4) as usize].to_vec())
+        .collect()
+}
+
+#[test]
+#[ignore = "probe"]
+fn probe_read_twice() {
+    let runs: usize = std::env::var("PROBE_RUNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300);
+    let viewport = Viewport::with_physical_size(Size::new(PAGE.width, PAGE.height), 1.0);
+    let mut renderer = renderer();
+    let mut first: Option<Vec<u8>> = None;
+    let (mut a, mut b) = (0, 0);
+    for run in 0..runs {
+        renderer.reset(Rectangle::with_size(viewport.logical_size()));
+        glass(&mut renderer, 3.5, &[]);
+        renderer.open_image_uploads();
+        let texture = renderer
+            .engine
+            .device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: PAGE.width,
+                    height: PAGE.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: renderer.engine.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+        let view = texture.create_view(&Default::default());
+        let encoder = renderer.draw(Some(Color::WHITE), &view, Some(&texture), &viewport);
+        renderer.staging_belt.finish();
+        let once = probe_read(&renderer, &texture, Some(encoder));
+        renderer.staging_belt.recall();
+        let twice = probe_read(&renderer, &texture, None);
+        let Some(first) = &first else {
+            first = Some(once);
+            continue;
+        };
+        let count = |got: &[u8]| {
+            got.chunks(4)
+                .zip(first.chunks(4))
+                .filter(|(p, q)| p != q)
+                .count()
+        };
+        let (x, y) = (count(&once), count(&twice));
+        if x + y > 0 {
+            eprintln!("PROBE frame {run}: same submission off {x}, read again off {y}");
+        }
+        a += x;
+        b += y;
+    }
+    eprintln!("PROBE totals: same submission {a}, read again {b}");
+    assert_eq!(a + b, 0);
+}
+
+/// Plain wgpu: rows as a middle drawn without blending and a bottom strip drawn blended,
+/// sharing an edge that lies on pixel centers.
+#[test]
+#[ignore = "probe"]
+fn probe_plain_wgpu() {
+    let runs: usize = std::env::var("PROBE_RUNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(500);
+    let one_pipeline = std::env::var("PROBE_ONE").is_ok();
+    let batched = std::env::var("PROBE_BATCHED").is_ok();
+    let renderer = renderer();
+    let device = &renderer.engine.device;
+    let format = renderer.engine.format;
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: None,
+        source: wgpu::ShaderSource::Wgsl(
+            format!(
+                "const BATCHED: bool = {batched};\n{}",
+                r#"
+struct Out { @builtin(position) position: vec4<f32>, @location(0) color: vec4<f32> }
+@vertex fn vs(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Out {
+    let n = select(i / 2u, i % 60u, BATCHED);
+    let row = f32(n);
+    let part = select(i % 2u, i / 60u, BATCHED);
+    let hue = f32(n * 37u % 100u) / 100.0;
+    let top = row * 13.0 - 3.5;
+    let x0 = hue * 90.0 + 1.0;
+    let x1 = hue * 90.0 + 199.0;
+    // Middle: top+1 .. top+8; bottom: top+8 .. top+9.5
+    let y0 = select(top + 1.0, top + 8.0, part == 1u);
+    let y1 = select(top + 8.0, top + 9.5, part == 1u);
+    let corner = vec2<f32>((vec2(1u, 2u) + v) % vec2(6u) < vec2(3u));
+    let p = mix(vec2(x0, y0), vec2(x1, y1), corner);
+    var out: Out;
+    out.position = vec4(p.x / 180.0 - 1.0, 1.0 - p.y / 320.0, 0.0, 1.0);
+    out.color = vec4(hue, 1.0 - hue, 0.3, 1.0);
+    return out;
+}
+@fragment fn fs(input: Out) -> @location(0) vec4<f32> { return input.color; }
+"#
+            )
+            .into(),
+        ),
+    });
+    let pipeline = |blend: Option<wgpu::BlendState>| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: None,
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let opaque = pipeline(None);
+    let blended = pipeline(Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING));
+    let mut first: Option<Vec<u8>> = None;
+    let mut fails = 0;
+    for run in 0..runs {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: PAGE.width,
+                height: PAGE.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&Default::default());
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            if batched {
+                pass.set_pipeline(&opaque);
+                pass.draw(0..6, 0..60);
+                pass.set_pipeline(if one_pipeline { &opaque } else { &blended });
+                pass.draw(0..6, 60..120);
+            } else {
+                for row in 0..50u32 {
+                    pass.set_pipeline(&opaque);
+                    pass.draw(0..6, row * 2..row * 2 + 1);
+                    pass.set_pipeline(if one_pipeline { &opaque } else { &blended });
+                    pass.draw(0..6, row * 2 + 1..row * 2 + 2);
+                }
+            }
+        }
+        let got = probe_read(&renderer, &texture, Some(encoder));
+        let Some(first) = &first else {
+            first = Some(got);
+            continue;
+        };
+        for (i, (p, q)) in got.chunks(4).zip(first.chunks(4)).enumerate() {
+            if p != q {
+                fails += 1;
+                if fails < 8 {
+                    eprintln!(
+                        "PROBE frame {run} at {},{}: {p:?} first {q:?}",
+                        i as u32 % PAGE.width,
+                        i as u32 / PAGE.width
+                    );
+                }
+            }
+        }
+    }
+    eprintln!("PROBE pixels off: {fails}");
+    assert_eq!(fails, 0);
+}

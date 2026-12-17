@@ -104,6 +104,14 @@ impl<T: bytemuck::Pod> Buffer<T> {
     ) -> usize {
         let bytes: &[u8] = bytemuck::cast_slice(contents);
         let mut bytes_written = 0;
+        #[cfg(test)]
+        PROBE_DIGEST.with(|d| {
+            let mut h = d.get() ^ (offset as u64).wrapping_mul(0x100000001b3);
+            for b in bytes {
+                h = (h ^ u64::from(*b)).wrapping_mul(0x100000001b3);
+            }
+            d.set(h);
+        });
 
         // Split write into multiple chunks if necessary
         while bytes_written + MAX_WRITE_SIZE < bytes.len() {
@@ -153,4 +161,9 @@ fn next_copy_size<T>(amount: usize) -> u64 {
 
     (((std::mem::size_of::<T>() * amount).next_power_of_two() as u64 + align_mask) & !align_mask)
         .max(wgpu::COPY_BUFFER_ALIGNMENT)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PROBE_DIGEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0xcbf29ce484222325) };
 }
