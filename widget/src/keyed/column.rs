@@ -241,8 +241,9 @@ where
             state.keys.clone_from(&self.keys);
         }
 
+        // A key may now hold another kind of widget: `Tree::diff` starts it afresh.
         for (tree, child) in children.iter_mut().zip(&self.children) {
-            child.as_widget().diff(tree);
+            tree.diff(child.as_widget());
         }
     }
 
@@ -399,5 +400,26 @@ where
 {
     fn from(column: Column<'a, Key, Message, Theme, Renderer>) -> Self {
         Self::new(column)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Space, button};
+
+    type Keyed<'a> = Column<'a, u64, (), crate::Theme, ()>;
+
+    #[test]
+    fn a_key_that_holds_another_widget_starts_it_afresh() {
+        let space: Keyed<'_> = Column::with_children([(1, Space::new().into())]);
+        let mut tree = Tree::new(&space as &dyn Widget<(), crate::Theme, ()>);
+
+        let pressable = button::<(), crate::Theme, ()>(Space::new()).on_press(());
+        let pressed: Keyed<'_> = Column::with_children([(1, pressable.into())]);
+        tree.diff(&pressed as &dyn Widget<(), crate::Theme, ()>);
+
+        let child = &pressed.children[0];
+        assert_eq!(tree.children[0].tag, child.as_widget().tag());
     }
 }
