@@ -85,31 +85,34 @@ impl Pipeline {
 
         let shader = crate::shader::FILTER.create(device, "iced_wgpu.filter.shader");
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("iced_wgpu.filter.pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
+        let pipeline = crate::profile::render_pipeline(
+            device,
+            &wgpu::RenderPipelineDescriptor {
+                label: Some("iced_wgpu.filter.pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: crate::pipeline_cache::get(device).as_ref(),
             },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: crate::pipeline_cache::get(device).as_ref(),
-        });
+        );
 
         Self {
             pipeline,
@@ -307,7 +310,7 @@ impl Filters<'_, '_> {
                 },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes: crate::profile::pass("iced_wgpu.filter.pass", target.view()),
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -315,6 +318,7 @@ impl Filters<'_, '_> {
         pass.set_scissor_rect(0, 0, area.width, area.height);
         pass.set_pipeline(&pipeline.pipeline);
         pass.set_bind_group(0, &bindings, &[]);
+        crate::profile::draw_call();
         pass.draw(0..3, 0..1);
         drop(pass);
 

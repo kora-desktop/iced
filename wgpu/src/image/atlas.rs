@@ -412,6 +412,7 @@ impl Atlas {
         }
 
         // Copy actual image
+        crate::profile::uploaded(bytes_per_row as u64 * u64::from(height + padding.height * 2));
         encoder.copy_buffer_to_texture(
             wgpu::TexelCopyBufferInfo {
                 buffer: buffer_slice.buffer(),
