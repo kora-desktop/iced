@@ -203,7 +203,9 @@ impl Pipeline {
             timestamp_writes: crate::profile::pass(
                 "iced_wgpu.triangle.render_pass",
                 &targets.attachment,
-            ),
+            )
+            .as_ref()
+            .map(crate::profile::Writes::get),
             occlusion_query_set: None,
             multiview_mask: None,
         })
@@ -382,7 +384,9 @@ impl State {
                 },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: crate::profile::pass("iced_wgpu::triangle::msaa render pass", target),
+            timestamp_writes: crate::profile::pass("iced_wgpu::triangle::msaa render pass", target)
+                .as_ref()
+                .map(crate::profile::Writes::get),
             occlusion_query_set: None,
             multiview_mask: None,
         });

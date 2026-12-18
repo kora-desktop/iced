@@ -25,23 +25,48 @@ pub(crate) enum Kind {
 
 /// Device features the profiler uses where the adapter has them.
 pub(crate) fn features(adapter: &wgpu::Adapter) -> wgpu::Features {
-    if !cfg!(feature = "profile") {
-        return wgpu::Features::empty();
-    }
-    if !timestamps_on(adapter.get_info().backend) {
-        return wgpu::Features::empty();
-    }
-    adapter.features()
-        & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES)
+    features_for(adapter.get_info().backend, adapter.features())
 }
 
-/// Whether the profiler may time passes on `backend`. GL reports timestamps through
-/// `GL_ARB_timer_query`, whose readback stalls every frame, so it only counts there.
-fn timestamps_on(backend: wgpu::Backend) -> bool {
-    matches!(
+/// What the profiler asks of a `backend` that offers `available`. GL reports timestamps
+/// through `GL_ARB_timer_query`, whose readback stalls every frame, so only Vulkan, Metal and
+/// DX12 time passes; elsewhere the profiler only counts.
+fn features_for(backend: wgpu::Backend, available: wgpu::Features) -> wgpu::Features {
+    let times = matches!(
         backend,
         wgpu::Backend::Vulkan | wgpu::Backend::Metal | wgpu::Backend::Dx12
-    )
+    );
+    if !cfg!(feature = "profile") || !times {
+        return wgpu::Features::empty();
+    }
+    available & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES)
+}
+
+/// A pass's timestamp writes; the pass's descriptor borrows them with [`Writes::get`].
+#[cfg(feature = "profile")]
+pub(crate) struct Writes {
+    set: wgpu::QuerySet,
+    begin: u32,
+}
+
+/// A pass's timestamp writes; without the feature there are none.
+#[cfg(not(feature = "profile"))]
+pub(crate) enum Writes {}
+
+impl Writes {
+    /// The writes, for a `RenderPassDescriptor`'s `timestamp_writes`.
+    pub(crate) fn get(&self) -> wgpu::RenderPassTimestampWrites<'_> {
+        #[cfg(feature = "profile")]
+        {
+            wgpu::RenderPassTimestampWrites {
+                query_set: &self.set,
+                beginning_of_pass_write_index: Some(self.begin),
+                end_of_pass_write_index: Some(self.begin + 1),
+            }
+        }
+        #[cfg(not(feature = "profile"))]
+        match *self {}
+    }
 }
 
 pub(crate) use imp::*;
@@ -93,7 +118,7 @@ mod imp {
 
     struct Gpu {
         device: wgpu::Device,
-        set: &'static wgpu::QuerySet,
+        set: wgpu::QuerySet,
         inside: bool,
         period: f64,
         slots: Vec<Slot>,
@@ -199,10 +224,7 @@ mod imp {
 
     /// Times a pass called `name` drawing into `view`; its result goes in the pass's
     /// descriptor.
-    pub(crate) fn pass(
-        name: &'static str,
-        view: &wgpu::TextureView,
-    ) -> Option<wgpu::RenderPassTimestampWrites<'static>> {
+    pub(crate) fn pass(name: &'static str, view: &wgpu::TextureView) -> Option<super::Writes> {
         recording(|recording, gpu| {
             let texture = view.texture();
             let offscreen = recording
@@ -236,10 +258,9 @@ mod imp {
                 label: recording.label,
                 begin,
             });
-            Some(wgpu::RenderPassTimestampWrites {
-                query_set: gpu.set,
-                beginning_of_pass_write_index: Some(begin),
-                end_of_pass_write_index: Some(begin + 1),
+            Some(super::Writes {
+                set: gpu.set.clone(),
+                begin,
             })
         })
     }
@@ -273,7 +294,7 @@ mod imp {
             }
             let at = recording.queries;
             recording.queries += 1;
-            pass.write_timestamp(gpu.set, at);
+            pass.write_timestamp(&gpu.set, at);
             recording.entries.push(Entry::Segment { label, at, end });
         });
     }
@@ -317,7 +338,7 @@ mod imp {
                 Some((index, gpu)) => {
                     let slot = &mut gpu.slots[index];
                     let bytes = u64::from(recording.queries) * 8;
-                    encoder.resolve_query_set(gpu.set, 0..recording.queries, &slot.resolve, 0);
+                    encoder.resolve_query_set(&gpu.set, 0..recording.queries, &slot.resolve, 0);
                     encoder.copy_buffer_to_buffer(&slot.resolve, 0, &slot.read, 0, bytes);
                     slot.state = State::Resolved;
                     slot.queries = recording.queries;
@@ -332,36 +353,18 @@ mod imp {
         });
     }
 
-    /// The timestamp query set of `device`. Passes borrow it for the life of the process, so
-    /// each device gets one, made once and kept, however often drawing moves between devices.
-    fn query_set(device: &wgpu::Device) -> &'static wgpu::QuerySet {
-        static SETS: std::sync::Mutex<Vec<(wgpu::Device, &'static wgpu::QuerySet)>> =
-            std::sync::Mutex::new(Vec::new());
-
-        let mut sets = SETS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((_, set)) = sets.iter().find(|(known, _)| known == device) {
-            return set;
-        }
-        let set: &'static wgpu::QuerySet = Box::leak(Box::new(device.create_query_set(
-            &wgpu::QuerySetDescriptor {
-                label: Some("iced_wgpu profile timestamps"),
-                ty: wgpu::QueryType::Timestamp,
-                count: QUERIES,
-            },
-        )));
-        sets.push((device.clone(), set));
-        set
-    }
-
     impl Gpu {
         fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
             let features = device.features();
             if !features.contains(wgpu::Features::TIMESTAMP_QUERY) {
                 return None;
             }
-            let set = query_set(device);
+            // Dropped with this profiler's state when drawing moves to another device.
+            let set = device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("iced_wgpu profile timestamps"),
+                ty: wgpu::QueryType::Timestamp,
+                count: QUERIES,
+            });
             let size = u64::from(QUERIES) * 8;
             let slots = (0..SLOTS)
                 .map(|_| Slot {
@@ -552,10 +555,7 @@ mod imp {
     pub(crate) fn damaged(_area: u64) {}
 
     #[inline(always)]
-    pub(crate) fn pass(
-        _name: &'static str,
-        _view: &wgpu::TextureView,
-    ) -> Option<wgpu::RenderPassTimestampWrites<'static>> {
+    pub(crate) fn pass(_name: &'static str, _view: &wgpu::TextureView) -> Option<super::Writes> {
         None
     }
 
@@ -596,13 +596,43 @@ pub(crate) fn render_pipeline(
 mod tests {
     use super::*;
 
+    fn noop_adapter() -> wgpu::Adapter {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::NOOP,
+            backend_options: wgpu::BackendOptions {
+                noop: wgpu::NoopBackendOptions::enabled(),
+                ..wgpu::BackendOptions::default()
+            },
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        futures::executor::block_on(
+            instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+        )
+        .expect("the noop adapter")
+    }
+
+    const TIMES: wgpu::Features =
+        wgpu::Features::TIMESTAMP_QUERY.union(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES);
+
     #[test]
     fn only_vulkan_metal_and_dx12_time_passes() {
-        assert!(timestamps_on(wgpu::Backend::Vulkan));
-        assert!(timestamps_on(wgpu::Backend::Metal));
-        assert!(timestamps_on(wgpu::Backend::Dx12));
-        assert!(!timestamps_on(wgpu::Backend::Gl));
-        assert!(!timestamps_on(wgpu::Backend::Noop));
+        let all = wgpu::Features::all();
+        let on = if cfg!(feature = "profile") {
+            TIMES
+        } else {
+            wgpu::Features::empty()
+        };
+        assert_eq!(features_for(wgpu::Backend::Vulkan, all), on);
+        assert_eq!(features_for(wgpu::Backend::Metal, all), on);
+        assert_eq!(features_for(wgpu::Backend::Dx12, all), on);
+        assert_eq!(
+            features_for(wgpu::Backend::Gl, all),
+            wgpu::Features::empty()
+        );
+        // The noop adapter offers every feature, timestamps too, and must get none.
+        let adapter = noop_adapter();
+        assert!(adapter.features().contains(TIMES));
+        assert_eq!(features(&adapter), wgpu::Features::empty());
     }
 
     /// Without the feature the profiler asks the device for nothing, gives passes no
@@ -612,18 +642,7 @@ mod tests {
     fn the_off_path_adds_nothing() {
         const _: () = assert!(std::mem::size_of::<crate::core::profile::Span>() == 0);
 
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::NOOP,
-            backend_options: wgpu::BackendOptions {
-                noop: wgpu::NoopBackendOptions::enabled(),
-                ..wgpu::BackendOptions::default()
-            },
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        let adapter = futures::executor::block_on(
-            instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
-        )
-        .expect("the noop adapter");
+        let adapter = noop_adapter();
         assert_eq!(features(&adapter), wgpu::Features::empty());
 
         let (device, _queue) =
