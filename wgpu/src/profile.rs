@@ -28,8 +28,20 @@ pub(crate) fn features(adapter: &wgpu::Adapter) -> wgpu::Features {
     if !cfg!(feature = "profile") {
         return wgpu::Features::empty();
     }
+    if !timestamps_on(adapter.get_info().backend) {
+        return wgpu::Features::empty();
+    }
     adapter.features()
         & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES)
+}
+
+/// Whether the profiler may time passes on `backend`. GL reports timestamps through
+/// `GL_ARB_timer_query`, whose readback stalls every frame, so it only counts there.
+fn timestamps_on(backend: wgpu::Backend) -> bool {
+    matches!(
+        backend,
+        wgpu::Backend::Vulkan | wgpu::Backend::Metal | wgpu::Backend::Dx12
+    )
 }
 
 pub(crate) use imp::*;
@@ -320,20 +332,36 @@ mod imp {
         });
     }
 
+    /// The timestamp query set of `device`. Passes borrow it for the life of the process, so
+    /// each device gets one, made once and kept, however often drawing moves between devices.
+    fn query_set(device: &wgpu::Device) -> &'static wgpu::QuerySet {
+        static SETS: std::sync::Mutex<Vec<(wgpu::Device, &'static wgpu::QuerySet)>> =
+            std::sync::Mutex::new(Vec::new());
+
+        let mut sets = SETS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, set)) = sets.iter().find(|(known, _)| known == device) {
+            return set;
+        }
+        let set: &'static wgpu::QuerySet = Box::leak(Box::new(device.create_query_set(
+            &wgpu::QuerySetDescriptor {
+                label: Some("iced_wgpu profile timestamps"),
+                ty: wgpu::QueryType::Timestamp,
+                count: QUERIES,
+            },
+        )));
+        sets.push((device.clone(), set));
+        set
+    }
+
     impl Gpu {
         fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
             let features = device.features();
             if !features.contains(wgpu::Features::TIMESTAMP_QUERY) {
                 return None;
             }
-            // Kept for the life of the process, so passes can borrow it for theirs.
-            let set: &'static wgpu::QuerySet = Box::leak(Box::new(device.create_query_set(
-                &wgpu::QuerySetDescriptor {
-                    label: Some("iced_wgpu profile timestamps"),
-                    ty: wgpu::QueryType::Timestamp,
-                    count: QUERIES,
-                },
-            )));
+            let set = query_set(device);
             let size = u64::from(QUERIES) * 8;
             let slots = (0..SLOTS)
                 .map(|_| Slot {
@@ -562,4 +590,62 @@ pub(crate) fn render_pipeline(
     descriptor: &wgpu::RenderPipelineDescriptor<'_>,
 ) -> wgpu::RenderPipeline {
     pipeline(|| device.create_render_pipeline(descriptor))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_vulkan_metal_and_dx12_time_passes() {
+        assert!(timestamps_on(wgpu::Backend::Vulkan));
+        assert!(timestamps_on(wgpu::Backend::Metal));
+        assert!(timestamps_on(wgpu::Backend::Dx12));
+        assert!(!timestamps_on(wgpu::Backend::Gl));
+        assert!(!timestamps_on(wgpu::Backend::Noop));
+    }
+
+    /// Without the feature the profiler asks the device for nothing, gives passes no
+    /// timestamps, and a span holds nothing.
+    #[cfg(not(feature = "profile"))]
+    #[test]
+    fn the_off_path_adds_nothing() {
+        const _: () = assert!(std::mem::size_of::<crate::core::profile::Span>() == 0);
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::NOOP,
+            backend_options: wgpu::BackendOptions {
+                noop: wgpu::NoopBackendOptions::enabled(),
+                ..wgpu::BackendOptions::default()
+            },
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = futures::executor::block_on(
+            instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+        )
+        .expect("the noop adapter");
+        assert_eq!(features(&adapter), wgpu::Features::empty());
+
+        let (device, _queue) =
+            futures::executor::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .expect("a noop device");
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        assert!(pass("test", &view).is_none());
+        assert!(!skips(Some(Label::new("glass", "tab_bar"))));
+    }
 }

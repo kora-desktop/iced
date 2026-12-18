@@ -417,7 +417,6 @@ impl Renderer {
         }
     }
 
-    /// The errors and loss of this renderer's device.
     /// Gives the layer just started the innermost label, for the frame profiler.
     #[inline]
     fn label_layer(&mut self) {
@@ -427,6 +426,7 @@ impl Renderer {
         }
     }
 
+    /// The errors and loss of this renderer's device.
     pub fn health(&self) -> &std::sync::Arc<Health> {
         self.engine.health()
     }
