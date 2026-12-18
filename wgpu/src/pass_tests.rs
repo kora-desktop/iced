@@ -17,6 +17,19 @@ const HEIGHT: u32 = 80;
 thread_local! {
     static BEGUN: Cell<u32> = const { Cell::new(0) };
     static RESUMED: Cell<u32> = const { Cell::new(0) };
+    static BLURRED: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Counts the pixels of what a blur pass draws on, which a tiled GPU stores whole.
+pub(crate) fn drew_blur(size: Size<u32>) {
+    BLURRED.with(|blurred| {
+        blurred.set(blurred.get() + u64::from(size.width) * u64::from(size.height))
+    });
+}
+
+/// The pixels blur passes drew on since the last call.
+pub(crate) fn take_blurred() -> u64 {
+    BLURRED.with(|blurred| blurred.replace(0))
 }
 
 /// Counts a pass that the frame or one of its groups begins.

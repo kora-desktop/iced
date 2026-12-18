@@ -1,10 +1,14 @@
+// Every position here is in pixels. A region's passes draw on textures as small as what it
+// reads, so a pass maps the pixel it draws to the one it reads with `source`, and keeps to the
+// texels `source_clamp` gives: past them lies another region, or nothing.
 struct Uniforms {
-    // quad_bounds = (x, y, width, height) in normalized screen coords - expanded for blur sampling
+    // The rectangle drawn, in pixels of the target.
     quad_bounds: vec4<f32>,
-    // clip_bounds = (x, y, width, height) in normalized screen coords - original widget bounds for SDF
+    // The rectangle the corners and fades are measured on, in pixels of the target.
     clip_bounds: vec4<f32>,
-    // params.x = blur_radius, params.y = direction (0=horizontal, 1=vertical)
-    // params.z = texture_width, params.w = texture_height
+    // params.x = blur radius in pixels of the source (0 copies, below 0 erases)
+    // params.y = direction (0 = horizontal, 1 = vertical)
+    // params.zw = the target's size in pixels
     params: vec4<f32>,
     // border_radius = (top_left, top_right, bottom_right, bottom_left) in pixels
     border_radius: vec4<f32>,
@@ -20,6 +24,10 @@ struct Uniforms {
     // filter_params.z = fade direction (same 0–5 values as gradient_fade.wgsl)
     // filter_params.w = reserved
     filter_params: vec4<f32>,
+    // The source pixel a target pixel reads: source.xy * position + source.zw.
+    source: vec4<f32>,
+    // The texel centres it may read: left, top, right, bottom.
+    source_clamp: vec4<f32>,
 }
 
 @group(0) @binding(1)
@@ -41,16 +49,12 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
     );
 
     let uv = uvs[vertex_index];
-
-    // Use quad_bounds for vertex positioning (expanded area)
-    let x = u_uniforms.quad_bounds.x + uv.x * u_uniforms.quad_bounds.z;
-    let y = u_uniforms.quad_bounds.y + uv.y * u_uniforms.quad_bounds.w;
-
-    let clip_x = x * 2.0 - 1.0;
-    let clip_y = 1.0 - y * 2.0;
+    let quad = u_uniforms.quad_bounds;
+    let x = (quad.x + uv.x * quad.z) / u_uniforms.params.z;
+    let y = (quad.y + uv.y * quad.w) / u_uniforms.params.w;
 
     var out: VertexOutput;
-    out.position = vec4<f32>(clip_x, clip_y, 0.0, 1.0);
+    out.position = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
     return out;
 }
 
@@ -59,6 +63,13 @@ var u_sampler: sampler;
 
 @group(1) @binding(0)
 var u_texture: texture_2d<f32>;
+
+// The source around `position`, in its pixels, kept to the region's own texels.
+fn sample_source(position: vec2<f32>) -> vec4<f32> {
+    let texel = clamp(position, u_uniforms.source_clamp.xy, u_uniforms.source_clamp.zw);
+    let size = vec2<f32>(textureDimensions(u_texture));
+    return textureSampleLevel(u_texture, u_sampler, texel / size, 0.0);
+}
 
 // Compute signed distance to a rounded rectangle
 // pos: position relative to rectangle center
@@ -167,9 +178,6 @@ fn gaussian(x: f32, sigma: f32) -> f32 {
 fn fs_main(
     @builtin(position) frag_pos: vec4<f32>
 ) -> @location(0) vec4<f32> {
-    // Texture dimensions from uniforms
-    let tex_width = u_uniforms.params.z;
-    let tex_height = u_uniforms.params.w;
     let radius = u_uniforms.params.x;
     let direction = u_uniforms.params.y; // 0 = horizontal, 1 = vertical
 
@@ -177,12 +185,7 @@ fn fs_main(
     let has_border_radius = u_uniforms.border_radius.x > 0.0 || u_uniforms.border_radius.y > 0.0 ||
                             u_uniforms.border_radius.z > 0.0 || u_uniforms.border_radius.w > 0.0;
 
-    let bounds_px = vec4<f32>(
-        u_uniforms.clip_bounds.x * tex_width,
-        u_uniforms.clip_bounds.y * tex_height,
-        u_uniforms.clip_bounds.z * tex_width,
-        u_uniforms.clip_bounds.w * tex_height
-    );
+    let bounds_px = u_uniforms.clip_bounds;
 
     let rect_center = vec2<f32>(
         bounds_px.x + bounds_px.z * 0.5,
@@ -211,12 +214,8 @@ fn fs_main(
     let fade_start = u_uniforms.fade_params.x;
     let fade_end = u_uniforms.fade_params.w;
     if (fade_start < fade_end) {
-        let bounds_left_px = u_uniforms.clip_bounds.x * tex_width;
-        let bounds_top_px = u_uniforms.clip_bounds.y * tex_height;
-        let bounds_width_px = u_uniforms.clip_bounds.z * tex_width;
-        let bounds_height_px = u_uniforms.clip_bounds.w * tex_height;
-        let local_x = (frag_pos.x - bounds_left_px) / bounds_width_px;
-        let local_y = (frag_pos.y - bounds_top_px) / bounds_height_px;
+        let local_x = (frag_pos.x - bounds_px.x) / bounds_px.z;
+        let local_y = (frag_pos.y - bounds_px.y) / bounds_px.w;
         let fade_direction = u32(u_uniforms.filter_params.z);
 
         if (fade_direction == 4u) {
@@ -256,14 +255,9 @@ fn fs_main(
         return vec4<f32>(0.0, 0.0, 0.0, sdf_alpha);
     }
 
-    // Convert framebuffer pixel → normalized UV
-    let uv = vec2<f32>(
-        frag_pos.x / tex_width,
-        frag_pos.y / tex_height
-    );
+    // The source pixel this one reads, around which the box is taken.
+    let center = frag_pos.xy * u_uniforms.source.xy + u_uniforms.source.zw;
 
-    let pixel_size = vec2<f32>(1.0 / tex_width, 1.0 / tex_height);
-    
     // Direction vector for separable blur
     let dir = select(vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), direction < 0.5);
     
@@ -293,7 +287,7 @@ fn fs_main(
     var total_weight: f32 = 0.0;
 
     // Center sample
-    color += textureSample(u_texture, u_sampler, uv);
+    color += sample_source(center);
     total_weight += 1.0;
 
     // Bilinear-optimized box blur: pair adjacent texels via hardware
@@ -305,18 +299,16 @@ fn fs_main(
     loop {
         if (i + 1 > half) { break; }
         let tap_offset = f32(i) + 0.5;
-        let step = dir * pixel_size * tap_offset;
-        color += (textureSample(u_texture, u_sampler, uv + step)
-                + textureSample(u_texture, u_sampler, uv - step)) * 2.0;
+        let step = dir * tap_offset;
+        color += (sample_source(center + step) + sample_source(center - step)) * 2.0;
         total_weight += 4.0;
         i += 2;
     }
 
     // Unpaired edge sample when per-side count is odd
     if (i <= half) {
-        let step = dir * pixel_size * f32(i);
-        color += textureSample(u_texture, u_sampler, uv + step)
-               + textureSample(u_texture, u_sampler, uv - step);
+        let step = dir * f32(i);
+        color += sample_source(center + step) + sample_source(center - step);
         total_weight += 2.0;
     }
 

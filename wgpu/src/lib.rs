@@ -2481,19 +2481,19 @@ impl Renderer {
         );
 
         let levels = self.blur_levels(&region.blur, viewport);
-        let scratch = self.blur_cache.scratch(
-            &self.engine.device,
-            physical_size,
-            self.engine.format,
-            levels,
-        );
+        let scene = self
+            .blur_cache
+            .scene_copy_bind_group()
+            .expect("a copy of the scene");
         self.engine.blur_pipeline().render(
             &self.engine.device,
+            &self.engine.queue,
             encoder,
-            &source,
-            scratch,
+            &mut self.blur_cache,
+            &scene,
             target,
             &region.blur,
+            levels,
             viewport,
         );
 
@@ -2518,9 +2518,12 @@ impl Renderer {
         let layer_count = self.layers.as_slice().len();
         let mut rendered_layers = vec![false; layer_count];
 
-        let _ =
-            self.blur_cache
-                .get_composite(&self.engine.device, physical_size, self.engine.format);
+        let _ = self.blur_cache.get_composite(
+            &self.engine.device,
+            self.engine.blur_pipeline(),
+            physical_size,
+            self.engine.format,
+        );
 
         let mut source_is_scene_copy = true;
         for region in regions {
@@ -2572,19 +2575,21 @@ impl Renderer {
             );
             {
                 let levels = self.blur_levels(&region.blur, viewport);
-                let scratch = self.blur_cache.scratch(
-                    &self.engine.device,
-                    physical_size,
-                    self.engine.format,
-                    levels,
-                );
+                let scene = if source_is_scene_copy {
+                    self.blur_cache.scene_copy_bind_group()
+                } else {
+                    self.blur_cache.composite_bind_group()
+                }
+                .expect("a copy of the scene");
                 self.engine.blur_pipeline().render(
                     &self.engine.device,
+                    &self.engine.queue,
                     encoder,
-                    &source,
-                    scratch,
+                    &mut self.blur_cache,
+                    &scene,
                     &destination,
                     &region.blur,
+                    levels,
                     viewport,
                 );
             }
@@ -2667,9 +2672,13 @@ impl Renderer {
         let physical_size = viewport.physical_size();
 
         // The scratch textures are made per region, as large as its blur needs.
-        let _ =
-            self.blur_cache
-                .get_scene_copy(&self.engine.device, physical_size, self.engine.format);
+        self.blur_cache.begin_frame();
+        let _ = self.blur_cache.get_scene_copy(
+            &self.engine.device,
+            self.engine.blur_pipeline(),
+            physical_size,
+            self.engine.format,
+        );
 
         // Get a view from the scene_copy texture for rendering to
         let scene_copy_view = self
@@ -2753,18 +2762,20 @@ impl Renderer {
             .iter()
             .all(|group| group.stretch.is_none() && group.picture().is_none());
 
-        let scene_copy = {
-            let _ = self.blur_cache.get_scene_copy(
+        self.blur_cache.begin_frame();
+        let scene_copy = self
+            .blur_cache
+            .get_scene_copy(
                 &self.engine.device,
+                self.engine.blur_pipeline(),
                 viewport.physical_size(),
                 self.engine.format,
-            );
-            self.blur_cache
-                .get_scene_copy_texture()
-                .expect("a copy of the scene")
-                .clone()
-        };
-        let source = scene_copy.create_view(&wgpu::TextureViewDescriptor::default());
+            )
+            .clone();
+        let scene = self
+            .blur_cache
+            .scene_copy_bind_group()
+            .expect("a copy of the scene");
         self.backdrops = if std::mem::take(&mut self.keeps_backdrops)
             && texture.usage().contains(wgpu::TextureUsages::COPY_DST)
         {
@@ -2831,8 +2842,7 @@ impl Renderer {
                 let strip = reads(region);
                 if end > next {
                     drawn.extend(areas(under, skip));
-                    let joins = levels > 0
-                        && stays_inside
+                    let joins = stays_inside
                         && self.blur_levels(&region.blur, viewport) == levels
                         && strip.is_none_or(|strip| {
                             let strip_f32 = Rectangle::<f32>::from(strip);
@@ -2877,38 +2887,20 @@ impl Renderer {
                 );
             }
 
-            let batch = &regions[next..end];
-            let scratch = self.blur_cache.scratch(
+            let blurs: Vec<_> = regions[next..end]
+                .iter()
+                .map(|region| &region.blur)
+                .collect();
+            let blurred = self.engine.blur_pipeline().blur(
                 &self.engine.device,
-                viewport.physical_size(),
-                self.engine.format,
+                &self.engine.queue,
+                encoder,
+                &mut self.blur_cache,
+                &scene,
+                &blurs,
                 levels,
+                viewport,
             );
-            let blurred = match scratch {
-                blur::Scratch::Levels(levels) => {
-                    let blurs: Vec<_> = batch.iter().map(|region| &region.blur).collect();
-                    self.engine.blur_pipeline().blur_levels(
-                        &self.engine.device,
-                        encoder,
-                        &source,
-                        &levels,
-                        &blurs,
-                        viewport,
-                    )
-                }
-                full @ blur::Scratch::Full(_) => {
-                    self.engine.blur_pipeline().render(
-                        &self.engine.device,
-                        encoder,
-                        &source,
-                        full,
-                        target,
-                        &batch[0].blur,
-                        viewport,
-                    );
-                    Vec::new()
-                }
-            };
 
             for (index, (under, skip, own)) in over[next..end].iter().enumerate() {
                 if index > 0 && !under.is_empty() {
@@ -5077,6 +5069,12 @@ impl renderer::Headless for Renderer {
                         .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
                     {
                         features |= wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
+                    }
+                    // The blur benches time the GPU.
+                    let timestamps = wgpu::Features::TIMESTAMP_QUERY
+                        | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+                    if cfg!(test) && adapter.features().contains(timestamps) {
+                        features |= timestamps;
                     }
                     features
                 },
