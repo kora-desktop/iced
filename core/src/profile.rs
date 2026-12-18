@@ -11,7 +11,8 @@
 //! ```
 //!
 //! Everything here is empty without the `profile` feature. With it, nothing is recorded until
-//! [`set_active`] turns recording on, or the `ICED_PROFILE` variable is set at start.
+//! [`set_active`] turns recording on, or the `ICED_PROFILE` setting is 1 at start: a variable,
+//! or the property `debug.iced.profile` on Android.
 use crate::Renderer;
 
 /// What drew something: a widget's kind and a key that tells two of a kind apart, as
@@ -115,7 +116,7 @@ mod imp {
             ON => true,
             OFF => false,
             _ => {
-                let on = std::env::var_os("ICED_PROFILE").is_some_and(|value| value != "0");
+                let on = setting("ICED_PROFILE").is_some_and(|value| value != "0");
                 let _ = ACTIVE.compare_exchange(
                     UNKNOWN,
                     if on { ON } else { OFF },
@@ -125,6 +126,36 @@ mod imp {
                 ACTIVE.load(Ordering::Relaxed) == ON
             }
         }
+    }
+
+    /// The profiler's setting `name`, such as `ICED_PROFILE`: the variable, or on Android, where
+    /// apps get no variables, the system property `debug.iced.profile` (set with `adb shell
+    /// setprop debug.iced.profile 1`).
+    pub fn setting(name: &str) -> Option<String> {
+        if let Some(value) = std::env::var_os(name) {
+            return Some(value.to_string_lossy().into_owned());
+        }
+        #[cfg(target_os = "android")]
+        {
+            unsafe extern "C" {
+                fn __system_property_get(
+                    name: *const std::ffi::c_char,
+                    value: *mut std::ffi::c_char,
+                ) -> std::ffi::c_int;
+            }
+            let property = format!("debug.{}", name.to_ascii_lowercase().replacen('_', ".", 1));
+            let property = std::ffi::CString::new(property).ok()?;
+            // A property's value is at most 92 bytes with its NUL.
+            let mut value = [0 as std::ffi::c_char; 92];
+            // SAFETY: bionic's call; `value` has room for any property value.
+            let length = unsafe { __system_property_get(property.as_ptr(), value.as_mut_ptr()) };
+            if length > 0 {
+                // SAFETY: the call wrote a NUL-terminated string.
+                let value = unsafe { std::ffi::CStr::from_ptr(value.as_ptr()) };
+                return Some(value.to_string_lossy().into_owned());
+            }
+        }
+        None
     }
 
     /// Turns profiling on or off.

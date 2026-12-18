@@ -2,12 +2,18 @@
 //!
 //! With the `profile` feature, and while [`active`] is on, a renderer counts what each frame
 //! draws in [`Counters`], times it per pass and per [`Label`], and sends one [`Frame`] per frame
-//! to [`publish`]. Counters do not depend on the hardware, so tests can assert them. Without
+//! to `publish`. Counters do not depend on the hardware, so tests can assert them. Without
 //! the feature every function here is empty.
 //!
-//! Reports go to [`take_frames`] on the thread that drew them, and as one JSON object per line to the file named by
-//! [`set_output`] or the `ICED_PROFILE_OUT` variable.
-pub use crate::core::profile::{Cpu, Label, Phase, active, set_active, set_trace, span, take_cpu};
+//! Widgets label what they draw with [`draw`] and time their layout with [`span`]; apps reach
+//! this module as `iced::advanced::graphics::profile`.
+//!
+//! Reports go to [`take_frames`] on the thread that drew them, and as one JSON object per line
+//! to the file named by `set_output` or the `ICED_PROFILE_OUT` setting (`log` writes them to the
+//! log, as `iced_profile` lines: on Android, to logcat).
+pub use crate::core::profile::{
+    Cpu, Label, Phase, active, draw, set_active, set_trace, span, take_cpu,
+};
 
 /// What a frame drew, counted the same way on every machine.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -288,6 +294,7 @@ mod imp {
 
     struct Output {
         named: bool,
+        log: bool,
         file: Option<std::io::BufWriter<std::fs::File>>,
         line: String,
     }
@@ -302,6 +309,7 @@ mod imp {
 
     static OUTPUT: Mutex<Output> = Mutex::new(Output {
         named: false,
+        log: false,
         file: None,
         line: String::new(),
     });
@@ -339,8 +347,7 @@ mod imp {
             frame.number = state.number;
             state.number += 1;
             if state.ablate.is_none()
-                && let Some(period) = std::env::var("ICED_PROFILE_ABLATE")
-                    .ok()
+                && let Some(period) = crate::core::profile::setting("ICED_PROFILE_ABLATE")
                     .and_then(|value| value.parse::<u64>().ok())
                     .filter(|period| *period > 0)
             {
@@ -386,9 +393,16 @@ mod imp {
             let output = &mut *output;
             if !output.named {
                 output.named = true;
-                if let Some(path) = std::env::var_os("ICED_PROFILE_OUT") {
-                    output.file = open(std::path::Path::new(&path));
+                match crate::core::profile::setting("ICED_PROFILE_OUT").as_deref() {
+                    Some("log") => output.log = true,
+                    Some(path) => output.file = open(std::path::Path::new(path)),
+                    None => {}
                 }
+            }
+            if output.log {
+                output.line.clear();
+                frame.write_json(&mut output.line);
+                log::info!(target: "iced_profile", "{}", output.line);
             }
             if let Some(file) = &mut output.file {
                 output.line.clear();
