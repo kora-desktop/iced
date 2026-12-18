@@ -576,7 +576,14 @@ impl State {
 }
 
 impl Pipeline {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, shell: Shell) -> Pipeline {
+    /// The quad pipeline, with the lazy ones `ahead` names already built, all at once on
+    /// Android.
+    pub fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        shell: Shell,
+        ahead: &[String],
+    ) -> Pipeline {
         let constant_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("iced_wgpu::quad uniforms layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -594,9 +601,27 @@ impl Pipeline {
             }],
         });
 
+        let named = |name: &str| ahead.iter().any(|ahead| ahead == name);
+        let full = named(crate::pipeline_cache::QUAD_FULL);
+        let (solid, gradient) = crate::engine::both(
+            || solid::Pipeline::new(device, format, &constant_layout, shell, full),
+            || {
+                named(crate::pipeline_cache::QUAD_GRADIENT).then(|| {
+                    crate::debug::trace::with("quad gradient pipeline", || {
+                        gradient::Pipeline::new(
+                            device,
+                            format,
+                            &constant_layout,
+                            crate::shader::QUAD_GRADIENT,
+                        )
+                    })
+                })
+            },
+        );
+
         Self {
-            solid: solid::Pipeline::new(device, format, &constant_layout, shell),
-            gradient: Arc::default(),
+            solid,
+            gradient: Arc::new(gradient.map(OnceLock::from).unwrap_or_default()),
             css_gradient: css::Only::default(),
             panel: css::Only::default(),
             constant_layout,
@@ -843,6 +868,15 @@ type Order = Vec<(Kind, usize)>;
 impl Batch {
     /// Scales the backgrounds and borders by `opacity`, as recording them
     /// inside a scaled opacity group does.
+    /// Its solids and gradients, panels counted as solids.
+    pub fn counts(&self) -> (usize, usize) {
+        (self.solids.len() + self.panel_count(), self.gradients.len())
+    }
+
+    fn panel_count(&self) -> usize {
+        self.panels.get().map_or(0, Vec::len)
+    }
+
     pub fn scale_opacity(&mut self, opacity: f32) {
         for solid in &mut self.solids {
             solid.color = solid.color.scale_alpha(opacity);
@@ -1165,7 +1199,7 @@ enum Kind {
 fn color_target_state(format: wgpu::TextureFormat) -> [Option<wgpu::ColorTargetState>; 1] {
     [Some(wgpu::ColorTargetState {
         format,
-        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+        blend: Some(crate::blend::OVER),
         write_mask: wgpu::ColorWrites::ALL,
     })]
 }

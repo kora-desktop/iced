@@ -190,9 +190,10 @@ pub fn draw_layer(
 ) {
     let layout = warp.layout;
     let local = layer.bounds * layout * scale_factor;
-    let radius = layer
-        .bounds_radius
-        .map(|radius| <[f32; 4]>::from(radius * layout.scale_factor() * scale_factor));
+    let radius = layer.bounds_radius.map(|radius| {
+        let radius = <[f32; 4]>::from(radius * layout.scale_factor() * scale_factor);
+        crate::graphics::layer::fitted_radii(radius, local.size())
+    });
     // A browser draws a box with perspective as a picture of what it holds,
     // and smooths only the picture's outline, on the pixels below.
     // Its boxes keep their level rows on whole pixels first.

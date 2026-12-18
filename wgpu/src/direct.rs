@@ -121,6 +121,7 @@ impl Renderer {
         self.direct.resize(pictures.len(), None);
         self.outlines = outlines(layers, regions, pictures, &mut self.outline_text);
         self.outline_text.trim();
+        self.glass.places.clear();
 
         // Effects that walk layers by index draw in passes of their own.
         let other_effects = self.blur_state.has_post_blur_content()
@@ -141,6 +142,7 @@ impl Renderer {
                     .is_some_and(|layers| layers.iter().all(|layer| drawable(layer, flat)))
             },
             |range| !keeps && layers.get(range).is_some_and(folds),
+            !keeps,
         );
 
         let mut order: Vec<usize> = (0..regions.len())
@@ -253,6 +255,45 @@ impl Renderer {
                 clips,
                 scissor,
             });
+        }
+
+        // Glass in a group drawn directly is drawn onto the target below too, cut as the
+        // group's layers are.
+        for (index, region) in regions.iter().enumerate() {
+            let Some(at) = region
+                .picture()
+                .filter(|picture| pictures[*picture].glass.is_some())
+            else {
+                continue;
+            };
+            let parent = (0..regions.len())
+                .filter(|outer| {
+                    *outer != index
+                        && regions[*outer].start <= region.start
+                        && regions[*outer].end >= region.end
+                })
+                .min_by_key(|outer| regions[*outer].end - regions[*outer].start)
+                .and_then(|outer| placed[outer].clone());
+            let Some(parent) = parent else { continue };
+            let back = parent.map.inverse().unwrap_or(IDENTITY);
+            let picture = &pictures[at];
+            let radius = picture.clip_radius.map(|radius| {
+                <[f32; 4]>::from(radius * parent.layout.scale_factor() * scale_factor)
+            });
+            let mut clips = parent.clips;
+            clips.push(rounded(
+                picture.clip * parent.layout * scale_factor,
+                radius,
+                back,
+            ));
+            let place = crate::glass::Place {
+                map: parent
+                    .map
+                    .after(&Homography::new(parent.layout.into(), scale_factor)),
+                clips,
+                scissor: parent.scissor,
+            };
+            self.glass.places.push((at, place));
         }
 
         warps

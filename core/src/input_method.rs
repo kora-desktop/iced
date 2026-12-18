@@ -1,6 +1,6 @@
 //! Listen to input method events.
 use crate::mouse;
-use crate::{Matrix, Pixels, Point, Rectangle, Size, Transformation, Vector};
+use crate::{Color, Matrix, Pixels, Point, Rectangle, Size, Transformation, Vector};
 
 use std::cell::Cell;
 use std::ops::Range;
@@ -106,6 +106,26 @@ pub struct Surrounding {
     /// handles, magnifier and edit menu then work on it. `None` leaves selecting to the
     /// widget.
     pub layout: Option<TextLayout>,
+    /// What the input can undo and redo, for platforms with their own ways to ask for it (iOS):
+    /// they press [`Named::Undo`] and [`Named::Redo`].
+    ///
+    /// [`Named::Undo`]: crate::keyboard::key::Named::Undo
+    /// [`Named::Redo`]: crate::keyboard::key::Named::Redo
+    pub history: History,
+    /// Whether the input takes pasted pictures and files, for platforms whose own menu pastes
+    /// (iOS): each arrives as a [`FileDropped`].
+    ///
+    /// [`FileDropped`]: crate::window::Event::FileDropped
+    pub takes_files: bool,
+}
+
+/// Whether an input has edits to undo and to redo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct History {
+    /// Whether there is an edit to undo.
+    pub undo: bool,
+    /// Whether there is an undone edit to redo.
+    pub redo: bool,
 }
 
 /// Where an input draws the text of its [`Surrounding`].
@@ -122,6 +142,8 @@ pub struct TextLayout {
     /// one. A line break's box is the caret at the end of its line; a char out of sight may
     /// have an empty box at the edge of `area`.
     pub boxes: Vec<Rectangle>,
+    /// The [`Color`] of the caret, the handles and the selection, which the platform draws.
+    pub tint: Color,
 }
 
 impl TextLayout {
@@ -155,6 +177,7 @@ impl TextLayout {
 
         self.area = place.visible;
         self.touch = place.touch;
+        self.tint = place.tint;
         self.covers = covers;
         self
     }
@@ -178,6 +201,8 @@ pub struct Place {
     pub field: Rectangle,
     /// The part of the window where a touch is the input's: `field`, and the margin around it.
     pub touch: Rectangle,
+    /// The [`Color`] of the caret and the selection, where the platform draws them.
+    pub tint: Color,
 }
 
 impl Place {
@@ -189,6 +214,7 @@ impl Place {
             visible: self.visible * transformation,
             field: self.field * transformation,
             touch: self.touch * transformation,
+            ..self
         }
     }
 
@@ -200,6 +226,7 @@ impl Place {
             visible: matrix.bounds(self.visible)?,
             field: matrix.bounds(self.field)?,
             touch: matrix.bounds(self.touch)?,
+            ..self
         })
     }
 
@@ -425,7 +452,7 @@ impl InputMethod {
     ///     cursor: Rectangle::new(Point::ORIGIN, Size::UNIT),
     ///     purpose: Purpose::Normal,
     ///     preedit: Some(Preedit { content: "1".to_owned(), selection: None, text_size: None }),
-    ///     surrounding: Some(Surrounding { text: "Find".to_owned(), cursor: 4, anchor: 4, layout: None }),
+    ///     surrounding: Some(Surrounding { text: "Find".to_owned(), cursor: 4, anchor: 4, ..Default::default() }),
     /// };
     ///
     /// let open_2 = InputMethod::Enabled {
@@ -612,6 +639,8 @@ mod tests {
                 text: "a".to_owned(),
                 cursor: 1,
                 anchor: 1,
+                history: History::default(),
+                takes_files: false,
                 layout: Some(TextLayout {
                     area: rectangle(20.0, 300.0, 200.0, 80.0),
                     touch: rectangle(20.0, 300.0, 200.0, 80.0),
@@ -620,6 +649,7 @@ mod tests {
                         rectangle(20.0, 300.0, 10.0, 20.0),
                         rectangle(30.0, 300.0, 0.0, 20.0),
                     ],
+                    tint: Color::BLACK,
                 }),
             }),
         }
@@ -640,6 +670,7 @@ mod tests {
             visible: rectangle(20.0, 300.0, 200.0, 80.0),
             field: rectangle(10.0, 290.0, 220.0, 100.0),
             touch: rectangle(10.0, 290.0, 220.0, 100.0),
+            tint: Color::WHITE,
         }
         .transform(Transformation::translate(0.0, -213.0))
         .clip(rectangle(0.0, 100.0, 400.0, 300.0));
@@ -671,6 +702,7 @@ mod tests {
             assert_eq!(layout.area, rectangle(20.0, 100.0, 200.0, 67.0));
             assert_eq!(layout.touch, rectangle(10.0, 100.0, 220.0, 77.0));
             assert_eq!(layout.boxes[1], rectangle(30.0, 87.0, 0.0, 20.0));
+            assert_eq!(layout.tint, Color::WHITE, "the colour it is drawn in");
         }
     }
 
@@ -687,6 +719,7 @@ mod tests {
             visible: rectangle(20.0, 300.0, 200.0, 80.0),
             field: rectangle(10.0, 290.0, 220.0, 100.0),
             touch: rectangle(10.0, 290.0, 220.0, 100.0),
+            tint: Color::WHITE,
         }
         .clip(rectangle(0.0, 0.0, 400.0, 200.0));
         input_method.place(Some(hidden), Vec::new());
@@ -702,6 +735,7 @@ mod tests {
             visible: rectangle(20.0, 300.0, 200.0, 80.0),
             field: rectangle(10.0, 290.0, 220.0, 100.0),
             touch: rectangle(10.0, 290.0, 220.0, 100.0),
+            tint: Color::WHITE,
         }
     }
 

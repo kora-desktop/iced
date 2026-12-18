@@ -222,7 +222,7 @@ fn around(text: &str, cursor: usize, anchor: usize) -> Option<input_method::Surr
         text: text.to_owned(),
         cursor,
         anchor,
-        layout: None,
+        ..input_method::Surrounding::default()
     })
 }
 
@@ -429,4 +429,101 @@ fn a_cleared_selection_keeps_the_last_primary_selection() {
         Some("world".to_owned()),
         "selecting the same text again after clearing it publishes it again"
     );
+}
+
+/// Presses a key on the input of an application that shows `value`, and returns what the input
+/// asks it to show next.
+fn press(value: &str, tree: &mut Tree, key: keyboard::Key) -> String {
+    let mut input: TextInput<'_, String, Theme, ()> =
+        TextInput::new("Search", value).on_input(|value| value);
+    let bounds = Rectangle::new(Point::ORIGIN, Size::new(240.0, 40.0));
+    tree.diff(&input as &dyn Widget<String, Theme, ()>);
+    let node = input.layout(
+        tree,
+        &(),
+        &layout::Limits::new(Size::ZERO, bounds.size()),
+        None,
+    );
+    let text = match &key {
+        keyboard::Key::Character(text) => Some(text.clone()),
+        _ => None,
+    };
+    let mut messages = Vec::new();
+    input.update(
+        tree,
+        &Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text,
+            repeat: false,
+        }),
+        Layout::new(&node),
+        mouse::Cursor::Unavailable,
+        &(),
+        &mut Shell::new(&mut messages),
+        &bounds,
+    );
+    messages.pop().unwrap_or_else(|| value.to_owned())
+}
+
+/// What the focused input tells the platform of its history.
+fn history(value: &str, tree: &mut Tree) -> (bool, bool) {
+    let mut input = TextInput::new("Search", value).on_input(|_| ());
+    tree.diff(&input as &dyn Widget<(), Theme, ()>);
+    let history = surrounding_of(&mut input, tree).unwrap().history;
+    (history.undo, history.redo)
+}
+
+fn letter(letter: &str) -> keyboard::Key {
+    keyboard::Key::Character(letter.into())
+}
+
+#[test]
+fn the_platforms_undo_and_redo_walk_through_the_fields_history() {
+    let undo = keyboard::Key::Named(key::Named::Undo);
+    let redo = keyboard::Key::Named(key::Named::Redo);
+    let mut tree = focused(&TextInput::new("Search", "Find").on_input(|_| ()), 4);
+    assert_eq!(history("Find", &mut tree), (false, false));
+    assert_eq!(press("Find", &mut tree, undo.clone()), "Find");
+
+    let typed = press("Find", &mut tree, letter("s"));
+    assert_eq!(typed, "Finds");
+    assert_eq!(history(&typed, &mut tree), (true, false));
+
+    let undone = press(&typed, &mut tree, undo);
+    assert_eq!(undone, "Find");
+    assert_eq!(history(&undone, &mut tree), (false, true));
+
+    let redone = press(&undone, &mut tree, redo);
+    assert_eq!(redone, "Finds");
+    assert_eq!(history(&redone, &mut tree), (true, false));
+}
+
+#[test]
+fn a_sent_message_does_not_come_back() {
+    let mut tree = focused(&TextInput::new("Message", "").on_input(|_| ()), 0);
+    let typed = press("", &mut tree, letter("h"));
+    assert_eq!(history(&typed, &mut tree), (true, false));
+
+    // The application sent it, and empties the field.
+    assert_eq!(history("", &mut tree), (false, false));
+    let undo = keyboard::Key::Named(key::Named::Undo);
+    assert_eq!(press("", &mut tree, undo), "");
+}
+
+#[test]
+fn an_application_that_rewrites_what_is_typed_keeps_the_history() {
+    let mut tree = focused(&TextInput::new("Name", "a").on_input(|_| ()), 1);
+    assert_eq!(press("a", &mut tree, letter("b")), "ab");
+    // Late to answer, then in capitals.
+    assert_eq!(history("a", &mut tree), (true, false));
+    assert_eq!(history("AB", &mut tree), (true, false));
+
+    // Another text altogether, such as the next item's name.
+    assert_eq!(history("Other", &mut tree), (false, false));
 }

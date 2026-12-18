@@ -118,8 +118,9 @@ fn fs_mask(input: VertexOutput) -> @location(0) vec4<f32> {
     let inside = all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0));
     let color = textureSampleLevel(u_texture, u_sampler, uv * u.params.xy, 0.0);
     let kept = select(0.0, color.a * u.params.z, inside);
-    // Outside a rounded clip, nothing is masked.
-    return vec4<f32>(0.0, 0.0, 0.0, mix(1.0, kept, inside_clip(input.position.xy)));
+    // Outside a rounded clip, nothing is masked. The pipeline erases by alpha, so this
+    // returns how much goes.
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0 - mix(1.0, kept, inside_clip(input.position.xy)));
 }
 
 // Repeats the picture all over its area.

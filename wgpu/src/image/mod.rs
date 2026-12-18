@@ -101,62 +101,65 @@ impl Pipeline {
 
         let shader = crate::shader::IMAGE.create(device, "iced_wgpu image shader");
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("iced_wgpu::image pipeline"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: mem::size_of::<Instance>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array!(
-                        // Center
-                        0 => Float32x2,
-                        // Clip bounds
-                        1 => Float32x4,
-                        // Border radius
-                        2 => Float32x4,
-                        // Tile
-                        3 => Float32x4,
-                        // Rotation
-                        4 => Float32,
-                        // Opacity
-                        5 => Float32,
-                        // Atlas position
-                        6 => Float32x2,
-                        // Atlas scale
-                        7 => Float32x2,
-                        // Layer
-                        8 => Sint32,
-                    ),
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
+        let pipeline = crate::profile::render_pipeline(
+            device,
+            &wgpu::RenderPipelineDescriptor {
+                label: Some("iced_wgpu::image pipeline"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: mem::size_of::<Instance>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &wgpu::vertex_attr_array!(
+                            // Center
+                            0 => Float32x2,
+                            // Clip bounds
+                            1 => Float32x4,
+                            // Border radius
+                            2 => Float32x4,
+                            // Tile
+                            3 => Float32x4,
+                            // Rotation
+                            4 => Float32,
+                            // Opacity
+                            5 => Float32,
+                            // Atlas position
+                            6 => Float32x2,
+                            // Atlas scale
+                            7 => Float32x2,
+                            // Layer
+                            8 => Sint32,
+                        ),
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(crate::blend::OVER),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Cw,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState {
+                    count: 1,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                multiview_mask: None,
+                cache: crate::pipeline_cache::get(device).as_ref(),
             },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Cw,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState {
-                count: 1,
-                mask: !0,
-                alpha_to_coverage_enabled: false,
-            },
-            multiview_mask: None,
-            cache: crate::pipeline_cache::get(device).as_ref(),
-        });
+        );
 
         Pipeline {
             raw: pipeline,
@@ -283,18 +286,7 @@ impl State {
                         continue;
                     }
 
-                    // Use explicit rasterize_size if provided, otherwise use display bounds.
-                    // This allows SVGs to be rasterized once at a fixed size and GPU-scaled
-                    // during animations, avoiding re-rasterization every frame.
-                    let rasterize_size = svg
-                        .rasterize_size
-                        .map(|s| {
-                            Size::new(
-                                (s.width * scale).ceil() as u32,
-                                (s.height * scale).ceil() as u32,
-                            )
-                        })
-                        .unwrap_or_else(|| Size::new(bounds.width as u32, bounds.height as u32));
+                    let rasterize_size = rasterize_size(svg, bounds, scale);
 
                     if let Some((atlas_entry, bind_group)) = cache.upload_vector(
                         device,
@@ -456,6 +448,7 @@ impl Layer {
             }
 
             render_pass.set_bind_group(1, group.atlas.as_ref(), &[]);
+            crate::profile::draw_call();
             render_pass.draw(0..6, offset..offset + group.instance_count as u32);
 
             offset += group.instance_count as u32;
@@ -709,6 +702,20 @@ fn add_instance(
     };
 
     instances.push(instance);
+}
+
+/// The size an SVG is rasterized at to draw into `bounds`, in physical pixels: the one it asks
+/// for, so that it can be scaled by the GPU while it moves, or its box.
+#[cfg(feature = "svg")]
+fn rasterize_size(svg: &crate::core::svg::Svg, bounds: Rectangle, scale: f32) -> Size<u32> {
+    svg.rasterize_size
+        .map(|size| {
+            Size::new(
+                (size.width * scale).ceil() as u32,
+                (size.height * scale).ceil() as u32,
+            )
+        })
+        .unwrap_or_else(|| Size::new(bounds.width as u32, bounds.height as u32))
 }
 
 #[cfg(test)]

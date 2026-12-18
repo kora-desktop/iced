@@ -1,5 +1,6 @@
 use crate::Buffer;
 use crate::core::Rectangle;
+use crate::engine::both;
 use crate::graphics::{Shell, color};
 use crate::quad::{self, Quad};
 
@@ -101,6 +102,7 @@ impl Pipeline {
         format: wgpu::TextureFormat,
         constants_layout: &wgpu::BindGroupLayout,
         #[cfg_attr(not(target_os = "android"), allow(unused_variables))] shell: Shell,
+        full: bool,
     ) -> Self {
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("iced_wgpu.quad.solid.pipeline"),
@@ -109,33 +111,44 @@ impl Pipeline {
         });
 
         let shader = crate::shader::QUAD_SOLID.create(device, "iced_wgpu.quad.solid.shader");
-        let plain = build(device, format, &layout, &shader, "solid_fs_plain");
-        let fill = build_with(
-            device,
-            format,
-            &layout,
-            &shader,
-            "solid_vs_split",
-            "solid_fs_fill",
-            false,
-        );
-        let fill_blended = build_with(
-            device,
-            format,
-            &layout,
-            &shader,
-            "solid_vs_split",
-            "solid_fs_fill",
-            true,
-        );
-        let edges = build_with(
-            device,
-            format,
-            &layout,
-            &shader,
-            "solid_vs_split",
-            "solid_fs_plain",
-            true,
+        // Each compiles on its own thread on Android, where a phone's driver takes up to
+        // 150 ms for one without a cache.
+        let split = |fragment, blend| {
+            build_with(
+                device,
+                format,
+                &layout,
+                &shader,
+                "solid_vs_split",
+                fragment,
+                blend,
+            )
+        };
+
+        let ((plain, full), (fill, (fill_blended, edges))) = both(
+            || {
+                both(
+                    || build(device, format, &layout, &shader, "solid_fs_plain"),
+                    || {
+                        full.then(|| {
+                            crate::debug::trace::with("quad full pipeline", || {
+                                build(device, format, &layout, &shader, "solid_fs_main")
+                            })
+                        })
+                    },
+                )
+            },
+            || {
+                both(
+                    || split("solid_fs_fill", false),
+                    || {
+                        both(
+                            || split("solid_fs_fill", true),
+                            || split("solid_fs_plain", true),
+                        )
+                    },
+                )
+            },
         );
 
         Self {
@@ -143,7 +156,7 @@ impl Pipeline {
             fill,
             fill_blended,
             edges,
-            full: Arc::default(),
+            full: Arc::new(full.map(OnceLock::from).unwrap_or_default()),
             #[cfg(target_os = "android")]
             building: Arc::default(),
             #[cfg(target_os = "android")]
@@ -220,6 +233,8 @@ impl Pipeline {
         render_pass.set_bind_group(0, constants, &[offset]);
         render_pass.set_vertex_buffer(0, instances.buffer.slice(..));
 
+        crate::profile::draw_call();
+
         render_pass.draw(0..6, range.start as u32..range.end as u32);
     }
 
@@ -251,8 +266,10 @@ impl Pipeline {
                 &self.fill_blended
             };
             render_pass.set_pipeline(fill);
+            crate::profile::draw_call();
             render_pass.draw(48..54, instances.clone());
             render_pass.set_pipeline(&self.edges);
+            crate::profile::draw_call();
             render_pass.draw(0..48, instances);
 
             start = end;
@@ -400,66 +417,69 @@ fn build_with(
         target.blend = None;
     }
 
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("iced_wgpu.quad.solid.pipeline"),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module: shader,
-            entry_point: Some(vertex),
-            buffers: &[Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<Solid>() as u64,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &wgpu::vertex_attr_array!(
-                    // Color
-                    0 => Float32x4,
-                    // Position
-                    1 => Float32x2,
-                    // Size
-                    2 => Float32x2,
-                    // Border color
-                    3 => Float32x4,
-                    // Border radius
-                    4 => Float32x4,
-                    // Border widths [top, right, bottom, left]
-                    5 => Float32x4,
-                    // Shadow color
-                    6 => Float32x4,
-                    // Shadow offset
-                    7 => Float32x2,
-                    // Shadow blur radius
-                    8 => Float32,
-                    // Shadow inset
-                    9 => Uint32,
-                    // Shadow spread radius
-                    10 => Float32,
-                    // Snap
-                    11 => Uint32,
-                    // Border only (unused by the solid pipeline)
-                    12 => Uint32,
-                    // Border dash [on, off]
-                    13 => Float32x2,
-                ),
-            })],
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
+    crate::profile::render_pipeline(
+        device,
+        &wgpu::RenderPipelineDescriptor {
+            label: Some("iced_wgpu.quad.solid.pipeline"),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some(vertex),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Solid>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array!(
+                        // Color
+                        0 => Float32x4,
+                        // Position
+                        1 => Float32x2,
+                        // Size
+                        2 => Float32x2,
+                        // Border color
+                        3 => Float32x4,
+                        // Border radius
+                        4 => Float32x4,
+                        // Border widths [top, right, bottom, left]
+                        5 => Float32x4,
+                        // Shadow color
+                        6 => Float32x4,
+                        // Shadow offset
+                        7 => Float32x2,
+                        // Shadow blur radius
+                        8 => Float32,
+                        // Shadow inset
+                        9 => Uint32,
+                        // Shadow spread radius
+                        10 => Float32,
+                        // Snap
+                        11 => Uint32,
+                        // Border only (unused by the solid pipeline)
+                        12 => Uint32,
+                        // Border dash [on, off]
+                        13 => Float32x2,
+                    ),
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some(fragment),
+                targets: &targets,
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Cw,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState {
+                count: 1,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview_mask: None,
+            cache: crate::pipeline_cache::get(device).as_ref(),
         },
-        fragment: Some(wgpu::FragmentState {
-            module: shader,
-            entry_point: Some(fragment),
-            targets: &targets,
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            front_face: wgpu::FrontFace::Cw,
-            ..Default::default()
-        },
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState {
-            count: 1,
-            mask: !0,
-            alpha_to_coverage_enabled: false,
-        },
-        multiview_mask: None,
-        cache: crate::pipeline_cache::get(device).as_ref(),
-    })
+    )
 }
