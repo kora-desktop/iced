@@ -18,6 +18,7 @@ struct Uniforms {
     source: [f32; 4],
     params: [f32; 4],
     within: [f32; 4],
+    edge: [f32; 4],
 }
 
 const COPY: f32 = 0.0;
@@ -84,31 +85,34 @@ impl Pipeline {
 
         let shader = crate::shader::FILTER.create(device, "iced_wgpu.filter.shader");
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("iced_wgpu.filter.pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
+        let pipeline = crate::profile::render_pipeline(
+            device,
+            &wgpu::RenderPipelineDescriptor {
+                label: Some("iced_wgpu.filter.pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: crate::pipeline_cache::get(device).as_ref(),
             },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: crate::pipeline_cache::get(device).as_ref(),
-        });
+        );
 
         Self {
             pipeline,
@@ -123,6 +127,8 @@ pub struct Filters<'a, 'b> {
     pub pool: &'a mut Pool,
     pub compositor: Compositor<'b>,
     pub encoder: &'a mut wgpu::CommandEncoder,
+    /// Whether the edge pixels repeat past the source, rather than nothing.
+    pub repeats: bool,
 }
 
 impl Filters<'_, '_> {
@@ -261,6 +267,7 @@ impl Filters<'_, '_> {
         let pipeline = self.compositor.engine.filter_pipeline();
         let target = self.pool.acquire(self.compositor, size, false, true);
 
+        uniforms.edge[0] = f32::from(u8::from(self.repeats));
         uniforms.source[0] = source_size.width as f32;
         uniforms.source[1] = source_size.height as f32;
         let uniforms = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -303,7 +310,9 @@ impl Filters<'_, '_> {
                 },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes: crate::profile::pass("iced_wgpu.filter.pass", target.view())
+                .as_ref()
+                .map(crate::profile::Writes::get),
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -311,6 +320,7 @@ impl Filters<'_, '_> {
         pass.set_scissor_rect(0, 0, area.width, area.height);
         pass.set_pipeline(&pipeline.pipeline);
         pass.set_bind_group(0, &bindings, &[]);
+        crate::profile::draw_call();
         pass.draw(0..3, 0..1);
         drop(pass);
 

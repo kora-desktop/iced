@@ -101,7 +101,7 @@ pub fn first_pixel(edge: f32) -> f32 {
     (edge + HAIR.copysign(edge)).trunc()
 }
 
-/// What cuts the pictures of a layer, in physical pixels.
+/// What cuts the pictures and texts of a layer, in physical pixels.
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(not(feature = "svg"), allow(dead_code))]
 pub struct LayerClip {
@@ -114,7 +114,6 @@ pub struct LayerClip {
 
 impl LayerClip {
     /// The part of the layer that is drawn.
-    #[cfg(any(feature = "image", feature = "svg"))]
     pub fn visible(&self) -> Option<Rectangle> {
         self.part.intersection(&self.bounds)
     }
@@ -270,10 +269,7 @@ impl<'a> Clip<'a> {
         radius: Radius,
         within: Rectangle,
     ) -> &tiny_skia::Mask {
-        let mut radii = <[f32; 4]>::from(radius);
-        for r in &mut radii {
-            *r = (*r).min(bounds.width / 2.0).min(bounds.height / 2.0);
-        }
+        let radii = crate::graphics::layer::fitted_radii(radius.into(), bounds.size());
         let shape = Shape::Rounded(bounds, radii, within);
         if self.held.shape == Some(shape) {
             return self.mask;

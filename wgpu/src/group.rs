@@ -7,6 +7,7 @@
 use crate::core::renderer::{Blend, Tile};
 use crate::core::{Matrix, Rectangle, Size, Transformation};
 use crate::filter::Filters;
+use crate::glass;
 use crate::graphics::Viewport;
 use crate::graphics::group::{self, Picture};
 use crate::graphics::opacity::{Region, Walk};
@@ -24,6 +25,8 @@ const GRACE: u32 = 2;
 pub struct Pool {
     free: Vec<Target>,
     in_use: u64,
+    /// The glass the frame's own pass filtered, by its place among the plans.
+    pub glass: Vec<(usize, Target)>,
 }
 
 /// A texture a group is drawn on.
@@ -71,7 +74,7 @@ impl Target {
         )
     }
 
-    fn area(&self) -> u64 {
+    pub fn area(&self) -> u64 {
         area(self.size)
     }
 }
@@ -81,13 +84,20 @@ fn area(size: Size<u32>) -> u64 {
 }
 
 impl Pool {
-    /// Starts a frame: drops the textures the last frames did not use.
-    pub fn trim(&mut self) {
-        self.in_use = 0;
+    /// Starts a frame: drops the textures the last frames did not use. What
+    /// keeps some for longer says how many pixels those `hold`.
+    pub fn trim(&mut self, hold: u64) {
+        self.in_use = hold;
         self.free.retain_mut(|target| {
             target.unused += 1;
             target.unused <= GRACE
         });
+    }
+
+    /// How many pixels the free textures hold.
+    #[cfg(all(test, feature = "css"))]
+    pub fn pixels(&self) -> u64 {
+        self.free.iter().map(Target::area).sum()
     }
 
     /// A texture that holds at least `size`, and not much more. One pixel of
@@ -175,6 +185,7 @@ pub struct Compositor<'a> {
     /// perspective, a browser smooths only that outline, on the target's
     /// pixels.
     pub outlines: &'a [Option<Rectangle>],
+    pub glass: &'a glass::State,
     pub viewport: &'a Viewport,
 }
 
@@ -202,6 +213,27 @@ pub struct Pass {
     open: Vec<Open>,
     /// The layer whose groups are open already.
     opened: Option<usize>,
+    /// The glass still to draw, the last first.
+    glass: Vec<Due>,
+    /// Whether what it filters is kept for the next frames.
+    keeps: bool,
+}
+
+/// Glass a pass has yet to draw.
+#[derive(Debug)]
+struct Due {
+    layer: usize,
+    plan: usize,
+    filtered: Filtered,
+}
+
+#[derive(Debug)]
+enum Filtered {
+    /// Not yet.
+    No,
+    /// By an earlier frame.
+    Kept,
+    Now(Target),
 }
 
 impl Pass {
@@ -212,14 +244,165 @@ impl Pass {
         base: &wgpu::TextureView,
         sampled: bool,
         viewport: &Viewport,
+        glass: &glass::State,
     ) -> Self {
+        let walk = if glass.plans().is_empty() {
+            Walk::new(regions)
+        } else {
+            let groups: Vec<_> = regions
+                .iter()
+                .filter(|region| !glass.is_glass(region))
+                .copied()
+                .collect();
+            Walk::new(&groups)
+        };
+        let due = glass.plans().iter().enumerate().rev();
         Self {
-            walk: Walk::new(regions),
+            walk,
+            glass: due
+                .map(|(index, plan)| Due {
+                    layer: plan.layer(),
+                    plan: index,
+                    filtered: if plan.is_kept() {
+                        Filtered::Kept
+                    } else {
+                        Filtered::No
+                    },
+                })
+                .collect(),
+            keeps: false,
             base: base.clone(),
             sampled,
             frame: viewport.physical_size(),
             open: Vec::new(),
             opened: None,
+        }
+    }
+
+    /// Keeps the glass it filters for the next frames.
+    pub fn keeping(mut self) -> Self {
+        self.keeps = true;
+        self
+    }
+
+    /// Whether the glass at `layer` has to see what is below it first.
+    fn looks_at(&mut self, layer: usize) -> bool {
+        // What was skipped is drawn by another pass.
+        while self.glass.last().is_some_and(|due| due.layer < layer) {
+            let _ = self.glass.pop();
+        }
+        self.glass
+            .last()
+            .is_some_and(|due| due.layer == layer && matches!(due.filtered, Filtered::No))
+    }
+
+    /// Filters what the glass at `layer` sees, and with it every later one
+    /// that will see no more than it does now.
+    fn look(
+        &mut self,
+        layer: usize,
+        pool: &mut Pool,
+        compositor: Compositor<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        if !self.looks_at(layer) {
+            return;
+        }
+        let plans = compositor.glass.plans();
+        let mut glass = std::mem::take(&mut self.glass);
+        let turn = glass.last().map(|due| plans[due.plan].turn());
+        let scale_factor = compositor.viewport.scale_factor();
+
+        for due in glass.iter_mut().rev() {
+            let plan = &plans[due.plan];
+            if !matches!(due.filtered, Filtered::No) || Some(plan.turn()) != turn {
+                continue;
+            }
+            let picture = &compositor.pictures[plan.picture()];
+            let size = physical_size(picture, scale_factor);
+            let target = pool.acquire(compositor, size, false, true);
+            let area = target.clip(size);
+            let mut pass = begin_pass(
+                encoder,
+                &target.view,
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            );
+            pass.set_scissor_rect(0, 0, area.width, area.height);
+            for (region, seen) in plan.looks() {
+                let (view, held) = match region {
+                    // A group not open yet has nothing in it, and one drawn
+                    // ahead of this pass is on its base already.
+                    Some(region) => match self.open.iter().find(|open| open.region == *region) {
+                        Some(Open {
+                            target: Some(target),
+                            fresh: false,
+                            ..
+                        }) => (&target.view, target.size),
+                        _ => continue,
+                    },
+                    None if self.sampled => (&self.base, self.frame),
+                    None => continue,
+                };
+                compositor
+                    .engine
+                    .glass_pipeline()
+                    .look(compositor, &mut pass, view, held, seen);
+            }
+            drop(pass);
+
+            let target = Filters {
+                pool,
+                compositor,
+                encoder,
+                repeats: true,
+            }
+            .run(target, size, &picture.filters, None);
+            due.filtered = Filtered::Now(target);
+        }
+        self.glass = glass;
+    }
+
+    /// Whether glass is drawn at `layer`.
+    pub fn puts_at(&self, layer: usize) -> bool {
+        self.glass.last().is_some_and(|due| due.layer <= layer)
+    }
+
+    /// Draws the glass at `layer` on the target, in `pass`.
+    pub fn put(
+        &mut self,
+        layer: usize,
+        pool: &mut Pool,
+        compositor: Compositor<'_>,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) {
+        while let Some(due) = self.glass.pop_if(|due| due.layer <= layer) {
+            let plan = &compositor.glass.plans()[due.plan];
+            let picture = &compositor.pictures[plan.picture()];
+            let source = match &due.filtered {
+                Filtered::Now(target) => Some(target),
+                Filtered::Kept => plan.kept(),
+                Filtered::No => None,
+            };
+            let size = physical_size(picture, compositor.viewport.scale_factor());
+            // One the pool had no room for is left out.
+            let source = source.filter(|source| source.clip(size) == size);
+            let scissor = plan
+                .scissor(picture, compositor.viewport)
+                .map(|scissor| self.within(scissor))
+                .filter(|scissor| scissor.width > 0 && scissor.height > 0);
+            if due.layer == layer
+                && let (Some(source), Some(scissor)) = (source, scissor)
+            {
+                let pipeline = compositor.engine.glass_pipeline();
+                pipeline.put(compositor, pass, &source.view, picture, plan, scissor);
+            }
+            if let Filtered::Now(target) = due.filtered {
+                if self.keeps {
+                    pool.glass.push((due.plan, target));
+                } else {
+                    pool.release(target);
+                }
+            }
         }
     }
 
@@ -240,6 +423,11 @@ impl Pass {
             Some(open) if open.target.is_none() => open.scissor,
             _ => scissor,
         };
+        self.within(scissor)
+    }
+
+    /// The part of `scissor` that is on the target.
+    fn within(&self, scissor: Rectangle<u32>) -> Rectangle<u32> {
         let Some(target) = self.texture() else {
             return scissor;
         };
@@ -255,13 +443,15 @@ impl Pass {
     }
 
     /// Whether a group ends by `layer`, or one starts at it.
-    pub fn changes_at(&self, layer: usize) -> bool {
+    pub fn changes_at(&mut self, layer: usize) -> bool {
         self.closes_at(layer) || self.opens_at(layer)
     }
 
-    /// Whether a group starts at `layer`.
-    pub fn opens_at(&self, layer: usize) -> bool {
-        self.opened != Some(layer) && self.walk.opening(layer).next().is_some()
+    /// Whether a group starts at `layer`, or glass that has yet to see what
+    /// is below it.
+    pub fn opens_at(&mut self, layer: usize) -> bool {
+        self.looks_at(layer)
+            || (self.opened != Some(layer) && self.walk.opening(layer).next().is_some())
     }
 
     /// Closes the innermost groups that end by `layer` and are drawn straight
@@ -287,6 +477,7 @@ impl Pass {
         };
         if self.closes_at(layer)
             || !self.opens_at(layer)
+            || self.looks_at(layer)
             || !self
                 .walk
                 .opening(layer)
@@ -322,6 +513,8 @@ impl Pass {
 
     /// Begins a render pass on the target that keeps what is already there.
     pub fn begin<'a>(&mut self, encoder: &'a mut wgpu::CommandEncoder) -> wgpu::RenderPass<'a> {
+        #[cfg(test)]
+        crate::pass_tests::resumed();
         let fresh = self
             .open
             .iter_mut()
@@ -408,6 +601,7 @@ impl Pass {
                         pool,
                         compositor,
                         encoder,
+                        repeats: false,
                     }
                     .run(
                         target,
@@ -474,6 +668,7 @@ impl Pass {
                 pool,
                 compositor,
                 encoder,
+                repeats: false,
             }
             .copy(&view, size)
         });
@@ -495,6 +690,7 @@ impl Pass {
             _ => &pipeline.over,
         });
         pass.set_bind_group(0, &bindings, &[]);
+        crate::profile::draw_call();
         pass.draw(0..6, 0..1);
         drop(pass);
 
@@ -503,8 +699,20 @@ impl Pass {
         }
     }
 
-    /// Opens the groups that start at `layer`, outermost first.
-    pub fn open(&mut self, layer: usize, pool: &mut Pool, compositor: Compositor<'_>) {
+    /// Opens the groups that start at `layer`, outermost first, and has the
+    /// glass there see what is below it.
+    pub fn open(
+        &mut self,
+        layer: usize,
+        pool: &mut Pool,
+        compositor: Compositor<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        self.open_groups(layer, pool, compositor);
+        self.look(layer, pool, compositor, encoder);
+    }
+
+    fn open_groups(&mut self, layer: usize, pool: &mut Pool, compositor: Compositor<'_>) {
         if self.opened == Some(layer) {
             return;
         }
@@ -558,7 +766,7 @@ impl Pass {
         encoder: &mut wgpu::CommandEncoder,
     ) {
         self.close(layer, pool, compositor, encoder);
-        self.open(layer, pool, compositor);
+        self.open(layer, pool, compositor, encoder);
     }
 
     /// Composites every group still open.
@@ -592,14 +800,16 @@ pub(crate) fn begin_pass<'a>(
             },
         })],
         depth_stencil_attachment: None,
-        timestamp_writes: None,
+        timestamp_writes: crate::profile::pass("iced_wgpu group pass", view)
+            .as_ref()
+            .map(crate::profile::Writes::get),
         occlusion_query_set: None,
         multiview_mask: None,
     })
 }
 
 /// The size of a picture in whole pixels.
-fn physical_size(picture: &Picture, scale_factor: f32) -> Size<u32> {
+pub fn physical_size(picture: &Picture, scale_factor: f32) -> Size<u32> {
     // The size is a whole number of pixels already, but for rounding.
     let pixels = |length: f32| (length * scale_factor - 1.0e-2).ceil().max(1.0) as u32;
 
@@ -710,31 +920,34 @@ impl Pipeline {
         let shader = crate::shader::GROUP.create(device, "iced_wgpu.group.shader");
 
         let pipeline = |vertex, fragment, blend| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("iced_wgpu.group.pipeline"),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some(vertex),
-                    buffers: &[],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+            crate::profile::render_pipeline(
+                device,
+                &wgpu::RenderPipelineDescriptor {
+                    label: Some("iced_wgpu.group.pipeline"),
+                    layout: Some(&pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some(vertex),
+                        buffers: &[],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some(fragment),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: crate::pipeline_cache::get(device).as_ref(),
                 },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some(fragment),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: crate::pipeline_cache::get(device).as_ref(),
-            })
+            )
         };
         let component = |src_factor, dst_factor| wgpu::BlendComponent {
             src_factor,
@@ -745,25 +958,15 @@ impl Pipeline {
             color: component,
             alpha: component,
         };
-        use wgpu::BlendFactor::{
-            DstAlpha, One, OneMinusDstAlpha, OneMinusSrcAlpha, SrcAlpha, Zero,
-        };
+        use wgpu::BlendFactor::{DstAlpha, One, OneMinusDstAlpha, OneMinusSrcAlpha};
         let compose = |src, dst| pipeline("vs_main", "fs_main", Some(both(component(src, dst))));
 
         Self {
-            over: pipeline(
-                "vs_main",
-                "fs_main",
-                Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-            ),
+            over: pipeline("vs_main", "fs_main", Some(crate::blend::OVER)),
             lighter: pipeline("vs_main", "fs_main", Some(both(component(One, One)))),
-            tiles: pipeline(
-                "vs_mask",
-                "fs_tiles",
-                Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-            ),
-            mask: pipeline("vs_mask", "fs_mask", Some(both(component(Zero, SrcAlpha)))),
-            destination_out: compose(Zero, OneMinusSrcAlpha),
+            tiles: pipeline("vs_mask", "fs_tiles", Some(crate::blend::OVER)),
+            mask: pipeline("vs_mask", "fs_mask", Some(crate::blend::ERASE)),
+            destination_out: pipeline("vs_main", "fs_main", Some(crate::blend::ERASE)),
             xor: compose(OneMinusDstAlpha, OneMinusSrcAlpha),
             source_atop: compose(DstAlpha, OneMinusSrcAlpha),
             destination_over: compose(OneMinusDstAlpha, One),

@@ -576,7 +576,14 @@ impl State {
 }
 
 impl Pipeline {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, shell: Shell) -> Pipeline {
+    /// The quad pipeline, with the lazy ones `ahead` names already built, all at once on
+    /// Android.
+    pub fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        shell: Shell,
+        ahead: &[String],
+    ) -> Pipeline {
         let constant_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("iced_wgpu::quad uniforms layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -594,9 +601,27 @@ impl Pipeline {
             }],
         });
 
+        let named = |name: &str| ahead.iter().any(|ahead| ahead == name);
+        let full = named(crate::pipeline_cache::QUAD_FULL);
+        let (solid, gradient) = crate::engine::both(
+            || solid::Pipeline::new(device, format, &constant_layout, shell, full),
+            || {
+                named(crate::pipeline_cache::QUAD_GRADIENT).then(|| {
+                    crate::debug::trace::with("quad gradient pipeline", || {
+                        gradient::Pipeline::new(
+                            device,
+                            format,
+                            &constant_layout,
+                            crate::shader::QUAD_GRADIENT,
+                        )
+                    })
+                })
+            },
+        );
+
         Self {
-            solid: solid::Pipeline::new(device, format, &constant_layout, shell),
-            gradient: Arc::default(),
+            solid,
+            gradient: Arc::new(gradient.map(OnceLock::from).unwrap_or_default()),
             css_gradient: css::Only::default(),
             panel: css::Only::default(),
             constant_layout,
@@ -785,6 +810,37 @@ fn area(quad: &Quad) -> Rectangle {
     at.expand(1.0)
 }
 
+/// A quad of a [`Batch`].
+#[derive(Clone, Copy)]
+enum Drawn<'a> {
+    Solid(&'a Solid),
+    Gradient(Kind, &'a Gradient),
+    Panel(&'a (Panel, bool)),
+}
+
+impl Drawn<'_> {
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Solid(a), Self::Solid(b)) => bytemuck::bytes_of(*a) == bytemuck::bytes_of(*b),
+            (Self::Gradient(kind_a, a), Self::Gradient(kind_b, b)) => {
+                kind_a == kind_b
+                    && a.gradient == b.gradient
+                    && bytemuck::bytes_of(&a.quad) == bytemuck::bytes_of(&b.quad)
+            }
+            (Self::Panel(a), Self::Panel(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    fn area(&self) -> Rectangle {
+        match self {
+            Self::Solid(solid) => area(&solid.quad),
+            Self::Gradient(_, gradient) => area(&gradient.quad),
+            Self::Panel((panel, _)) => panel.bounds.expand(1.0),
+        }
+    }
+}
+
 /// A group of [`Quad`]s rendered together.
 #[derive(Default, Debug, Clone)]
 pub struct Batch {
@@ -812,6 +868,15 @@ type Order = Vec<(Kind, usize)>;
 impl Batch {
     /// Scales the backgrounds and borders by `opacity`, as recording them
     /// inside a scaled opacity group does.
+    /// Its solids and gradients, panels counted as solids.
+    pub fn counts(&self) -> (usize, usize) {
+        (self.solids.len() + self.panel_count(), self.gradients.len())
+    }
+
+    fn panel_count(&self) -> usize {
+        self.panels.get().map_or(0, Vec::len)
+    }
+
     pub fn scale_opacity(&mut self, opacity: f32) {
         for solid in &mut self.solids {
             solid.color = solid.color.scale_alpha(opacity);
@@ -963,28 +1028,30 @@ impl Batch {
     /// Adds where the quads that differ between `previous` and `current` draw, in the
     /// layer's lengths, to `damage`.
     pub fn damage(previous: &Self, current: &Self, damage: &mut Vec<Rectangle>) {
-        if previous.order != current.order {
-            damage.extend(previous.areas().chain(current.areas()));
-            return;
-        }
+        crate::graphics::damage::changes(
+            &previous.drawn().collect::<Vec<_>>(),
+            &current.drawn().collect::<Vec<_>>(),
+            Drawn::same,
+            |drawn| damage.push(drawn.area()),
+        );
+    }
 
-        for (a, b) in previous.solids.iter().zip(&current.solids) {
-            if bytemuck::bytes_of(a) != bytemuck::bytes_of(b) {
-                damage.extend([area(&a.quad), area(&b.quad)]);
-            }
-        }
-        for (a, b) in previous.gradients.iter().zip(&current.gradients) {
-            if a.gradient != b.gradient
-                || bytemuck::bytes_of(&a.quad) != bytemuck::bytes_of(&b.quad)
-            {
-                damage.extend([area(&a.quad), area(&b.quad)]);
-            }
-        }
-        if let (Some(a), Some(b)) = (previous.panels.get(), current.panels.get()) {
-            for ((a, _), (b, _)) in a.iter().zip(b).filter(|(a, b)| a != b) {
-                damage.extend([a.bounds.expand(1.0), b.bounds.expand(1.0)]);
-            }
-        }
+    /// Each quad, in the order they are drawn.
+    fn drawn(&self) -> impl Iterator<Item = Drawn<'_>> {
+        let mut solids = self.solids.iter();
+        let mut gradients = self.gradients.iter();
+        let mut panels = self.panels.get().into_iter().flatten();
+
+        self.order
+            .iter()
+            .flat_map(|&(kind, count)| std::iter::repeat_n(kind, count))
+            .filter_map(move |kind| match kind {
+                Kind::Solid => solids.next().map(Drawn::Solid),
+                Kind::Gradient | Kind::CssGradient => gradients
+                    .next()
+                    .map(|gradient| Drawn::Gradient(kind, gradient)),
+                Kind::Panel => panels.next().map(Drawn::Panel),
+            })
     }
 
     /// Where each quad can draw, in the layer's lengths.
@@ -1156,7 +1223,7 @@ enum Kind {
 fn color_target_state(format: wgpu::TextureFormat) -> [Option<wgpu::ColorTargetState>; 1] {
     [Some(wgpu::ColorTargetState {
         format,
-        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+        blend: Some(crate::blend::OVER),
         write_mask: wgpu::ColorWrites::ALL,
     })]
 }

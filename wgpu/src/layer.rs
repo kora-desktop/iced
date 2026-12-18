@@ -34,9 +34,35 @@ pub struct Layer {
     pub cached: Option<Cached>,
     pending_meshes: Vec<Mesh>,
     pending_text: Vec<Text>,
+    /// What started this layer, for the frame profiler.
+    #[cfg(feature = "profile")]
+    pub(crate) label: Option<crate::core::profile::Label>,
 }
 
 impl Layer {
+    /// What started this layer, for the frame profiler.
+    #[inline]
+    pub(crate) fn label(&self) -> Option<crate::core::profile::Label> {
+        #[cfg(feature = "profile")]
+        {
+            self.label
+        }
+        #[cfg(not(feature = "profile"))]
+        {
+            None
+        }
+    }
+
+    /// How many primitives this layer draws, for the frame profiler.
+    pub(crate) fn primitive_count(&self) -> u32 {
+        (self.quads.len()
+            + self.overlay_quads.len()
+            + self.triangles.len()
+            + self.primitives.len()
+            + self.images.len()
+            + self.text.len()) as u32
+    }
+
     /// Around what this layer draws, in its lengths: the rectangles a browser
     /// joins into a picture's outline.
     #[cfg(feature = "css")]
@@ -527,6 +553,10 @@ impl graphics::Layer for Layer {
         self.cached = None;
         self.pending_meshes.clear();
         self.pending_text.clear();
+        #[cfg(feature = "profile")]
+        {
+            self.label = None;
+        }
     }
 
     fn set_clip_radius(&mut self, radius: core::border::Radius) {
@@ -633,6 +663,8 @@ impl Default for Layer {
             cached: None,
             pending_meshes: Vec::new(),
             pending_text: Vec::new(),
+            #[cfg(feature = "profile")]
+            label: None,
         }
     }
 }

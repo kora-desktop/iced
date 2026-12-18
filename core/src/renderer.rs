@@ -12,6 +12,7 @@ pub use group::{Group, Tile};
 pub use panel::{Line, LineStyle, Panel, Side, Style as SideStyle};
 
 use crate::image;
+use crate::input_method;
 use crate::{
     Background, Border, Color, Font, Outline, Pixels, Rectangle, Shadow, Size, Transformation,
     Vector,
@@ -106,6 +107,20 @@ pub trait Renderer {
         self.with_transformation(Transformation::translate(translation.x, translation.y), f);
     }
 
+    /// Records where the focused input is drawn, in the lengths of the current
+    /// [`Transformation`]: the input method is told the place on the screen.
+    fn place_input(&mut self, _place: input_method::Place) {}
+
+    /// Where the focused input of this frame is on the screen, if one is drawn.
+    fn input_place(&self) -> Option<input_method::Place> {
+        None
+    }
+
+    /// The boxes painted over the focused input since it was placed, on the screen.
+    fn painted_over_input(&self) -> &[Rectangle] {
+        &[]
+    }
+
     /// Starts recording a new opacity group.
     ///
     /// All primitives drawn until [`end_opacity`](Self::end_opacity) is called
@@ -142,7 +157,11 @@ pub trait Renderer {
     /// it only moves or scales evenly. Nested groups share a limited amount of
     /// memory: past it, a group is drawn without the rest of its effects.
     ///
-    /// A backdrop blur inside a group does not blur.
+    /// [`draw_backdrop_blur`](Self::draw_backdrop_blur) and
+    /// [`draw_backdrop_filter`](Self::draw_backdrop_filter) inside a group
+    /// draw nothing. [`draw_backdrop_filters`](Self::draw_backdrop_filters)
+    /// sees through the group to what is below it, up to the first
+    /// [`Group::backdrop_root`] around it.
     ///
     /// Needs the `css` feature.
     #[cfg(feature = "css")]
@@ -343,6 +362,10 @@ pub trait Renderer {
 
     /// Draws what is behind `bounds` through `filters`, in order, as CSS `backdrop-filter`
     /// does, cut to the rounded rectangle of `border_radius`.
+    ///
+    /// It is drawn in its turn: it filters all that was drawn before it, what is drawn
+    /// after it goes on top, and the layers and groups it is in cut and move it as they
+    /// do anything else.
     ///
     /// Renderers that cannot run every filter draw its first blur and its saturation.
     fn draw_backdrop_filters(
@@ -655,6 +678,17 @@ pub trait Renderer {
     ///
     /// By default, it does nothing.
     fn tick(&mut self) {}
+
+    /// Labels the layers started until [`pop_label`](Self::pop_label) with `label`, so a
+    /// profiler can say what they cost. Use [`profile::draw`](crate::profile::draw).
+    ///
+    /// By default, it does nothing.
+    fn push_label(&mut self, _label: crate::profile::Label) {}
+
+    /// Ends the label of the last [`push_label`](Self::push_label).
+    ///
+    /// By default, it does nothing.
+    fn pop_label(&mut self) {}
 }
 
 /// A polygon with four sides.

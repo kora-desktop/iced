@@ -14,6 +14,7 @@ keywords.workspace = true
 workspace = true
 
 [features]
+profile = ["iced_graphics/profile"]
 default = ["x11", "wayland"]
 image = ["iced_graphics/image"]
 svg = ["iced_graphics/svg", "resvg"]

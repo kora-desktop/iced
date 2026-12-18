@@ -31,6 +31,7 @@ mod vector;
 
 #[cfg(feature = "geometry")]
 pub mod geometry;
+mod glass;
 
 use iced_debug as debug;
 pub use iced_graphics as graphics;
@@ -153,6 +154,14 @@ impl Renderer {
         self.layers.split();
     }
 
+    /// Measures where each text draws its glyphs at `scale_factor`.
+    pub(crate) fn measure(&mut self, scale_factor: f32) {
+        self.layers.flush();
+        for layer in self.layers.as_mut_slice() {
+            layer.measure(&mut self.engine.text_cache(), scale_factor);
+        }
+    }
+
     pub fn layers(&mut self) -> &[Layer] {
         self.layers.flush();
         self.layers.as_slice()
@@ -167,7 +176,7 @@ impl Renderer {
         background_color: Color,
     ) {
         let scale_factor = viewport.scale_factor();
-        self.layers.flush();
+        self.measure(scale_factor);
         let layers = self.layers.as_slice();
         cached::rasterize(&mut self.engine, layers, scale_factor);
         draw_layers(
@@ -189,6 +198,43 @@ impl Renderer {
     pub(crate) fn trim_captures(&mut self) {
         self.cached.trim();
     }
+}
+
+/// Keeps the picture of a group with each of its layers, so damage tracking sees it change.
+#[cfg(feature = "css")]
+fn keep_picture(
+    layers: &mut [Layer],
+    region: graphics::opacity::Region,
+    picture: &graphics::group::Picture,
+) {
+    let end = region.end.min(layers.len());
+    for layer in &mut layers[region.start.min(end)..end] {
+        if let Some(pictures) = layer.pictures.get_mut() {
+            pictures.push(picture.clone());
+        }
+    }
+}
+
+/// The parts to draw for `damage`: glass is drawn again whole when something under it is,
+/// since every pixel of it can show that.
+fn with_glass(layers: &[Layer], mut damage: Vec<Rectangle>) -> Vec<Rectangle> {
+    let glass: Vec<_> = layers.iter().filter_map(Layer::glass_area).collect();
+    if glass.is_empty() {
+        return damage;
+    }
+    for part in &mut damage {
+        loop {
+            let grown = glass
+                .iter()
+                .filter(|glass| glass.intersects(&part.expand(1.0)))
+                .fold(*part, |part, glass| part.union(glass));
+            if grown == *part {
+                break;
+            }
+            *part = grown;
+        }
+    }
+    damage
 }
 
 /// Draws `layers` onto `pixels`, within `damage`.
@@ -233,6 +279,7 @@ fn draw_layers(
                     .all(|layer| warp::drawable(layer, flat))
             },
             |_| false,
+            false,
         );
         let mut direct = vec![None; pictures.len()];
         for (region, found) in groups.regions().iter().zip(found) {
@@ -349,7 +396,11 @@ fn draw_layers(
                     )
                 };
 
-                if let Some(area) = area {
+                // Glass draws nothing on a canvas of its own.
+                let glass = region
+                    .picture()
+                    .is_some_and(|at| pictures[at].glass.is_some());
+                if let Some(area) = area.filter(|_| !glass) {
                     clear(&mut canvases.get_mut(depth).pixmap.as_mut(), area);
                 }
                 open.push(OpenGroup {
@@ -431,6 +482,23 @@ fn draw_layers(
                     continue;
                 }
                 let below = open.last().map_or(damage_bounds, |group| group.damage);
+                if let Some(picture) = group.region.picture()
+                    && pictures[picture].glass.is_some()
+                {
+                    glass::draw(
+                        canvases,
+                        pixels,
+                        &mut clip_mask,
+                        &pictures[picture],
+                        &open
+                            .iter()
+                            .map(|group| group.region.picture().map(|at| &pictures[at]))
+                            .collect::<Vec<_>>(),
+                        scale_factor,
+                        below,
+                    );
+                    continue;
+                }
                 let outline = group.region.picture().and_then(|_| {
                     outline(
                         layers,
@@ -636,6 +704,12 @@ fn draw_layer(
         render_span.finish();
     }
 
+    let layer_clip = clip::LayerClip {
+        bounds: physical_bounds,
+        radius: rounded_clip.map(|radius| radius * scale_factor),
+        part: damage_bounds,
+    };
+
     if !layer.images.is_empty() {
         let render_span = debug::render(debug::Primitive::Image);
 
@@ -645,11 +719,7 @@ fn draw_layer(
                 Transformation::scale(scale_factor),
                 pixels,
                 clip,
-                &clip::LayerClip {
-                    bounds: physical_bounds,
-                    radius: rounded_clip.map(|radius| radius * scale_factor),
-                    part: damage_bounds,
-                },
+                &layer_clip,
             );
         }
 
@@ -659,18 +729,20 @@ fn draw_layer(
     if !layer.text.is_empty() {
         let render_span = debug::render(debug::Primitive::Image);
 
-        for group in &layer.text {
-            for text in group.as_slice() {
-                if matches!(text, graphics::Text::Raw { .. }) {
-                    clip_to_layer(clip);
+        for (item, group) in layer.text.iter().enumerate() {
+            let transformation = Transformation::scale(scale_factor) * group.transformation();
+
+            for (index, text) in group.as_slice().iter().enumerate() {
+                if let Some(ink) = layer.ink(item, index) {
+                    engine.draw_text(
+                        text,
+                        transformation,
+                        pixels,
+                        clip,
+                        &layer_clip,
+                        ink * scale_factor,
+                    );
                 }
-                engine.draw_text(
-                    text,
-                    Transformation::scale(scale_factor) * group.transformation(),
-                    pixels,
-                    clip,
-                    layer_bounds,
-                );
             }
         }
 
@@ -1004,6 +1076,28 @@ impl core::Renderer for Renderer {
         self.cached.blurs();
     }
 
+    #[cfg(feature = "css")]
+    fn draw_backdrop_filters(
+        &mut self,
+        bounds: Rectangle,
+        border_radius: [f32; 4],
+        filters: &[renderer::Filter],
+    ) {
+        self.cached.blurs();
+        let scale_factor = self.scale_factor.unwrap_or(1.0);
+        if let Some((region, picture)) = self.groups.draw_glass(
+            &mut self.layers,
+            bounds,
+            border_radius,
+            filters,
+            scale_factor,
+        ) {
+            keep_picture(self.layers.as_mut_slice(), region, picture);
+        }
+    }
+
+    // Without pictures to draw glass in, the filters run where its layer is drawn.
+    #[cfg(not(feature = "css"))]
     fn draw_backdrop_filters(
         &mut self,
         bounds: Rectangle,
@@ -1205,6 +1299,18 @@ impl core::Renderer for Renderer {
         self.layers.pop_transformation();
     }
 
+    fn place_input(&mut self, place: core::input_method::Place) {
+        self.layers.place_input(place);
+    }
+
+    fn input_place(&self) -> Option<core::input_method::Place> {
+        self.layers.input_place()
+    }
+
+    fn painted_over_input(&self) -> &[Rectangle] {
+        self.layers.painted_over_input()
+    }
+
     fn start_opacity(&mut self, _bounds: Rectangle, opacity: f32) {
         match self.groups.start(opacity) {
             graphics::opacity::Start::Pass => {}
@@ -1253,13 +1359,7 @@ impl core::Renderer for Renderer {
     #[cfg(feature = "css")]
     fn end_group(&mut self) {
         if let Some((region, picture)) = self.groups.end_group(&mut self.layers) {
-            let layers = self.layers.as_mut_slice();
-            let end = region.end.min(layers.len());
-            for layer in &mut layers[region.start.min(end)..end] {
-                if let Some(pictures) = layer.pictures.get_mut() {
-                    pictures.push(picture.clone());
-                }
-            }
+            keep_picture(self.layers.as_mut_slice(), region, picture);
         }
     }
 
@@ -1302,6 +1402,10 @@ impl core::Renderer for Renderer {
     }
 
     fn fill_quad(&mut self, mut quad: renderer::Quad, background: impl Into<Background>) {
+        let background = background.into();
+        if !matches!(background, Background::Color(color) if color.a == 0.0) {
+            self.layers.paint_over_input(quad.bounds);
+        }
         let in_group = self.groups.in_group();
         let in_picture = self.groups.in_composited_picture();
         // A browser lines up nothing that lands turned.
@@ -1320,7 +1424,7 @@ impl core::Renderer for Renderer {
         } else {
             quad
         };
-        layer.draw_quad(quad, background.into(), transformation);
+        layer.draw_quad(quad, background, transformation);
         #[cfg(feature = "css")]
         if self.css.get().is_some_and(|depth| *depth > 0) {
             layer.mark_css();
@@ -1343,6 +1447,7 @@ impl core::Renderer for Renderer {
 
     #[cfg(feature = "css")]
     fn fill_panel(&mut self, panel: renderer::Panel) {
+        self.layers.paint_over_input(panel.bounds);
         let scale_factor = self.scale_factor.unwrap_or(1.0);
         // A picture that may be drawn through its matrix lands its boxes then.
         let drawn_through = self.groups.in_picture() && !self.groups.in_composited_picture();
@@ -1580,6 +1685,10 @@ mod rounded_damage_tests;
 #[cfg(test)]
 #[path = "opacity_tests.rs"]
 mod opacity_tests;
+
+#[cfg(all(test, feature = "css"))]
+#[path = "rounded_group_tests.rs"]
+mod rounded_group_tests;
 
 #[cfg(test)]
 #[path = "headless_damage_tests.rs"]

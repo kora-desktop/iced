@@ -18,6 +18,8 @@ rustdoc-args = ["--cfg", "docsrs"]
 all-features = true
 
 [features]
+# Per-frame counters and reports for the frame profiler (see `profile`).
+profile = ["iced_core/profile"]
 geometry = ["lyon_path"]
 image = ["dep:image", "dep:jxl-oxide", "kamadak-exif"]
 svg = ["dep:resvg", "dep:skrifa"]

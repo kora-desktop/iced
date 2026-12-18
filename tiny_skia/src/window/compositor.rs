@@ -165,6 +165,8 @@ pub fn present(
     crate::graphics::frame_stats::set(0, acquire_start.elapsed());
     let record_start = crate::core::time::Instant::now();
 
+    renderer.measure(viewport.scale_factor());
+
     let last_frame = {
         let age = buffer.age();
 
@@ -203,6 +205,7 @@ pub fn present(
         });
 
         let damage = damage::group(damage, Rectangle::with_size(viewport.logical_size()));
+        let damage = crate::with_glass(renderer.layers(), damage);
 
         let mut pixels = tiny_skia::PixmapMut::from_bytes(
             bytemuck::cast_slice_mut(&mut buffer),
@@ -294,6 +297,7 @@ pub fn screenshot(
             && shot.scale_factor == viewport.scale_factor()
             && shot.background == background_color
     });
+    renderer.measure(viewport.scale_factor());
     let damage = match &last {
         Some(last) => damage::diff(
             &last.layers,
@@ -318,6 +322,7 @@ pub fn screenshot(
     if !damage.is_empty() {
         shot.layers = renderer.layers().to_vec();
         let damage = drawn_as(damage::group(damage, full), full);
+        let damage = crate::with_glass(renderer.layers(), damage);
         renderer.draw(
             &mut tiny_skia::PixmapMut::from_bytes(
                 bytemuck::cast_slice_mut(&mut shot.pixels),

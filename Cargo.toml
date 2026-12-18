@@ -49,6 +49,8 @@ debug = ["iced_winit/debug", "dep:iced_devtools"]
 time-travel = ["debug", "iced_devtools/time-travel"]
 # Per-frame sections in the system trace (Instruments on iOS, Perfetto on Android), for profiling builds
 frame-trace = ["iced_debug/frame-trace", "iced_winit/frame-trace"]
+# Per-element GPU and CPU time and per-frame counters, for profiling builds (see `iced_graphics::profile`)
+profile = ["iced_renderer/profile", "iced_core/profile"]
 # Enables hot reloading (very experimental!)
 hot = ["debug", "iced_debug/hot"]
 # Enables the tester developer tool for recording and playing tests (press F12)
@@ -206,18 +208,18 @@ iced_wgpu = { version = "0.15.0-dev", path = "wgpu", default-features = false }
 iced_widget = { version = "0.15.0-dev", path = "widget" }
 iced_winit = { version = "0.15.0-dev", path = "winit", default-features = false }
 
-accesskit = { git = "https://github.com/kora-desktop/accesskit", rev = "6852040552e08991e221491c07399b590c5fba89" }
-accesskit_unix = { git = "https://github.com/kora-desktop/accesskit", rev = "6852040552e08991e221491c07399b590c5fba89" }
-accesskit_android = { git = "https://github.com/kora-desktop/accesskit", rev = "6852040552e08991e221491c07399b590c5fba89", features = ["embedded-dex"] }
-accesskit_ios = { git = "https://github.com/kora-desktop/accesskit", rev = "6852040552e08991e221491c07399b590c5fba89" }
+accesskit = { git = "https://github.com/kora-desktop/accesskit", rev = "a68fae558b355dc959dd52055c63d22cb75fd861" }
+accesskit_unix = { git = "https://github.com/kora-desktop/accesskit", rev = "a68fae558b355dc959dd52055c63d22cb75fd861" }
+accesskit_android = { git = "https://github.com/kora-desktop/accesskit", rev = "a68fae558b355dc959dd52055c63d22cb75fd861", features = ["embedded-dex"] }
+accesskit_ios = { git = "https://github.com/kora-desktop/accesskit", rev = "a68fae558b355dc959dd52055c63d22cb75fd861" }
 arboard = { version = "3.6", default-features = false }
 bincode = "1.3"
 bitflags = "2.0"
 bytemuck = { version = "1.0", features = ["derive"] }
 bytes = "1.6"
 cargo-hot = { version = "0.1", package = "cargo-hot-protocol" }
-cosmic-text = { git = "https://github.com/playtron-os/cosmic-text.git", rev = "24765cbb3ba99dc001d82ee96cf773bd71bb7a22", features = ["shape-run-cache", "kern-fast-path"] }
-cryoglyph = { git = "https://github.com/playtron-os/cryoglyph.git", rev = "796d660213609be6c4ece2cf885b5186682dc606" }
+cosmic-text = { git = "https://github.com/playtron-os/cosmic-text.git", rev = "de9c0110b04a4ddf605c8d6185797f849469d393", features = ["shape-run-cache", "kern-fast-path"] }
+cryoglyph = { git = "https://github.com/playtron-os/cryoglyph.git", rev = "b906c9aa8b6b85c167ed8229eb4169d29de0c453" }
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 glam = "0.25"
 guillotiere = "0.6"
@@ -267,7 +269,7 @@ web-sys = "0.3.69"
 web-time = "1.1"
 wgpu = { git = "https://github.com/playtron-os/wgpu.git", rev = "ea00735bb0a8a79cb9ea030a9a306ee8483c2c1e", default-features = false, features = ["std", "wgsl"] }
 #winit = { path = "../winit", default-features = false, features = ["rwh_06"] }
-winit = { git = "https://github.com/playtron-os/winit.git", rev = "cad21ecc8eb13c812186ca5cb8cbbb678c213f2c", default-features = false, features = ["rwh_06"] }
+winit = { git = "https://github.com/playtron-os/winit.git", rev = "2aaa6a1323754d0a70fd77f76e7f21e589ed4706", default-features = false, features = ["rwh_06"] }
 wl-clipboard-rs = "0.9"
 
 [workspace.lints.rust]

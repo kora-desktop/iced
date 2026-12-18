@@ -52,6 +52,16 @@ pub trait Editor: Sized + Default {
         true
     }
 
+    /// Whether [`Edit::Undo`] has a change to take back.
+    fn can_undo(&self) -> bool {
+        false
+    }
+
+    /// Whether [`Edit::Redo`] has a change to bring back.
+    fn can_redo(&self) -> bool {
+        false
+    }
+
     /// Performs an [`Action`] on the [`Editor`].
     fn perform(&mut self, action: Action);
 

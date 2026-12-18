@@ -183,6 +183,16 @@ impl Cache {
         }
     }
 
+    /// Keeps the svg at `size` for another frame, as drawing it does.
+    pub fn keep(&mut self, handle: &svg::Handle, color: Option<Color>, size: Size<u32>) {
+        let id = handle.id();
+        let color = color.map(Color::into_rgba8);
+        let _ = self.svg_hits.insert(id);
+        let _ = self
+            .rasterized_hits
+            .insert((id, size.width, size.height, color));
+    }
+
     /// Load svg and upload raster data
     pub fn trim(&mut self, atlas: &mut Atlas) {
         if !self.should_trim {

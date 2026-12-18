@@ -94,10 +94,10 @@ fn each_quick_tap_places_the_caret() {
 
 #[test]
 fn a_drag_scrolls_until_the_finger_lifts() {
-    let content = Content::new();
+    let content = Content::with_text(&"line\n".repeat(40));
     let mut ui = editor(&content);
-    let from = Point::new(40.0, 20.0);
-    let to = Point::new(90.0, 60.0);
+    let from = Point::new(90.0, 60.0);
+    let to = Point::new(60.0, 20.0);
 
     let _ = ui.simulate([press(from), moved(to), lift(to)]);
     // Once lifted, a moving finger no longer scrolls.
@@ -105,7 +105,7 @@ fn a_drag_scrolls_until_the_finger_lifts() {
 
     assert_eq!(
         ui.into_messages().collect::<Vec<_>>(),
-        [Action::Scroll { lines: -1 }]
+        [Action::Scroll { lines: 1 }]
     );
 }
 
