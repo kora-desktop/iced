@@ -23,7 +23,7 @@ thread_local! {
 /// Counts the pixels of what a blur pass draws on, which a tiled GPU stores whole.
 pub(crate) fn drew_blur(size: Size<u32>) {
     BLURRED.with(|blurred| {
-        blurred.set(blurred.get() + u64::from(size.width) * u64::from(size.height))
+        blurred.set(blurred.get() + u64::from(size.width) * u64::from(size.height));
     });
 }
 

@@ -494,7 +494,8 @@ fn blur_cost_on_a_phone_frame() {
                 });
                 let stamp = |index: u32| {
                     if timed {
-                        let mut encoder = device.create_command_encoder(&Default::default());
+                        let mut encoder = device
+                            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
                         encoder.write_timestamp(&queries, index);
                         let _ = queue.submit([encoder.finish()]);
                     }
@@ -536,7 +537,8 @@ fn blur_cost_on_a_phone_frame() {
                 });
                 let mut each = start.elapsed().as_secs_f64() * 1000.0 / f64::from(frames);
                 if timed {
-                    let mut encoder = device.create_command_encoder(&Default::default());
+                    let mut encoder =
+                        device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
                     encoder.resolve_query_set(&queries, 0..2 * frames, &resolved, 0);
                     encoder.copy_buffer_to_buffer(&resolved, 0, &read, 0, 16 * u64::from(frames));
                     let _ = queue.submit([encoder.finish()]);
