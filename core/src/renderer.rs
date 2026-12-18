@@ -678,6 +678,17 @@ pub trait Renderer {
     ///
     /// By default, it does nothing.
     fn tick(&mut self) {}
+
+    /// Labels the layers started until [`pop_label`](Self::pop_label) with `label`, so a
+    /// profiler can say what they cost. Use [`profile::draw`](crate::profile::draw).
+    ///
+    /// By default, it does nothing.
+    fn push_label(&mut self, _label: crate::profile::Label) {}
+
+    /// Ends the label of the last [`push_label`](Self::push_label).
+    ///
+    /// By default, it does nothing.
+    fn pop_label(&mut self) {}
 }
 
 /// A polygon with four sides.

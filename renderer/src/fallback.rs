@@ -60,6 +60,14 @@ where
         delegate!(self, renderer, renderer.end_layer());
     }
 
+    fn push_label(&mut self, label: core::profile::Label) {
+        delegate!(self, renderer, renderer.push_label(label));
+    }
+
+    fn pop_label(&mut self) {
+        delegate!(self, renderer, renderer.pop_label());
+    }
+
     fn start_transformation(&mut self, transformation: Transformation) {
         delegate!(
             self,

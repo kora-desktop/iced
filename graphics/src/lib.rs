@@ -29,6 +29,7 @@ pub mod layer;
 pub mod mesh;
 pub mod opacity;
 pub mod panel;
+pub mod profile;
 pub mod shell;
 pub mod stretch;
 #[cfg(feature = "svg")]

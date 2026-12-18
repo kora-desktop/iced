@@ -843,6 +843,15 @@ type Order = Vec<(Kind, usize)>;
 impl Batch {
     /// Scales the backgrounds and borders by `opacity`, as recording them
     /// inside a scaled opacity group does.
+    /// Its solids and gradients, panels counted as solids.
+    pub fn counts(&self) -> (usize, usize) {
+        (self.solids.len() + self.panel_count(), self.gradients.len())
+    }
+
+    fn panel_count(&self) -> usize {
+        self.panels.get().map_or(0, Vec::len)
+    }
+
     pub fn scale_opacity(&mut self, opacity: f32) {
         for solid in &mut self.solids {
             solid.color = solid.color.scale_alpha(opacity);

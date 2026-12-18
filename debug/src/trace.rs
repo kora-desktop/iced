@@ -31,6 +31,44 @@ pub fn enabled() -> bool {
     }
 }
 
+/// Opens a section called `name` that [`end`] closes on the same thread, for spans whose
+/// start and end are apart in the code. Does nothing while no trace records the app.
+pub fn begin(name: &str) {
+    #[cfg(target_os = "android")]
+    if enabled() {
+        let name = std::ffi::CString::new(name.replace('\0', " ")).unwrap_or_default();
+        // SAFETY: a plain NDK call; the name outlives it.
+        unsafe { ffi::ATrace_beginSection(name.as_ptr()) };
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = name;
+}
+
+/// Closes the section the last [`begin`] on this thread opened.
+pub fn end() {
+    #[cfg(target_os = "android")]
+    if enabled() {
+        // SAFETY: a plain NDK call.
+        unsafe { ffi::ATrace_endSection() };
+    }
+}
+
+/// Sets the counter track `name` to `value`, as Perfetto's counters show it on Android.
+///
+/// Elsewhere it does nothing. Older Android versions without counters skip it.
+pub fn counter(name: &str, value: i64) {
+    #[cfg(target_os = "android")]
+    if enabled()
+        && let Some(set) = ffi::set_counter()
+    {
+        let name = std::ffi::CString::new(name.replace('\0', " ")).unwrap_or_default();
+        // SAFETY: the function was looked up by its NDK name; the name outlives the call.
+        unsafe { set(name.as_ptr(), value) };
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = (name, value);
+}
+
 /// Marks an instant called `name`, such as a window's first frame on screen.
 pub fn mark(name: &str) {
     #[cfg(target_os = "ios")]
@@ -118,6 +156,24 @@ mod ffi {
         pub fn ATrace_isEnabled() -> bool;
         pub fn ATrace_beginSection(name: *const c_char);
         pub fn ATrace_endSection();
+    }
+
+    unsafe extern "C" {
+        fn dlsym(handle: *mut std::ffi::c_void, symbol: *const c_char) -> *mut std::ffi::c_void;
+    }
+
+    pub type SetCounter = unsafe extern "C" fn(*const c_char, i64);
+
+    /// `ATrace_setCounter`, which Android has from API 29 on.
+    pub fn set_counter() -> Option<SetCounter> {
+        static FOUND: std::sync::OnceLock<Option<SetCounter>> = std::sync::OnceLock::new();
+        *FOUND.get_or_init(|| {
+            // SAFETY: RTLD_DEFAULT is the null handle on Android; the symbol has this type.
+            let symbol = unsafe { dlsym(std::ptr::null_mut(), c"ATrace_setCounter".as_ptr()) };
+            (!symbol.is_null()).then(|| unsafe {
+                std::mem::transmute::<*mut std::ffi::c_void, SetCounter>(symbol)
+            })
+        })
     }
 }
 
