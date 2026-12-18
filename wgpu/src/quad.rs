@@ -576,7 +576,14 @@ impl State {
 }
 
 impl Pipeline {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, shell: Shell) -> Pipeline {
+    /// The quad pipeline, with the lazy ones `ahead` names already built, all at once on
+    /// Android.
+    pub fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        shell: Shell,
+        ahead: &[String],
+    ) -> Pipeline {
         let constant_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("iced_wgpu::quad uniforms layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -594,9 +601,27 @@ impl Pipeline {
             }],
         });
 
+        let named = |name: &str| ahead.iter().any(|ahead| ahead == name);
+        let full = named(crate::pipeline_cache::QUAD_FULL);
+        let (solid, gradient) = crate::engine::both(
+            || solid::Pipeline::new(device, format, &constant_layout, shell, full),
+            || {
+                named(crate::pipeline_cache::QUAD_GRADIENT).then(|| {
+                    crate::debug::trace::with("quad gradient pipeline", || {
+                        gradient::Pipeline::new(
+                            device,
+                            format,
+                            &constant_layout,
+                            crate::shader::QUAD_GRADIENT,
+                        )
+                    })
+                })
+            },
+        );
+
         Self {
-            solid: solid::Pipeline::new(device, format, &constant_layout, shell),
-            gradient: Arc::default(),
+            solid,
+            gradient: Arc::new(gradient.map(OnceLock::from).unwrap_or_default()),
             css_gradient: css::Only::default(),
             panel: css::Only::default(),
             constant_layout,

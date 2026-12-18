@@ -1,4 +1,5 @@
-//! Compiled pipelines kept across launches, where the backend supports it (GL program binaries).
+//! Compiled pipelines kept across launches, where the backend supports it: GL program
+//! binaries, and Vulkan pipelines.
 //!
 //! Only used when the platform gives a cache directory, which Android does.
 //!
@@ -10,17 +11,147 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// The feature to request from `adapter` for a cache.
-///
-/// Only GL keeps one: the Android emulator's Vulkan crashes with a pipeline cache.
 pub fn feature(adapter: &wgpu::Adapter) -> wgpu::Features {
     if disk_cache::directory().is_some()
-        && adapter.get_info().backend == wgpu::Backend::Gl
+        && keeps_cache(adapter.get_info().backend, emulator())
         && adapter.features().contains(wgpu::Features::PIPELINE_CACHE)
     {
         wgpu::Features::PIPELINE_CACHE
     } else {
         wgpu::Features::empty()
     }
+}
+
+/// Whether pipelines on `backend` are kept. The Android emulator's Vulkan (gfxstream) crashed
+/// after an activity restart with a cache, so it keeps none.
+fn keeps_cache(backend: wgpu::Backend, emulator: bool) -> bool {
+    match backend {
+        wgpu::Backend::Gl => true,
+        wgpu::Backend::Vulkan => !emulator,
+        _ => false,
+    }
+}
+
+/// Whether this runs in the Android emulator.
+#[cfg(target_os = "android")]
+fn emulator() -> bool {
+    use std::ffi::{CStr, c_char, c_int};
+
+    #[allow(unsafe_code)]
+    unsafe extern "C" {
+        fn __system_property_get(name: *const c_char, value: *mut c_char) -> c_int;
+    }
+
+    [c"ro.boot.qemu", c"ro.kernel.qemu"].iter().any(|name| {
+        // PROP_VALUE_MAX
+        let mut value = [0 as c_char; 92];
+        // SAFETY: the name ends with a nul, and the buffer holds the longest value bionic returns.
+        #[allow(unsafe_code)]
+        let length = unsafe { __system_property_get(name.as_ptr(), value.as_mut_ptr()) };
+        // SAFETY: bionic writes a nul-terminated value, empty when the property is unset.
+        #[allow(unsafe_code)]
+        let value = unsafe { CStr::from_ptr(value.as_ptr()) };
+        length > 0 && value.to_bytes() == b"1"
+    })
+}
+
+#[cfg(not(target_os = "android"))]
+fn emulator() -> bool {
+    false
+}
+
+/// The file a cache of `info`'s adapter is kept in, for the program build `build`.
+///
+/// A driver refuses another driver's data, so each adapter and driver version has its own file;
+/// a new build of the program starts a new one, so pipelines it no longer draws with do not pile
+/// up across updates.
+fn file_name(info: &wgpu::AdapterInfo, build: u64) -> String {
+    let driver = fnv(
+        fnv(FNV_OFFSET, info.driver.as_bytes()),
+        info.driver_info.as_bytes(),
+    );
+
+    format!(
+        "{PREFIX}{:?}-{:x}-{:x}-{driver:016x}-{build:016x}.bin",
+        info.backend, info.vendor, info.device
+    )
+}
+
+const PREFIX: &str = "iced_wgpu-pipelines-";
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// FNV-1a: stable across Rust versions, unlike the standard library's hasher.
+fn fnv(hash: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(hash, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// What tells this build of the program from another: the path and file times of the library
+/// this code is in. Android installs every update in a new directory.
+#[cfg(target_os = "android")]
+fn build() -> u64 {
+    use std::ffi::{CStr, c_char, c_int, c_void};
+
+    #[repr(C)]
+    struct DlInfo {
+        fname: *const c_char,
+        fbase: *mut c_void,
+        sname: *const c_char,
+        saddr: *mut c_void,
+    }
+
+    #[allow(unsafe_code)]
+    unsafe extern "C" {
+        fn dladdr(address: *const c_void, info: *mut DlInfo) -> c_int;
+    }
+
+    let mut info = DlInfo {
+        fname: std::ptr::null(),
+        fbase: std::ptr::null_mut(),
+        sname: std::ptr::null(),
+        saddr: std::ptr::null_mut(),
+    };
+    // SAFETY: `dladdr` only writes `info`, and the address is a function of this library.
+    #[allow(unsafe_code)]
+    let found = unsafe { dladdr(build as *const c_void, &mut info) } != 0;
+    if !found || info.fname.is_null() {
+        return 0;
+    }
+    // SAFETY: the dynamic linker keeps the library's nul-terminated path while it is loaded.
+    #[allow(unsafe_code)]
+    let path = unsafe { CStr::from_ptr(info.fname) }.to_bytes();
+
+    library_build(path)
+}
+
+/// The build of the library at `path`: its path, size and time of change, when it has them.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn library_build(path: &[u8]) -> u64 {
+    let hash = fnv(FNV_OFFSET, path);
+    let Some(metadata) = std::str::from_utf8(path)
+        .ok()
+        .and_then(|path| std::fs::metadata(path).ok())
+    else {
+        return hash;
+    };
+    let changed = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |time| time.as_nanos() as u64);
+
+    fnv(
+        fnv(hash, &metadata.len().to_le_bytes()),
+        &changed.to_le_bytes(),
+    )
+}
+
+#[cfg(not(target_os = "android"))]
+fn build() -> u64 {
+    std::env::current_exe()
+        .ok()
+        .map_or(0, |path| library_build(path.as_os_str().as_encoded_bytes()))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -46,23 +177,18 @@ mod store {
         if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
             return;
         }
-        // Another driver's data is refused even with `fallback`, so each adapter has its own file.
-        let info = adapter.get_info();
-        let path = directory.join(format!(
-            "iced_wgpu-pipelines-{:?}-{:x}-{:x}.bin",
-            info.backend, info.vendor, info.device
-        ));
+        let path = directory.join(super::file_name(&adapter.get_info(), super::build()));
         let data = std::fs::read(&path).ok();
 
         // SAFETY: the data was written by `save` for this adapter, and is checked against its driver.
         #[allow(unsafe_code)]
-        let cache = unsafe {
+        let cache = crate::debug::trace::with("pipeline cache", || unsafe {
             device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
                 label: Some("iced_wgpu pipeline cache"),
                 data: data.as_deref(),
                 fallback: true,
             })
-        };
+        });
 
         if let Ok(mut current) = CACHE.lock() {
             *current = Some((device.clone(), cache, path, data.is_some()));
@@ -97,14 +223,45 @@ mod store {
                 if std::fs::read(&path).is_ok_and(|old| old == data) {
                     return;
                 }
-                // Written aside and renamed, so a launch never reads half a file.
-                let partial = path.with_extension("partial");
-                if let Err(error) =
-                    std::fs::write(&partial, &data).and_then(|()| std::fs::rename(&partial, &path))
-                {
+                if let Err(error) = write(&path, &data) {
                     log::warn!("Saving the pipeline cache: {error}");
                 }
+                remove_others(&path);
             });
+    }
+
+    /// Writes `data` to `path` aside, flushed, then renamed: a launch reads the old file or the
+    /// new one, never half of one, even after a crash or a power loss.
+    pub(super) fn write(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+        use std::io::Write as _;
+
+        let partial = path.with_extension(format!("{}.partial", std::process::id()));
+        let written = std::fs::File::create(&partial).and_then(|mut file| {
+            file.write_all(data)?;
+            file.sync_all()
+        });
+        let result = written.and_then(|()| std::fs::rename(&partial, path));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&partial);
+        }
+        result
+    }
+
+    /// Removes the caches of other builds, drivers and adapters beside `path`, and partial
+    /// writes a crash left.
+    pub(super) fn remove_others(path: &std::path::Path) {
+        let (Some(directory), Some(keep)) = (path.parent(), path.file_name()) else {
+            return;
+        };
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name != keep && name.to_string_lossy().starts_with(super::PREFIX) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
     }
 }
 
@@ -247,3 +404,86 @@ pub fn record_first_frame() {
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
 const FIRST_FRAME_FILE: &str = "iced_wgpu-first-frame.txt";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn adapter(backend: wgpu::Backend, driver_info: &str) -> wgpu::AdapterInfo {
+        wgpu::AdapterInfo {
+            vendor: 0x5143,
+            device: 0x4301_0002,
+            driver: String::from("Qualcomm Technologies Inc. Adreno Vulkan Driver"),
+            driver_info: String::from(driver_info),
+            ..wgpu::AdapterInfo::new(wgpu::DeviceType::IntegratedGpu, backend)
+        }
+    }
+
+    #[test]
+    fn vulkan_keeps_pipelines_except_in_the_emulator() {
+        assert!(keeps_cache(wgpu::Backend::Gl, false));
+        assert!(keeps_cache(wgpu::Backend::Gl, true));
+        assert!(keeps_cache(wgpu::Backend::Vulkan, false));
+        assert!(!keeps_cache(wgpu::Backend::Vulkan, true));
+        assert!(!keeps_cache(wgpu::Backend::Metal, false));
+    }
+
+    #[test]
+    fn a_new_driver_or_build_starts_a_new_file() {
+        let vulkan = adapter(wgpu::Backend::Vulkan, "Driver Build: 0762.10");
+        let name = file_name(&vulkan, 1);
+
+        assert_eq!(name, file_name(&vulkan, 1));
+        assert!(name.starts_with(PREFIX) && name.ends_with(".bin"));
+        assert_ne!(name, file_name(&vulkan, 2));
+        assert_ne!(
+            name,
+            file_name(&adapter(wgpu::Backend::Vulkan, "Driver Build: 0762.12"), 1)
+        );
+        assert_ne!(
+            name,
+            file_name(&adapter(wgpu::Backend::Gl, "Driver Build: 0762.10"), 1)
+        );
+    }
+
+    #[test]
+    fn another_library_is_another_build() {
+        assert_ne!(
+            library_build(b"/data/app/~~a==/app-b==/lib/arm64/libapp.so"),
+            library_build(b"/data/app/~~c==/app-d==/lib/arm64/libapp.so")
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_save_replaces_the_file_and_removes_other_caches() {
+        let directory = std::env::temp_dir().join(format!(
+            "iced-pipeline-cache-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&directory).expect("a scratch directory");
+        let path = directory.join(format!("{PREFIX}Vulkan-1-2-3-4.bin"));
+        let old = directory.join(format!("{PREFIX}Vulkan-1-2-3-0.bin"));
+        let other = directory.join("iced_wgpu-first-frame.txt");
+        for file in [&path, &old, &other] {
+            std::fs::write(file, b"old").expect("a file");
+        }
+
+        store::write(&path, b"new").expect("a save");
+        store::remove_others(&path);
+
+        let mut left: Vec<_> = std::fs::read_dir(&directory)
+            .expect("the directory")
+            .map(|entry| entry.expect("an entry").file_name())
+            .collect();
+        left.sort();
+        assert_eq!(std::fs::read(&path).expect("the cache"), b"new");
+        assert_eq!(
+            left,
+            [other.file_name().unwrap(), path.file_name().unwrap()]
+        );
+
+        std::fs::remove_dir_all(&directory).expect("a cleanup");
+    }
+}
