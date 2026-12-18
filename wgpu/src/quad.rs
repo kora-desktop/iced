@@ -679,7 +679,7 @@ impl Pipeline {
             .as_ref()
     }
 
-    fn panel(&self) -> Option<&panel::Pipeline> {
+    pub(crate) fn panel(&self) -> Option<&panel::Pipeline> {
         self.panel
             .get()?
             .get_or_init(|| {
