@@ -230,11 +230,13 @@ fn a_faded_list_draws_plain_when_the_fade_pipeline_is_refused() {
     };
     let faded = |renderer: &mut Renderer| {
         white(renderer);
-        renderer.with_gradient_fade(screen(), 0, 0.2, 0.8, 0.0, list);
+        renderer.with_gradient_fade(screen(), 0, 0.2, 0.8, 0.0, |renderer| {
+            renderer.with_layer(screen(), list);
+        });
     };
     let plain = |renderer: &mut Renderer| {
         white(renderer);
-        list(renderer);
+        renderer.with_layer(screen(), list);
     };
 
     let (refused, errors) = draw(Some("gradient fade pipeline"), faded);
@@ -360,7 +362,7 @@ mod css {
     /// Draws `scene` in CSS, as [`draw`] does.
     fn draw_css(refused: Option<&'static str>, scene: impl Fn(&mut Renderer)) -> (Vec<u8>, u64) {
         draw(refused, |renderer| {
-            renderer.with_css(|renderer| scene(renderer))
+            renderer.with_css(&scene);
         })
     }
 

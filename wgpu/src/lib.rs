@@ -5382,6 +5382,30 @@ impl renderer::Headless for Renderer {
     }
 }
 
+/// The average of the colors of a gradient's stops.
+fn average(gradient: &core::Gradient) -> Color {
+    let stops = match gradient {
+        core::Gradient::Linear(linear) => &linear.stops,
+        core::Gradient::Radial(radial) => &radial.stops,
+        core::Gradient::Conic(conic) => &conic.stops,
+    };
+    let (sum, count) = stops
+        .iter()
+        .flatten()
+        .fold(([0.0; 4], 0.0), |(sum, count), stop| {
+            let [r, g, b, a] = stop.color.into_linear();
+            (
+                [sum[0] + r, sum[1] + g, sum[2] + b, sum[3] + a],
+                count + 1.0,
+            )
+        });
+    if count == 0.0 {
+        return Color::TRANSPARENT;
+    }
+    let [r, g, b, a] = sum.map(|part| part / count);
+    Color::from_linear_rgba(r, g, b, a)
+}
+
 #[cfg(test)]
 mod stacked_blur_tests {
     use super::{content_for_blur_region, mark_post_blur_layers};
@@ -5423,26 +5447,3 @@ mod stacked_blur_tests {
     }
 }
 
-/// The average of the colors of a gradient's stops.
-fn average(gradient: &core::Gradient) -> Color {
-    let stops = match gradient {
-        core::Gradient::Linear(linear) => &linear.stops,
-        core::Gradient::Radial(radial) => &radial.stops,
-        core::Gradient::Conic(conic) => &conic.stops,
-    };
-    let (sum, count) = stops
-        .iter()
-        .flatten()
-        .fold(([0.0; 4], 0.0), |(sum, count), stop| {
-            let [r, g, b, a] = stop.color.into_linear();
-            (
-                [sum[0] + r, sum[1] + g, sum[2] + b, sum[3] + a],
-                count + 1.0,
-            )
-        });
-    if count == 0.0 {
-        return Color::TRANSPARENT;
-    }
-    let [r, g, b, a] = sum.map(|part| part / count);
-    Color::from_linear_rgba(r, g, b, a)
-}
