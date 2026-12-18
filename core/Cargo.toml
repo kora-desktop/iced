@@ -17,6 +17,8 @@ workspace = true
 advanced = []
 # Notes which code asked for each frame, for profiling builds (see `frame_trace`).
 frame-trace = []
+# Labels and CPU spans per element for the frame profiler (see `profile`).
+profile = []
 crisp = []
 css = []
 image = []

@@ -18,6 +18,7 @@ pub struct Engine {
     /// it cached finer than the pixels it lands on.
     pub(crate) css_exact_widths: bool,
     saved: Saved,
+    gradients: gradient::Cache,
 
     #[cfg(feature = "image")]
     pub(crate) raster_pipeline: crate::raster::Pipeline,
@@ -37,6 +38,7 @@ impl Engine {
             css_axes: None,
             css_exact_widths: false,
             saved: Saved::default(),
+            gradients: gradient::Cache::default(),
             #[cfg(feature = "image")]
             raster_pipeline: crate::raster::Pipeline::new(),
             #[cfg(feature = "svg")]
@@ -241,6 +243,7 @@ impl Engine {
                 warp,
                 clip_bounds,
                 css,
+                &mut self.gradients,
             ),
             Background::Color(_) => None,
         };
@@ -550,9 +553,10 @@ impl Engine {
                 transformation: local_transformation,
             } => {
                 let transformation = transformation * *local_transformation;
-                let Some(clip_bounds) =
-                    visible.intersection(&(*local_clip_bounds * transformation))
-                else {
+                let Some(clip_bounds) = visible.intersection(&crate::graphics::text::opened(
+                    *local_clip_bounds * transformation,
+                    ink,
+                )) else {
                     return;
                 };
 
@@ -576,9 +580,10 @@ impl Engine {
             } => {
                 let transformation = transformation * *local_transformation;
 
-                let Some(clip_bounds) =
-                    visible.intersection(&(*local_clip_bounds * transformation))
-                else {
+                let Some(clip_bounds) = visible.intersection(&crate::graphics::text::opened(
+                    *local_clip_bounds * transformation,
+                    ink,
+                )) else {
                     return;
                 };
 
@@ -608,9 +613,10 @@ impl Engine {
                 letter_spacing,
                 clip_bounds: local_clip_bounds,
             } => {
-                let Some(clip_bounds) =
-                    visible.intersection(&(*local_clip_bounds * transformation))
-                else {
+                let Some(clip_bounds) = visible.intersection(&crate::graphics::text::opened(
+                    *local_clip_bounds * transformation,
+                    ink,
+                )) else {
                     return;
                 };
 
@@ -838,6 +844,7 @@ impl Engine {
     pub fn trim(&mut self) {
         self.text_pipeline.trim_cache();
         self.saved.trim();
+        self.gradients.trim();
 
         #[cfg(feature = "image")]
         self.raster_pipeline.trim_cache();
@@ -1917,6 +1924,71 @@ mod tests {
                 "({x}, {y}): {shade}, not {expected}"
             );
         }
+    }
+
+    /// A gradient drawn again from the cache, whole or in part, between pixels
+    /// and at odd places, is the same bytes as one worked out afresh.
+    #[cfg(feature = "css")]
+    #[test]
+    fn a_gradient_from_the_cache_draws_the_same_pixels() {
+        let quad = Quad {
+            bounds: Rectangle {
+                x: 13.37,
+                y: 7.21,
+                width: 151.3,
+                height: 97.7,
+            },
+            border: Border {
+                radius: 9.5.into(),
+                ..Border::default()
+            },
+            ..Quad::default()
+        };
+        let red = Color::from_rgba(0.9, 0.2, 0.1, 0.8);
+        let background = Background::Gradient(Gradient::Conic(
+            crate::core::gradient::Conic::new(Point::new(0.3, 0.7), 0.4)
+                .add_stop(0.0, red)
+                .add_stop(0.6, Color::from_rgba(0.1, 0.3, 0.9, 0.6))
+                .add_stop(1.0, red),
+        ));
+        let transformation = Transformation::translate(3.3, 5.7) * Transformation::scale(1.37);
+        let whole = Rectangle::new(Point::ORIGIN, Size::new(320.0, 240.0));
+        let draw = |engine: &mut Engine, clip: Rectangle| {
+            let mut pixmap = tiny_skia::Pixmap::new(320, 240).unwrap();
+            let mut mask = tiny_skia::Mask::new(320, 240).unwrap();
+            adjust_clip_mask(&mut mask, clip);
+            engine.draw_quad(
+                &quad,
+                &background,
+                transformation,
+                &mut pixmap.as_mut(),
+                &mask,
+                clip,
+                false,
+                None,
+                crate::core::css::Only::new(true),
+                None,
+            );
+            engine.trim();
+            pixmap
+        };
+
+        let mut kept = Engine::new();
+        let first = draw(&mut kept, whole);
+        assert!(first.pixels().iter().any(|pixel| pixel.alpha() > 0));
+        for clip in [
+            whole,
+            Rectangle::new(Point::new(37.0, 21.0), Size::new(61.0, 43.0)),
+            Rectangle::new(Point::new(101.5, 66.25), Size::new(47.0, 31.0)),
+            Rectangle::new(Point::new(0.0, 90.0), Size::new(320.0, 17.0)),
+        ] {
+            let again = draw(&mut kept, clip);
+            assert!(
+                again.data() == draw(&mut Engine::new(), clip).data(),
+                "{clip:?}"
+            );
+        }
+        assert_eq!(kept.gradients.sampled, 1);
     }
 
     /// Border widths snap to device pixels as Chrome snaps them: a hairline is
