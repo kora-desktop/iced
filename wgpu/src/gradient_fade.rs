@@ -305,7 +305,9 @@ impl Pipeline {
                 },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: crate::profile::pass("iced_wgpu.gradient_fade.render_pass", target),
+            timestamp_writes: crate::profile::pass("iced_wgpu.gradient_fade.render_pass", target)
+                .as_ref()
+                .map(crate::profile::Writes::get),
             occlusion_query_set: None,
             multiview_mask: None,
         });
