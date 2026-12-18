@@ -181,6 +181,11 @@ impl Engine {
         self.lazy.glass(&self.device, self.format)
     }
 
+    /// Whether the driver refused the cached draw pipeline, without building it.
+    pub(crate) fn cached_draw_refused(&self) -> bool {
+        matches!(self.lazy.cached_draw.get(), Some(None))
+    }
+
     pub(crate) fn blur_pipeline(&self) -> Option<&blur::Pipeline> {
         pipeline_cache::used(pipeline_cache::BLUR);
         self.lazy.blur(&self.device, self.format)

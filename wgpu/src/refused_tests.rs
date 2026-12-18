@@ -153,3 +153,44 @@ fn a_faded_group_draws_opaque_when_compositing_is_refused() {
     // Composited, the group is half as strong.
     assert_ne!(pixel(&drawn, 20, 10), [0, 0, 255]);
 }
+
+/// A group faded out entirely stays out of sight, even with a clip of its own inside.
+#[test]
+#[ignore = "draws on a GPU"]
+fn a_faded_out_group_stays_hidden_when_compositing_is_refused() {
+    let scene = |renderer: &mut Renderer| {
+        quad(renderer, screen(), Color::WHITE, Shadow::default());
+        renderer.with_opacity(screen(), 0.0, |renderer| {
+            quad(
+                renderer,
+                Rectangle::new([0.0, 0.0].into(), Size::new(10.0, 10.0)),
+                Color::from_rgb(0.0, 0.0, 1.0),
+                Shadow::default(),
+            );
+            renderer.with_layer(screen(), |renderer| {
+                quad(
+                    renderer,
+                    Rectangle::new([20.0, 5.0].into(), Size::new(10.0, 10.0)),
+                    Color::from_rgb(1.0, 0.0, 0.0),
+                    Shadow::default(),
+                );
+            });
+        });
+        quad(
+            renderer,
+            Rectangle::new([30.0, 0.0].into(), Size::new(10.0, 10.0)),
+            Color::from_rgb(0.0, 1.0, 0.0),
+            Shadow::default(),
+        );
+    };
+
+    let (refused, errors) = draw(Some("cached draw pipeline"), scene);
+    let (drawn, _) = draw(None, scene);
+
+    assert_eq!(errors, 0);
+    assert_eq!(refused, drawn);
+    assert_eq!(pixel(&refused, 5, 5), [255, 255, 255]);
+    assert_eq!(pixel(&refused, 25, 10), [255, 255, 255]);
+    // What comes after the group still draws.
+    assert_eq!(pixel(&refused, 35, 5), [0, 255, 0]);
+}

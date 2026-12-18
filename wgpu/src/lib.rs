@@ -207,6 +207,8 @@ pub struct Renderer {
 
     /// Cached draw state for persistent offscreen texture caching
     cached_draw_state: cached_draw::State,
+    /// For each open group while groups cannot be composited, whether it is too faded to see.
+    unseen: Vec<bool>,
 
     /// Backdrop blur state
     blur_state: blur::State,
@@ -374,6 +376,7 @@ impl Renderer {
             cached_scale_state: cached_scale::State::new(),
 
             cached_draw_state: cached_draw::State::default(),
+            unseen: Vec::new(),
 
             blur_state: blur::State::new(),
             blur_cache: blur::TextureCache::new(),
@@ -4513,8 +4516,19 @@ impl core::Renderer for Renderer {
 
     fn start_opacity(&mut self, _bounds: Rectangle, opacity: f32) {
         // Without the pipeline that composites a group, it draws at full opacity: a missing
-        // fade is better than missing content.
-        let opacity = if opacity < 1.0 && self.engine.cached_draw_pipeline().is_none() {
+        // fade is better than missing content. One too faded to see is cut to nothing.
+        if opacity < 1.0 {
+            let _ = self.engine.cached_draw_pipeline();
+        }
+        let opacity = if self.engine.cached_draw_refused() {
+            let unseen = opacity < 0.5 / 255.0;
+            self.unseen.push(unseen);
+            if unseen {
+                // Every clip inside is cut to this empty one.
+                self.layers
+                    .push_clip(Rectangle::new(Point::ORIGIN, Size::ZERO));
+                self.layers.hold_clip();
+            }
             1.0
         } else {
             opacity
@@ -4531,6 +4545,10 @@ impl core::Renderer for Renderer {
     }
 
     fn end_opacity(&mut self) {
+        if self.engine.cached_draw_refused() && self.unseen.pop() == Some(true) {
+            self.layers.release_clip();
+            self.layers.pop_clip();
+        }
         match self.groups.end() {
             graphics::opacity::End::Pass => {}
             graphics::opacity::End::Split => self.layers.split_in_place(),
@@ -4578,6 +4596,7 @@ impl core::Renderer for Renderer {
         let start = if self.engine.cached_draw_pipeline().is_some() {
             self.groups.start_stretch(stretch)
         } else {
+            self.unseen.push(false);
             self.groups.start(1.0)
         };
         match start {
