@@ -85,6 +85,8 @@ mod damage_tests;
 #[cfg(test)]
 mod glass_tests;
 #[cfg(test)]
+mod gradient_tests;
+#[cfg(test)]
 mod ground_tests;
 #[cfg(test)]
 mod health_tests;

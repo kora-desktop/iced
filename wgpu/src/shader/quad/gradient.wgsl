@@ -147,6 +147,56 @@ fn random(coords: vec2<f32>) -> f32 {
     return fract(sin(dot(coords, vec2(12.9898,78.233))) * 43758.5453);
 }
 
+/// Stop `i` of eight, read with constant indices: a loop index into a local array sends every
+/// pixel through scratch memory on a phone's GPU.
+fn stop_offset(offsets: array<f32, 8>, i: i32) -> f32 {
+    switch i {
+        case 0: { return offsets[0]; }
+        case 1: { return offsets[1]; }
+        case 2: { return offsets[2]; }
+        case 3: { return offsets[3]; }
+        case 4: { return offsets[4]; }
+        case 5: { return offsets[5]; }
+        case 6: { return offsets[6]; }
+        default: { return offsets[7]; }
+    }
+}
+
+/// The colour of stop `i`, as [`stop_offset`].
+fn stop_color(colors: array<vec4<f32>, 8>, i: i32) -> vec4<f32> {
+    switch i {
+        case 0: { return colors[0]; }
+        case 1: { return colors[1]; }
+        case 2: { return colors[2]; }
+        case 3: { return colors[3]; }
+        case 4: { return colors[4]; }
+        case 5: { return colors[5]; }
+        case 6: { return colors[6]; }
+        default: { return colors[7]; }
+    }
+}
+
+/// `color`, or the blend between stops `i` and `i + 1` where `coord` lies between them.
+fn linear_segment(
+    color: vec4<f32>,
+    i: i32,
+    last_index: i32,
+    coord: f32,
+    from_offset: f32,
+    to_offset: f32,
+    from_: vec4<f32>,
+    to_: vec4<f32>
+) -> vec4<f32> {
+    if (i >= last_index || coord < from_offset || coord > to_offset) {
+        return color;
+    }
+    // Linear interpolation between stops (CSS semantics), not smoothstep —
+    // an eased factor shifts the midpoint and makes bands look uneven.
+    let range = to_offset - from_offset;
+    let factor = select(0.0, (coord - from_offset) / range, range > 0.0);
+    return interpolate_color(from_, to_, factor);
+}
+
 /// Returns the current interpolated color with a max 8-stop gradient (linear)
 fn gradient_linear(
     raw_position: vec2<f32>,
@@ -163,43 +213,32 @@ fn gradient_linear(
     let unit = normalize(v1);
     let coord_offset = dot(unit, v2) / length(v1);
 
-    //need to store these as a var to use dynamic indexing in a loop
-    //this is already added to wgsl spec but not in wgpu yet
-    var colors_arr = colors;
-    var offsets_arr = offsets;
-
     var color: vec4<f32>;
 
     let noise_granularity: f32 = 0.3/255.0;
 
-    for (var i: i32 = 0; i < last_index; i++) {
-        let curr_offset = offsets_arr[i];
-        let next_offset = offsets_arr[i+1];
+    if (last_index > 0) {
+        // The last segment that holds the point wins, as stops may coincide.
+        color = linear_segment(color, 0, last_index, coord_offset, offsets[0], offsets[1], colors[0], colors[1]);
+        color = linear_segment(color, 1, last_index, coord_offset, offsets[1], offsets[2], colors[1], colors[2]);
+        color = linear_segment(color, 2, last_index, coord_offset, offsets[2], offsets[3], colors[2], colors[3]);
+        color = linear_segment(color, 3, last_index, coord_offset, offsets[3], offsets[4], colors[3], colors[4]);
+        color = linear_segment(color, 4, last_index, coord_offset, offsets[4], offsets[5], colors[4], colors[5]);
+        color = linear_segment(color, 5, last_index, coord_offset, offsets[5], offsets[6], colors[5], colors[6]);
+        color = linear_segment(color, 6, last_index, coord_offset, offsets[6], offsets[7], colors[6], colors[7]);
 
-        if (coord_offset <= offsets_arr[0]) {
-            color = colors_arr[0];
+        if (coord_offset <= offsets[0]) {
+            color = colors[0];
         }
 
-        if (curr_offset <= coord_offset && coord_offset <= next_offset) {
-            let from_ = colors_arr[i];
-            let to_ = colors_arr[i+1];
-            // Linear interpolation between stops (CSS semantics), not smoothstep —
-            // an eased factor shifts the midpoint and makes bands look uneven.
-            let range = next_offset - curr_offset;
-            let factor = select(0.0, (coord_offset - curr_offset) / range, range > 0.0);
-
-            color = interpolate_color(from_, to_, factor);
-        }
-
-        if (coord_offset >= offsets_arr[last_index]) {
-            color = colors_arr[last_index];
+        if (coord_offset >= stop_offset(offsets, last_index)) {
+            color = stop_color(colors, last_index);
         }
     }
 
     return color + mix(-noise_granularity, noise_granularity, random(raw_position));
 }
 
-/// Returns the current interpolated color with a max 8-stop radial gradient
 fn gradient_radial(
     raw_position: vec2<f32>,
     center: vec2<f32>,
@@ -346,13 +385,16 @@ fn gradient_fragment(input: GradientVertexOutput) -> vec4<f32> {
     );
 
     //TODO could just pass this in to the shader but is probably more performant to just check it here
+    // The first unused stop lies past 1.0; read with constant indices, as `stop_offset`.
     var last_index = 7;
-    for (var i: i32 = 0; i <= 7; i++) {
-        if (offsets[i] > 1.0) {
-            last_index = i - 1;
-            break;
-        }
-    }
+    if (offsets[7] > 1.0) { last_index = 6; }
+    if (offsets[6] > 1.0) { last_index = 5; }
+    if (offsets[5] > 1.0) { last_index = 4; }
+    if (offsets[4] > 1.0) { last_index = 3; }
+    if (offsets[3] > 1.0) { last_index = 2; }
+    if (offsets[2] > 1.0) { last_index = 1; }
+    if (offsets[1] > 1.0) { last_index = 0; }
+    if (offsets[0] > 1.0) { last_index = -1; }
 
     var mixed_color: vec4<f32>;
 
