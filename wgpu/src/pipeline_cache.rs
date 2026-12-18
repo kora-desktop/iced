@@ -60,6 +60,7 @@ fn emulator() -> bool {
     false
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// The file a cache of `info`'s adapter is kept in, for the program build `build`.
 ///
 /// A driver refuses another driver's data, so each adapter and driver version has its own file;
@@ -77,9 +78,12 @@ fn file_name(info: &wgpu::AdapterInfo, build: u64) -> String {
     )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 const PREFIX: &str = "iced_wgpu-pipelines-";
+#[cfg(not(target_arch = "wasm32"))]
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 
+#[cfg(not(target_arch = "wasm32"))]
 /// FNV-1a: stable across Rust versions, unlike the standard library's hasher.
 fn fnv(hash: u64, bytes: &[u8]) -> u64 {
     bytes.iter().fold(hash, |hash, byte| {
@@ -126,6 +130,7 @@ fn build() -> u64 {
 }
 
 /// The build of the library at `path`: its path, size and time of change, when it has them.
+#[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn library_build(path: &[u8]) -> u64 {
     let hash = fnv(FNV_OFFSET, path);
@@ -147,7 +152,7 @@ fn library_build(path: &[u8]) -> u64 {
     )
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 fn build() -> u64 {
     std::env::current_exe()
         .ok()
@@ -161,7 +166,7 @@ pub use store::{get, open, save};
 mod store {
     use super::disk_cache;
 
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
     /// The device, its cache, the file it is saved to, and whether that file was read.
@@ -170,7 +175,7 @@ mod store {
     static SAVING: Mutex<()> = Mutex::new(());
 
     /// Loads the cache of `device` from disk, or starts an empty one.
-    pub fn open(adapter: &wgpu::Adapter, device: &wgpu::Device) {
+    pub async fn open(adapter: &wgpu::Adapter, device: &wgpu::Device) {
         let Some(directory) = disk_cache::directory() else {
             return;
         };
@@ -178,21 +183,47 @@ mod store {
             return;
         }
         let path = directory.join(super::file_name(&adapter.get_info(), super::build()));
-        let data = std::fs::read(&path).ok();
-
-        // SAFETY: the data was written by `save` for this adapter, and is checked against its driver.
-        #[allow(unsafe_code)]
-        let cache = crate::debug::trace::with("pipeline cache", || unsafe {
-            device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
-                label: Some("iced_wgpu pipeline cache"),
-                data: data.as_deref(),
-                fallback: true,
-            })
-        });
+        let (cache, read) = load(device, &path).await;
 
         if let Ok(mut current) = CACHE.lock() {
-            *current = Some((device.clone(), cache, path, data.is_some()));
+            *current = Some((device.clone(), cache, path, read));
         }
+    }
+
+    /// The cache saved at `path`, and whether it was read. wgpu refuses data whose header names
+    /// another adapter even with `fallback`; such a file is deleted and the cache starts empty.
+    pub(super) async fn load(device: &wgpu::Device, path: &Path) -> (wgpu::PipelineCache, bool) {
+        if let Ok(data) = std::fs::read(path) {
+            let scopes = [wgpu::ErrorFilter::Validation, wgpu::ErrorFilter::Internal]
+                .map(|filter| device.push_error_scope(filter));
+            let cache = create(device, Some(&data));
+            let mut refused = false;
+            for scope in scopes.into_iter().rev() {
+                refused |= scope.pop().await.is_some();
+            }
+            if !refused {
+                return (cache, true);
+            }
+            log::warn!(
+                "Dropping a pipeline cache this device refused: {}",
+                path.display()
+            );
+            let _ = std::fs::remove_file(path);
+        }
+        (create(device, None), false)
+    }
+
+    fn create(device: &wgpu::Device, data: Option<&[u8]>) -> wgpu::PipelineCache {
+        // SAFETY: the data was written by `save` for this device's adapter, and is checked against
+        // its driver; wgpu checks the header, and refused data is dropped by `load`.
+        #[allow(unsafe_code)]
+        crate::debug::trace::with("pipeline cache", || unsafe {
+            device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                label: Some("iced_wgpu pipeline cache"),
+                data,
+                fallback: true,
+            })
+        })
     }
 
     /// The cache for pipelines of `device`.
@@ -272,7 +303,7 @@ pub use stub::{get, open, save};
 #[cfg(target_arch = "wasm32")]
 mod stub {
     /// Does nothing: [`feature`](super::feature) asks for no cache here.
-    pub fn open(_adapter: &wgpu::Adapter, _device: &wgpu::Device) {}
+    pub async fn open(_adapter: &wgpu::Adapter, _device: &wgpu::Device) {}
 
     /// There is no cache.
     pub fn get(_device: &wgpu::Device) -> Option<wgpu::PipelineCache> {
@@ -483,6 +514,52 @@ mod tests {
             left,
             [other.file_name().unwrap(), path.file_name().unwrap()]
         );
+
+        std::fs::remove_dir_all(&directory).expect("a cleanup");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn a_cache_another_adapter_wrote_is_dropped() {
+        use futures::executor::block_on;
+
+        let instance = wgpu::Instance::default();
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .expect("a GPU adapter");
+        assert!(
+            adapter.features().contains(wgpu::Features::PIPELINE_CACHE),
+            "{:?} keeps no pipeline cache",
+            adapter.get_info().backend
+        );
+        let (device, _queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::PIPELINE_CACHE,
+            ..Default::default()
+        }))
+        .expect("a device");
+
+        let directory = std::env::temp_dir().join(format!(
+            "iced-pipeline-cache-gpu-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&directory).expect("a scratch directory");
+        let path = directory.join(format!("{PREFIX}test.bin"));
+
+        let (cache, read) = block_on(store::load(&device, &path));
+        assert!(!read);
+        let mut data = cache.get_data().expect("the data of an empty cache");
+        // Bytes 17 to 31 of wgpu's header: the adapter's key, here another adapter's.
+        for byte in &mut data[17..32] {
+            *byte ^= 0xff;
+        }
+        std::fs::write(&path, &data).expect("a cache file");
+
+        let (cache, read) = block_on(store::load(&device, &path));
+
+        assert!(!read, "another adapter's cache was used");
+        assert!(!path.exists(), "the refused file was kept");
+        assert!(cache.get_data().is_some());
 
         std::fs::remove_dir_all(&directory).expect("a cleanup");
     }

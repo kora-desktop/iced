@@ -85,7 +85,7 @@ impl Engine {
         let early = || {
             let (lazy, device) = (&lazy, &device);
             std::thread::scope(|scope| {
-                for name in &first_frame {
+                for name in first_frame.iter().filter(|name| Lazy::builds(name)) {
                     let _ = scope.spawn(move || {
                         pipeline_cache::ahead(|| lazy.build(name, device, format));
                     });
@@ -400,6 +400,21 @@ impl Lazy {
         build(&self.glass, "glass pipeline", device, || {
             glass::Pipeline::new(device, format)
         })
+    }
+
+    /// Whether [`build`](Self::build) builds the pipeline a launch recorded as `name`.
+    #[cfg(target_os = "android")]
+    fn builds(name: &str) -> bool {
+        match name {
+            pipeline_cache::GRADIENT_FADE
+            | pipeline_cache::CACHED_SCALE
+            | pipeline_cache::CACHED_DRAW
+            | pipeline_cache::BLUR => true,
+            pipeline_cache::FILTER | pipeline_cache::GROUP | pipeline_cache::GLASS => {
+                crate::core::css::ENABLED
+            }
+            _ => false,
+        }
     }
 
     /// Builds the pipeline a launch recorded as `name`, if it is one of these.
