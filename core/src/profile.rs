@@ -131,6 +131,7 @@ mod imp {
     /// The profiler's setting `name`, such as `ICED_PROFILE`: the variable, or on Android, where
     /// apps get no variables, the system property `debug.iced.profile` (set with `adb shell
     /// setprop debug.iced.profile 1`).
+    #[cfg_attr(target_os = "android", allow(unsafe_code))]
     pub fn setting(name: &str) -> Option<String> {
         if let Some(value) = std::env::var_os(name) {
             return Some(value.to_string_lossy().into_owned());
