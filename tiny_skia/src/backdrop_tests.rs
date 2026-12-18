@@ -299,7 +299,15 @@ fn sibling_and_nested_filters_keep_the_recorded_order_even_after_layer_merging()
     let parent = filter(rect(8.0, 4.0, 48.0, 40.0));
     tested.draw_backdrop_filter(parent);
     tested.start_post_blur_layer(parent.bounds);
-    draw(&mut reference.as_mut(), &parent, 1.0, 1.0, bounds, &mask);
+    draw(
+        &mut reference.as_mut(),
+        &parent,
+        &[],
+        1.0,
+        1.0,
+        bounds,
+        &mask,
+    );
     let green = Color::from_rgb(0.0, 1.0, 0.0);
     let green_bounds = rect(12.0, 10.0, 40.0, 28.0);
     quad(&mut tested, green_bounds, green);
@@ -311,7 +319,15 @@ fn sibling_and_nested_filters_keep_the_recorded_order_even_after_layer_merging()
     };
     tested.draw_backdrop_filter(nested);
     tested.start_post_blur_layer(nested.bounds);
-    draw(&mut reference.as_mut(), &nested, 1.0, 1.0, bounds, &mask);
+    draw(
+        &mut reference.as_mut(),
+        &nested,
+        &[],
+        1.0,
+        1.0,
+        bounds,
+        &mask,
+    );
     let red = Color::from_rgb(1.0, 0.0, 0.0);
     let red_bounds = rect(24.0, 14.0, 8.0, 8.0);
     quad(&mut tested, red_bounds, red);
@@ -329,7 +345,15 @@ fn sibling_and_nested_filters_keep_the_recorded_order_even_after_layer_merging()
     };
     tested.draw_backdrop_filter(sibling);
     tested.start_post_blur_layer(sibling.bounds);
-    draw(&mut reference.as_mut(), &sibling, 1.0, 1.0, bounds, &mask);
+    draw(
+        &mut reference.as_mut(),
+        &sibling,
+        &[],
+        1.0,
+        1.0,
+        bounds,
+        &mask,
+    );
     let yellow = Color::from_rgb(1.0, 1.0, 0.0);
     let yellow_bounds = rect(44.0, 12.0, 8.0, 8.0);
     quad(&mut tested, yellow_bounds, yellow);
@@ -452,4 +476,114 @@ fn box_passes_match_direct_sampling_even_beyond_image_edges() {
         output, constant,
         "cost is bounded by pixels, even for enormous radii"
     );
+}
+
+#[test]
+fn backdrop_filters_run_each_filter_on_what_is_behind() {
+    use crate::core::renderer::Filter;
+    let mut tested = renderer(32.0, 16.0);
+    quad(
+        &mut tested,
+        rect(0.0, 0.0, 32.0, 16.0),
+        Color::from_rgb(1.0, 0.0, 0.0),
+    );
+    tested.draw_backdrop_filters(
+        rect(16.0, 0.0, 16.0, 16.0),
+        [0.0; 4],
+        &[
+            Filter::Brightness(0.5),
+            Filter::HueRotate(crate::core::Radians(0.0)),
+        ],
+    );
+    let pixels = render(&mut tested, 32, 16, 1.0);
+    assert_eq!(
+        rgba(&pixels, 4, 8),
+        [255, 0, 0, 255],
+        "outside is as it was"
+    );
+    let [r, g, b, a] = rgba(&pixels, 24, 8);
+    assert!(
+        r.abs_diff(128) <= 1 && g == 0 && b == 0 && a == 255,
+        "{r} {g} {b} {a}"
+    );
+}
+
+#[test]
+fn a_backdrop_blur_repeats_the_edge_of_what_is_behind() {
+    use crate::core::renderer::Filter;
+    let mut tested = renderer(32.0, 32.0);
+    quad(&mut tested, rect(0.0, 0.0, 32.0, 32.0), Color::WHITE);
+    quad(&mut tested, rect(8.0, 8.0, 16.0, 16.0), Color::BLACK);
+    tested.draw_backdrop_filters(rect(8.0, 8.0, 16.0, 16.0), [0.0; 4], &[Filter::Blur(4.0)]);
+    let pixels = render(&mut tested, 64, 64, 2.0);
+    // Black all over the region: the white around it is not part of its backdrop.
+    assert_eq!(rgba(&pixels, 16, 16), [0, 0, 0, 255]);
+    assert_eq!(rgba(&pixels, 47, 47), [0, 0, 0, 255]);
+    assert_eq!(rgba(&pixels, 4, 4), [255, 255, 255, 255]);
+}
+
+/// Two pieces of glass, one that overlaps the other and one apart, over a mark at `mark`.
+#[cfg(feature = "css")]
+fn glasses(renderer: &mut Renderer, mark: Rectangle) {
+    use crate::core::renderer::Filter;
+    renderer.reset(rect(0.0, 0.0, 96.0, 48.0));
+    renderer.with_css(|renderer| {
+        stripes(renderer, 96, 48, 0);
+        quad(renderer, mark, Color::from_rgb(1.0, 0.0, 0.0));
+        for glass in [
+            rect(4.0, 4.0, 30.0, 30.0),
+            rect(24.0, 20.0, 24.0, 24.0),
+            rect(64.0, 8.0, 24.0, 24.0),
+        ] {
+            renderer.draw_backdrop_filters(glass, [6.0; 4], &[Filter::Blur(4.0)]);
+            quad(
+                renderer,
+                rect(glass.x + 8.0, glass.y + 8.0, 4.0, 4.0),
+                Color::BLACK,
+            );
+        }
+    });
+}
+
+#[cfg(feature = "css")]
+#[test]
+fn a_partial_redraw_of_glass_is_the_whole_one() {
+    let screen = rect(0.0, 0.0, 96.0, 48.0);
+    let apart = rect(64.0, 8.0, 24.0, 24.0);
+    let marks = [
+        (rect(6.0, 6.0, 4.0, 4.0), false),
+        (rect(8.0, 10.0, 4.0, 4.0), false),
+        (rect(40.0, 36.0, 4.0, 4.0), false),
+        (rect(52.0, 2.0, 4.0, 4.0), false),
+        (rect(70.0, 12.0, 4.0, 4.0), true),
+        (rect(76.0, 20.0, 4.0, 4.0), true),
+    ];
+    let mut tested = renderer(96.0, 48.0);
+    glasses(&mut tested, marks[0].0);
+    let mut reused = render(&mut tested, 96, 48, 1.0);
+    let mut under_apart = marks[0].1;
+    for (mark, under) in marks {
+        let previous = tested.layers().to_vec();
+        glasses(&mut tested, mark);
+        let damage = crate::graphics::damage::diff(
+            &previous,
+            tested.layers(),
+            |layer| vec![layer.drawn_area()],
+            crate::Layer::damage,
+        );
+        let damage = crate::graphics::damage::group(damage, screen);
+        let damage = crate::with_glass(tested.layers(), damage);
+        if !under && !under_apart {
+            assert!(
+                !damage.iter().any(|part| part.intersects(&apart)),
+                "{mark:?} is not under the glass apart: {damage:?}"
+            );
+        }
+        under_apart = under;
+        if !damage.is_empty() {
+            frame(&mut tested, &mut reused, 1.0, &damage);
+        }
+        let expected = render(&mut tested, 96, 48, 1.0);
+        assert_eq!(reused.data(), expected.data(), "{mark:?}");
+    }
 }

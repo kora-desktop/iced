@@ -1,4 +1,4 @@
-use crate::Point;
+use crate::{Point, Vector};
 
 use super::Button;
 
@@ -22,6 +22,13 @@ pub enum Event {
         position: Point,
     },
 
+    /// The mouse moved by `delta` while the window holds the pointer lock, which keeps the
+    /// cursor still: raw motion, in physical pixels, as a browser's `movementX` and `movementY`.
+    Movement {
+        /// How far the mouse moved.
+        delta: Vector,
+    },
+
     /// A mouse button was pressed.
     ButtonPressed(Button),
 
@@ -33,6 +40,15 @@ pub enum Event {
         /// The scroll movement.
         delta: ScrollDelta,
     },
+
+    /// A touchpad began to scroll; the [`Event::WheelScrolled`] that follow are one
+    /// gesture.
+    ///
+    /// Only Wayland and macOS tell. A wheel or a pointing stick never does.
+    ScrollStarted,
+
+    /// The touchpad's scroll is over, its momentum included.
+    ScrollEnded,
 }
 
 /// A scroll movement.

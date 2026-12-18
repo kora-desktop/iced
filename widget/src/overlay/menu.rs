@@ -47,6 +47,8 @@ where
     render_icon: Option<&'a dyn Fn(&T, &mut Renderer, Rectangle, &Rectangle)>,
     icon_size: f32,
     keyboard: bool,
+    headers: &'a [(usize, String)],
+    header_font: Option<Renderer::Font>,
 }
 
 impl<'a, 'b, T, Message, Theme, Renderer> Menu<'a, 'b, T, Message, Theme, Renderer>
@@ -89,7 +91,22 @@ where
             render_icon: None,
             icon_size: 0.0,
             keyboard: false,
+            headers: &[],
+            header_font: None,
         }
+    }
+
+    /// Shows a header row before the option at each index, in order, as `<optgroup>`
+    /// labels a browser's list. A header cannot be hovered or chosen.
+    pub fn headers(mut self, headers: &'a [(usize, String)]) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    /// Sets the font of the header rows, which is the options' font otherwise.
+    pub fn header_font(mut self, font: impl Into<Renderer::Font>) -> Self {
+        self.header_font = Some(font.into());
+        self
     }
 
     /// Sets the width of the [`Menu`].
@@ -261,6 +278,7 @@ where
     hovered_option: &'a Cell<Option<usize>>,
     /// Set when the hovered option must be scrolled into view.
     reveal: &'a Cell<bool>,
+    headers: &'a [(usize, String)],
     row: Row,
     width: f32,
     container_padding: Padding,
@@ -307,6 +325,8 @@ where
             render_icon,
             icon_size,
             keyboard,
+            headers,
+            header_font,
         } = menu;
 
         let State {
@@ -341,6 +361,8 @@ where
             class,
             render_icon,
             icon_size,
+            headers,
+            header_font,
         })
         .height(menu_height);
 
@@ -354,6 +376,7 @@ where
             list,
             hovered_option,
             reveal,
+            headers,
             row,
             width,
             container_padding,
@@ -378,7 +401,7 @@ where
             return;
         };
         let height = self.row.height(renderer);
-        let top = height * index as f32;
+        let top = height * row_of(self.headers, index) as f32;
 
         self.list.operate(
             self.tree,
@@ -406,6 +429,35 @@ impl Row {
 
         f32::from(self.line_height.to_absolute(text_size)) + self.padding.y()
     }
+}
+
+/// What a row of a [`Menu`] shows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Entry<'a> {
+    Header(&'a str),
+    Option(usize),
+}
+
+/// The row of the option at `index`, below the headers before it.
+fn row_of(headers: &[(usize, String)], index: usize) -> usize {
+    index + headers.iter().take_while(|(at, _)| *at <= index).count()
+}
+
+/// What the row at `row` of a list of `options` shows.
+fn entry(headers: &[(usize, String)], options: usize, row: usize) -> Option<Entry<'_>> {
+    let mut above = 0;
+    for (at, label) in headers {
+        let header = at + above;
+        if header == row {
+            return Some(Entry::Header(label));
+        }
+        if header > row {
+            break;
+        }
+        above += 1;
+    }
+    let index = row - above;
+    (index < options).then_some(Entry::Option(index))
 }
 
 /// Scrolls the list's scrollable so the rows from `top` to `bottom` (offsets
@@ -652,6 +704,31 @@ where
     class: &'a <Theme as Catalog>::Class<'b>,
     render_icon: Option<&'a dyn Fn(&T, &mut Renderer, Rectangle, &Rectangle)>,
     icon_size: f32,
+    headers: &'a [(usize, String)],
+    header_font: Option<Renderer::Font>,
+}
+
+impl<T, Message, Theme, Renderer> List<'_, '_, T, Message, Theme, Renderer>
+where
+    Theme: Catalog,
+    Renderer: text::Renderer,
+{
+    /// The rows: each option, and each header.
+    fn rows(&self) -> usize {
+        self.options.len() + self.headers.len()
+    }
+
+    /// The option at `y` below the list's top, if one is there rather than a header.
+    fn option_at(&self, y: f32, option_height: f32) -> Option<usize> {
+        match entry(
+            self.headers,
+            self.options.len(),
+            (y / option_height) as usize,
+        )? {
+            Entry::Option(index) => Some(index),
+            Entry::Header(_) => None,
+        }
+    }
 }
 
 struct ListState {
@@ -695,7 +772,7 @@ where
         let size = {
             let intrinsic = Size::new(
                 0.0,
-                (f32::from(text_line_height) + self.padding.y()) * self.options.len() as f32,
+                (f32::from(text_line_height) + self.padding.y()) * self.rows() as f32,
             );
 
             limits.resolve(Length::Fill, Length::Shrink, intrinsic)
@@ -716,15 +793,21 @@ where
         let text_size = self.text_size.unwrap_or_else(|| renderer.default_size());
         let option_height = f32::from(self.line_height.to_absolute(text_size)) + self.padding.y();
 
-        for (i, option) in self.options.iter().enumerate() {
-            let row = Rectangle {
+        for row in 0..self.rows() {
+            let area = Rectangle {
                 x: bounds.x,
-                y: bounds.y + option_height * i as f32,
+                y: bounds.y + option_height * row as f32,
                 width: bounds.width,
                 height: option_height,
             };
 
-            operation.text(None, row, &(self.to_string)(option));
+            match entry(self.headers, self.options.len(), row) {
+                Some(Entry::Option(index)) => {
+                    operation.text(None, area, &(self.to_string)(&self.options[index]));
+                }
+                Some(Entry::Header(label)) => operation.text(None, area, label),
+                None => {}
+            }
         }
     }
 
@@ -755,10 +838,10 @@ where
                     let option_height =
                         f32::from(self.line_height.to_absolute(text_size)) + self.padding.y();
 
-                    let new_hovered_option = (cursor_position.y / option_height) as usize;
+                    let new_hovered_option = self.option_at(cursor_position.y, option_height);
 
-                    if self.hovered_option.get() != Some(new_hovered_option)
-                        && let Some(option) = self.options.get(new_hovered_option)
+                    if self.hovered_option.get() != new_hovered_option
+                        && let Some(option) = new_hovered_option.and_then(|i| self.options.get(i))
                     {
                         if let Some(on_option_hovered) = self.on_option_hovered {
                             shell.publish(on_option_hovered(option.clone()));
@@ -767,7 +850,7 @@ where
                         shell.request_redraw();
                     }
 
-                    self.hovered_option.set(Some(new_hovered_option));
+                    self.hovered_option.set(new_hovered_option);
                 }
             }
             Event::Touch(touch::Event::FingerPressed { .. }) => {
@@ -778,7 +861,7 @@ where
                         f32::from(self.line_height.to_absolute(text_size)) + self.padding.y();
 
                     self.hovered_option
-                        .set(Some((cursor_position.y / option_height) as usize));
+                        .set(self.option_at(cursor_position.y, option_height));
 
                     if let Some(index) = self.hovered_option.get()
                         && let Some(option) = self.options.get(index)
@@ -888,24 +971,51 @@ where
         let start = (offset / option_height) as usize;
         let end = ((offset + viewport.height) / option_height).ceil() as usize;
 
-        let visible_options = &self.options[start..end.min(self.options.len())];
-
         let icon_offset = if self.render_icon.is_some() && self.icon_size > 0.0 {
             self.icon_size + ICON_TEXT_GAP
         } else {
             0.0
         };
 
-        for (i, option) in visible_options.iter().enumerate() {
-            let i = start + i;
-            let is_selected = self.hovered_option.get() == Some(i);
-
+        for row in start..end.min(self.rows()) {
             let bounds = Rectangle {
                 x: bounds.x,
-                y: bounds.y + (option_height * i as f32),
+                y: bounds.y + (option_height * row as f32),
                 width: bounds.width,
                 height: option_height,
             };
+
+            let i = match entry(self.headers, self.options.len(), row) {
+                Some(Entry::Option(i)) => i,
+                Some(Entry::Header(label)) => {
+                    renderer.fill_text(
+                        Text {
+                            content: label.to_owned(),
+                            bounds: Size::new(bounds.width - self.padding.x(), bounds.height),
+                            size: text_size,
+                            line_height: self.line_height,
+                            font: self
+                                .header_font
+                                .or(self.font)
+                                .unwrap_or_else(|| renderer.default_font()),
+                            align_x: text::Alignment::Default,
+                            align_y: alignment::Vertical::Center,
+                            shaping: self.shaping,
+                            wrapping: text::Wrapping::None,
+                            ellipsis: self.ellipsis,
+                            hint_factor: renderer.scale_factor(),
+                            letter_spacing: self.letter_spacing.map(|p| p.0),
+                        },
+                        Point::new(bounds.x + self.padding.left, bounds.center_y()),
+                        style.text_color,
+                        *viewport,
+                    );
+                    continue;
+                }
+                None => break,
+            };
+            let option = &self.options[i];
+            let is_selected = self.hovered_option.get() == Some(i);
 
             if is_selected {
                 let item_radius = style.item_border_radius.unwrap_or(style.border.radius);
@@ -1051,5 +1161,40 @@ pub fn default(theme: &Theme) -> Style {
         selected_background: palette.primary.strong.color.into(),
         item_border_radius: None,
         shadow: Shadow::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Entry, entry, row_of};
+
+    fn groups() -> Vec<(usize, String)> {
+        vec![(0, "Fruit".to_owned()), (2, "Vegetables".to_owned())]
+    }
+
+    #[test]
+    fn a_header_comes_before_its_first_option() {
+        let headers = groups();
+        let rows: Vec<_> = (0..7).map(|row| entry(&headers, 4, row)).collect();
+        assert_eq!(
+            rows,
+            [
+                Some(Entry::Header("Fruit")),
+                Some(Entry::Option(0)),
+                Some(Entry::Option(1)),
+                Some(Entry::Header("Vegetables")),
+                Some(Entry::Option(2)),
+                Some(Entry::Option(3)),
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn an_option_sits_below_every_header_before_it() {
+        let headers = groups();
+        let rows: Vec<_> = (0..4).map(|index| row_of(&headers, index)).collect();
+        assert_eq!(rows, [1, 2, 4, 5]);
+        assert_eq!(row_of(&[], 3), 3);
     }
 }

@@ -20,7 +20,7 @@ jobs:
       run: |
         export DEBIAN_FRONTED=noninteractive
         sudo apt-get -qq update
-        sudo apt-get install -y libxkbcommon-dev libgtk-3-dev mesa-vulkan-drivers
+        sudo apt-get install -y libxkbcommon-dev libgtk-3-dev mesa-vulkan-drivers libegl1 libegl-mesa0 fonts-noto-core
     - name: Fetch Firefox's pictures
       if: matrix.css
       run: sh renderer/tests/css/firefox/pull.sh
@@ -28,14 +28,33 @@ jobs:
       run: >-
         cargo test
         -p iced_core -p iced_graphics -p iced_tiny_skia -p iced_renderer -p iced_widget
-        --lib --test css --test group
+        --lib --test css --test group --test wheel_over_fields --test wheel_between_scrollables
         --features iced_tiny_skia/x11${{ matrix.css && ',iced_widget/css' || '' }}
         -- --include-ignored
+    - name: Test where a touchpad's scroll begins and ends
+      if: ${{ !matrix.css }}
+      run: "cargo test -p iced_winit --lib scroll::"
+    - name: Test what assistive tools and tests read
+      if: ${{ !matrix.css }}
+      run: cargo test -p iced_accessibility -p iced_selector --lib
     - name: Test the wgpu renderer
+      run: >-
+        cargo test -p iced_wgpu --lib --test fonts
+        --features geometry,image,svg,web-colors${{ matrix.css && ',css' || '' }}
+        -- --include-ignored --test-threads=2
+    - name: Test what a scrolling frame may draw (frame profiler)
+      if: ${{ !matrix.css }}
+      run: >-
+        cargo test -p iced_wgpu --lib
+        --features profile,geometry,image,svg,web-colors
+        -- --include-ignored profile_tests
+    - name: Test gradient quads on GL
+      env:
+        WGPU_BACKEND: gl
       run: >-
         cargo test -p iced_wgpu --lib
         --features geometry,image,svg,web-colors${{ matrix.css && ',css' || '' }}
-        -- --include-ignored --test-threads=2
+        -- --include-ignored quad::gradient
     - name: Show how far each scene is from Firefox here
       if: matrix.css && always()
       run: |

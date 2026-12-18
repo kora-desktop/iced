@@ -29,12 +29,14 @@ pub mod gradient_fade;
 pub mod health;
 pub mod layer;
 pub mod primitive;
+pub mod profile;
 pub mod settings;
 pub mod window;
 
 #[cfg(feature = "geometry")]
 pub mod geometry;
 
+mod blend;
 mod buffer;
 mod color;
 #[cfg(feature = "css")]
@@ -52,8 +54,10 @@ mod direct {
         }
     }
 }
+mod damage;
 mod engine;
 mod filter;
+mod glass;
 mod group;
 mod metal;
 mod pipeline_cache;
@@ -75,6 +79,16 @@ mod image;
 #[cfg(test)]
 mod blur_tests;
 #[cfg(test)]
+mod cached_tests;
+#[cfg(test)]
+mod capture_tests;
+#[cfg(test)]
+mod damage_tests;
+#[cfg(test)]
+mod glass_tests;
+#[cfg(test)]
+mod ground_tests;
+#[cfg(test)]
 mod health_tests;
 #[cfg(all(test, feature = "image"))]
 mod image_edge_tests;
@@ -89,7 +103,15 @@ mod mesh_tests;
 #[cfg(test)]
 mod opacity_tests;
 #[cfg(test)]
+mod pass_tests;
+#[cfg(all(test, feature = "profile"))]
+mod profile_tests;
+#[cfg(test)]
+mod quad_buffer_tests;
+#[cfg(test)]
 mod text_clip_tests;
+#[cfg(test)]
+mod warm_tests;
 
 use buffer::Buffer;
 
@@ -112,6 +134,7 @@ use crate::core::renderer;
 use crate::core::{
     Background, Color, Font, Pixels, Point, Rectangle, Size, Transformation, Vector,
 };
+use crate::graphics::cached::{self, Take};
 use crate::graphics::mesh;
 use crate::graphics::text::{Editor, Paragraph};
 use crate::graphics::{Shell, Viewport};
@@ -122,11 +145,29 @@ use crate::graphics::{Shell, Viewport};
 /// [`iced`]: https://github.com/iced-rs/iced
 pub struct Renderer {
     engine: Engine,
+    /// The labels pushed and not popped yet, for the frame profiler.
+    #[cfg(feature = "profile")]
+    labels: Vec<core::profile::Label>,
 
     default_font: Font,
     default_text_size: Pixels,
     layers: layer::Stack,
     scale_factor: Option<f32>,
+    /// The leading solids of the first layer that the next frame clears to instead of
+    /// drawing, and their color; see `quad::Batch::ground`.
+    ground: Option<(usize, graphics::color::Packed)>,
+    /// Draws the ground as quads, for tests that compare.
+    #[cfg(test)]
+    keep_ground: bool,
+    /// Composites every group where its layers come, for tests that compare.
+    #[cfg(test)]
+    keep_groups: bool,
+    /// How many solids the last frame left out for its ground.
+    #[cfg(test)]
+    ground_skipped: usize,
+    /// Where the last frame was drawn again, when not all of it was.
+    #[cfg(test)]
+    drawn_region: Option<Rectangle>,
     /// How many CSS scopes the quads drawn now are in.
     css: core::css::Only<usize>,
     groups: graphics::opacity::Groups,
@@ -136,6 +177,8 @@ pub struct Renderer {
     direct: Vec<Option<Rectangle<u32>>>,
     /// For each picture, around what its layers draw, in its lengths.
     outlines: Vec<Option<Rectangle>>,
+    /// The glass of the frame, and what the next ones reuse of it.
+    glass: glass::State,
     /// The layouts of cached text the outlines measure.
     #[cfg(feature = "css")]
     outline_text: graphics::text::Cache,
@@ -169,12 +212,50 @@ pub struct Renderer {
     /// Backdrop blur texture cache
     blur_cache: blur::TextureCache,
     /// Whether wide blurs run on a halved backdrop (see [`blur::levels`]).
-    blur_downsample: bool,
+    blur_halving: blur::Halving,
 
     staging_belt: wgpu::util::StagingBelt,
     /// The belt's chunks went out with a frame the raster thread submits, and are recalled
     /// once it has.
     recall_belt: bool,
+    /// What [`Renderer::render_offscreen`] draws into, kept while the size stays.
+    offscreen: Option<wgpu::Texture>,
+    /// The frame [`Renderer::submit_offscreen`] last handed to the GPU, until it is waited for.
+    in_flight: Option<wgpu::SubmissionIndex>,
+    /// What a window's frames are drawn into and copied from, kept while the size stays,
+    /// so a frame draws again only what changed.
+    kept: Option<wgpu::Texture>,
+    /// The kept texture the next frame is drawn into.
+    keep: Option<damage::Target>,
+    /// What the frame in a kept texture was drawn from.
+    history: Option<damage::History>,
+    /// The glass of the kept frame without what is over it, while that frame stays.
+    backdrops: Option<blur::Backdrops>,
+    /// Whether this frame is drawn whole and kept, with its glass.
+    keeps_backdrops: bool,
+    /// The region whose content alone this frame draws again, and its layers.
+    over_glass: Option<blur::Over>,
+    /// Around where the frame being drawn is drawn again, in physical pixels; all of it
+    /// when `None`.
+    region: Option<Rectangle>,
+    /// The parts of the frame drawn again inside `region`, which do not overlap.
+    parts: Vec<Rectangle>,
+    /// For each layer, around what it draws, in physical pixels: the parts it is drawn in.
+    reach: Vec<Option<Rectangle>>,
+}
+
+/// How many textures a frame draws groups on ahead of itself: each is the size of the frame
+/// and lives until the frame is drawn. Groups that do not overlap on the frame share one.
+const MAX_LIFTED: usize = 4;
+
+/// A group drawn on a texture ahead of the frame.
+struct Lifted {
+    region: graphics::opacity::Region,
+    /// Where its layers draw on the frame, in physical pixels; the whole frame when it is
+    /// stretched.
+    extent: Rectangle<u32>,
+    /// The texture it is drawn on; None when it draws nothing on the frame.
+    target: Option<usize>,
 }
 
 /// What composites a group onto the target below it.
@@ -183,6 +264,7 @@ fn compositor<'a>(
     groups: &'a graphics::opacity::Groups,
     direct: &'a [Option<Rectangle<u32>>],
     outlines: &'a [Option<Rectangle>],
+    glass: &'a glass::State,
     viewport: &'a Viewport,
 ) -> group::Compositor<'a> {
     group::Compositor {
@@ -192,6 +274,7 @@ fn compositor<'a>(
         pictures: groups.pictures(),
         direct,
         outlines,
+        glass,
         viewport,
     }
 }
@@ -238,9 +321,28 @@ fn mark_post_blur_layers(
     rendered[content.start_layer.min(end)..end].fill(true);
 }
 
+/// An opaque `color` as an 8-bit target stores it. A GPU rounds a color between two levels
+/// one way when it clears to it and the other when it draws it.
+fn stored(color: graphics::color::Packed) -> graphics::color::Packed {
+    let [r, g, b, a] = color.components();
+    if a < 1.0 {
+        return color;
+    }
+    let color = if graphics::color::GAMMA_CORRECTION {
+        Color::from_linear_rgba(r, g, b, 1.0)
+    } else {
+        Color::from_rgb(r, g, b)
+    };
+    let [r, g, b, _] = color.into_rgba8();
+
+    graphics::color::pack(Color::from_rgb8(r, g, b))
+}
+
 impl Renderer {
     pub fn new(engine: Engine, default_font: Font, default_text_size: Pixels) -> Self {
         Self {
+            #[cfg(feature = "profile")]
+            labels: Vec::new(),
             default_font,
             default_text_size,
             layers: layer::Stack::new(),
@@ -250,6 +352,7 @@ impl Renderer {
             group_pool: group::Pool::default(),
             direct: Vec::new(),
             outlines: Vec::new(),
+            glass: glass::State::default(),
             #[cfg(feature = "css")]
             outline_text: graphics::text::Cache::new(),
 
@@ -269,12 +372,18 @@ impl Renderer {
 
             cached_scale_state: cached_scale::State::new(),
 
-            cached_draw_state: cached_draw::State::new(),
+            cached_draw_state: cached_draw::State::default(),
 
             blur_state: blur::State::new(),
             blur_cache: blur::TextureCache::new(),
-            // Only where a full-resolution blur was measured too slow: a phone's GL driver.
-            blur_downsample: cfg!(target_os = "android"),
+            // Only where a full-resolution blur was measured too slow: on a phone.
+            blur_halving: if cfg!(target_os = "android") {
+                blur::Halving::Fully
+            } else if cfg!(target_os = "ios") {
+                blur::Halving::Once
+            } else {
+                blur::Halving::Never
+            },
 
             // TODO: Resize belt smartly (?)
             // It would be great if the `StagingBelt` API exposed methods
@@ -284,8 +393,37 @@ impl Renderer {
                 buffer::MAX_WRITE_SIZE as u64,
             ),
             recall_belt: false,
+            offscreen: None,
+            in_flight: None,
+            kept: None,
+            keep: None,
+            history: None,
+            backdrops: None,
+            keeps_backdrops: false,
+            over_glass: None,
+            region: None,
+            parts: Vec::new(),
+            reach: Vec::new(),
+            ground: None,
+            #[cfg(test)]
+            keep_ground: false,
+            #[cfg(test)]
+            keep_groups: false,
+            #[cfg(test)]
+            ground_skipped: 0,
+            #[cfg(test)]
+            drawn_region: None,
 
             engine,
+        }
+    }
+
+    /// Gives the layer just started the innermost label, for the frame profiler.
+    #[inline]
+    fn label_layer(&mut self) {
+        #[cfg(feature = "profile")]
+        if let Some(label) = self.labels.last().copied() {
+            self.layers.current_mut().0.label = Some(label);
         }
     }
 
@@ -297,18 +435,29 @@ impl Renderer {
     /// Frees the GPU memory kept between frames for effects, after the device ran out.
     ///
     /// Blur and opacity group textures and upload chunks are allocated again by
-    /// the frames that need them.
+    /// the frames that need them. Cached content has to be captured again.
     pub fn release_memory(&mut self) {
         self.engine.raster.wait();
         self.recall_belt = false;
         self.blur_cache = blur::TextureCache::new();
         self.group_pool = group::Pool::default();
+        self.glass = glass::State::default();
+        self.cached_draw_state.release();
+        self.forget_frame();
+        self.kept = None;
+        self.backdrops = None;
+        self.offscreen = None;
         self.staging_belt =
             wgpu::util::StagingBelt::new(self.engine.device.clone(), buffer::MAX_WRITE_SIZE as u64);
         self.engine.trim();
 
         #[cfg(any(feature = "svg", feature = "image"))]
         self.image_cache.borrow_mut().trim();
+    }
+
+    /// Draws the next frame whole: the last one may not have reached the kept texture.
+    pub(crate) fn forget_frame(&mut self) {
+        self.history = None;
     }
 
     /// Scales each primitive of a group that held a backdrop and so could not
@@ -318,7 +467,14 @@ impl Renderer {
         let end = scaled.end.min(layers.len());
         let start = scaled.start.min(end);
 
-        for layer in &mut layers[start..end] {
+        for (index, layer) in layers.iter_mut().enumerate().take(end).skip(start) {
+            // The capture stays as it is, and its place fades.
+            if self.cached_draw_state.holds_apart(0, index) {
+                continue;
+            }
+            if let Some(cached) = &mut layer.cached {
+                cached.opacity *= scaled.opacity;
+            }
             layer.quads.scale_opacity(scaled.opacity);
             layer.overlay_quads.scale_opacity(scaled.opacity);
             for item in &mut layer.text {
@@ -348,7 +504,8 @@ impl Renderer {
     ) -> wgpu::CommandEncoder {
         // Writes to the queue now would go out with the frame in flight.
         self.engine.raster.wait();
-        self.group_pool.trim();
+        self.group_pool.trim(self.glass.held());
+        self.cached_draw_state.trim();
 
         if std::mem::take(&mut self.recall_belt) {
             self.staging_belt.recall();
@@ -360,15 +517,60 @@ impl Renderer {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("iced_wgpu encoder"),
                 });
+        profile::begin(&self.engine.device, &self.engine.queue);
 
-        self.prepare(&mut encoder, viewport);
+        let keep = self.keep.take();
+        if keep == Some(damage::Target::Window) {
+            self.keep_window_texture(target_texture.expect("Window frame"));
+        }
+
+        self.prepare(&mut encoder, viewport, keep, clear_color);
+        #[cfg(test)]
+        {
+            self.drawn_region = self.region;
+        }
+
+        // Nothing changed: the kept texture holds this frame already.
+        if self
+            .region
+            .is_some_and(|region| region.width < 1.0 || region.height < 1.0)
+        {
+            if keep == Some(damage::Target::Window) {
+                self.copy_kept(&mut encoder, target_texture.expect("Window frame"));
+            }
+            self.region = None;
+            self.trim_frame();
+            profile::damaged(0);
+            profile::end(&mut encoder);
+            return encoder;
+        }
+
+        // A frame kept for the next one is drawn into the kept texture, and copied onto
+        // the window's.
+        let window = (keep == Some(damage::Target::Window)
+            && self.history.as_ref().is_some_and(|history| history.held))
+        .then(|| self.kept.clone())
+        .flatten();
+        let window_view = window
+            .as_ref()
+            .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()));
+        let window_frame = target_texture;
+        let (target, target_texture) = match (&window, &window_view) {
+            (Some(texture), Some(view)) => (view, Some(texture)),
+            _ => (target, target_texture),
+        };
+        profile::target(target_texture);
+        profile::damaged(self.region.map_or_else(
+            || u64::from(viewport.physical_width()) * u64::from(viewport.physical_height()),
+            |region| (region.width.max(0.0) * region.height.max(0.0)) as u64,
+        ));
 
         // Platform-specific blur handling:
         // - Native: render to swapchain, copy from swapchain, blur (COPY_SRC supported)
         // - WASM: render to offscreen texture, blur from that (no COPY_SRC on swapchain)
         #[cfg(target_arch = "wasm32")]
         {
-            if self.blur_state.has_regions() || self.groups.blends_frame() {
+            if self.blur_state.has_regions() || self.groups.reads_frame() {
                 // WASM path: render background to scene_copy, blur, then render to swapchain
                 self.draw_with_offscreen_blur(&mut encoder, target, clear_color, viewport);
             } else {
@@ -382,7 +584,7 @@ impl Renderer {
             // A frame that cannot be a copy source (any GL surface) is blurred
             // offscreen, as on WebGL; copying from it is a validation error.
             // So is one that a group blends with, which is sampled too.
-            let blends = self.groups.blends_frame();
+            let blends = self.groups.reads_frame();
             let copyable = target_texture
                 .is_some_and(|texture| texture.usage().contains(wgpu::TextureUsages::COPY_SRC));
             if (self.blur_state.has_regions() && !copyable) || blends {
@@ -390,6 +592,15 @@ impl Renderer {
             } else {
                 // Render to the swapchain (gradient fades applied inline at
                 // the correct z-position during render), then blur.
+                if let Some(over) = &self.over_glass
+                    && let Some((backdrops, texture)) = self.backdrops.as_ref().zip(target_texture)
+                {
+                    for (part, region) in self.parts.iter().zip(&over.on) {
+                        if let Some(part) = part.snap() {
+                            backdrops.put_back(*region, part, texture, &mut encoder);
+                        }
+                    }
+                }
                 self.render(&mut encoder, target, clear_color, viewport);
                 self.apply_backdrop_blurs(&mut encoder, target, target_texture, viewport);
             }
@@ -400,10 +611,65 @@ impl Renderer {
         #[cfg(target_arch = "wasm32")]
         self.apply_gradient_fades(&mut encoder, target, viewport);
 
+        if window.is_some() {
+            self.copy_kept(&mut encoder, window_frame.expect("Window frame"));
+        }
+        self.region = None;
+        self.trim_frame();
+        profile::end(&mut encoder);
+
+        encoder
+    }
+
+    /// Keeps a texture like the window's `frame` to draw its frames into.
+    fn keep_window_texture(&mut self, frame: &wgpu::Texture) {
+        if self
+            .kept
+            .as_ref()
+            .is_some_and(|kept| kept.size() == frame.size() && kept.format() == frame.format())
+        {
+            return;
+        }
+
+        self.kept = Some(self.engine.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("iced_wgpu.kept_frame"),
+            size: frame.size(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: frame.format(),
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        }));
+        self.history = None;
+    }
+
+    /// Copies the kept frame onto the window's.
+    fn copy_kept(&self, encoder: &mut wgpu::CommandEncoder, frame: &wgpu::Texture) {
+        if let Some(kept) = &self.kept {
+            encoder.copy_texture_to_texture(
+                kept.as_image_copy(),
+                frame.as_image_copy(),
+                frame.size(),
+            );
+        }
+    }
+
+    fn trim_frame(&mut self) {
+        self.glass
+            .keep(self.groups.pictures(), &mut self.group_pool);
         self.quad.trim();
         self.overlay_quad.trim();
         self.triangle.trim();
         self.text.trim();
+        // What was left out is drawn once there is room, though it did not change.
+        if self.text.take_overflowed() {
+            self.forget_frame();
+        }
 
         // TODO: Provide window id (?)
         self.engine.trim();
@@ -413,8 +679,6 @@ impl Renderer {
             self.image.trim();
             self.image_cache.borrow_mut().trim();
         }
-
-        encoder
     }
 
     pub fn present(
@@ -461,6 +725,14 @@ impl Renderer {
         frame_texture: &wgpu::Texture,
         viewport: &Viewport,
     ) -> wgpu::CommandBuffer {
+        // A window frame is drawn apart when it can be copied onto the window's.
+        if !cfg!(target_arch = "wasm32")
+            && frame_texture
+                .usage()
+                .contains(wgpu::TextureUsages::COPY_DST)
+        {
+            self.keep = Some(damage::Target::Window);
+        }
         let encoder = self.draw(clear_color, frame, Some(frame_texture), viewport);
 
         self.staging_belt.finish();
@@ -478,6 +750,71 @@ impl Renderer {
     pub(crate) fn open_image_uploads(&self) {
         #[cfg(any(feature = "svg", feature = "image"))]
         self.image_cache.borrow().open_uploads();
+    }
+
+    /// Draws the current surface offscreen, as [`screenshot`](Self::screenshot) does, and waits
+    /// for the GPU to finish, without reading the pixels back: what drawing a frame costs.
+    pub fn render_offscreen(&mut self, viewport: &Viewport, background_color: Color) {
+        self.submit_offscreen(viewport, background_color);
+        self.finish_offscreen();
+    }
+
+    /// Waits for the frame [`submit_offscreen`](Self::submit_offscreen) handed to the GPU.
+    pub fn finish_offscreen(&mut self) {
+        let _ = self.engine.device.poll(wgpu::PollType::Wait {
+            submission_index: self.in_flight.take(),
+            timeout: None,
+        });
+    }
+
+    /// Draws the current surface offscreen and hands it to the GPU without waiting for it, as
+    /// a window does when it presents.
+    pub fn submit_offscreen(&mut self, viewport: &Viewport, background_color: Color) {
+        self.open_image_uploads();
+
+        let size = viewport.physical_size();
+        let extent = wgpu::Extent3d {
+            width: size.width,
+            height: size.height,
+            depth_or_array_layers: 1,
+        };
+        let texture = match self.offscreen.take() {
+            Some(texture) if texture.size() == extent => texture,
+            _ => {
+                self.history = None;
+                self.engine.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("iced_wgpu.offscreen.render_texture"),
+                    size: extent,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: self.engine.format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                })
+            }
+        };
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.keep = Some(damage::Target::Offscreen);
+        let encoder = self.draw(Some(background_color), &view, Some(&texture), viewport);
+
+        self.staging_belt.finish();
+        let index = self.engine.queue.submit([encoder.finish()]);
+        self.staging_belt.recall();
+
+        self.in_flight = index;
+        self.offscreen = Some(texture);
+    }
+
+    /// [`screenshot`](Self::screenshot), drawn into the texture kept between frames as
+    /// [`render_offscreen`](Self::render_offscreen) does: only what changed is drawn again.
+    fn screenshot_kept(&mut self, viewport: &Viewport, background_color: Color) -> Vec<u8> {
+        self.keep = Some(damage::Target::Offscreen);
+        self.screenshot(viewport, background_color)
     }
 
     /// Renders the current surface to an offscreen buffer.
@@ -531,19 +868,33 @@ impl Renderer {
             depth_or_array_layers: 1,
         };
 
-        let texture = self.engine.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("iced_wgpu.offscreen.source_texture"),
-            size: texture_extent,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: self.engine.format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | frame_usage,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
+        // Tests read back what drawing into the kept texture left there.
+        let kept = self.keep == Some(damage::Target::Offscreen);
+        let reused = kept
+            .then(|| self.offscreen.take())
+            .flatten()
+            .filter(|texture| texture.size() == texture_extent);
+        if kept && reused.is_none() {
+            self.history = None;
+        }
+        let texture = reused.unwrap_or_else(|| {
+            self.engine.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("iced_wgpu.offscreen.source_texture"),
+                size: texture_extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.engine.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | frame_usage,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
         });
+        if kept {
+            self.offscreen = Some(texture.clone());
+        }
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -630,8 +981,23 @@ impl Renderer {
             })
     }
 
-    fn prepare(&mut self, encoder: &mut wgpu::CommandEncoder, viewport: &Viewport) {
+    fn prepare(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        viewport: &Viewport,
+        keep: Option<damage::Target>,
+        background: Option<Color>,
+    ) {
         let scale_factor = viewport.scale_factor();
+
+        // The same text can draw other glyphs now.
+        if self.text.follow_fonts() {
+            self.forget_frame();
+            #[cfg(feature = "css")]
+            {
+                self.outline_text = graphics::text::Cache::new();
+            }
+        }
 
         self.text_viewport
             .update(&self.engine.queue, viewport.physical_size());
@@ -651,11 +1017,12 @@ impl Renderer {
         // transform did not: opacity was scaled per primitive then, and
         // everything that went through layer indices had quietly stopped
         // applying.
-        let tracks_layers = self.blur_state.has_post_blur_content()
-            || self.blur_state.has_regions()
-            || self.cached_scale_state.tracks_layers()
+        let effects = self.cached_scale_state.tracks_layers()
             || self.cached_draw_state.tracks_layers()
-            || self.gradient_fade.tracks_layers()
+            || self.gradient_fade.tracks_layers();
+        let tracks_layers = effects
+            || self.blur_state.has_post_blur_content()
+            || self.blur_state.has_regions()
             || self.groups.tracks_layers();
         log::trace!(
             "PREPARE: tracks_layers={}, post_blur_content={}, blur_regions={}, cached_scale={}, \
@@ -684,44 +1051,78 @@ impl Renderer {
 
         let warps = self.warps(tracks_layers, viewport);
 
+        self.region = None;
+        self.over_glass = None;
+        self.keeps_backdrops = false;
+        if let Some(target) = keep {
+            let plain = !effects
+                && warps.iter().all(Option::is_none)
+                && self
+                    .groups
+                    .regions()
+                    .iter()
+                    .all(|group| group.picture().is_none() && group.stretch.is_none())
+                && !self.groups.reads_frame()
+                && self.layers.iter().all(|layer| layer.primitives.is_empty());
+            if plain {
+                match self.damaged(target, viewport, background) {
+                    Some(parts) => {
+                        self.region = Some(damage::union(&parts));
+                        self.parts = parts;
+                        // None of them is in the parts.
+                        self.groups.clear();
+                        self.blur_state.clear();
+                    }
+                    None => self.parts.clear(),
+                }
+            } else {
+                self.history = None;
+                self.backdrops = None;
+            }
+        }
+        let physical_bounds = self.region.unwrap_or(physical_bounds);
+
         for (index, layer) in self.layers.iter().enumerate() {
             let clip_bounds = layer.bounds * scale_factor;
+
+            if index == 0 {
+                // Drawn again in part, the first layer's ground is drawn as it is.
+                self.ground = (self.region.is_none()
+                    && layer.bounds_radius.is_none()
+                    && !self.keeps_ground()
+                    && warps.first().is_none_or(Option::is_none)
+                    // The scissor the layer is drawn with is the whole frame.
+                    && physical_bounds
+                        .intersection(&clip_bounds)
+                        .and_then(Rectangle::snap)
+                        == physical_bounds.snap())
+                .then(|| layer.quads.ground(scale_factor, physical_bounds))
+                .flatten();
+            }
 
             if physical_bounds
                 .intersection(&clip_bounds)
                 .and_then(Rectangle::snap)
                 .is_none()
             {
+                // Left as the last frame drew it, it is still on the screen.
+                #[cfg(any(feature = "svg", feature = "image"))]
+                if self.region.is_some() && !layer.images.is_empty() {
+                    self.image_cache
+                        .borrow_mut()
+                        .keep(&layer.images, scale_factor);
+                }
                 continue;
             }
 
             // Rounded clip (physical px) for this layer's quads, or a no-op
             // sentinel for ordinary rectangular layers.
             let warp = warps.get(index).and_then(Option::as_ref);
-            let quad_clip = match layer.bounds_radius {
+            let quad_clip = if warp.is_some() {
                 // A warp clips the layer in its own pixels.
-                _ if warp.is_some() => crate::quad::Clip::NONE,
-                Some(radius) => {
-                    // Clamp each corner to half the smaller side so a small clip
-                    // surface can't distort (mirrors the tiny_skia mask).
-                    let max_radius = (clip_bounds.width.min(clip_bounds.height) / 2.0).max(0.0);
-                    let r = <[f32; 4]>::from(radius * scale_factor);
-                    crate::quad::Clip {
-                        bounds: [
-                            clip_bounds.x,
-                            clip_bounds.y,
-                            clip_bounds.width,
-                            clip_bounds.height,
-                        ],
-                        radius: [
-                            r[0].min(max_radius),
-                            r[1].min(max_radius),
-                            r[2].min(max_radius),
-                            r[3].min(max_radius),
-                        ],
-                    }
-                }
-                None => crate::quad::Clip::NONE,
+                crate::quad::Clip::NONE
+            } else {
+                rounded_clip(layer, scale_factor)
             };
 
             if !layer.quads.is_empty() {
@@ -730,8 +1131,6 @@ impl Renderer {
                 self.quad.prepare(
                     &self.engine.quad_pipeline,
                     &self.engine.device,
-                    &mut self.staging_belt,
-                    encoder,
                     &layer.quads,
                     viewport.projection(),
                     scale_factor,
@@ -758,29 +1157,6 @@ impl Renderer {
                 prepare_span.finish();
             }
 
-            if !layer.primitives.is_empty() {
-                let prepare_span = debug::prepare(debug::Primitive::Shader);
-
-                let mut primitive_storage = self
-                    .engine
-                    .primitive_storage
-                    .write()
-                    .expect("Write primitive storage");
-
-                for instance in &layer.primitives {
-                    instance.primitive.prepare(
-                        &mut primitive_storage,
-                        &self.engine.device,
-                        &self.engine.queue,
-                        self.engine.format,
-                        &instance.bounds,
-                        viewport,
-                    );
-                }
-
-                prepare_span.finish();
-            }
-
             #[cfg(any(feature = "svg", feature = "image"))]
             if !layer.images.is_empty() {
                 let prepare_span = debug::prepare(debug::Primitive::Image);
@@ -799,6 +1175,25 @@ impl Renderer {
                 prepare_span.finish();
             }
 
+            #[cfg(feature = "image")]
+            for capture in self.cached_draw_state.captures() {
+                if capture.holds(index) {
+                    let cache = self.image_cache.borrow();
+                    let placed = layer.cached.as_ref().and_then(|it| it.content.upgrade());
+                    capture.content.awaits(
+                        layer
+                            .images
+                            .iter()
+                            .filter_map(|image| match image {
+                                graphics::Image::Raster { image, .. } => Some(image.handle.id()),
+                                graphics::Image::Vector { .. } => None,
+                            })
+                            .chain(placed.iter().flat_map(|it| it.awaited().clone()))
+                            .filter(|id| cache.is_pending(*id)),
+                    );
+                }
+            }
+
             if !layer.text.is_empty() {
                 let prepare_span = debug::prepare(debug::Primitive::Text);
 
@@ -811,6 +1206,7 @@ impl Renderer {
                     &layer.text,
                     layer.bounds,
                     Transformation::scale(scale_factor),
+                    self.region,
                 );
 
                 prepare_span.finish();
@@ -822,8 +1218,6 @@ impl Renderer {
                 self.overlay_quad.prepare(
                     &self.engine.quad_pipeline,
                     &self.engine.device,
-                    &mut self.staging_belt,
-                    encoder,
                     &layer.overlay_quads,
                     viewport.projection(),
                     scale_factor,
@@ -834,6 +1228,549 @@ impl Renderer {
                 prepare_span.finish();
             }
         }
+
+        #[cfg(any(feature = "svg", feature = "image"))]
+        if let Some(history) = &mut self.history {
+            let images = self.image_cache.borrow();
+            for shot in &mut history.layers {
+                shot.settle(|image| images.drawn(image));
+            }
+        }
+
+        let device = &self.engine.device;
+        self.quad.upload(device, encoder, &mut self.staging_belt);
+        self.overlay_quad
+            .upload(device, encoder, &mut self.staging_belt);
+        #[cfg(any(feature = "svg", feature = "image"))]
+        self.image.upload(device, encoder, &mut self.staging_belt);
+
+        self.prepare_primitives(physical_bounds, viewport);
+    }
+
+    /// Prepares the primitives once for each time they are drawn, and in that order: one may
+    /// count its draws to find what it prepared for them. The captures come first.
+    fn prepare_primitives(&self, physical_bounds: Rectangle, viewport: &Viewport) {
+        let layers = self.layers.as_slice();
+        if layers.iter().all(|layer| layer.primitives.is_empty()) {
+            return;
+        }
+        let prepare_span = debug::prepare(debug::Primitive::Shader);
+        let state = &self.cached_draw_state;
+        let captured = state.captures().iter().flat_map(|capture| {
+            (capture.start_layer..capture.end_layer)
+                .filter(|index| !state.holds_apart(capture.start_layer + 1, *index))
+        });
+        let shown = (0..layers.len()).filter(|index| !state.holds_apart(0, *index));
+
+        let mut primitive_storage = self
+            .engine
+            .primitive_storage
+            .write()
+            .expect("Write primitive storage");
+        for layer in captured.chain(shown).filter_map(|index| layers.get(index)) {
+            for instance in &layer.primitives {
+                // One that its layer cuts away is not drawn.
+                let scale_factor = viewport.scale_factor();
+                if shown_of(instance.bounds, layer, physical_bounds, scale_factor).is_none() {
+                    continue;
+                }
+                instance.primitive.prepare(
+                    &mut primitive_storage,
+                    &self.engine.device,
+                    &self.engine.queue,
+                    self.engine.format,
+                    &instance.bounds,
+                    viewport,
+                );
+            }
+        }
+        prepare_span.finish();
+    }
+
+    /// The parts of this frame, drawn into the kept texture `target`, that differ from the
+    /// frame it holds, in physical pixels; `None` when all of it is drawn. Keeps this frame's
+    /// layers to compare the next one with.
+    fn damaged(
+        &mut self,
+        target: damage::Target,
+        viewport: &Viewport,
+        background: Option<Color>,
+    ) -> Option<Vec<Rectangle>> {
+        let key = damage::Key {
+            target,
+            size: viewport.physical_size(),
+            scale_factor: viewport.scale_factor(),
+            background,
+        };
+        let scale_factor = viewport.scale_factor();
+        let mut underlay = None;
+        let previous = self.history.take().filter(|history| history.key == key);
+        let layers = self.layers.as_slice();
+        #[cfg(any(feature = "svg", feature = "image"))]
+        let images = self.image_cache.borrow();
+        #[cfg(any(feature = "svg", feature = "image"))]
+        let drawn = |image: &graphics::Image| images.drawn(image);
+        #[cfg(not(any(feature = "svg", feature = "image")))]
+        let drawn = |_: &graphics::Image| None;
+
+        let shots: Vec<_> = layers
+            .iter()
+            .enumerate()
+            .map(|(index, layer)| {
+                let before = previous
+                    .as_ref()
+                    .and_then(|previous| previous.layers.get(index));
+                damage::Shot::of(layer, before, &mut self.text, scale_factor, drawn)
+            })
+            .collect();
+
+        let parts = previous.as_ref().and_then(|previous| {
+            damage::parts(
+                &damage::diff(&previous.layers, &shots),
+                scale_factor,
+                viewport.physical_size(),
+            )
+        });
+
+        let parts = parts.and_then(|parts| {
+            let union = damage::union(&parts);
+            let reach = |layer: usize| {
+                let shot: &damage::Shot = shots.get(layer)?;
+                shot.reach.map(|reach| reach * scale_factor)
+            };
+            let before = previous.as_ref().map_or(&[][..], |last| &last.groups);
+            if !damage::groups_stay(before, self.groups.regions(), reach, union) {
+                return None;
+            }
+            if parts.is_empty() {
+                return Some(parts);
+            }
+
+            // What is drawn again is cleared by the first layer's ground, drawn into it, or
+            // by an opaque background drawn under it.
+            let first = layers.first()?;
+            let covers = first.bounds_radius.is_none()
+                && union
+                    .intersection(&(first.bounds * scale_factor))
+                    .and_then(Rectangle::snap)
+                    == union.snap();
+            if !covers {
+                return None;
+            }
+            if first.quads.ground(scale_factor, union).is_none() {
+                underlay = Some(background.filter(|color| color.a >= 1.0)?);
+            }
+
+            // Meshes are drawn once per layer, through all the parts.
+            let meshes = layers.iter().any(|layer| {
+                !layer.triangles.is_empty() && (layer.bounds * scale_factor).intersects(&union)
+            });
+            if meshes && parts.len() > 1 {
+                return (union.area()
+                    <= viewport.physical_size().width as f32
+                        * viewport.physical_size().height as f32
+                        / 2.0)
+                    .then(|| vec![union]);
+            }
+
+            Some(parts)
+        });
+
+        // What a blur reads cannot be drawn in part. What goes over one can, on the kept glass.
+        let glass = self.blur_state.glass();
+        let reach = |layer: usize| Some(shots.get(layer)?.reach? * scale_factor);
+        let parts = parts.filter(|_| previous.as_ref().is_some_and(|last| last.glass == glass));
+        let away = parts.as_ref().is_some_and(|parts| {
+            !parts.iter().any(|part| {
+                let levels = |blur: &blur::BackdropBlur| self.blur_levels(blur, viewport);
+                glass.is_reached(*part, viewport, levels, reach, shots.len())
+            })
+        });
+        let over = parts.as_ref().filter(|_| !away).and_then(|parts| {
+            let last = &previous.as_ref()?.layers;
+            let changed = damage::changed(last, &shots)?;
+            let reached = |layer: usize| {
+                let now = reach(layer);
+                let before = last.get(layer).and_then(|shot| shot.reach);
+                let before = before.map(|reach| reach * scale_factor);
+                now.into_iter().chain(before).reduce(|a, b| a.union(&b))
+            };
+            glass.holds(
+                parts,
+                &changed,
+                viewport,
+                |blur| self.blur_levels(blur, viewport),
+                reached,
+                shots.len(),
+            )
+        });
+        let held = target == damage::Target::Offscreen
+            || glass.regions.is_empty()
+            || away
+            || over.is_some();
+        let stays = previous.as_ref().is_some_and(|last| last.held)
+            && (away || over.is_some() && self.backdrops.is_some());
+        let parts = parts.filter(|_| stays);
+        self.keeps_backdrops = held && parts.is_none() && !glass.regions.is_empty();
+        if parts.is_none() && !self.keeps_backdrops {
+            self.backdrops = None;
+        }
+        if let Some(over) = over.filter(|_| stays) {
+            underlay = None;
+            self.over_glass = Some(over);
+        }
+
+        self.reach = shots
+            .iter()
+            .map(|shot| shot.reach.map(|reach| reach * scale_factor))
+            .collect();
+        self.history = Some(damage::History {
+            key,
+            layers: shots,
+            groups: self.groups.regions().to_vec(),
+            glass,
+            held,
+        });
+        if parts.is_some()
+            && let Some(first) = self.layers.as_mut_slice().first_mut()
+        {
+            let frame = Rectangle::from(Rectangle::with_size(viewport.physical_size()));
+            first.quads.store_ground(scale_factor, frame);
+        }
+        if let Some(color) = underlay.filter(|_| parts.is_some())
+            && let Some(first) = self.layers.as_mut_slice().first_mut()
+        {
+            first
+                .quads
+                .underlay(color, Rectangle::with_size(viewport.logical_size()));
+            if let Some(reach) = self.reach.first_mut() {
+                *reach = Some(Rectangle::with_size(viewport.logical_size()) * scale_factor);
+            }
+        }
+
+        parts
+    }
+
+    fn keeps_ground(&self) -> bool {
+        #[cfg(test)]
+        return self.keep_ground;
+        #[cfg(not(test))]
+        false
+    }
+
+    fn keeps_groups(&self) -> bool {
+        #[cfg(test)]
+        return self.keep_groups;
+        #[cfg(not(test))]
+        false
+    }
+
+    /// Whether the layers draw one thing at most, and [`Self::scale_group`] fades it: a
+    /// quad without a shadow or border, or an image. Such a group looks the same with its opacity in
+    /// its colour, and needs no texture.
+    fn draws_once(&self, start: usize, end: usize) -> bool {
+        // A capture would keep the fade.
+        if self.cached_draw_state.touches(start, end) {
+            return false;
+        }
+
+        let layers = self.layers.as_slice();
+        let end = end.min(layers.len());
+        let mut drawn = 0;
+
+        for layer in &layers[start.min(end)..end] {
+            // A coloured glyph ignores the colour of its text.
+            if !layer.text.is_empty()
+                || !layer.triangles.is_empty()
+                || !layer.primitives.is_empty()
+                || !layer.quads.fades()
+                || !layer.overlay_quads.fades()
+            {
+                return false;
+            }
+            drawn += layer.quads.len()
+                + layer.overlay_quads.len()
+                + layer.images.len()
+                + usize::from(layer.cached.is_some());
+        }
+
+        // A group inside it is composited onto it.
+        drawn <= 1
+            && !self
+                .groups
+                .regions()
+                .iter()
+                .any(|region| region.start >= start)
+    }
+
+    /// Draws the groups that can be drawn ahead of the frame on textures of their own, and
+    /// returns them, their textures, and the groups left to the walk over the layers. A group
+    /// drawn where its layers come ends the frame's pass and begins another after it, and on a
+    /// tiled GPU every pass stores the whole frame and the next loads it again.
+    fn lift(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        viewport: &Viewport,
+    ) -> (
+        Vec<Lifted>,
+        Vec<group::Target>,
+        Vec<graphics::opacity::Region>,
+    ) {
+        let keeps = self.keeps_groups();
+        let regions = self.groups.regions();
+        // An effect, or a group that blends with the frame, reads what is under it.
+        if keeps || self.groups.reads_frame() || self.blur_state.has_regions() {
+            return (Vec::new(), Vec::new(), regions.to_vec());
+        }
+
+        let layers = self.layers.as_slice();
+        // A region shares no layer with another: every other one ends before it starts or
+        // starts after it ends. Counted on sorted edges, as a page can hold thousands.
+        let mut starts: Vec<usize> = regions.iter().map(|region| region.start).collect();
+        let mut ends: Vec<usize> = regions.iter().map(|region| region.end).collect();
+        starts.sort_unstable();
+        ends.sort_unstable();
+        let alone = |region: &graphics::opacity::Region| {
+            let before = ends.partition_point(|end| *end <= region.start);
+            let after = starts.len() - starts.partition_point(|start| *start < region.end);
+            region.start < region.end && regions.len() - before - after == 1
+        };
+        // Meshes and custom primitives begin passes of their own.
+        let plain = |region: &graphics::opacity::Region| {
+            region.picture().is_none()
+                && region.start < region.end
+                && region.end <= layers.len()
+                && layers[region.start..region.end].iter().all(|layer| {
+                    layer.triangles.is_empty()
+                        && layer.primitives.is_empty()
+                        && layer.cached.is_none()
+                })
+        };
+
+        let scale_factor = viewport.scale_factor();
+        let frame = Rectangle::<f32>::from(Rectangle::with_size(viewport.physical_size()));
+        // A layer off the frame was not prepared, and has no place in the buffers.
+        let on_frame = |layer: &Layer| {
+            frame
+                .intersection(&(layer.bounds * scale_factor))
+                .and_then(Rectangle::snap)
+        };
+        let state = &mut self.text;
+        // Where a layer draws on the frame: around its quads' boxes, its glyphs and its
+        // pictures, with two pixels more each side for their snapped and smoothed edges.
+        let mut reach = |layer: &Layer| {
+            let clip = layer.bounds * scale_factor;
+            // A quad with a shadow, or a panel, says no box.
+            let quads = [&layer.quads, &layer.overlay_quads]
+                .into_iter()
+                .filter(|batch| !batch.is_empty())
+                .map(|batch| batch.boxes().map(|bounds| bounds * scale_factor));
+            let images = layer
+                .images
+                .iter()
+                .filter_map(graphics::Image::visible_bounds)
+                .map(|bounds| Some(bounds * scale_factor));
+            let text: Vec<_> = layer
+                .text
+                .iter()
+                .flat_map(|item| state.inks(item, scale_factor, |_, _| None))
+                .flatten()
+                .map(|ink| Some(ink * scale_factor))
+                .collect();
+
+            let drawn =
+                quads
+                    .chain(images)
+                    .chain(text)
+                    .try_fold(None, |all: Option<Rectangle>, bounds| {
+                        let bounds = bounds?;
+                        Some(Some(all.map_or(bounds, |all| all.union(&bounds))))
+                    });
+            let drawn = match drawn {
+                // A quad of no width still smooths the pixels by its edges.
+                Some(drawn) => drawn?.expand(2.0).intersection(&clip)?,
+                None => clip,
+            };
+            frame.intersection(&drawn)
+        };
+
+        let mut lifted = Vec::new();
+        let mut rest = Vec::new();
+        // What each texture holds so far: groups that do not overlap on the frame share one.
+        let mut held: Vec<Vec<Rectangle>> = Vec::new();
+
+        for region in regions.iter().copied() {
+            if !(plain(&region) && alone(&region)) {
+                rest.push(region);
+                continue;
+            }
+
+            let shown = region.opacity > 0.0 || region.stretch.is_some();
+            let extent = layers[region.start..region.end]
+                .iter()
+                .filter(|layer| {
+                    !(layer.quads.is_empty()
+                        && layer.overlay_quads.is_empty()
+                        && layer.text.is_empty()
+                        && layer.images.is_empty())
+                })
+                .filter(|layer| on_frame(layer).is_some())
+                .filter_map(&mut reach)
+                .filter_map(Rectangle::snap)
+                .map(Rectangle::<f32>::from)
+                .reduce(|extent, layer| extent.union(&layer))
+                .filter(|_| shown);
+
+            let Some(extent) = extent else {
+                lifted.push(Lifted {
+                    region,
+                    extent: Rectangle::default(),
+                    target: None,
+                });
+                continue;
+            };
+            // A stretch moves its pixels on the frame.
+            let extent = if region.stretch.is_some() {
+                frame
+            } else {
+                extent
+            };
+
+            let target = match held
+                .iter()
+                .position(|held| held.iter().all(|other| !other.intersects(&extent)))
+            {
+                Some(target) => target,
+                None if held.len() < MAX_LIFTED => {
+                    held.push(Vec::new());
+                    held.len() - 1
+                }
+                None => {
+                    rest.push(region);
+                    continue;
+                }
+            };
+            held[target].push(extent);
+
+            lifted.push(Lifted {
+                region,
+                extent: extent.snap().unwrap_or_default(),
+                target: Some(target),
+            });
+        }
+
+        let mut targets = Vec::with_capacity(held.len());
+
+        for index in 0..held.len() {
+            let inside = |layer: usize| {
+                lifted.iter().any(|group| {
+                    group.target == Some(index)
+                        && group.region.start <= layer
+                        && layer < group.region.end
+                })
+            };
+            let end = lifted
+                .iter()
+                .filter(|group| group.target == Some(index))
+                .map(|group| group.region.end)
+                .max()
+                .unwrap_or(0);
+
+            let target = self.group_pool.acquire(
+                compositor(
+                    &self.engine,
+                    &self.groups,
+                    &self.direct,
+                    &self.outlines,
+                    &self.glass,
+                    viewport,
+                ),
+                viewport.physical_size(),
+                true,
+                false,
+            );
+            let mut pass = group::begin_pass(
+                encoder,
+                target.view(),
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            );
+
+            let mut quad_layer = 0;
+            let mut overlay_quad_layer = 0;
+            let mut text_layer = 0;
+            #[cfg(any(feature = "svg", feature = "image"))]
+            let mut image_layer = 0;
+
+            for (index, layer) in layers[..end].iter().enumerate() {
+                let Some(scissor) = on_frame(layer) else {
+                    continue;
+                };
+                let inside = inside(index);
+
+                if !layer.quads.is_empty() {
+                    if inside {
+                        self.quad.render(
+                            &self.engine.quad_pipeline,
+                            quad_layer,
+                            scissor,
+                            &layer.quads,
+                            0,
+                            &mut pass,
+                        );
+                    }
+                    quad_layer += 1;
+                }
+
+                #[cfg(any(feature = "svg", feature = "image"))]
+                if !layer.images.is_empty() {
+                    if inside {
+                        self.image.render(
+                            &self.engine.image_pipeline,
+                            image_layer,
+                            scissor,
+                            &mut pass,
+                        );
+                    }
+                    image_layer += 1;
+                }
+
+                if inside && !layer.text.is_empty() {
+                    text_layer += self.text.render(
+                        &self.engine.text_pipeline,
+                        &self.text_viewport,
+                        text_layer,
+                        &layer.text,
+                        scissor,
+                        &mut pass,
+                    );
+                } else {
+                    text_layer += layer
+                        .text
+                        .iter()
+                        .filter(|item| matches!(item, text::Item::Group { .. }))
+                        .count();
+                }
+
+                if !layer.overlay_quads.is_empty() {
+                    if inside {
+                        self.overlay_quad.render(
+                            &self.engine.quad_pipeline,
+                            overlay_quad_layer,
+                            scissor,
+                            &layer.overlay_quads,
+                            0,
+                            &mut pass,
+                        );
+                    }
+                    overlay_quad_layer += 1;
+                }
+            }
+            drop(pass);
+
+            targets.push(target);
+        }
+
+        (lifted, targets, rest)
     }
 
     fn render(
@@ -845,18 +1782,135 @@ impl Renderer {
     ) {
         use std::mem::ManuallyDrop;
 
-        let mut render_pass =
-            ManuallyDrop::new(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut quad_layer = 0;
+        let mut overlay_quad_layer = 0;
+        let mut mesh_layer = 0;
+        let mut text_layer = 0;
+
+        #[cfg(any(feature = "svg", feature = "image"))]
+        let mut image_layer = 0;
+
+        let scale_factor = viewport.scale_factor();
+        // With no blur in the frame, what would go over one is drawn in its place.
+        let after_blur = self.blur_state.has_regions();
+        // Drawn again in part, everything is clipped to what is.
+        let physical_bounds = self
+            .region
+            .unwrap_or(Rectangle::<f32>::from(Rectangle::with_size(
+                viewport.physical_size(),
+            )));
+
+        let scale = Transformation::scale(scale_factor);
+
+        // Take gradient fade regions so we can apply them inline at the correct
+        // z-position, rather than after all layers (which breaks overlay z-order).
+        let fade_regions = self.gradient_fade.take_regions();
+        let mut fade_applied = vec![false; fade_regions.len()];
+
+        // Take cached scale regions for GPU-accelerated scale animations
+        let scale_regions = self.cached_scale_state.take_regions();
+        let mut scale_applied = vec![false; scale_regions.len()];
+
+        // What is drawn apart from the frame leaves with the effects in it.
+        let captures = self.cached_draw_state.captures().to_vec();
+        let apart = |start: usize| {
+            captures
+                .iter()
+                .any(|capture| capture.apart && capture.encloses(start))
+        };
+
+        let layer_count = self.layers.as_slice().len();
+
+        self.triangle.prerender(
+            &self.engine.triangle_pipeline,
+            encoder,
+            self.layers.as_slice().iter().filter_map(|layer| {
+                (!layer.triangles.is_empty())
+                    .then_some(&layer.triangles)
+                    .zip(physical_bounds.intersection(&(layer.bounds * scale_factor)))
+            }),
+            scale,
+        );
+
+        #[cfg(any(feature = "svg", feature = "image"))]
+        let drawn = |image: &graphics::Image| self.image_cache.borrow().drawn(image);
+        #[cfg(not(any(feature = "svg", feature = "image")))]
+        let drawn = |_: &graphics::Image| None;
+        self.glass.plan(
+            self.layers.as_slice(),
+            self.groups.regions(),
+            self.groups.pictures(),
+            &mut self.text,
+            drawn,
+            |layer| self.blur_state.is_layer_in_post_blur(layer),
+            clear_color,
+            viewport,
+            &mut self.group_pool,
+        );
+
+        // Before the frame, which can place them already.
+        for capture in &captures {
+            self.render_capture(encoder, capture, &fade_regions, &scale_regions, viewport);
+        }
+        for (applied, region) in fade_applied.iter_mut().zip(&fade_regions) {
+            *applied = apart(region.start_layer);
+        }
+        for (applied, region) in scale_applied.iter_mut().zip(&scale_regions) {
+            *applied = apart(region.start_layer);
+        }
+
+        let effects = !(fade_regions.is_empty() && scale_regions.is_empty() && captures.is_empty());
+        let (lifted, lifted_targets, regions) = if effects {
+            (Vec::new(), Vec::new(), self.groups.regions().to_vec())
+        } else {
+            self.lift(encoder, viewport)
+        };
+
+        // Composited opacity groups: each draws into its own texture, which
+        // is composited once onto the target below it when the group ends.
+        let mut groups = group::Pass::new(
+            &regions,
+            frame,
+            self.groups.reads_frame(),
+            viewport,
+            &self.glass,
+        )
+        .keeping();
+        let mut current = frame.clone();
+
+        // The first layer's ground becomes the clear color, unless an effect draws that layer
+        // somewhere other than the frame.
+        let ground = self.ground.take().filter(|_| {
+            fade_regions.iter().all(|region| region.start_layer > 0)
+                && scale_regions.iter().all(|region| region.start_layer > 0)
+                && captures.iter().all(|capture| capture.start_layer > 0)
+                && !self.groups.reads_frame()
+                && !groups.opens_at(0)
+                && lifted.iter().all(|group| group.region.start > 0)
+        });
+        let ground_solids = ground.map_or(0, |(solids, _)| solids);
+        let ground_color = ground.map(|(_, color)| color);
+        #[cfg(test)]
+        {
+            self.ground_skipped = ground_solids;
+        }
+
+        #[cfg(test)]
+        pass_tests::began();
+        let mut render_pass = ManuallyDrop::new(
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("iced_wgpu render pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: frame,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: match clear_color {
+                        load: match ground_color
+                            .or(clear_color.map(graphics::color::pack))
+                            .filter(|_| self.region.is_none())
+                        {
                             Some(background_color) => wgpu::LoadOp::Clear({
-                                let [r, g, b, a] =
-                                    graphics::color::pack(background_color).components();
+                                let [r, g, b, a] = stored(background_color).components();
 
                                 wgpu::Color {
                                     r: f64::from(r * a),
@@ -871,50 +1925,13 @@ impl Renderer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: crate::profile::pass("iced_wgpu render pass", frame)
+                    .as_ref()
+                    .map(crate::profile::Writes::get),
                 occlusion_query_set: None,
                 multiview_mask: None,
-            }));
-
-        let mut quad_layer = 0;
-        let mut overlay_quad_layer = 0;
-        let mut mesh_layer = 0;
-        let mut text_layer = 0;
-
-        #[cfg(any(feature = "svg", feature = "image"))]
-        let mut image_layer = 0;
-
-        let scale_factor = viewport.scale_factor();
-        let physical_bounds =
-            Rectangle::<f32>::from(Rectangle::with_size(viewport.physical_size()));
-
-        let scale = Transformation::scale(scale_factor);
-
-        // Take gradient fade regions so we can apply them inline at the correct
-        // z-position, rather than after all layers (which breaks overlay z-order).
-        let fade_regions = self.gradient_fade.take_regions();
-        let mut fade_applied = vec![false; fade_regions.len()];
-
-        // Take cached scale regions for GPU-accelerated scale animations
-        let scale_regions = self.cached_scale_state.take_regions();
-        let mut scale_applied = vec![false; scale_regions.len()];
-
-        // Take cached draw regions and composite requests
-        let cached_draw_regions = self.cached_draw_state.take_regions();
-        let cached_draw_composites = self.cached_draw_state.take_composites();
-        let mut composites_applied = vec![false; cached_draw_composites.len()];
-
-        let layer_count = self.layers.as_slice().len();
-
-        // Composited opacity groups: each draws into its own texture, which
-        // is composited once onto the target below it when the group ends.
-        let mut groups = group::Pass::new(
-            self.groups.regions(),
-            frame,
-            self.groups.blends_frame(),
-            viewport,
+            }),
         );
-        let mut current = frame.clone();
 
         // Use index-based loop so we can call &mut self methods for gradient
         // fade compositing between layers without borrow conflicts.
@@ -936,13 +1953,6 @@ impl Renderer {
                         break;
                     }
                 }
-                // Check for cached draw composites that need to be inserted at this layer
-                for (i, composite) in cached_draw_composites.iter().enumerate() {
-                    if !composites_applied[i] && layer_index >= composite.at_layer {
-                        needs_offscreen = true;
-                        break;
-                    }
-                }
                 if needs_offscreen {
                     let _ = ManuallyDrop::into_inner(render_pass);
                     for (i, region) in fade_regions.iter().enumerate() {
@@ -957,16 +1967,8 @@ impl Renderer {
                             scale_applied[i] = true;
                         }
                     }
-                    for (i, composite) in cached_draw_composites.iter().enumerate() {
-                        if !composites_applied[i] && layer_index >= composite.at_layer {
-                            self.apply_cached_draw_composite(
-                                encoder, &current, composite, viewport,
-                            );
-                            composites_applied[i] = true;
-                        }
-                    }
-                    render_pass =
-                        ManuallyDrop::new(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    render_pass = ManuallyDrop::new(
+                        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("iced_wgpu render pass"),
                             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                                 view: &current,
@@ -978,13 +1980,21 @@ impl Renderer {
                                 },
                             })],
                             depth_stencil_attachment: None,
-                            timestamp_writes: None,
+                            timestamp_writes: crate::profile::pass(
+                                "iced_wgpu render pass",
+                                &current,
+                            )
+                            .as_ref()
+                            .map(crate::profile::Writes::get),
                             occlusion_query_set: None,
                             multiview_mask: None,
-                        }));
+                        }),
+                    );
                 }
             }
 
+            // A group drawn straight onto the target below needs no pass.
+            groups.close_direct(layer_index);
             // An effect inside a group is applied above, onto the group, before
             // the group is composited.
             if groups.closes_at(layer_index) {
@@ -997,6 +2007,7 @@ impl Renderer {
                         &self.groups,
                         &self.direct,
                         &self.outlines,
+                        &self.glass,
                         viewport,
                     ),
                     encoder,
@@ -1005,24 +2016,28 @@ impl Renderer {
                 render_pass = ManuallyDrop::new(groups.begin(encoder));
             }
 
-            let layer = &self.layers.as_slice()[layer_index];
-
-            // Check if this layer is in a gradient fade region - if so, skip
-            // it here. It will be rendered to an offscreen texture and
-            // composited with the gradient shader by apply_gradient_fade_region.
-            let in_fade = fade_regions
+            // A group drawn ahead of the frame is composited where its first layer comes.
+            if let Some(group) = lifted
                 .iter()
-                .any(|r| layer_index >= r.start_layer && layer_index < r.end_layer);
+                .find(|group| group.region.start <= layer_index && layer_index < group.region.end)
+            {
+                if let Some(target) = group.target.filter(|_| layer_index == group.region.start) {
+                    // Its texture may hold other groups elsewhere on the frame.
+                    let extent = group.extent;
+                    render_pass.set_scissor_rect(extent.x, extent.y, extent.width, extent.height);
+                    self.engine.cached_draw_pipeline().draw_stretched(
+                        &self.engine.device,
+                        &mut render_pass,
+                        lifted_targets[target].view(),
+                        Rectangle::with_size(viewport.logical_size()),
+                        group.region.opacity,
+                        group.region.stretch,
+                        viewport,
+                    );
+                }
 
-            // Check if this layer is in a cached scale region
-            let in_cached_scale = scale_regions
-                .iter()
-                .any(|r| layer_index >= r.start_layer && layer_index < r.end_layer);
-
-            if in_fade || in_cached_scale {
-                // Still need to count primitives so offsets are correct,
-                // but only if prepare() actually processed this layer
-                // (prepare skips layers with no physical bounds intersection)
+                // Its layers were prepared, and keep their place in the buffers.
+                let layer = &self.layers.as_slice()[layer_index];
                 if physical_bounds
                     .intersection(&(layer.bounds * scale_factor))
                     .and_then(Rectangle::snap)
@@ -1047,9 +2062,64 @@ impl Renderer {
                 continue;
             }
 
+            let layer = &self.layers.as_slice()[layer_index];
+
+            // Check if this layer is in a gradient fade region - if so, skip
+            // it here. It will be rendered to an offscreen texture and
+            // composited with the gradient shader by apply_gradient_fade_region.
+            let in_fade = fade_regions
+                .iter()
+                .any(|r| layer_index >= r.start_layer && layer_index < r.end_layer);
+
+            // Check if this layer is in a cached scale region
+            let in_cached_scale = scale_regions
+                .iter()
+                .any(|r| layer_index >= r.start_layer && layer_index < r.end_layer);
+
+            // Under what is drawn again on glass, the rest stays as it is.
+            let stays = self.over_glass.as_ref().is_some_and(|over| {
+                !over
+                    .layers
+                    .iter()
+                    .any(|layers| layers.contains(&layer_index))
+            });
+
+            if in_fade
+                || in_cached_scale
+                || stays
+                || self.cached_draw_state.holds_apart(0, layer_index)
+            {
+                // Still need to count primitives so offsets are correct,
+                // but only if prepare() actually processed this layer
+                // (prepare skips layers with no physical bounds intersection)
+                if physical_bounds
+                    .intersection(&(layer.bounds * scale_factor))
+                    .and_then(Rectangle::snap)
+                    .is_some()
+                {
+                    if !layer.quads.is_empty() {
+                        quad_layer += 1;
+                    }
+                    if !layer.overlay_quads.is_empty() {
+                        overlay_quad_layer += 1;
+                    }
+                    mesh_layer += self.triangle.len_of(&layer.triangles);
+                    text_layer += layer
+                        .text
+                        .iter()
+                        .filter(|item| matches!(item, text::Item::Group { .. }))
+                        .count();
+                    #[cfg(any(feature = "svg", feature = "image"))]
+                    if !layer.images.is_empty() {
+                        image_layer += 1;
+                    }
+                }
+                continue;
+            }
+
             // Check if this layer is post-blur content - if so, skip it here
             // It will be rendered after blur is applied
-            if self.blur_state.is_layer_in_post_blur(layer_index) {
+            if after_blur && self.blur_state.is_layer_in_post_blur(layer_index) {
                 log::trace!(
                     "render: SKIPPING layer {} (post-blur content), bounds=({:.1},{:.1},{:.1},{:.1})",
                     layer_index,
@@ -1085,7 +2155,19 @@ impl Renderer {
             }
 
             // Groups inside an effect open in the pass that draws the effect.
-            if groups.opens_at(layer_index) {
+            if groups.opens_at(layer_index)
+                && !groups.open_direct(
+                    layer_index,
+                    compositor(
+                        &self.engine,
+                        &self.groups,
+                        &self.direct,
+                        &self.outlines,
+                        &self.glass,
+                        viewport,
+                    ),
+                )
+            {
                 let _ = ManuallyDrop::into_inner(render_pass);
                 groups.open(
                     layer_index,
@@ -1095,11 +2177,28 @@ impl Renderer {
                         &self.groups,
                         &self.direct,
                         &self.outlines,
+                        &self.glass,
                         viewport,
                     ),
+                    encoder,
                 );
                 current = groups.target().clone();
                 render_pass = ManuallyDrop::new(groups.begin(encoder));
+            }
+            if groups.puts_at(layer_index) {
+                groups.put(
+                    layer_index,
+                    &mut self.group_pool,
+                    compositor(
+                        &self.engine,
+                        &self.groups,
+                        &self.direct,
+                        &self.outlines,
+                        &self.glass,
+                        viewport,
+                    ),
+                    &mut render_pass,
+                );
             }
 
             let Some(physical_bounds) =
@@ -1112,22 +2211,71 @@ impl Renderer {
                 continue;
             };
             let scissor_rect = groups.clip(scissor_rect);
+            profile::layer_label(layer.label());
+            profile::layer(layer.label(), layer.primitive_count());
+            profile::count(|counters| {
+                let (solids, gradients) = layer.quads.counts();
+                let (over_solids, over_gradients) = layer.overlay_quads.counts();
+                counters.quads += (solids + over_solids) as u32;
+                counters.gradients += (gradients + over_gradients) as u32;
+                counters.meshes += layer.triangles.len() as u32;
+                counters.images += layer.images.len() as u32;
+                counters.text += layer.text.len() as u32;
+                counters.shaders += layer.primitives.len() as u32;
+            });
+            // Drawn again in parts, the layer is drawn into each part it reaches.
+            let scissors: Vec<Rectangle<u32>> = if profile::skips(layer.label()) {
+                // Left out to measure what it costs.
+                Vec::new()
+            } else if self.region.is_some() {
+                let reach = self.reach.get(layer_index).copied().flatten();
+                self.parts
+                    .iter()
+                    .filter_map(|part| part.intersection(&physical_bounds))
+                    .filter(|part| reach.is_some_and(|reach| reach.intersects(part)))
+                    .filter_map(Rectangle::snap)
+                    .map(|part| groups.clip(part))
+                    .collect()
+            } else {
+                vec![scissor_rect]
+            };
+
+            self.place_cached(&mut render_pass, layer, &scissors, viewport);
 
             if !layer.quads.is_empty() {
                 let render_span = debug::render(debug::Primitive::Quad);
-                self.quad.render(
-                    &self.engine.quad_pipeline,
-                    quad_layer,
-                    scissor_rect,
-                    &layer.quads,
-                    &mut render_pass,
-                );
+                profile::segment(&mut render_pass, layer.label(), profile::Kind::Quads);
+                for scissor_rect in &scissors {
+                    self.quad.render(
+                        &self.engine.quad_pipeline,
+                        quad_layer,
+                        *scissor_rect,
+                        &layer.quads,
+                        if layer_index == 0 { ground_solids } else { 0 },
+                        &mut render_pass,
+                    );
+                }
                 render_span.finish();
 
                 quad_layer += 1;
             }
 
             if !layer.triangles.is_empty() {
+                profile::segment(&mut render_pass, layer.label(), profile::Kind::Meshes);
+            }
+            if !layer.triangles.is_empty()
+                && let Some(layers) = self.triangle.render_in_pass(
+                    &self.engine.triangle_pipeline,
+                    &mut render_pass,
+                    &current,
+                    mesh_layer,
+                    &layer.triangles,
+                    physical_bounds,
+                    scale,
+                )
+            {
+                mesh_layer += layers;
+            } else if !layer.triangles.is_empty() {
                 let _ = ManuallyDrop::into_inner(render_pass);
 
                 let render_span = debug::render(debug::Primitive::Triangle);
@@ -1142,8 +2290,8 @@ impl Renderer {
                 );
                 render_span.finish();
 
-                render_pass =
-                    ManuallyDrop::new(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                render_pass = ManuallyDrop::new(
+                    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("iced_wgpu render pass"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                             view: &current,
@@ -1155,14 +2303,18 @@ impl Renderer {
                             },
                         })],
                         depth_stencil_attachment: None,
-                        timestamp_writes: None,
+                        timestamp_writes: crate::profile::pass("iced_wgpu render pass", &current)
+                            .as_ref()
+                            .map(crate::profile::Writes::get),
                         occlusion_query_set: None,
                         multiview_mask: None,
-                    }));
+                    }),
+                );
             }
 
             if !layer.primitives.is_empty() {
                 let render_span = debug::render(debug::Primitive::Shader);
+                profile::segment(&mut render_pass, layer.label(), profile::Kind::Shaders);
 
                 let primitive_storage = self
                     .engine
@@ -1233,8 +2385,8 @@ impl Renderer {
                         );
                     }
 
-                    render_pass =
-                        ManuallyDrop::new(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    render_pass = ManuallyDrop::new(
+                        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("iced_wgpu render pass"),
                             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                                 view: &current,
@@ -1246,10 +2398,16 @@ impl Renderer {
                                 },
                             })],
                             depth_stencil_attachment: None,
-                            timestamp_writes: None,
+                            timestamp_writes: crate::profile::pass(
+                                "iced_wgpu render pass",
+                                &current,
+                            )
+                            .as_ref()
+                            .map(crate::profile::Writes::get),
                             occlusion_query_set: None,
                             multiview_mask: None,
-                        }));
+                        }),
+                    );
                 }
 
                 render_span.finish();
@@ -1258,12 +2416,15 @@ impl Renderer {
             #[cfg(any(feature = "svg", feature = "image"))]
             if !layer.images.is_empty() {
                 let render_span = debug::render(debug::Primitive::Image);
-                self.image.render(
-                    &self.engine.image_pipeline,
-                    image_layer,
-                    scissor_rect,
-                    &mut render_pass,
-                );
+                profile::segment(&mut render_pass, layer.label(), profile::Kind::Images);
+                for scissor_rect in &scissors {
+                    self.image.render(
+                        &self.engine.image_pipeline,
+                        image_layer,
+                        *scissor_rect,
+                        &mut render_pass,
+                    );
+                }
                 render_span.finish();
 
                 image_layer += 1;
@@ -1271,14 +2432,23 @@ impl Renderer {
 
             if !layer.text.is_empty() {
                 let render_span = debug::render(debug::Primitive::Text);
-                text_layer += self.text.render(
-                    &self.engine.text_pipeline,
-                    &self.text_viewport,
-                    text_layer,
-                    &layer.text,
-                    scissor_rect,
-                    &mut render_pass,
-                );
+                profile::segment(&mut render_pass, layer.label(), profile::Kind::Text);
+                let mut drawn = layer
+                    .text
+                    .iter()
+                    .filter(|item| matches!(item, text::Item::Group { .. }))
+                    .count();
+                for scissor_rect in &scissors {
+                    drawn = self.text.render(
+                        &self.engine.text_pipeline,
+                        &self.text_viewport,
+                        text_layer,
+                        &layer.text,
+                        *scissor_rect,
+                        &mut render_pass,
+                    );
+                }
+                text_layer += drawn;
                 render_span.finish();
             }
 
@@ -1286,13 +2456,17 @@ impl Renderer {
             // render after the glyphs so they are not occluded by them.
             if !layer.overlay_quads.is_empty() {
                 let render_span = debug::render(debug::Primitive::Quad);
-                self.overlay_quad.render(
-                    &self.engine.quad_pipeline,
-                    overlay_quad_layer,
-                    scissor_rect,
-                    &layer.overlay_quads,
-                    &mut render_pass,
-                );
+                profile::segment(&mut render_pass, layer.label(), profile::Kind::Quads);
+                for scissor_rect in &scissors {
+                    self.overlay_quad.render(
+                        &self.engine.quad_pipeline,
+                        overlay_quad_layer,
+                        *scissor_rect,
+                        &layer.overlay_quads,
+                        0,
+                        &mut render_pass,
+                    );
+                }
                 render_span.finish();
 
                 overlay_quad_layer += 1;
@@ -1301,6 +2475,10 @@ impl Renderer {
 
         let _ = ManuallyDrop::into_inner(render_pass);
 
+        for target in lifted_targets {
+            self.group_pool.release(target);
+        }
+
         groups.finish(
             &mut self.group_pool,
             compositor(
@@ -1308,11 +2486,11 @@ impl Renderer {
                 &self.groups,
                 &self.direct,
                 &self.outlines,
+                &self.glass,
                 viewport,
             ),
             encoder,
         );
-
         // Apply any remaining gradient fade regions whose layers were at
         // the end of the stack (no later layers triggered inline application).
         for (i, region) in fade_regions.iter().enumerate() {
@@ -1326,18 +2504,6 @@ impl Renderer {
             if !scale_applied[i] {
                 self.apply_cached_scale_region(encoder, frame, region, viewport);
             }
-        }
-
-        // Apply any remaining cached draw composites.
-        for (i, composite) in cached_draw_composites.iter().enumerate() {
-            if !composites_applied[i] {
-                self.apply_cached_draw_composite(encoder, frame, composite, viewport);
-            }
-        }
-
-        // Capture cached_draw regions to persistent textures for future replay.
-        for region in &cached_draw_regions {
-            self.capture_cached_draw_region(encoder, region, viewport);
         }
 
         debug::layers_rendered(|| {
@@ -1355,11 +2521,7 @@ impl Renderer {
 
     /// How many times the backdrop of `blur` is halved before it is blurred.
     fn blur_levels(&self, blur: &blur::BackdropBlur, viewport: &Viewport) -> usize {
-        if self.blur_downsample {
-            blur::levels(blur.radius * viewport.scale_factor())
-        } else {
-            0
-        }
+        self.blur_halving.levels(blur, viewport)
     }
 
     fn render_single_backdrop_blur(
@@ -1369,7 +2531,6 @@ impl Renderer {
         viewport: &Viewport,
         region: &blur::BlurRegion,
         post_blur_content: &[blur::PostBlurContent],
-        copy_background_to_target: bool,
     ) {
         let physical_size = viewport.physical_size();
         let source = self
@@ -1378,15 +2539,13 @@ impl Renderer {
             .unwrap()
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        if copy_background_to_target {
-            self.engine.blur_pipeline().blit_full(
-                &self.engine.device,
-                encoder,
-                &source,
-                target,
-                physical_size,
-            );
-        }
+        self.engine.blur_pipeline().blit_full(
+            &self.engine.device,
+            encoder,
+            &source,
+            target,
+            physical_size,
+        );
 
         let levels = self.blur_levels(&region.blur, viewport);
         let scratch = self.blur_cache.scratch(
@@ -1406,7 +2565,7 @@ impl Renderer {
         );
 
         if !post_blur_content.is_empty() {
-            self.render_post_blur_layers(encoder, target, viewport, post_blur_content, &[]);
+            self.render_post_blur_layers(encoder, target, viewport, post_blur_content, &[], None);
         }
     }
 
@@ -1420,7 +2579,7 @@ impl Renderer {
         regions: &[blur::BlurRegion],
         post_blur_content: &[blur::PostBlurContent],
     ) {
-        debug_assert!(regions.len() > 1);
+        debug_assert!(!regions.is_empty());
 
         let physical_size = viewport.physical_size();
         let layer_count = self.layers.as_slice().len();
@@ -1458,7 +2617,14 @@ impl Renderer {
                 rendered_layers[content.start_layer.min(end)..end].contains(&false)
             });
             if pending {
-                self.render_post_blur_layers(encoder, &source, viewport, &below, &rendered_layers);
+                self.render_post_blur_layers(
+                    encoder,
+                    &source,
+                    viewport,
+                    &below,
+                    &rendered_layers,
+                    None,
+                );
                 for content in &below {
                     mark_post_blur_layers(content, layer_count, &mut rendered_layers);
                 }
@@ -1497,6 +2663,7 @@ impl Renderer {
                     viewport,
                     std::slice::from_ref(&content),
                     &[],
+                    None,
                 );
                 mark_post_blur_layers(&content, layer_count, &mut rendered_layers);
             }
@@ -1540,6 +2707,7 @@ impl Renderer {
                 viewport,
                 post_blur_content,
                 &rendered_layers,
+                None,
             );
         }
         self.engine.blur_pipeline().blit_full(
@@ -1603,23 +2771,14 @@ impl Renderer {
                     target,
                     physical_size,
                 );
-                if !post_blur_content.is_empty() {
-                    self.render_post_blur_layers(
-                        encoder,
-                        target,
-                        viewport,
-                        &post_blur_content,
-                        &[],
-                    );
-                }
             }
-            [region] => self.render_single_backdrop_blur(
+            // What is drawn over the blur can look at the frame again.
+            [region] if !self.groups.reads_frame() => self.render_single_backdrop_blur(
                 encoder,
                 target,
                 viewport,
                 region,
                 &post_blur_content,
-                true,
             ),
             _ => self.render_stacked_backdrop_blurs(
                 encoder,
@@ -1631,15 +2790,13 @@ impl Renderer {
         }
     }
 
-    /// Apply backdrop blur effects to specified regions (native path).
+    /// Draws the backdrop blurs onto `target`, in draw order, with the layers that go over
+    /// them: each samples what is below it, earlier blurs and their content included.
     ///
-    /// This copies the rendered content within blur bounds, applies a two-pass
-    /// Gaussian blur, and draws the blurred result back.
+    /// Only what a blur reads is copied. Blurs that nothing drawn in between reaches are
+    /// blurred in the same passes.
     ///
-    /// If `target_texture` is provided, uses GPU copy to capture the scene
-    /// before applying blur. Otherwise, blur won't work (needs scene content).
-    ///
-    /// Note: On WASM, this is not called - see `draw_with_offscreen_blur` instead.
+    /// Not called on WASM: see `draw_with_offscreen_blur` instead.
     #[cfg(not(target_arch = "wasm32"))]
     fn apply_backdrop_blurs(
         &mut self,
@@ -1649,91 +2806,204 @@ impl Renderer {
         viewport: &Viewport,
     ) {
         let regions = self.blur_state.take_regions();
-
-        if regions.is_empty() {
+        let Some(texture) = target_texture.filter(|_| !regions.is_empty()) else {
             return;
-        }
+        };
+        let content = self.blur_state.take_post_blur_content();
+        let scale_factor = viewport.scale_factor();
+        let layer_count = self.layers.as_slice().len();
+        let alone = regions.len() == 1;
+        // A stretched group draws past its layers.
+        let stays_inside = self
+            .groups
+            .regions()
+            .iter()
+            .all(|group| group.stretch.is_none() && group.picture().is_none());
 
-        log::debug!(
-            "apply_backdrop_blurs: processing {} blur regions",
-            regions.len()
-        );
-
-        let physical_size = viewport.physical_size();
-
-        // Get post-blur content regions - these layers were skipped in main render
-        let post_blur_content = self.blur_state.take_post_blur_content();
-
-        log::trace!(
-            "apply_backdrop_blurs: {} blur regions, {} post-blur content regions",
-            regions.len(),
-            post_blur_content.len()
-        );
-
-        // First, ensure textures exist and do the copy before getting views
-        // This avoids borrow checker issues
-        {
-            // Ensure textures exist by getting (and discarding) the views
-            let _ = self.blur_cache.get_blur_textures(
+        let scene_copy = {
+            let _ = self.blur_cache.get_scene_copy(
                 &self.engine.device,
-                physical_size,
+                viewport.physical_size(),
                 self.engine.format,
             );
-        }
+            self.blur_cache
+                .get_scene_copy_texture()
+                .expect("a copy of the scene")
+                .clone()
+        };
+        let source = scene_copy.create_view(&wgpu::TextureViewDescriptor::default());
+        self.backdrops = if std::mem::take(&mut self.keeps_backdrops)
+            && texture.usage().contains(wgpu::TextureUsages::COPY_DST)
+        {
+            let last = self.backdrops.take();
+            blur::Backdrops::new(last, &regions, texture, viewport, &self.engine.device)
+        } else {
+            None
+        };
 
-        // If we have the target texture, copy the scene to scene_copy
-        // Since we skipped post-blur content in the main render, this contains only the background
-        if let Some(texture) = target_texture {
-            log::trace!(
-                "apply_backdrop_blurs: copying scene texture {}x{} (background + gradient_fades)",
-                physical_size.width,
-                physical_size.height
-            );
-            if let Some(scene_copy_texture) = self.blur_cache.get_scene_copy_texture() {
-                // GPU copy from swapchain to our scene_copy texture
+        // The layers that go over each region, and those before it that no region has, such as
+        // a modal's tint with no blur of its own, which go under it.
+        let mut rendered = vec![false; layer_count];
+        let over: Vec<_> = regions
+            .iter()
+            .map(|region| {
+                if alone {
+                    return (Vec::new(), rendered.clone(), content.clone());
+                }
+                let mut under = post_blur_below(&content, region.layer_index);
+                let waits = |content: &blur::PostBlurContent| {
+                    let end = content.end_layer.unwrap_or(layer_count).min(layer_count);
+                    rendered[content.start_layer.min(end)..end].contains(&false)
+                };
+                if !under.iter().any(waits) {
+                    under.clear();
+                }
+                let skip = rendered.clone();
+                let own: Vec<_> = content_for_blur_region(region, &content, layer_count)
+                    .into_iter()
+                    .collect();
+                for content in under.iter().chain(&own) {
+                    mark_post_blur_layers(content, layer_count, &mut rendered);
+                }
+                (under, skip, own)
+            })
+            .collect();
+
+        let mut next = 0;
+        while next < regions.len() {
+            let levels = self.blur_levels(&regions[next].blur, viewport);
+            let reads = |region: &blur::BlurRegion| blur::reads(&region.blur, levels, viewport);
+
+            // The regions from this one on that read nothing drawn before them.
+            let mut drawn: Vec<Rectangle> = Vec::new();
+            let mut strips: Vec<(Rectangle<u32>, f32)> = Vec::new();
+            let mut end = next;
+            while let Some(region) = regions.get(end) {
+                let (under, skip, own) = &over[end];
+                let areas = |content: &[blur::PostBlurContent], skip: &[bool]| -> Vec<Rectangle> {
+                    self.layers
+                        .as_slice()
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, _)| {
+                            !skip.get(*index).copied().unwrap_or(false)
+                                && content.iter().any(|content| {
+                                    (content.start_layer..content.end_layer.unwrap_or(layer_count))
+                                        .contains(index)
+                                })
+                        })
+                        .filter_map(|(_, layer)| Some(damage::reach(layer)? * scale_factor))
+                        .collect()
+                };
+                let strip = reads(region);
+                if end > next {
+                    drawn.extend(areas(under, skip));
+                    let joins = levels > 0
+                        && stays_inside
+                        && self.blur_levels(&region.blur, viewport) == levels
+                        && strip.is_none_or(|strip| {
+                            let strip_f32 = Rectangle::<f32>::from(strip);
+                            drawn.iter().all(|area| !area.intersects(&strip_f32))
+                                && strips.iter().all(|(other, radius)| {
+                                    *radius == region.blur.radius
+                                        || !Rectangle::<f32>::from(*other).intersects(&strip_f32)
+                                })
+                        });
+                    if !joins {
+                        break;
+                    }
+                }
+                drawn.push(region.blur.physical_bounds(scale_factor).expand(1.0));
+                drawn.extend(areas(own, &[]));
+                strips.extend(strip.map(|strip| (strip, region.blur.radius)));
+                end += 1;
+            }
+
+            let (under, skip, _) = &over[next];
+            if !under.is_empty() {
+                self.render_post_blur_layers(encoder, target, viewport, under, skip, None);
+            }
+            for (strip, _) in &strips {
+                let origin = wgpu::Origin3d {
+                    x: strip.x,
+                    y: strip.y,
+                    z: 0,
+                };
+                let mut from = texture.as_image_copy();
+                from.origin = origin;
+                let mut to = scene_copy.as_image_copy();
+                to.origin = origin;
                 encoder.copy_texture_to_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::TexelCopyTextureInfo {
-                        texture: scene_copy_texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
+                    from,
+                    to,
                     wgpu::Extent3d {
-                        width: physical_size.width,
-                        height: physical_size.height,
+                        width: strip.width,
+                        height: strip.height,
                         depth_or_array_layers: 1,
                     },
                 );
-            } else {
-                log::warn!("apply_backdrop_blurs: scene_copy_texture is None!");
             }
-        } else {
-            log::warn!("apply_backdrop_blurs: target_texture is None - blur won't work!");
+
+            let batch = &regions[next..end];
+            let scratch = self.blur_cache.scratch(
+                &self.engine.device,
+                viewport.physical_size(),
+                self.engine.format,
+                levels,
+            );
+            let blurred = match scratch {
+                blur::Scratch::Levels(levels) => {
+                    let blurs: Vec<_> = batch.iter().map(|region| &region.blur).collect();
+                    self.engine.blur_pipeline().blur_levels(
+                        &self.engine.device,
+                        encoder,
+                        &source,
+                        &levels,
+                        &blurs,
+                        viewport,
+                    )
+                }
+                full @ blur::Scratch::Full(_) => {
+                    self.engine.blur_pipeline().render(
+                        &self.engine.device,
+                        encoder,
+                        &source,
+                        full,
+                        target,
+                        &batch[0].blur,
+                        viewport,
+                    );
+                    Vec::new()
+                }
+            };
+
+            for (index, (under, skip, own)) in over[next..end].iter().enumerate() {
+                if index > 0 && !under.is_empty() {
+                    self.render_post_blur_layers(encoder, target, viewport, under, skip, None);
+                }
+                let mut blurred = blurred.get(index);
+                if self.backdrops.is_some() {
+                    if blurred.is_some() {
+                        self.render_post_blur_layers(encoder, target, viewport, &[], &[], blurred);
+                        blurred = None;
+                    }
+                    if let Some(backdrops) = &self.backdrops {
+                        backdrops.keep(next + index, texture, encoder);
+                    }
+                }
+                if blurred.is_some() || !own.is_empty() {
+                    self.render_post_blur_layers(encoder, target, viewport, own, &[], blurred);
+                }
+            }
+            next = end;
         }
 
-        if let [region] = regions.as_slice() {
-            self.render_single_backdrop_blur(
-                encoder,
-                target,
-                viewport,
-                region,
-                &post_blur_content,
-                false,
-            );
-        } else {
-            self.render_stacked_backdrop_blurs(
-                encoder,
-                target,
-                viewport,
-                &regions,
-                &post_blur_content,
-            );
+        let waits = |content: &blur::PostBlurContent| {
+            let end = content.end_layer.unwrap_or(layer_count).min(layer_count);
+            rendered[content.start_layer.min(end)..end].contains(&false)
+        };
+        if !alone && content.iter().any(waits) {
+            self.render_post_blur_layers(encoder, target, viewport, &content, &rendered, None);
         }
     }
 
@@ -1745,6 +3015,7 @@ impl Renderer {
         viewport: &Viewport,
         post_blur_content: &[blur::PostBlurContent],
         skip_layers: &[bool],
+        blurred: Option<&blur::Composite>,
     ) {
         log::trace!(
             "render_post_blur_layers: rendering {} regions, total layers: {}",
@@ -1774,9 +3045,11 @@ impl Renderer {
         #[cfg(any(feature = "svg", feature = "image"))]
         let mut image_layer = 0;
 
+        #[cfg(test)]
+        pass_tests::began();
         // Create a render pass for post-blur content
-        let mut render_pass =
-            std::mem::ManuallyDrop::new(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut render_pass = std::mem::ManuallyDrop::new(
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("iced_wgpu post-blur render pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: frame,
@@ -1788,17 +3061,30 @@ impl Renderer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: crate::profile::pass("iced_wgpu post-blur render pass", frame)
+                    .as_ref()
+                    .map(crate::profile::Writes::get),
                 occlusion_query_set: None,
                 multiview_mask: None,
-            }));
+            }),
+        );
 
-        let mut groups = group::Pass::new(self.groups.regions(), frame, false, viewport);
+        if let Some(blurred) = blurred {
+            self.engine
+                .blur_pipeline()
+                .composite(&mut render_pass, blurred);
+        }
+
+        // Then every target these layers are drawn on is one of ours, which can be sampled.
+        let sampled = self.groups.reads_frame();
+        let mut groups =
+            group::Pass::new(self.groups.regions(), frame, sampled, viewport, &self.glass);
         let mut target = frame.clone();
 
         for (layer_index, layer) in self.layers.as_slice().iter().enumerate() {
             // Check if this layer is within any post-blur region
             let is_post_blur = !skip_layers.get(layer_index).copied().unwrap_or(false)
+                && !self.cached_draw_state.holds_apart(0, layer_index)
                 && post_blur_content.iter().any(|content| {
                     let end = content.end_layer.unwrap_or(usize::MAX);
                     layer_index >= content.start_layer && layer_index < end
@@ -1831,6 +3117,18 @@ impl Renderer {
                 continue;
             }
 
+            groups.step_direct(
+                layer_index,
+                compositor(
+                    &self.engine,
+                    &self.groups,
+                    &self.direct,
+                    &self.outlines,
+                    &self.glass,
+                    viewport,
+                ),
+            );
+
             if groups.changes_at(layer_index) {
                 let _ = std::mem::ManuallyDrop::into_inner(render_pass);
                 groups.step(
@@ -1841,12 +3139,28 @@ impl Renderer {
                         &self.groups,
                         &self.direct,
                         &self.outlines,
+                        &self.glass,
                         viewport,
                     ),
                     encoder,
                 );
                 target = groups.target().clone();
                 render_pass = std::mem::ManuallyDrop::new(groups.begin(encoder));
+            }
+            if groups.puts_at(layer_index) {
+                groups.put(
+                    layer_index,
+                    &mut self.group_pool,
+                    compositor(
+                        &self.engine,
+                        &self.groups,
+                        &self.direct,
+                        &self.outlines,
+                        &self.glass,
+                        viewport,
+                    ),
+                    &mut render_pass,
+                );
             }
 
             log::trace!(
@@ -1880,6 +3194,8 @@ impl Renderer {
                 scissor_rect
             );
 
+            self.place_cached(&mut render_pass, layer, &[scissor_rect], viewport);
+
             if !layer.quads.is_empty() {
                 log::trace!("Rendering quads at quad_layer {}", quad_layer);
                 self.quad.render(
@@ -1887,12 +3203,25 @@ impl Renderer {
                     quad_layer,
                     scissor_rect,
                     &layer.quads,
+                    0,
                     &mut render_pass,
                 );
                 quad_layer += 1;
             }
 
-            if !layer.triangles.is_empty() {
+            if !layer.triangles.is_empty()
+                && let Some(layers) = self.triangle.render_in_pass(
+                    &self.engine.triangle_pipeline,
+                    &mut render_pass,
+                    &target,
+                    mesh_layer,
+                    &layer.triangles,
+                    physical_bounds,
+                    scale,
+                )
+            {
+                mesh_layer += layers;
+            } else if !layer.triangles.is_empty() {
                 let _ = std::mem::ManuallyDrop::into_inner(render_pass);
 
                 mesh_layer += self.triangle.render(
@@ -1905,8 +3234,8 @@ impl Renderer {
                     scale,
                 );
 
-                render_pass = std::mem::ManuallyDrop::new(encoder.begin_render_pass(
-                    &wgpu::RenderPassDescriptor {
+                render_pass = std::mem::ManuallyDrop::new(
+                    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("iced_wgpu post-blur render pass"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                             view: &target,
@@ -1918,11 +3247,16 @@ impl Renderer {
                             },
                         })],
                         depth_stencil_attachment: None,
-                        timestamp_writes: None,
+                        timestamp_writes: crate::profile::pass(
+                            "iced_wgpu post-blur render pass",
+                            &target,
+                        )
+                        .as_ref()
+                        .map(crate::profile::Writes::get),
                         occlusion_query_set: None,
                         multiview_mask: None,
-                    },
-                ));
+                    }),
+                );
             }
 
             // Custom shader primitives are prepared with the rest of the
@@ -2003,8 +3337,8 @@ impl Renderer {
                         );
                     }
 
-                    render_pass = std::mem::ManuallyDrop::new(encoder.begin_render_pass(
-                        &wgpu::RenderPassDescriptor {
+                    render_pass = std::mem::ManuallyDrop::new(
+                        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("iced_wgpu post-blur render pass"),
                             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                                 view: &target,
@@ -2016,11 +3350,16 @@ impl Renderer {
                                 },
                             })],
                             depth_stencil_attachment: None,
-                            timestamp_writes: None,
+                            timestamp_writes: crate::profile::pass(
+                                "iced_wgpu post-blur render pass",
+                                &target,
+                            )
+                            .as_ref()
+                            .map(crate::profile::Writes::get),
                             occlusion_query_set: None,
                             multiview_mask: None,
-                        },
-                    ));
+                        }),
+                    );
                 }
 
                 render_span.finish();
@@ -2058,6 +3397,7 @@ impl Renderer {
                     overlay_quad_layer,
                     scissor_rect,
                     &layer.overlay_quads,
+                    0,
                     &mut render_pass,
                 );
                 overlay_quad_layer += 1;
@@ -2074,6 +3414,7 @@ impl Renderer {
                 &self.groups,
                 &self.direct,
                 &self.outlines,
+                &self.glass,
                 viewport,
             ),
             encoder,
@@ -2141,7 +3482,12 @@ impl Renderer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: crate::profile::pass(
+                    "iced_wgpu.gradient_fade.clear_pass",
+                    offscreen_view,
+                )
+                .as_ref()
+                .map(crate::profile::Writes::get),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -2152,8 +3498,8 @@ impl Renderer {
             use std::mem::ManuallyDrop;
 
             let offscreen_view = self.gradient_fade.texture_view().unwrap();
-            let mut render_pass =
-                ManuallyDrop::new(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut render_pass = ManuallyDrop::new(
+                encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("iced_wgpu.gradient_fade.layer_render_pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: offscreen_view,
@@ -2165,10 +3511,16 @@ impl Renderer {
                         },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: crate::profile::pass(
+                        "iced_wgpu.gradient_fade.layer_render_pass",
+                        offscreen_view,
+                    )
+                    .as_ref()
+                    .map(crate::profile::Writes::get),
                     occlusion_query_set: None,
                     multiview_mask: None,
-                }));
+                }),
+            );
 
             // Set viewport and scissor for the offscreen render pass
             render_pass.set_viewport(
@@ -2220,8 +3572,13 @@ impl Renderer {
             #[cfg(any(feature = "svg", feature = "image"))]
             let mut image_layer = image_offset;
 
-            let mut groups =
-                group::Pass::new(self.groups.regions(), offscreen_view, true, viewport);
+            let mut groups = group::Pass::new(
+                self.groups.regions(),
+                offscreen_view,
+                true,
+                viewport,
+                &self.glass,
+            );
 
             for (layer_index, layer) in layers_slice
                 .iter()
@@ -2229,6 +3586,17 @@ impl Renderer {
                 .take(end_idx)
                 .skip(start_idx)
             {
+                groups.step_direct(
+                    layer_index,
+                    compositor(
+                        &self.engine,
+                        &self.groups,
+                        &self.direct,
+                        &self.outlines,
+                        &self.glass,
+                        viewport,
+                    ),
+                );
                 if groups.changes_at(layer_index) {
                     let _ = ManuallyDrop::into_inner(render_pass);
 
@@ -2240,11 +3608,27 @@ impl Renderer {
                             &self.groups,
                             &self.direct,
                             &self.outlines,
+                            &self.glass,
                             viewport,
                         ),
                         encoder,
                     );
                     render_pass = ManuallyDrop::new(groups.begin(encoder));
+                }
+                if groups.puts_at(layer_index) {
+                    groups.put(
+                        layer_index,
+                        &mut self.group_pool,
+                        compositor(
+                            &self.engine,
+                            &self.groups,
+                            &self.direct,
+                            &self.outlines,
+                            &self.glass,
+                            viewport,
+                        ),
+                        &mut render_pass,
+                    );
                 }
 
                 let Some(layer_physical_bounds) =
@@ -2258,12 +3642,29 @@ impl Renderer {
                 };
                 let scissor_rect = groups.clip(scissor_rect);
 
+                if self.cached_draw_state.holds_apart(start_idx, layer_index) {
+                    quad_layer += usize::from(!layer.quads.is_empty());
+                    #[cfg(any(feature = "svg", feature = "image"))]
+                    {
+                        image_layer += usize::from(!layer.images.is_empty());
+                    }
+                    text_layer += layer
+                        .text
+                        .iter()
+                        .filter(|item| matches!(item, text::Item::Group { .. }))
+                        .count();
+                    continue;
+                }
+
+                self.place_cached(&mut render_pass, layer, &[scissor_rect], viewport);
+
                 if !layer.quads.is_empty() {
                     self.quad.render(
                         &self.engine.quad_pipeline,
                         quad_layer,
                         scissor_rect,
                         &layer.quads,
+                        0,
                         &mut render_pass,
                     );
                     quad_layer += 1;
@@ -2354,7 +3755,12 @@ impl Renderer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: crate::profile::pass(
+                    "iced_wgpu.cached_scale.clear_pass",
+                    offscreen_view,
+                )
+                .as_ref()
+                .map(crate::profile::Writes::get),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -2366,8 +3772,8 @@ impl Renderer {
             use std::mem::ManuallyDrop;
 
             let offscreen_view = self.cached_scale_state.texture_view().unwrap();
-            let mut render_pass =
-                ManuallyDrop::new(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut render_pass = ManuallyDrop::new(
+                encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("iced_wgpu.cached_scale.layer_render_pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: offscreen_view,
@@ -2379,10 +3785,16 @@ impl Renderer {
                         },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: crate::profile::pass(
+                        "iced_wgpu.cached_scale.layer_render_pass",
+                        offscreen_view,
+                    )
+                    .as_ref()
+                    .map(crate::profile::Writes::get),
                     occlusion_query_set: None,
                     multiview_mask: None,
-                }));
+                }),
+            );
 
             render_pass.set_viewport(
                 0.0,
@@ -2431,8 +3843,13 @@ impl Renderer {
             #[cfg(any(feature = "svg", feature = "image"))]
             let mut image_layer = image_offset;
 
-            let mut groups =
-                group::Pass::new(self.groups.regions(), offscreen_view, true, viewport);
+            let mut groups = group::Pass::new(
+                self.groups.regions(),
+                offscreen_view,
+                true,
+                viewport,
+                &self.glass,
+            );
 
             for (layer_index, layer) in layers_slice
                 .iter()
@@ -2440,6 +3857,17 @@ impl Renderer {
                 .take(end_idx)
                 .skip(start_idx)
             {
+                groups.step_direct(
+                    layer_index,
+                    compositor(
+                        &self.engine,
+                        &self.groups,
+                        &self.direct,
+                        &self.outlines,
+                        &self.glass,
+                        viewport,
+                    ),
+                );
                 if groups.changes_at(layer_index) {
                     let _ = ManuallyDrop::into_inner(render_pass);
 
@@ -2451,11 +3879,27 @@ impl Renderer {
                             &self.groups,
                             &self.direct,
                             &self.outlines,
+                            &self.glass,
                             viewport,
                         ),
                         encoder,
                     );
                     render_pass = ManuallyDrop::new(groups.begin(encoder));
+                }
+                if groups.puts_at(layer_index) {
+                    groups.put(
+                        layer_index,
+                        &mut self.group_pool,
+                        compositor(
+                            &self.engine,
+                            &self.groups,
+                            &self.direct,
+                            &self.outlines,
+                            &self.glass,
+                            viewport,
+                        ),
+                        &mut render_pass,
+                    );
                 }
 
                 let Some(layer_physical_bounds) =
@@ -2469,12 +3913,29 @@ impl Renderer {
                 };
                 let scissor_rect = groups.clip(scissor_rect);
 
+                if self.cached_draw_state.holds_apart(start, layer_index) {
+                    quad_layer += usize::from(!layer.quads.is_empty());
+                    #[cfg(any(feature = "svg", feature = "image"))]
+                    {
+                        image_layer += usize::from(!layer.images.is_empty());
+                    }
+                    text_layer += layer
+                        .text
+                        .iter()
+                        .filter(|item| matches!(item, text::Item::Group { .. }))
+                        .count();
+                    continue;
+                }
+
+                self.place_cached(&mut render_pass, layer, &[scissor_rect], viewport);
+
                 if !layer.quads.is_empty() {
                     self.quad.render(
                         &self.engine.quad_pipeline,
                         quad_layer,
                         scissor_rect,
                         &layer.quads,
+                        0,
                         &mut render_pass,
                     );
                     quad_layer += 1;
@@ -2532,216 +3993,356 @@ impl Renderer {
         }
     }
 
-    /// Composite a cached texture onto the main target with opacity.
-    fn apply_cached_draw_composite(
-        &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        target: &wgpu::TextureView,
-        composite: &cached_draw::CachedDrawComposite,
+    /// Draws the capture of `layer` in the open pass, if it has one.
+    fn place_cached(
+        &self,
+        render_pass: &mut wgpu::RenderPass<'_>,
+        layer: &Layer,
+        scissors: &[Rectangle<u32>],
         viewport: &Viewport,
     ) {
-        if let Some(texture_view) = self.cached_draw_state.texture_view(composite.key) {
-            self.engine.cached_draw_pipeline().render(
-                &self.engine.device,
-                encoder,
-                texture_view,
-                target,
-                composite.bounds,
-                composite.opacity,
-                viewport,
-            );
+        let Some(cached) = &layer.cached else {
+            return;
+        };
+        let pipeline = self.engine.cached_draw_pipeline();
+        let clip = rounded_clip(layer, viewport.scale_factor());
+        let Some(placed) = pipeline.place(&self.engine.device, cached, &clip, viewport) else {
+            return;
+        };
+        for scissor in scissors {
+            render_pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
+            pipeline.draw(render_pass, &placed);
         }
     }
 
-    /// Capture a cached_draw region's layers to a persistent texture.
-    fn capture_cached_draw_region(
+    /// Draws the layers of a capture, and the effects in them, into its texture.
+    fn render_capture(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
-        region: &cached_draw::CachedDrawRegion,
+        capture: &cached_draw::Capture,
+        fades: &[gradient_fade::GradientFadeRegion],
+        scales: &[cached_scale::CachedScaleRegion],
         viewport: &Viewport,
     ) {
-        let physical_size = viewport.physical_size();
+        use std::mem::ManuallyDrop;
+
         let scale_factor = viewport.scale_factor();
-        let physical_bounds =
-            Rectangle::<f32>::from(Rectangle::with_size(viewport.physical_size()));
+        let frame = Rectangle::<f32>::from(Rectangle::with_size(viewport.physical_size()));
+        let on_frame = |layer: &Layer| {
+            frame
+                .intersection(&(layer.bounds * scale_factor))
+                .and_then(Rectangle::snap)
+        };
+        let scale = Transformation::scale(scale_factor);
 
-        let total_layers = self.layers.as_slice().len();
-        let start = region.start_layer.min(total_layers);
-        let end = region.end_layer.min(total_layers);
+        let target = self.cached_draw_state.target(
+            &capture.content,
+            &self.engine.device,
+            self.engine.format,
+            viewport,
+        );
+        let view = target.view.clone();
+        let mut render_pass = ManuallyDrop::new(group::begin_pass(
+            encoder,
+            &view,
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+        ));
 
-        // Ensure the persistent texture exists for this key
-        {
-            let _ = self.cached_draw_state.get_or_create_texture(
-                region.key,
-                &self.engine.device,
-                self.engine.format,
-                physical_size,
-            );
-        }
+        // The effects in the capture, by the layer after their last.
+        let fades: Vec<_> = fades
+            .iter()
+            .filter(|region| capture.encloses(region.start_layer))
+            .collect();
+        let scales: Vec<_> = scales
+            .iter()
+            .filter(|region| capture.encloses(region.start_layer))
+            .collect();
 
-        // Clear the texture
-        {
-            let view = self.cached_draw_state.texture_view(region.key).unwrap();
-            let _clear_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("iced_wgpu.cached_draw.clear_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-        }
+        let end = capture.end_layer.min(self.layers.as_slice().len());
+        let mut quad_layer = 0;
+        let mut overlay_quad_layer = 0;
+        let mut text_layer = 0;
+        #[cfg(any(feature = "svg", feature = "image"))]
+        let mut image_layer = 0;
 
-        // Render layers to the persistent texture
-        {
-            use std::mem::ManuallyDrop;
+        let regions = self.groups.regions().to_vec();
+        let mut groups = group::Pass::new(&regions, &view, true, viewport, &self.glass);
+        let mut current = view.clone();
 
-            let view = self.cached_draw_state.texture_view(region.key).unwrap();
-            let mut render_pass =
-                ManuallyDrop::new(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("iced_wgpu.cached_draw.layer_render_pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                }));
+        for index in 0..=end {
+            // Nothing is drawn in the layer past the last; what ends there is.
+            let past = index == end;
 
-            render_pass.set_viewport(
-                0.0,
-                0.0,
-                physical_size.width as f32,
-                physical_size.height as f32,
-                0.0,
-                1.0,
-            );
-            render_pass.set_scissor_rect(0, 0, physical_size.width, physical_size.height);
-
-            let layers_slice = self.layers.as_slice();
-
-            // Count primitives in layers before our range to calculate offsets
-            let mut quad_offset = 0usize;
-            let mut text_offset = 0usize;
-            #[cfg(any(feature = "svg", feature = "image"))]
-            let mut image_offset = 0usize;
-
-            for layer in &layers_slice[..start] {
-                if physical_bounds
-                    .intersection(&(layer.bounds * scale_factor))
-                    .and_then(Rectangle::snap)
-                    .is_none()
-                {
-                    continue;
-                }
-                if !layer.quads.is_empty() {
-                    quad_offset += 1;
-                }
-                text_offset += layer
-                    .text
+            if fades
+                .iter()
+                .any(|region| region.end_layer.min(end) == index)
+                || scales
                     .iter()
-                    .filter(|item| matches!(item, text::Item::Group { .. }))
-                    .count();
-                #[cfg(any(feature = "svg", feature = "image"))]
-                if !layer.images.is_empty() {
-                    image_offset += 1;
+                    .any(|region| region.end_layer.min(end) == index)
+            {
+                let _ = ManuallyDrop::into_inner(render_pass);
+                for region in &fades {
+                    if region.end_layer.min(end) == index {
+                        self.apply_gradient_fade_region(encoder, &current, region, viewport);
+                    }
                 }
+                for region in &scales {
+                    if region.end_layer.min(end) == index {
+                        self.apply_cached_scale_region(encoder, &current, region, viewport);
+                    }
+                }
+                render_pass =
+                    ManuallyDrop::new(group::begin_pass(encoder, &current, wgpu::LoadOp::Load));
+            }
+            if past {
+                break;
             }
 
-            let mut quad_layer = quad_offset;
-            let mut text_layer = text_offset;
-            #[cfg(any(feature = "svg", feature = "image"))]
-            let mut image_layer = image_offset;
+            // A group inside an effect opens in the pass that draws the effect.
+            let drawn = capture.holds(index)
+                && !self
+                    .cached_draw_state
+                    .holds_apart(capture.start_layer + 1, index)
+                && !fades
+                    .iter()
+                    .any(|region| (region.start_layer..region.end_layer).contains(&index))
+                && !scales
+                    .iter()
+                    .any(|region| (region.start_layer..region.end_layer).contains(&index));
 
-            let mut groups = group::Pass::new(self.groups.regions(), view, true, viewport);
-
-            for (layer_index, layer) in layers_slice.iter().enumerate().take(end).skip(start) {
-                if groups.changes_at(layer_index) {
+            if drawn {
+                groups.step_direct(
+                    index,
+                    compositor(
+                        &self.engine,
+                        &self.groups,
+                        &self.direct,
+                        &self.outlines,
+                        &self.glass,
+                        viewport,
+                    ),
+                );
+                if groups.changes_at(index) {
                     let _ = ManuallyDrop::into_inner(render_pass);
-
                     groups.step(
-                        layer_index,
+                        index,
                         &mut self.group_pool,
                         compositor(
                             &self.engine,
                             &self.groups,
                             &self.direct,
                             &self.outlines,
+                            &self.glass,
                             viewport,
                         ),
                         encoder,
                     );
+                    current = groups.target().clone();
                     render_pass = ManuallyDrop::new(groups.begin(encoder));
                 }
-
-                let Some(layer_physical_bounds) =
-                    physical_bounds.intersection(&(layer.bounds * scale_factor))
-                else {
-                    continue;
-                };
-
-                let Some(scissor_rect) = layer_physical_bounds.snap() else {
-                    continue;
-                };
-                let scissor_rect = groups.clip(scissor_rect);
-
-                if !layer.quads.is_empty() {
-                    self.quad.render(
-                        &self.engine.quad_pipeline,
-                        quad_layer,
-                        scissor_rect,
-                        &layer.quads,
-                        &mut render_pass,
-                    );
-                    quad_layer += 1;
-                }
-
-                #[cfg(any(feature = "svg", feature = "image"))]
-                if !layer.images.is_empty() {
-                    self.image.render(
-                        &self.engine.image_pipeline,
-                        image_layer,
-                        scissor_rect,
-                        &mut render_pass,
-                    );
-                    image_layer += 1;
-                }
-
-                if !layer.text.is_empty() {
-                    text_layer += self.text.render(
-                        &self.engine.text_pipeline,
-                        &self.text_viewport,
-                        text_layer,
-                        &layer.text,
-                        scissor_rect,
+                if groups.puts_at(index) {
+                    groups.put(
+                        index,
+                        &mut self.group_pool,
+                        compositor(
+                            &self.engine,
+                            &self.groups,
+                            &self.direct,
+                            &self.outlines,
+                            &self.glass,
+                            viewport,
+                        ),
                         &mut render_pass,
                     );
                 }
             }
 
-            let _ = ManuallyDrop::into_inner(render_pass);
+            let layer = &self.layers.as_slice()[index];
+            // One off the frame was not prepared, and has no place in the buffers.
+            let Some(scissor) = on_frame(layer) else {
+                continue;
+            };
+            let scissor = if drawn { groups.clip(scissor) } else { scissor };
+
+            if drawn {
+                self.place_cached(&mut render_pass, layer, &[scissor], viewport);
+            }
+
+            if !layer.quads.is_empty() {
+                if drawn {
+                    self.quad.render(
+                        &self.engine.quad_pipeline,
+                        quad_layer,
+                        scissor,
+                        &layer.quads,
+                        0,
+                        &mut render_pass,
+                    );
+                }
+                quad_layer += 1;
+            }
+
+            if drawn && !layer.triangles.is_empty() {
+                let _ = ManuallyDrop::into_inner(render_pass);
+                let _ = self.triangle.render(
+                    &self.engine.triangle_pipeline,
+                    encoder,
+                    &current,
+                    self.triangle.start_of(&layer.triangles),
+                    &layer.triangles,
+                    Rectangle::<f32>::from(scissor),
+                    scale,
+                );
+                render_pass =
+                    ManuallyDrop::new(group::begin_pass(encoder, &current, wgpu::LoadOp::Load));
+            }
+
+            if drawn && !layer.primitives.is_empty() {
+                let storage = self
+                    .engine
+                    .primitive_storage
+                    .read()
+                    .expect("Read primitive storage");
+                let mut own_pass = Vec::new();
+
+                for instance in &layer.primitives {
+                    let bounds = instance.bounds * scale_factor;
+                    let Some(clip) = shown_of(instance.bounds, layer, frame, scale_factor) else {
+                        continue;
+                    };
+                    render_pass.set_viewport(
+                        bounds.x,
+                        bounds.y,
+                        bounds.width,
+                        bounds.height,
+                        0.0,
+                        1.0,
+                    );
+                    render_pass.set_scissor_rect(clip.x, clip.y, clip.width, clip.height);
+                    if !instance.primitive.draw(&storage, &mut render_pass) {
+                        own_pass.push((instance, clip));
+                    }
+                }
+                render_pass.set_viewport(0.0, 0.0, frame.width, frame.height, 0.0, 1.0);
+
+                if !own_pass.is_empty() {
+                    let _ = ManuallyDrop::into_inner(render_pass);
+                    for (instance, clip) in own_pass {
+                        instance
+                            .primitive
+                            .render(&storage, encoder, &current, &clip);
+                    }
+                    render_pass =
+                        ManuallyDrop::new(group::begin_pass(encoder, &current, wgpu::LoadOp::Load));
+                }
+            }
+
+            #[cfg(any(feature = "svg", feature = "image"))]
+            if !layer.images.is_empty() {
+                if drawn {
+                    self.image.render(
+                        &self.engine.image_pipeline,
+                        image_layer,
+                        scissor,
+                        &mut render_pass,
+                    );
+                }
+                image_layer += 1;
+            }
+
+            if drawn && !layer.text.is_empty() {
+                text_layer += self.text.render(
+                    &self.engine.text_pipeline,
+                    &self.text_viewport,
+                    text_layer,
+                    &layer.text,
+                    scissor,
+                    &mut render_pass,
+                );
+            } else {
+                text_layer += layer
+                    .text
+                    .iter()
+                    .filter(|item| matches!(item, text::Item::Group { .. }))
+                    .count();
+            }
+
+            if !layer.overlay_quads.is_empty() {
+                if drawn {
+                    self.overlay_quad.render(
+                        &self.engine.quad_pipeline,
+                        overlay_quad_layer,
+                        scissor,
+                        &layer.overlay_quads,
+                        0,
+                        &mut render_pass,
+                    );
+                }
+                overlay_quad_layer += 1;
+            }
         }
+
+        let _ = ManuallyDrop::into_inner(render_pass);
+        groups.finish(
+            &mut self.group_pool,
+            compositor(
+                &self.engine,
+                &self.groups,
+                &self.direct,
+                &self.outlines,
+                &self.glass,
+                viewport,
+            ),
+            encoder,
+        );
+        target.finish(encoder);
+    }
+}
+
+/// The pixels of the `frame` that `layer` shows of `bounds`, which are in its logical pixels.
+fn shown_of(
+    bounds: Rectangle,
+    layer: &Layer,
+    frame: Rectangle,
+    scale_factor: f32,
+) -> Option<Rectangle<u32>> {
+    let clip = frame
+        .intersection(&(layer.bounds * scale_factor))
+        .filter(|clip| clip.snap().is_some())?;
+
+    (bounds * scale_factor)
+        .intersection(&clip)
+        .and_then(Rectangle::snap)
+}
+
+/// The rounded clip of a layer in physical pixels, or none for a rectangular one.
+fn rounded_clip(layer: &Layer, scale_factor: f32) -> quad::Clip {
+    let Some(radius) = layer.bounds_radius else {
+        return quad::Clip::NONE;
+    };
+    let bounds = layer.bounds * scale_factor;
+
+    quad::Clip {
+        bounds: [bounds.x, bounds.y, bounds.width, bounds.height],
+        // As the tiny-skia mask does.
+        radius: graphics::layer::fitted_radii((radius * scale_factor).into(), bounds.size()),
     }
 }
 
 impl core::Renderer for Renderer {
     fn start_layer(&mut self, bounds: Rectangle) {
         self.layers.push_clip(bounds);
+        self.label_layer();
+    }
+
+    #[cfg(feature = "profile")]
+    fn push_label(&mut self, label: core::profile::Label) {
+        self.labels.push(label);
+    }
+
+    #[cfg(feature = "profile")]
+    fn pop_label(&mut self) {
+        let _ = self.labels.pop();
     }
 
     fn start_layer_rounded(&mut self, bounds: Rectangle, radius: crate::core::border::Radius) {
@@ -2753,6 +4354,7 @@ impl core::Renderer for Renderer {
             bounds
         };
         self.layers.push_clip_rounded(bounds, radius);
+        self.label_layer();
     }
 
     fn end_layer(&mut self) {
@@ -2767,7 +4369,23 @@ impl core::Renderer for Renderer {
         self.layers.pop_transformation();
     }
 
+    fn place_input(&mut self, place: core::input_method::Place) {
+        self.layers.place_input(place);
+    }
+
+    fn input_place(&self) -> Option<core::input_method::Place> {
+        self.layers.input_place()
+    }
+
+    fn painted_over_input(&self) -> &[Rectangle] {
+        self.layers.painted_over_input()
+    }
+
     fn fill_quad(&mut self, mut quad: core::renderer::Quad, background: impl Into<Background>) {
+        let background = background.into();
+        if !matches!(background, Background::Color(color) if color.a == 0.0) {
+            self.layers.paint_over_input(quad.bounds);
+        }
         let in_picture = self.groups.in_composited_picture();
         // A browser lines up nothing that lands turned.
         quad.snap &= !self.groups.in_turned_picture();
@@ -2785,12 +4403,7 @@ impl core::Renderer for Renderer {
             quad
         };
         let css = self.css.get().is_some_and(|depth| *depth > 0);
-        layer.draw_quad(
-            quad,
-            background.into(),
-            transformation,
-            core::css::Only::new(css),
-        );
+        layer.draw_quad(quad, background, transformation, core::css::Only::new(css));
     }
 
     #[cfg(feature = "css")]
@@ -2809,6 +4422,7 @@ impl core::Renderer for Renderer {
 
     #[cfg(feature = "css")]
     fn fill_panel(&mut self, panel: core::renderer::Panel) {
+        self.layers.paint_over_input(panel.bounds);
         let scale_factor = self.scale_factor.unwrap_or(1.0);
         // A picture that may be drawn through its matrix lands its boxes then.
         let drawn_through = self.groups.in_picture() && !self.groups.in_composited_picture();
@@ -2849,19 +4463,28 @@ impl core::Renderer for Renderer {
 
     fn reset(&mut self, new_bounds: Rectangle) {
         self.layers.reset(new_bounds);
+        #[cfg(feature = "profile")]
+        self.labels.clear();
         self.groups.clear();
         self.gradient_fade.clear();
         self.cached_scale_state.clear();
-        self.cached_draw_state.clear_frame();
+        #[cfg(feature = "image")]
+        if self.cached_draw_state.awaits() {
+            let cache = self.image_cache.get_mut();
+            cache.receive();
+            self.cached_draw_state.arrived(|id| cache.is_pending(id));
+        }
+        self.cached_draw_state.next_frame();
         self.blur_state.clear();
     }
 
     fn start_opacity(&mut self, _bounds: Rectangle, opacity: f32) {
         match self.groups.start(opacity) {
             graphics::opacity::Start::Pass => {}
+            graphics::opacity::Start::Split => self.layers.split_in_place(),
             graphics::opacity::Start::Composite => {
                 self.groups.fill_picture();
-                self.layers.split();
+                self.layers.split_in_place();
                 self.groups.open(self.layers.active_count() - 1);
             }
         }
@@ -2870,12 +4493,24 @@ impl core::Renderer for Renderer {
     fn end_opacity(&mut self) {
         match self.groups.end() {
             graphics::opacity::End::Pass => {}
+            graphics::opacity::End::Split => self.layers.split_in_place(),
             graphics::opacity::End::Close => {
                 self.layers.flush();
-                if let Some(scaled) = self.groups.close(self.layers.active_count()) {
+                let end = self.layers.active_count();
+                let once = !self.keeps_groups()
+                    && self
+                        .groups
+                        .fading()
+                        .is_some_and(|start| self.draws_once(start, end));
+                let scaled = if once {
+                    self.groups.close_scaled(end)
+                } else {
+                    self.groups.close(end)
+                };
+                if let Some(scaled) = scaled {
                     self.scale_group(scaled);
                 }
-                self.layers.split();
+                self.layers.split_in_place();
             }
         }
     }
@@ -2902,9 +4537,10 @@ impl core::Renderer for Renderer {
         };
         match self.groups.start_stretch(stretch) {
             graphics::opacity::Start::Pass => {}
+            graphics::opacity::Start::Split => self.layers.split_in_place(),
             graphics::opacity::Start::Composite => {
                 self.groups.fill_picture();
-                self.layers.split();
+                self.layers.split_in_place();
                 self.groups.open(self.layers.active_count() - 1);
             }
         }
@@ -2923,6 +4559,12 @@ impl core::Renderer for Renderer {
         overflow_margin: f32,
     ) {
         self.groups.fill_picture();
+        // A texture has lengths of its own.
+        let bounds = if self.cached_draw_state.is_apart() {
+            bounds * self.layers.transformation()
+        } else {
+            bounds
+        };
         // Flush current layer to ensure all prior content is committed
         self.layers.flush();
         let layer_count = self.layers.active_count();
@@ -3032,29 +4674,103 @@ impl core::Renderer for Renderer {
     fn start_cached_draw(&mut self, key: u64, bounds: Rectangle) {
         self.groups.fill_picture();
         self.layers.flush();
-        let layer_count = self.layers.active_count();
-        self.cached_draw_state.start(key, bounds, layer_count);
-        // Push a dedicated clip layer so content gets its own layer slot
-        // (otherwise it draws into the current layer and active_count won't change)
-        self.start_layer(bounds);
+
+        let transformation = self.layers.transformation();
+        let frame = self.layers.as_slice()[0].bounds;
+        let (layer, _) = self.layers.current_mut();
+        let cut = layer.bounds_radius.is_some()
+            || !(bounds * transformation).is_within(&layer.bounds.expand(0.01));
+        let apart = cached::apart(
+            bounds,
+            transformation,
+            frame,
+            self.scale_factor.unwrap_or(1.0),
+            cut,
+        );
+
+        let target = bounds * transformation;
+        let mut take = self.cached_draw_state.take(key, target, apart);
+        let area = match take {
+            Take::Apart(apart) => bounds * apart,
+            Take::Placed | Take::Live => target,
+        };
+        let mut pixels = 0;
+        if take != Take::Live {
+            let scale = self.scale_factor.unwrap_or(1.0);
+            let size = frame.size() * scale;
+            let size = Size::new(size.width.round() as u32, size.height.round() as u32);
+            match self.cached_draw_state.room(key, target, area, scale, size) {
+                Some(room) => pixels = room,
+                None => take = Take::Live,
+            }
+        }
+
+        match take {
+            // Layers of its own, cut like what is around them: the capture leaves out what
+            // reaches outside the bounds, but the frame shows it.
+            Take::Placed => self.layers.push_own(),
+            Take::Apart(apart) => {
+                let held = area.expand(1.0);
+                let size = Size::new(held.x + held.width, held.y + held.height);
+                let _ = self.layers.push_picture(size, apart);
+            }
+            Take::Live => {}
+        }
+        let start_layer = self.layers.active_count() - 1;
+
+        self.cached_draw_state.start(cached_draw::Open {
+            key,
+            area,
+            start_layer,
+            target,
+            take,
+            blurs: false,
+            pixels,
+        });
     }
 
-    fn end_cached_draw(&mut self) {
-        // Pop the clip layer we pushed in start_cached_draw
-        self.end_layer();
+    fn end_cached_draw(&mut self) -> bool {
+        let Some((open, drawn)) = self.cached_draw_state.end() else {
+            return true;
+        };
+        // Closing the capture can open a layer for what comes after it.
+        let end = self.layers.active_count();
+        match open.take {
+            Take::Placed => self.layers.pop_own(),
+            Take::Apart(_) => self.layers.pop_apart(),
+            Take::Live => return drawn,
+        }
         self.layers.flush();
-        let layer_count = self.layers.active_count();
-        self.cached_draw_state.end(layer_count);
+        self.cached_draw_state.keep(&open, end);
+
+        drawn
+    }
+
+    fn is_cached(&self, key: u64) -> bool {
+        self.cached_draw_state.contains(key)
+    }
+
+    fn keep_cached(&mut self, key: u64) -> bool {
+        self.cached_draw_state.keep_alive(key)
     }
 
     fn draw_cached(&mut self, key: u64, bounds: Rectangle, opacity: f32) {
+        let Some(content) = self.cached_draw_state.get(key) else {
+            return;
+        };
+        if opacity <= 0.0 {
+            return;
+        }
+        self.layers.paint_over_input(bounds);
         self.groups.fill_picture();
-        // Record a composite request at the current layer position.
-        // The actual compositing happens during the render phase.
-        self.layers.flush();
-        let at_layer = self.layers.active_count();
-        self.cached_draw_state
-            .request_composite(key, bounds, opacity, at_layer);
+        self.layers.split_in_place();
+        let (layer, transformation) = self.layers.current_mut();
+        layer.cached = Some(cached_draw::Cached {
+            content,
+            target: bounds * transformation,
+            opacity,
+        });
+        self.layers.split_in_place();
     }
 
     fn draw_backdrop_blur(
@@ -3076,6 +4792,28 @@ impl core::Renderer for Renderer {
         );
     }
 
+    #[cfg(feature = "css")]
+    fn draw_backdrop_filters(
+        &mut self,
+        bounds: Rectangle,
+        border_radius: [f32; 4],
+        filters: &[core::renderer::Filter],
+    ) {
+        self.cached_draw_state.blurs();
+        // What is drawn apart from the frame has nothing under it to filter.
+        if self.cached_draw_state.is_apart() {
+            return;
+        }
+        self.layers.paint_over_input(bounds);
+        let _ = self.groups.draw_glass(
+            &mut self.layers,
+            bounds,
+            border_radius,
+            filters,
+            self.scale_factor.unwrap_or(1.0),
+        );
+    }
+
     fn draw_backdrop_filter(&mut self, filter: core::renderer::BackdropFilter) {
         self.draw_backdrop_blur_with_fade(
             filter.bounds,
@@ -3087,7 +4825,7 @@ impl core::Renderer for Renderer {
             filter.saturation,
         );
 
-        if filter.snap && !self.groups.in_picture() {
+        if filter.snap && !self.groups.in_picture() && !self.cached_draw_state.is_apart() {
             self.blur_state.snap_last();
         }
     }
@@ -3105,6 +4843,13 @@ impl core::Renderer for Renderer {
         if self.groups.in_picture() {
             return;
         }
+        self.cached_draw_state.blurs();
+        // What is drawn apart from the frame has nothing under it to blur: it is drawn again.
+        if self.cached_draw_state.is_apart() {
+            return;
+        }
+
+        self.layers.paint_over_input(bounds);
 
         // A group around the blur is scaled rather than composited, and
         // scales the region's strength when it ends (see `scale_group`).
@@ -3157,7 +4902,7 @@ impl core::Renderer for Renderer {
     }
 
     fn start_post_blur_layer(&mut self, bounds: Rectangle) {
-        if self.groups.in_picture() {
+        if self.groups.in_picture() || self.cached_draw_state.is_apart() {
             self.layers.push_clip(bounds);
             return;
         }
@@ -3210,7 +4955,7 @@ impl core::Renderer for Renderer {
     }
 
     fn end_post_blur_layer(&mut self) {
-        if self.groups.in_picture() {
+        if self.groups.in_picture() || self.cached_draw_state.is_apart() {
             self.layers.pop_clip();
             return;
         }
@@ -3449,10 +5194,10 @@ impl renderer::Headless for Renderer {
                     {
                         features |= wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
                     }
-                    features
+                    features | profile::features(&adapter)
                 },
                 required_limits: wgpu::Limits {
-                    max_bind_groups: 2,
+                    max_bind_groups: window::compositor::bind_groups(&adapter.limits()),
                     ..wgpu::Limits::default()
                 },
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
@@ -3490,10 +5235,29 @@ impl renderer::Headless for Renderer {
         scale_factor: f32,
         background_color: Color,
     ) -> Vec<u8> {
-        self.screenshot(
+        // A headless renderer draws frame after frame, as a window does.
+        self.screenshot_kept(
             &Viewport::with_physical_size(size, scale_factor),
             background_color,
         )
+    }
+
+    fn render(&mut self, size: Size<u32>, scale_factor: f32, background_color: Color) {
+        self.render_offscreen(
+            &Viewport::with_physical_size(size, scale_factor),
+            background_color,
+        );
+    }
+
+    fn submit(&mut self, size: Size<u32>, scale_factor: f32, background_color: Color) {
+        self.submit_offscreen(
+            &Viewport::with_physical_size(size, scale_factor),
+            background_color,
+        );
+    }
+
+    fn finish(&mut self) {
+        self.finish_offscreen();
     }
 }
 

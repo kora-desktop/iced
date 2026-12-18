@@ -1,8 +1,8 @@
 //! Groups drawn into a pixmap of their own (see [`crate::graphics::group`]).
-use crate::blend::blend;
+use crate::blend::{blend, compose};
+use crate::clip::{Clip, Held};
 use crate::core::renderer::Blend;
 use crate::core::{Point, Rectangle, Size, Transformation};
-use crate::engine;
 use crate::graphics::group::{Homography, Picture, inside};
 
 /// A pixmap a group draws into, and the mask that clips its layers.
@@ -10,6 +10,8 @@ use crate::graphics::group::{Homography, Picture, inside};
 pub struct Canvas {
     pub pixmap: tiny_skia::Pixmap,
     pub mask: tiny_skia::Mask,
+    /// What `mask` holds.
+    pub held: Held,
 }
 
 impl Canvas {
@@ -18,6 +20,7 @@ impl Canvas {
         Self {
             pixmap: tiny_skia::Pixmap::new(width, height).expect("Create group pixmap"),
             mask: tiny_skia::Mask::new(width, height).expect("Create group mask"),
+            held: Held::default(),
         }
     }
 
@@ -88,7 +91,7 @@ pub fn physical_size(picture: &Picture, scale_factor: f32, frame: Size<u32>) -> 
 #[allow(clippy::too_many_arguments)]
 pub fn composite(
     target: &mut tiny_skia::PixmapMut<'_>,
-    mask: &mut tiny_skia::Mask,
+    mask: &mut Clip<'_>,
     source: tiny_skia::PixmapRef<'_>,
     size: Size<u32>,
     picture: &Picture,
@@ -112,10 +115,9 @@ pub fn composite(
     let rows = area.y.round() as usize..(area.y + area.height).round() as usize;
     let width = target.width() as usize;
 
-    let mask = picture.clip_radius.map(|radius| {
-        engine::adjust_clip_mask_rounded(mask, clip, radius * scale_factor, damage);
-        mask.data()
-    });
+    let mask = picture
+        .clip_radius
+        .map(|radius| mask.rounded(clip, radius * scale_factor, damage).data());
 
     let aligned = picture
         .aligned(scale_factor)
@@ -186,6 +188,7 @@ pub fn composite(
                 let color = color.map(|c| c * opacity);
                 match picture.blend {
                     Blend::Normal => over(target, color),
+                    mode if mode.composes() => compose(target, color, mode),
                     mode => blend(target, color, mode),
                 }
             }
@@ -194,19 +197,19 @@ pub fn composite(
 }
 
 /// A repeated picture, in its own pixels.
-struct Tiles {
+pub struct Tiles {
     area: Rectangle,
     step: Size,
     size: Size,
 }
 
-enum Sampler {
+pub enum Sampler {
     Aligned(i32, i32),
     Projected([f32; 16], Option<Tiles>, Option<Rectangle>),
 }
 
 impl Sampler {
-    fn sample(&self, source: &Source<'_>, x: usize, y: usize) -> [f32; 4] {
+    pub fn sample(&self, source: &Source<'_>, x: usize, y: usize) -> [f32; 4] {
         match self {
             Self::Aligned(left, top) => source.pixel(x as i32 - left, y as i32 - top),
             Self::Projected(m, tiles, outline) => source.projected(
@@ -220,14 +223,33 @@ impl Sampler {
     }
 }
 
-struct Source<'a> {
+pub struct Source<'a> {
     data: &'a [u8],
     stride: usize,
     width: i32,
     height: i32,
 }
 
-impl Source<'_> {
+impl<'a> Source<'a> {
+    pub fn new(pixmap: tiny_skia::PixmapRef<'a>) -> Self {
+        Self {
+            data: pixmap.data(),
+            stride: pixmap.width() as usize,
+            width: pixmap.width() as i32,
+            height: pixmap.height() as i32,
+        }
+    }
+
+    /// Copies `width` pixels from `(left, y)` to `skip` pixels into `row`, if it has them all.
+    pub fn copy(&self, row: &mut [u8], skip: usize, width: usize, left: i32, y: i32) -> bool {
+        if left < 0 || y < 0 || y >= self.height || left as usize + width > self.width as usize {
+            return false;
+        }
+        let from = (y as usize * self.stride + left as usize) * 4;
+        row[skip * 4..(skip + width) * 4].copy_from_slice(&self.data[from..from + width * 4]);
+        true
+    }
+
     /// The pixel at a place, clear outside the picture.
     fn pixel(&self, x: i32, y: i32) -> [f32; 4] {
         if x < 0 || y < 0 || x >= self.width || y >= self.height {
@@ -299,7 +321,7 @@ impl Source<'_> {
 }
 
 /// Premultiplied source over.
-fn over(target: &mut [u8], color: [f32; 4]) {
+pub fn over(target: &mut [u8], color: [f32; 4]) {
     let keep = 1.0 - color[3] / 255.0;
     for (out, value) in target.iter_mut().zip(color) {
         *out = (value + f32::from(*out) * keep).round().min(255.0) as u8;

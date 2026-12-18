@@ -62,6 +62,7 @@
 //! }
 //! ```
 use crate::core::alignment;
+use crate::core::animation::transition::{self, Eased, Key, Motion, Subject};
 use crate::core::keyboard;
 use crate::core::layout;
 use crate::core::mouse;
@@ -180,6 +181,8 @@ where
     class: <Theme as Catalog>::Class<'a>,
     menu_class: <Theme as menu::Catalog>::Class<'a>,
     last_status: Option<Status>,
+    motion: Motion,
+    key: Option<Key>,
     menu_height: Length,
     render_icon: Option<Box<dyn Fn(&T, &mut Renderer, Rectangle, &Rectangle) + 'a>>,
     icon_size: Option<f32>,
@@ -190,6 +193,8 @@ where
     render_badge: Option<Box<dyn Fn(&T, &mut Renderer, Rectangle, &Rectangle) + 'a>>,
     badge_size: Option<Size>,
     badge_gap: f32,
+    headers: &'a [(usize, String)],
+    header_font: Option<Renderer::Font>,
 }
 
 impl<'a, T, L, V, Message, Theme, Renderer> PickList<'a, T, L, V, Message, Theme, Renderer>
@@ -226,6 +231,8 @@ where
             class: <Theme as Catalog>::default(),
             menu_class: <Theme as Catalog>::default_menu(),
             last_status: None,
+            motion: Motion::default(),
+            key: None,
             menu_height: Length::Shrink,
             render_icon: None,
             icon_size: None,
@@ -235,7 +242,22 @@ where
             render_badge: None,
             badge_size: None,
             badge_gap: 0.0,
+            headers: &[],
+            header_font: None,
         }
+    }
+
+    /// Shows a header row in the open menu before the option at each index, in order, as
+    /// `<optgroup>` labels a browser's list. A header cannot be hovered or chosen.
+    pub fn headers(mut self, headers: &'a [(usize, String)]) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    /// Sets the font of the menu's header rows, which is the options' font otherwise.
+    pub fn header_font(mut self, font: impl Into<Renderer::Font>) -> Self {
+        self.header_font = Some(font.into());
+        self
     }
 
     /// Sets the placeholder of the [`PickList`].
@@ -392,6 +414,27 @@ where
     /// Sets the message that will be produced when the [`PickList`] is closed.
     pub fn on_close(mut self, on_close: Message) -> Self {
         self.on_close = Some(on_close);
+        self
+    }
+
+    /// Sets how the [`PickList`] goes from one look to the next when its own status changes:
+    /// hovered or opened.
+    ///
+    /// By default it eases over the [process-wide transition](transition::set_default);
+    /// [`Motion::Snap`] steps, for a look that must never lag behind what it shows.
+    #[must_use]
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = motion;
+        self
+    }
+
+    /// Eases the changes the app makes to the look too, such as a selection.
+    ///
+    /// `key` says what the [`PickList`] stands for, like the id of a row: with another key it
+    /// shows its look at once. An index will not do, see [`Key`](transition::Key).
+    #[must_use]
+    pub fn eased(mut self, key: impl std::hash::Hash) -> Self {
+        self.key = Some(Key::new(key));
         self
     }
 
@@ -690,7 +733,10 @@ where
                         self.open(state, shell);
                         shell.capture_event();
                     }
-                    Named::Escape | Named::Enter | Named::Space if state.is_open && !repeat => {
+                    // A phone's Back closes the menu as Escape does, before anything behind it.
+                    Named::Escape | Named::BrowserBack | Named::Enter | Named::Space
+                        if state.is_open && !repeat =>
+                    {
                         self.close(state, shell);
                         shell.capture_event();
                     }
@@ -791,7 +837,17 @@ where
             }
         };
 
+        let is_easing = tree
+            .state
+            .downcast_ref::<State<Renderer::Paragraph>>()
+            .eased
+            .observe(status, self.motion);
+
         if let Event::Window(window::Event::RedrawRequested(_now)) = event {
+            if is_easing {
+                shell.request_redraw();
+            }
+
             self.last_status = Some(status);
         } else if self
             .last_status
@@ -839,10 +895,12 @@ where
 
         let bounds = layout.bounds();
 
-        let style = Catalog::style(
-            theme,
-            &self.class,
-            self.last_status.unwrap_or(Status::Active),
+        let status = self.last_status.unwrap_or(Status::Active);
+        let style = state.eased.look(
+            status,
+            |status| Catalog::style(theme, &self.class, status),
+            Subject::at(bounds.position()).keyed(self.key),
+            self.motion,
         );
 
         if let Some(outline) = style.outline {
@@ -1073,7 +1131,12 @@ where
             .font(font)
             .ellipsis(self.ellipsis)
             .shaping(self.shaping)
-            .keyboard(true);
+            .keyboard(true)
+            .headers(self.headers);
+
+            if let Some(header_font) = self.header_font {
+                menu = menu.header_font(header_font);
+            }
 
             if let Some(render_icon) = self.render_icon.as_deref() {
                 menu = menu.render_icon(self.icon_size.unwrap_or(0.0), render_icon);
@@ -1131,6 +1194,7 @@ struct State<P: text::Paragraph> {
     placeholder: paragraph::Plain<P>,
     /// The selected label, kept laid out so a badge can be placed after it.
     selected: paragraph::Plain<P>,
+    eased: Eased<Style>,
 }
 
 impl<P: text::Paragraph> State<P> {
@@ -1145,6 +1209,7 @@ impl<P: text::Paragraph> State<P> {
             options: Vec::new(),
             placeholder: paragraph::Plain::default(),
             selected: paragraph::Plain::default(),
+            eased: Eased::default(),
         }
     }
 }
@@ -1197,6 +1262,23 @@ pub struct Icon<Font> {
     pub line_height: text::LineHeight,
     /// The shaping strategy of the icon.
     pub shaping: text::Shaping,
+}
+
+impl transition::Look for Style {
+    type Status = Status;
+
+    fn between(from: &Self, to: &Self, amount: f32, fill: f32) -> Self {
+        Self {
+            text_color: from.text_color.lerp_premultiplied(to.text_color, fill),
+            placeholder_color: from
+                .placeholder_color
+                .lerp_premultiplied(to.placeholder_color, fill),
+            handle_color: from.handle_color.lerp_premultiplied(to.handle_color, fill),
+            background: from.background.lerp(to.background, fill),
+            border: from.border.lerp(to.border, amount),
+            outline: Outline::lerp_maybe(from.outline, to.outline, amount),
+        }
+    }
 }
 
 /// The possible status of a [`PickList`].
@@ -1343,6 +1425,55 @@ mod tests {
         assert!(pick_list.render_badge.is_some());
         assert_eq!(pick_list.badge_size, Some(Size::new(40.0, 20.0)));
         assert_eq!(pick_list.badge_gap, 2.0);
+    }
+
+    fn press(named: keyboard::key::Named) -> Event {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(named),
+            modified_key: keyboard::Key::Named(named),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        })
+    }
+
+    /// Feeds one key to an open menu, returning whether it is still open and whether the
+    /// key was captured.
+    fn feed_open(named: keyboard::key::Named) -> (bool, bool) {
+        let options = options();
+        let mut pick_list: PickList<'_, String, &[String], &String, (), crate::Theme, ()> =
+            PickList::new(None, &options[..], Clone::clone).on_select(|_| ());
+        let mut tree = Tree::new(&pick_list as &dyn Widget<(), crate::Theme, ()>);
+        tree.state.downcast_mut::<State<()>>().is_open = true;
+        let node = layout::Node::new(Size::new(100.0, 30.0));
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+
+        pick_list.update(
+            &mut tree,
+            &press(named),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &(),
+            &mut shell,
+            &Rectangle::with_size(Size::new(100.0, 100.0)),
+        );
+
+        let captured = shell.is_event_captured();
+        (tree.state.downcast_ref::<State<()>>().is_open, captured)
+    }
+
+    #[test]
+    fn escape_and_back_close_the_open_menu_and_stop_there() {
+        use keyboard::key::Named;
+
+        assert_eq!(feed_open(Named::Escape), (false, true));
+        assert_eq!(feed_open(Named::BrowserBack), (false, true));
+        assert_eq!(feed_open(Named::ArrowLeft), (true, false));
     }
 
     #[test]

@@ -323,6 +323,57 @@ impl Cache {
         self.vector.trim(&mut self.atlas); // TODO: Concurrency
     }
 
+    /// What `image` is drawn with now, to tell whether it still is later; `None` while its
+    /// pixels, or finer ones, are still to come.
+    pub fn drawn(&self, image: &crate::graphics::Image) -> Option<usize> {
+        match image {
+            #[cfg(feature = "image")]
+            crate::graphics::Image::Raster { image, .. } => {
+                use crate::image::raster::Memory;
+
+                let id = image.handle.id();
+                if self.is_pending(id) {
+                    return None;
+                }
+                match self.raster.cache.peek(id)? {
+                    Memory::Device { levels, .. } => Some(*levels as usize),
+                    Memory::Error(_) => Some(usize::MAX),
+                    Memory::Host(_) => None,
+                }
+            }
+            // Rasterized as it is drawn, at the size it is drawn.
+            #[cfg(feature = "svg")]
+            crate::graphics::Image::Vector { .. } => Some(0),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
+
+    /// Keeps what `images` are drawn with, as drawing them does: they are still on the screen.
+    pub fn keep(&mut self, images: &[crate::graphics::Image], scale: f32) {
+        for image in images {
+            match image {
+                #[cfg(feature = "image")]
+                crate::graphics::Image::Raster { image, .. } => {
+                    self.raster.cache.keep(image.handle.id());
+                }
+                #[cfg(feature = "svg")]
+                crate::graphics::Image::Vector { svg, bounds, .. } => {
+                    let size = super::rasterize_size(svg, (*bounds * scale).round(), scale);
+                    self.vector.keep(&svg.handle, svg.color, size);
+                }
+                #[allow(unreachable_patterns)]
+                _ => {}
+            }
+        }
+    }
+
+    /// Whether the pixels of an image, or finer ones, are on their way to the device.
+    #[cfg(feature = "image")]
+    pub fn is_pending(&self, id: core::image::Id) -> bool {
+        self.raster.pending.contains_key(&id)
+    }
+
     #[cfg(feature = "image")]
     pub fn receive(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]

@@ -227,7 +227,8 @@ where
                         return;
                     }
                 }
-                key::Named::Escape => {
+                // A phone's Back dismisses as Escape does.
+                key::Named::Escape | key::Named::BrowserBack => {
                     if let Some(on_dismiss) = &self.on_dismiss {
                         // Once per press: a held Escape closes one layer.
                         if !repeat {
@@ -444,6 +445,19 @@ mod tests {
         assert_eq!(
             feed(Some(0), &repeat(key::Named::ArrowDown)),
             (vec![Nav::Highlight(1)], true)
+        );
+    }
+
+    #[test]
+    fn back_dismisses_once_per_press() {
+        let none = keyboard::Modifiers::empty();
+        assert_eq!(
+            feed(Some(1), &press(key::Named::BrowserBack, none)),
+            (vec![Nav::Dismiss], true)
+        );
+        assert_eq!(
+            feed(Some(1), &repeat(key::Named::BrowserBack)),
+            (vec![], true)
         );
     }
 

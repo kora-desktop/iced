@@ -48,6 +48,8 @@ pub struct Surface {
     raster: std::sync::Arc<crate::raster::Raster>,
     /// The size it was last configured at, until a failed present asks for it again.
     configured: Option<(u32, u32)>,
+    /// Called once each frame is queued for the display.
+    queued: Option<compositor::FrameQueued>,
 }
 
 /// Whether a surface must be configured to be `wanted` when it was last set up as `configured`.
@@ -122,7 +124,7 @@ impl Compositor {
         #[cfg(all(
             unix,
             any(feature = "wayland", feature = "x11"),
-            not(target_os = "macos"),
+            not(target_vendor = "apple"),
             not(target_os = "redox"),
             not(target_os = "android")
         ))]
@@ -133,7 +135,7 @@ impl Compositor {
         #[cfg(not(all(
             unix,
             any(feature = "wayland", feature = "x11"),
-            not(target_os = "macos"),
+            not(target_vendor = "apple"),
             not(target_os = "redox"),
             not(target_os = "android")
         )))]
@@ -234,7 +236,7 @@ impl Compositor {
         #[cfg(all(
             unix,
             any(feature = "wayland", feature = "x11"),
-            not(target_os = "macos"),
+            not(target_vendor = "apple"),
             not(target_os = "redox"),
             not(target_os = "android")
         ))]
@@ -259,7 +261,7 @@ impl Compositor {
         #[cfg(not(all(
             unix,
             any(feature = "wayland", feature = "x11"),
-            not(target_os = "macos"),
+            not(target_vendor = "apple"),
             not(target_os = "redox"),
             not(target_os = "android")
         )))]
@@ -357,6 +359,48 @@ impl Compositor {
     }
 }
 
+/// Asks for frames drawn straight into the window on Android's GL, skipping the copy wgpu
+/// makes into it there, when `debug.wgpu.gles_direct_present` is `1`. Other backends and
+/// platforms ignore it.
+#[cfg(target_os = "android")]
+#[allow(unsafe_code)]
+fn draw_into_window(surface: &wgpu::Surface<'_>) {
+    let setting = crate::raster::property(c"debug.wgpu.gles_direct_present");
+    if !direct_present_wanted(setting.as_deref()) {
+        return;
+    }
+    // SAFETY: only reads the surface to set a flag its next configure reads.
+    if let Some(surface) = unsafe { surface.as_hal::<wgpu::hal::api::Gles>() } {
+        surface.set_direct_present(true);
+    }
+}
+
+/// Direct present is opt-in: the window keeps a vertical flip, which some display engines
+/// apply in an extra pass over every frame, slower than wgpu's copy.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+fn direct_present_wanted(setting: Option<&str>) -> bool {
+    setting.map(str::trim) == Some("1")
+}
+
+#[cfg(not(target_os = "android"))]
+fn draw_into_window(_surface: &wgpu::Surface<'_>) {}
+
+/// Whether the last frame drawn straight into the window was shown without the compositor's
+/// flip, upside down. wgpu drops that status of a present, so it is asked for here; it stays
+/// true until the surface is configured again.
+#[cfg(target_os = "android")]
+#[allow(unsafe_code)]
+fn direct_present_lost(surface: &wgpu::Surface<'_>) -> bool {
+    // SAFETY: only reads the surface's state.
+    unsafe { surface.as_hal::<wgpu::hal::api::Gles>() }
+        .is_some_and(|surface| surface.direct_present_lost())
+}
+
+#[cfg(not(target_os = "android"))]
+fn direct_present_lost(_surface: &wgpu::Surface<'_>) -> bool {
+    false
+}
+
 /// An engine made before its window existed, for the format it guessed the window takes.
 #[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
 #[derive(Clone)]
@@ -391,8 +435,18 @@ impl graphics::shell::Notifier for Late {
     }
 }
 
+/// The bind groups to ask a device for: wgpu's default, which an application's own primitives
+/// may count on, or what the adapter has when that is fewer.
+pub(crate) fn bind_groups(adapter: &wgpu::Limits) -> u32 {
+    wgpu::Limits::default()
+        .max_bind_groups
+        .min(adapter.max_bind_groups)
+}
+
 /// The limits to ask a device for, the first that works, on an adapter with these of its own.
 fn device_limits(adapter: wgpu::Limits) -> impl Iterator<Item = wgpu::Limits> {
+    let max_bind_groups = bind_groups(&adapter);
+
     #[cfg(target_arch = "wasm32")]
     let limits = [wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter)];
 
@@ -402,8 +456,8 @@ fn device_limits(adapter: wgpu::Limits) -> impl Iterator<Item = wgpu::Limits> {
         wgpu::Limits::downlevel_defaults().using_resolution(adapter),
     ];
 
-    limits.into_iter().map(|limits| wgpu::Limits {
-        max_bind_groups: 2,
+    limits.into_iter().map(move |limits| wgpu::Limits {
+        max_bind_groups,
         max_non_sampler_bindings: 2048,
         ..limits
     })
@@ -432,6 +486,7 @@ async fn open(
     }
 
     required_features |= crate::pipeline_cache::feature(adapter);
+    required_features |= crate::profile::features(adapter);
 
     let mut errors = Vec::new();
 
@@ -459,7 +514,7 @@ async fn open(
                 ]
                 .map(|filter| device.push_error_scope(filter));
 
-                crate::pipeline_cache::open(adapter, &device);
+                crate::pipeline_cache::open(adapter, &device).await;
 
                 let engine = crate::debug::trace::with("iced_wgpu engine", || {
                     Engine::new(adapter, device, queue, format, antialiasing, shell)
@@ -866,6 +921,7 @@ mod early {
                     settings.present_mode,
                     (width, height),
                 );
+                super::draw_into_window(&surface);
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     surface.configure(&ready.engine.device, &config);
                 }))
@@ -930,6 +986,25 @@ pub fn present(
     background_color: Color,
     on_pre_present: impl FnOnce(),
 ) -> Result<(), compositor::SurfaceError> {
+    present_and_tell(
+        renderer,
+        surface,
+        viewport,
+        background_color,
+        on_pre_present,
+        None,
+    )
+}
+
+/// Presents as [`present`] does, and calls `queued` once the frame is queued for the display.
+fn present_and_tell(
+    renderer: &mut Renderer,
+    surface: &mut wgpu::Surface<'static>,
+    viewport: &Viewport,
+    background_color: Color,
+    on_pre_present: impl FnOnce(),
+    queued: Option<compositor::FrameQueued>,
+) -> Result<(), compositor::SurfaceError> {
     let health = std::sync::Arc::clone(renderer.health());
     lost(&health)?;
 
@@ -993,6 +1068,7 @@ pub fn present(
                         commands,
                         texture: frame,
                         health: std::sync::Arc::clone(&health),
+                        queued,
                     };
 
                     return match raster.submit(frame) {
@@ -1003,6 +1079,9 @@ pub fn present(
                             }
                             Some(crate::raster::Failure::Panicked) => {
                                 Err(compositor::SurfaceError::Panicked)
+                            }
+                            None if direct_present_lost(surface) => {
+                                Err(compositor::SurfaceError::Outdated)
                             }
                             None => Ok(()),
                         },
@@ -1031,16 +1110,26 @@ pub fn present(
                 // Present the frame
                 on_pre_present();
                 let swap_start = crate::core::time::Instant::now();
-                let present = crate::debug::trace::frame::section("queue present");
-                renderer.engine.queue.present(frame);
-                drop(present);
+                crate::raster::queue_then_tell(
+                    || {
+                        let _present = crate::debug::trace::frame::section("queue present");
+                        renderer.engine.queue.present(frame);
+                    },
+                    queued,
+                );
                 crate::graphics::frame_stats::set(2, swap_start.elapsed());
                 renderer.open_image_uploads();
-                renderer.engine.presented();
+                let _warming = renderer.engine.presented();
 
                 // Started only now, so the first frame waits for no thread.
                 if crate::raster::enabled() {
                     raster.start();
+                }
+
+                // Configured again and redrawn at once, not at the next event. A frame the
+                // raster thread presents is caught by the next acquire.
+                if direct_present_lost(surface) {
+                    return Err(compositor::SurfaceError::Outdated);
                 }
 
                 Ok(())
@@ -1189,6 +1278,7 @@ impl graphics::Compositor for Compositor {
             surface,
             raster: std::sync::Arc::clone(&self.engine.raster),
             configured,
+            queued: None,
         };
 
         if width > 0 && height > 0 {
@@ -1219,6 +1309,7 @@ impl graphics::Compositor for Compositor {
         // Wrap surface.configure in catch_unwind to handle Wayland broken pipe
         // errors (EPIPE / os error 32) that can occur during rapid window
         // resize or maximize/unmaximize transitions.
+        draw_into_window(surface);
         let device = &self.engine.device;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             surface.configure(device, &config);
@@ -1251,6 +1342,10 @@ impl graphics::Compositor for Compositor {
         self.engine.health().is_lost()
     }
 
+    fn on_frame_queued(&mut self, surface: &mut Self::Surface, queued: compositor::FrameQueued) {
+        surface.queued = Some(queued);
+    }
+
     fn present(
         &mut self,
         renderer: &mut Self::Renderer,
@@ -1259,17 +1354,21 @@ impl graphics::Compositor for Compositor {
         background_color: Color,
         on_pre_present: impl FnOnce(),
     ) -> Result<(), compositor::SurfaceError> {
-        let result = present(
+        let queued = surface.queued.clone();
+        let result = present_and_tell(
             renderer,
             surface,
             viewport,
             background_color,
             on_pre_present,
+            queued,
         );
 
         // An outdated or lost surface is configured again at the size it has.
         if result.is_err() {
             surface.configured = None;
+            // It may have been drawn and never submitted.
+            renderer.forget_frame();
         }
 
         result
@@ -1304,6 +1403,13 @@ fn surface_configuration(
             usage |= wgpu::TextureUsages::COPY_SRC;
         } else {
             log::debug!("Surface does not support COPY_SRC; backdrop blur is drawn offscreen");
+        }
+        // Frames are then drawn apart and copied in, redrawing only what changed. Not on
+        // phones, whose tiled GPUs pay for every copy of the frame and draw small windows.
+        if !cfg!(any(target_os = "android", target_os = "ios"))
+            && caps.usages.contains(wgpu::TextureUsages::COPY_DST)
+        {
+            usage |= wgpu::TextureUsages::COPY_DST;
         }
     }
 
@@ -1415,7 +1521,16 @@ fn pick_format(
 
 #[cfg(test)]
 mod tests {
-    use super::{device_limits, needs_configure};
+    use super::{device_limits, direct_present_wanted, needs_configure};
+
+    #[test]
+    fn frames_are_copied_into_the_window_unless_direct_present_is_asked_for() {
+        assert!(!direct_present_wanted(None));
+        assert!(!direct_present_wanted(Some("")));
+        assert!(!direct_present_wanted(Some("0")));
+        assert!(direct_present_wanted(Some("1")));
+        assert!(direct_present_wanted(Some(" 1\n")));
+    }
 
     #[test]
     fn a_surface_is_configured_once_for_a_size() {
@@ -1439,6 +1554,20 @@ mod tests {
 
         for limits in device_limits(phone) {
             assert_eq!(limits.max_texture_dimension_2d, 4096);
+        }
+    }
+
+    #[test]
+    fn every_device_has_the_bind_groups_of_its_adapter_up_to_the_default() {
+        for (adapter, device) in [(2, 2), (4, 4), (8, 4)] {
+            let adapter = wgpu::Limits {
+                max_bind_groups: adapter,
+                ..wgpu::Limits::default()
+            };
+
+            for limits in device_limits(adapter) {
+                assert_eq!(limits.max_bind_groups, device);
+            }
         }
     }
 }

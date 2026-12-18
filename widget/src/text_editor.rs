@@ -35,6 +35,7 @@ pub mod drag;
 pub mod touch_selection;
 
 use crate::core::alignment;
+use crate::core::animation::transition::{self, Eased, Key, Subject};
 use crate::core::clipboard;
 use crate::core::dnd;
 use crate::core::input_method;
@@ -123,10 +124,13 @@ where
     class: Theme::Class<'a>,
     key_binding: Option<Box<dyn Fn(KeyPress) -> Option<Binding<Message>> + 'a>>,
     on_edit: Option<Box<dyn Fn(Action) -> Message + 'a>>,
+    takes_files: bool,
     drag_formats: Option<Box<DragFormats<'a>>>,
     highlighter_settings: Highlighter::Settings,
     highlighter_format: fn(&Highlighter::Highlight, &Theme) -> highlighter::Format<Renderer::Font>,
     last_status: Option<Status>,
+    motion: transition::Motion,
+    key: Option<Key>,
 }
 
 /// What dragged-out text offers besides itself; see [`TextEditor::drag_formats`].
@@ -156,10 +160,13 @@ where
             class: <Theme as Catalog>::default(),
             key_binding: None,
             on_edit: None,
+            takes_files: false,
             drag_formats: None,
             highlighter_settings: (),
             highlighter_format: |_highlight, _theme| highlighter::Format::default(),
             last_status: None,
+            motion: transition::Motion::default(),
+            key: None,
         }
     }
 
@@ -213,6 +220,14 @@ where
     /// If this method is not called, the [`TextEditor`] will be disabled.
     pub fn on_action(mut self, on_edit: impl Fn(Action) -> Message + 'a) -> Self {
         self.on_edit = Some(Box::new(on_edit));
+        self
+    }
+
+    /// Sets whether pictures and files can be pasted in the [`TextEditor`]. Where the platform's
+    /// own menu pastes (iOS), it then offers Paste for them, and each arrives as a
+    /// [`window::Event::FileDropped`].
+    pub fn takes_files(mut self, takes_files: bool) -> Self {
+        self.takes_files = takes_files;
         self
     }
 
@@ -297,10 +312,13 @@ where
             class: self.class,
             key_binding: self.key_binding,
             on_edit: self.on_edit,
+            takes_files: self.takes_files,
             drag_formats: self.drag_formats,
             highlighter_settings: settings,
             highlighter_format: to_format,
             last_status: self.last_status,
+            motion: self.motion,
+            key: self.key,
         }
     }
 
@@ -320,6 +338,27 @@ where
         key_binding: impl Fn(KeyPress) -> Option<Binding<Message>> + 'a,
     ) -> Self {
         self.key_binding = Some(Box::new(key_binding));
+        self
+    }
+
+    /// Sets how the [`TextEditor`] goes from one look to the next when its own status changes:
+    /// hovered, focused or disabled.
+    ///
+    /// By default it eases over the [process-wide transition](transition::set_default);
+    /// [`transition::Motion::Snap`] steps, for a look that must never lag behind what it shows.
+    #[must_use]
+    pub fn motion(mut self, motion: transition::Motion) -> Self {
+        self.motion = motion;
+        self
+    }
+
+    /// Eases the changes the app makes to the look too, such as a selection.
+    ///
+    /// `key` says what the [`TextEditor`] stands for, like the id of a row: with another key it
+    /// shows its look at once. An index will not do, see [`Key`](transition::Key).
+    #[must_use]
+    pub fn eased(mut self, key: impl std::hash::Hash) -> Self {
+        self.key = Some(Key::new(key));
         self
     }
 
@@ -347,6 +386,7 @@ where
         state: &mut State<Highlighter>,
         event: &touch::Event,
         bounds: Rectangle,
+        cursor: mouse::Cursor,
         renderer: &Renderer,
         shell: &mut Shell<'_, Message>,
     ) {
@@ -354,24 +394,56 @@ where
 
         let outcome = match *event {
             touch::Event::FingerPressed { id, position } => {
-                if bounds.contains(position) {
-                    let now = Instant::now();
-                    shell.request_redraw_at(state.touch.press(id, position - origin, now));
-                } else if state.focus.is_some() {
-                    state.touch.press_outside(id, position - origin);
+                match touch_selection::Touch::aim(position, cursor, bounds) {
+                    touch_selection::Aim::Field(at) => {
+                        let now = Instant::now();
+                        state.touch.anchor(position, at);
+                        shell.request_redraw_at(state.touch.press(id, at - origin, now));
+                    }
+                    touch_selection::Aim::Near(at, distance) => {
+                        let now = Instant::now();
+                        let reach = shell.reach(distance);
+                        let is_focused = state.focus.is_some();
+                        state.touch.anchor(position, at);
+                        shell.request_redraw_at(state.touch.press_near(
+                            id,
+                            at - origin,
+                            now,
+                            reach,
+                            is_focused,
+                        ));
+                    }
+                    touch_selection::Aim::Outside(at) if state.focus.is_some() => {
+                        state.touch.anchor(position, at);
+                        state.touch.press_outside(id, at - origin);
+                    }
+                    touch_selection::Aim::Outside(_) | touch_selection::Aim::Cover => {}
                 }
                 touch_selection::Outcome::None
             }
             touch::Event::FingerMoved { id, position } => {
                 // A finger held past the long press selects even if no redraw came.
-                let held = state.touch.tick(Instant::now());
+                let held = state.touch.held(Instant::now(), state.focus.is_some());
                 self.apply_touch(state, held, renderer, shell);
-                state.touch.moved(id, position - origin)
+                let at = state.touch.follow(position);
+                state.touch.moved(id, at - origin, |by| self.has_room(by))
             }
-            touch::Event::FingerLifted { id, .. } => {
-                let held = state.touch.tick(Instant::now());
+            touch::Event::FingerLifted { id, position } => {
+                let held = state.touch.held(Instant::now(), state.focus.is_some());
                 self.apply_touch(state, held, renderer, shell);
-                state.touch.lifted(id)
+                let at = state.touch.follow(position);
+                let systems = state.focus.is_some() && touch_selection::takes_tap(bounds, at);
+                let now = Instant::now();
+                let outcome = state.touch.lifted(id, now);
+
+                // The caret's handle fades out when no finger touches it.
+                if let Some(at) = state.touch.wake(now) {
+                    shell.request_redraw_at(at);
+                }
+                match outcome {
+                    touch_selection::Outcome::Click(_) if systems => touch_selection::Outcome::None,
+                    outcome => outcome,
+                }
             }
             touch::Event::FingerLost { id, .. } => {
                 state.touch.lost(id);
@@ -380,6 +452,15 @@ where
         };
 
         self.apply_touch(state, outcome, renderer, shell);
+    }
+
+    /// Whether the text can scroll under a finger dragging it `by` this much.
+    fn has_room(&self, by: Vector) -> bool {
+        let editor = &self.content.0.borrow().editor;
+
+        by.y.abs() >= by.x.abs()
+            && editor.bounds().height < i32::MAX as f32
+            && editor.can_scroll(by.y)
     }
 
     /// Applies what the touch gestures ask for.
@@ -396,17 +477,15 @@ where
 
         match outcome {
             touch_selection::Outcome::None => return,
+            touch_selection::Outcome::Hold => {
+                shell.capture_event();
+                return;
+            }
             touch_selection::Outcome::Unfocus => {
                 state.focus = None;
                 state.drag_click = None;
                 state.touch.hide();
                 shell.request_redraw();
-                return;
-            }
-            // The platform places the caret in a focused editor.
-            touch_selection::Outcome::Click(_)
-                if touch_selection::SYSTEM && state.focus.is_some() =>
-            {
                 return;
             }
             touch_selection::Outcome::Click(at) => {
@@ -421,13 +500,10 @@ where
             touch_selection::Outcome::Drag(at) => {
                 shell.publish(on_edit(Action::Drag(at)));
             }
-            touch_selection::Outcome::Scroll(pixels) => {
-                if self.content.0.borrow().editor.bounds().height >= i32::MAX as f32 {
-                    return;
-                }
+            touch_selection::Outcome::Scroll(by) => {
                 let text_size = self.text_size.unwrap_or_else(|| renderer.default_size());
                 let line_height: f32 = self.line_height.to_absolute(text_size).into();
-                let lines = pixels / line_height + state.partial_scroll;
+                let lines = by.y / line_height + state.partial_scroll;
                 state.partial_scroll = lines.fract();
                 if lines as i32 != 0 {
                     shell.publish(on_edit(Action::Scroll {
@@ -545,6 +621,28 @@ where
         true
     }
 
+    /// The area of the cursor of the input method, with the text in `text_bounds`.
+    fn cursor_area(
+        &self,
+        selection: &Selection,
+        text_bounds: Rectangle,
+        renderer: &Renderer,
+    ) -> Rectangle {
+        let cursor = match selection {
+            Selection::Caret(position) => *position,
+            Selection::Range(ranges) => ranges.first().cloned().unwrap_or_default().position(),
+        };
+
+        let line_height = self
+            .line_height
+            .to_absolute(self.text_size.unwrap_or_else(|| renderer.default_size()));
+
+        Rectangle::new(
+            cursor + (text_bounds.position() - Point::ORIGIN),
+            Size::new(1.0, f32::from(line_height)),
+        )
+    }
+
     fn input_method<'b>(
         &self,
         state: &'b State<Highlighter>,
@@ -563,28 +661,20 @@ where
         let internal = self.content.0.borrow_mut();
 
         let text_bounds = bounds.shrink(self.padding);
-        let translation = text_bounds.position() - Point::ORIGIN;
-
-        let cursor = match internal.editor.selection() {
-            Selection::Caret(position) => position,
-            Selection::Range(ranges) => ranges.first().cloned().unwrap_or_default().position(),
-        };
-
-        let line_height = self
-            .line_height
-            .to_absolute(self.text_size.unwrap_or_else(|| renderer.default_size()));
-
-        let position = cursor + translation;
 
         InputMethod::Enabled {
-            cursor: Rectangle::new(position, Size::new(1.0, f32::from(line_height))),
+            cursor: self.cursor_area(&internal.editor.selection(), text_bounds, renderer),
             purpose: input_method::Purpose::Normal,
             preedit: state.preedit.as_ref().map(input_method::Preedit::as_ref),
             surrounding: if touch_selection::SYSTEM {
                 whole_surrounding(&internal.editor, text_bounds)
             } else {
                 surrounding(&internal.editor)
-            },
+            }
+            .map(|surrounding| input_method::Surrounding {
+                takes_files: self.takes_files,
+                ..surrounding
+            }),
         }
     }
 }
@@ -632,7 +722,10 @@ fn whole_surrounding(
     }
 
     let layout = (boxes.len() == text.chars().count() + 1).then_some(input_method::TextLayout {
+        tint: Color::default(),
         area: text_bounds,
+        touch: text_bounds,
+        covers: Vec::new(),
         boxes,
     });
 
@@ -641,7 +734,16 @@ fn whole_surrounding(
         cursor,
         anchor,
         layout,
+        history: history(editor),
+        takes_files: false,
     })
+}
+
+fn history(editor: &impl text::Editor) -> input_method::History {
+    input_method::History {
+        undo: editor.can_undo(),
+        redo: editor.can_redo(),
+    }
 }
 
 /// The position of byte `offset` of the editor's text, its lines joined by `\n`.
@@ -683,6 +785,8 @@ fn surrounding(editor: &impl text::Editor) -> Option<input_method::Surrounding> 
         cursor,
         anchor,
         layout: None,
+        history: history(editor),
+        takes_files: false,
     })
 }
 
@@ -897,6 +1001,8 @@ pub struct State<Highlighter: text::Highlighter> {
     drag: drag::Gesture,
     touch: touch_selection::Touch,
     partial_scroll: f32,
+    latch: mouse::ScrollLatch,
+    keyboard_modifiers: keyboard::Modifiers,
     last_theme: RefCell<Option<String>>,
     highlighter: RefCell<Highlighter>,
     highlighter_settings: Highlighter::Settings,
@@ -904,6 +1010,7 @@ pub struct State<Highlighter: text::Highlighter> {
     /// Whether text will be selected once the app performs the actions of the keys pressed
     /// since the last view, all of which may come before it performs the first.
     has_selection: Option<bool>,
+    eased: Eased<Style>,
     /// The text last published as the primary selection.
     primary: Option<String>,
 }
@@ -976,11 +1083,14 @@ where
             drag: drag::Gesture::default(),
             touch: touch_selection::Touch::default(),
             partial_scroll: 0.0,
+            latch: mouse::ScrollLatch::default(),
+            keyboard_modifiers: keyboard::Modifiers::default(),
             last_theme: RefCell::default(),
             highlighter: RefCell::new(Highlighter::new(&self.highlighter_settings)),
             highlighter_settings: self.highlighter_settings.clone(),
             highlighter_format_address: self.highlighter_format as usize,
             has_selection: None,
+            eased: Eased::default(),
             primary: None,
         })
     }
@@ -1086,6 +1196,8 @@ where
             }
         }
 
+        state.latch.hear(event);
+
         let is_redraw = matches!(event, Event::Window(window::Event::RedrawRequested(_now)),);
 
         match event {
@@ -1105,6 +1217,7 @@ where
             Event::Window(window::Event::RedrawRequested(now)) => {
                 if let Some(focus) = &mut state.focus
                     && focus.is_window_focused
+                    && !touch_selection::platform_draws()
                 {
                     focus.now = *now;
 
@@ -1117,8 +1230,15 @@ where
                     );
                 }
 
-                let outcome = state.touch.tick(*now);
+                let outcome = state.touch.held(*now, state.focus.is_some());
                 self.apply_touch(state, outcome, renderer, shell);
+
+                if let Some(at) = state.touch.wake(*now) {
+                    shell.request_redraw_at(at);
+                }
+            }
+            Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
+                state.keyboard_modifiers = *modifiers;
             }
             // Typing hides the handles and the menu.
             Event::Keyboard(keyboard::Event::KeyPressed { .. })
@@ -1140,7 +1260,7 @@ where
 
         // Fingers select as on phones; see `touch_selection`.
         let is_touch = if let Event::Touch(event) = event {
-            self.update_touch(state, event, layout.bounds(), renderer, shell);
+            self.update_touch(state, event, layout.bounds(), cursor, renderer, shell);
             true
         } else {
             false
@@ -1203,10 +1323,30 @@ where
                 Update::Release => {
                     state.drag_click = None;
                 }
-                Update::Scroll(lines) => {
-                    let bounds = self.content.0.borrow().editor.bounds();
+                Update::Scroll(turned) => {
+                    let bounds = layout.bounds();
+                    let lines = turned.y;
+                    let can_scroll = {
+                        let editor = &self.content.0.borrow().editor;
 
-                    if bounds.height >= i32::MAX as f32 {
+                        editor.bounds().height < i32::MAX as f32 && editor.can_scroll(lines)
+                    };
+
+                    if !state.latch.holds(cursor, bounds, Instant::now()) {
+                        if !cursor.is_over(bounds)
+                            || shell.is_event_captured()
+                            || !state.latch.begins(turned, [false, can_scroll])
+                        {
+                            return;
+                        }
+
+                        state.latch.take();
+                    }
+
+                    // The rest of a scroll that ran out of text does not move the page.
+                    shell.capture_event();
+
+                    if !can_scroll {
                         return;
                     }
 
@@ -1216,7 +1356,6 @@ where
                     shell.publish(on_edit(Action::Scroll {
                         lines: lines as i32,
                     }));
-                    shell.capture_event();
                 }
                 Update::InputMethod(update) => match update {
                     Ime::Toggle(is_open) => {
@@ -1393,7 +1532,13 @@ where
             }
         };
 
+        let is_easing = state.eased.observe(status, self.motion);
+
         if is_redraw {
+            if is_easing {
+                shell.request_redraw();
+            }
+
             self.last_status = Some(status);
 
             shell.request_input_method(&self.input_method(state, renderer, layout));
@@ -1413,7 +1558,7 @@ where
         _defaults: &renderer::Style,
         layout: Layout<'_>,
         _cursor: mouse::Cursor,
-        _viewport: &Rectangle,
+        viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
 
@@ -1440,7 +1585,13 @@ where
             |highlight| (self.highlighter_format)(highlight, theme),
         );
 
-        let style = theme.style(&self.class, self.last_status.unwrap_or(Status::Active));
+        let status = self.last_status.unwrap_or(Status::Active);
+        let style = state.eased.look(
+            status,
+            |status| theme.style(&self.class, status),
+            Subject::at(bounds.position()).keyed(self.key),
+            self.motion,
+        );
 
         if let Some(outline) = style.outline {
             renderer.draw_outline(bounds, outline);
@@ -1508,7 +1659,22 @@ where
         let translation = text_bounds.position() - Point::ORIGIN;
 
         if let Some(focus) = state.focus.as_ref() {
-            match internal.editor.selection() {
+            let selection = internal.editor.selection();
+
+            renderer.place_input(
+                input_method::Place {
+                    cursor: self.cursor_area(&selection, text_bounds, renderer),
+                    text: text_bounds,
+                    visible: text_bounds,
+                    field: layout.bounds(),
+                    touch: touch_selection::touch_area(layout.bounds()),
+                    tint: touch_selection::tint(style.caret, style.selection),
+                }
+                .clip(*viewport),
+            );
+
+            match selection {
+                _ if touch_selection::platform_draws() => {}
                 Selection::Caret(position) if focus.is_cursor_visible() => {
                     let cursor = Rectangle::new(
                         position + translation,
@@ -1632,6 +1798,10 @@ where
     ) -> mouse::Interaction {
         let is_disabled = self.on_edit.is_none();
         let state = tree.state.downcast_ref::<State<Highlighter>>();
+
+        if state.focus.is_some() {
+            touch_selection::probe(layout.bounds(), cursor);
+        }
 
         if state.drag.drop_point().is_some() {
             mouse::Interaction::Grabbing
@@ -1851,7 +2021,11 @@ impl<Message> Binding<Message> {
             Some('z') if is_editing_shortcut(modifiers) => Some(Self::Undo),
             Some('z') if modifiers.command() && modifiers.shift() => Some(Self::Redo),
             Some('y') if is_editing_shortcut(modifiers) => Some(Self::Redo),
-            _ => None,
+            _ => match key {
+                keyboard::Key::Named(key::Named::Undo) => Some(Self::Undo),
+                keyboard::Key::Named(key::Named::Redo) => Some(Self::Redo),
+                _ => None,
+            },
         };
 
         if let Some(binding) = combination {
@@ -1911,7 +2085,8 @@ enum Update<Message> {
     Click(mouse::Click),
     Drag(Point),
     Release,
-    Scroll(f32),
+    /// The lines the wheel turned by, sideways and down.
+    Scroll(Vector),
     InputMethod(Ime),
     Binding(Binding<Message>),
 }
@@ -1977,14 +2152,19 @@ impl<Message> Update<Message> {
                     }
                     _ => None,
                 },
-                mouse::Event::WheelScrolled { delta } if cursor.is_over(bounds) => {
-                    Some(Update::Scroll(match delta {
-                        // A high-resolution wheel sends fractions of a notch;
-                        // `partial_scroll` carries what they add up to.
-                        mouse::ScrollDelta::Lines { y, .. } => -y * 4.0,
-                        mouse::ScrollDelta::Pixels { y, .. } => -y / 4.0,
-                    }))
-                }
+                mouse::Event::WheelScrolled { delta } => Some(Update::Scroll(match *delta {
+                    // A high-resolution wheel sends fractions of a notch;
+                    // `partial_scroll` carries what they add up to.
+                    mouse::ScrollDelta::Lines { x, y } => {
+                        // Shift turns a wheel sideways, which macOS does itself.
+                        let is_sideways =
+                            state.keyboard_modifiers.shift() && !cfg!(target_os = "macos");
+                        let (x, y) = if is_sideways { (y, x) } else { (x, y) };
+
+                        -Vector::new(x, y) * 4.0
+                    }
+                    mouse::ScrollDelta::Pixels { x, y } => -Vector::new(x, y) * 0.25,
+                })),
                 _ => None,
             },
             // A finger acts like the left mouse button, at its own position.
@@ -2108,6 +2288,22 @@ fn motion(key: key::Named) -> Option<Motion> {
         key::Named::PageUp => Some(Motion::PageUp),
         key::Named::PageDown => Some(Motion::PageDown),
         _ => None,
+    }
+}
+
+impl transition::Look for Style {
+    type Status = Status;
+
+    fn between(from: &Self, to: &Self, amount: f32, fill: f32) -> Self {
+        Self {
+            background: from.background.lerp(to.background, fill),
+            border: from.border.lerp(to.border, amount),
+            outline: Outline::lerp_maybe(from.outline, to.outline, amount),
+            placeholder: from.placeholder.lerp_premultiplied(to.placeholder, fill),
+            value: from.value.lerp_premultiplied(to.value, fill),
+            selection: from.selection.lerp_premultiplied(to.selection, fill),
+            caret: Color::lerp_maybe(from.caret, to.caret, fill),
+        }
     }
 }
 
@@ -2289,7 +2485,7 @@ mod tests {
             text: text.to_owned(),
             cursor,
             anchor,
-            layout: None,
+            ..input_method::Surrounding::default()
         })
     }
 

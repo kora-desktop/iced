@@ -98,15 +98,16 @@ fn pack(color: color::Packed) -> [u32; 2] {
     [join(r, g), join(b, a)]
 }
 
+/// The panels of every layer.
 #[derive(Debug)]
-pub struct Layer {
+pub struct Instances {
     buffer: Buffer<Instance>,
     instances: Vec<Instance>,
     /// How many instances are drawn before each panel, and in all.
     starts: Vec<u32>,
 }
 
-impl Layer {
+impl Instances {
     pub fn new(device: &wgpu::Device) -> Self {
         Self {
             buffer: Buffer::new(
@@ -116,22 +117,18 @@ impl Layer {
                 wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             ),
             instances: Vec::new(),
-            starts: Vec::new(),
+            starts: vec![0],
         }
     }
 
-    pub fn prepare(
+    /// Adds the panels of a layer. Returns which its first one is.
+    pub fn extend(
         &mut self,
-        device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-        belt: &mut wgpu::util::StagingBelt,
         panels: &[(renderer::Panel, bool)],
         scale: f32,
         warp: Option<&super::Warp>,
-    ) {
-        self.instances.clear();
-        self.starts.clear();
-        self.starts.push(0);
+    ) -> usize {
+        let first = self.starts.len() - 1;
         for &(panel, snap) in panels {
             let shape = match warp {
                 Some(warp) => warp.panel(panel, snap),
@@ -142,8 +139,29 @@ impl Layer {
             }
             self.starts.push(self.instances.len() as u32);
         }
-        let _ = self.buffer.resize(device, self.instances.len());
-        let _ = self.buffer.write(encoder, belt, 0, &self.instances);
+        first
+    }
+
+    pub fn clear(&mut self) {
+        self.instances.clear();
+        self.starts.truncate(1);
+    }
+
+    #[cfg(test)]
+    pub fn bytes(&self) -> u64 {
+        self.buffer.size()
+    }
+
+    pub fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        belt: &mut wgpu::util::StagingBelt,
+    ) {
+        let _ = self.buffer.hold(device, self.instances.len());
+        if !self.instances.is_empty() {
+            let _ = self.buffer.write(encoder, belt, 0, &self.instances);
+        }
     }
 }
 
@@ -163,8 +181,9 @@ impl Pipeline {
         });
         let shader = crate::shader::QUAD_PANEL.create(device, "iced_wgpu.quad.panel.shader");
 
-        Self(
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        Self(crate::profile::render_pipeline(
+            device,
+            &wgpu::RenderPipelineDescriptor {
                 label: Some("iced_wgpu.quad.panel.pipeline"),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState {
@@ -204,15 +223,15 @@ impl Pipeline {
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
                 cache: crate::pipeline_cache::get(device).as_ref(),
-            }),
-        )
+            },
+        ))
     }
 
     pub fn render<'a>(
         &'a self,
         render_pass: &mut wgpu::RenderPass<'a>,
-        constants: &'a wgpu::BindGroup,
-        layer: &'a Layer,
+        (constants, offset): (&'a wgpu::BindGroup, u32),
+        layer: &'a Instances,
         range: Range<usize>,
     ) {
         let (Some(start), Some(end)) = (layer.starts.get(range.start), layer.starts.get(range.end))
@@ -223,8 +242,9 @@ impl Pipeline {
             return;
         }
         render_pass.set_pipeline(&self.0);
-        render_pass.set_bind_group(0, constants, &[]);
+        render_pass.set_bind_group(0, constants, &[offset]);
         render_pass.set_vertex_buffer(0, layer.buffer.slice(..));
+        crate::profile::draw_call();
         render_pass.draw(0..6, *start..*end);
     }
 }

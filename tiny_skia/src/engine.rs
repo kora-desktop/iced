@@ -1,4 +1,5 @@
 use crate::Primitive;
+use crate::clip::{Clip, Damage, LayerClip, Saved};
 use crate::core::renderer::Quad;
 use crate::core::{Background, Color, Gradient, Point, Rectangle, Size, Transformation, Vector};
 use crate::gradient;
@@ -16,6 +17,8 @@ pub struct Engine {
     /// Whether a CSS box's border widths keep their lengths, for a piece of
     /// it cached finer than the pixels it lands on.
     pub(crate) css_exact_widths: bool,
+    saved: Saved,
+    gradients: gradient::Cache,
 
     #[cfg(feature = "image")]
     pub(crate) raster_pipeline: crate::raster::Pipeline,
@@ -34,6 +37,8 @@ impl Engine {
             text_pipeline: text::Pipeline::new(),
             css_axes: None,
             css_exact_widths: false,
+            saved: Saved::default(),
+            gradients: gradient::Cache::default(),
             #[cfg(feature = "image")]
             raster_pipeline: crate::raster::Pipeline::new(),
             #[cfg(feature = "svg")]
@@ -47,11 +52,12 @@ impl Engine {
         background: &Background,
         transformation: Transformation,
         pixels: &mut tiny_skia::PixmapMut<'_>,
-        clip_mask: &mut tiny_skia::Mask,
+        clip_mask: &tiny_skia::Mask,
         clip_bounds: Rectangle,
         force_clip: bool,
         warp: Option<tiny_skia::Transform>,
         css: crate::core::css::Only<bool>,
+        damage: Option<Damage>,
     ) {
         // Whether the quad is drawn as a browser draws a CSS box.
         let css = css.get().copied().unwrap_or(false);
@@ -221,7 +227,11 @@ impl Engine {
         }
 
         let mask: &tiny_skia::Mask = clip_mask;
-        let clip_mask = (force_clip || !physical_bounds.is_within(&clip_bounds)).then_some(mask);
+        let is_cut = !physical_bounds.is_within(&clip_bounds);
+        // Only the damage cuts it: a full redraw draws it without the mask.
+        let damage = damage
+            .filter(|damage| is_cut && !force_clip && physical_bounds.is_within(&damage.whole));
+        let clip_mask = (force_clip || is_cut && damage.is_none()).then_some(mask);
 
         let sampled = match background {
             Background::Gradient(gradient) => gradient::sample(
@@ -233,6 +243,7 @@ impl Engine {
                 warp,
                 clip_bounds,
                 css,
+                &mut self.gradients,
             ),
             Background::Color(_) => None,
         };
@@ -327,29 +338,70 @@ impl Engine {
 
         // A rounded clip layer's mask spans the whole layer, so only a rect mask
         // can stand in for the damage the path would otherwise be filled across.
-        let part =
-            (!invisible && !force_clip && !under_border && !elliptical && clip_mask.is_some())
-                .then(|| damaged_part(quad.bounds, fill_border_radius, transformation, clip_bounds))
-                .flatten();
+        let part = (!invisible && !force_clip && !under_border && !elliptical && is_cut)
+            .then(|| {
+                let edges = match damage {
+                    Some(_) => drawn_edges(&path, transform),
+                    None => edges(quad.bounds),
+                };
+                damaged_part(
+                    quad.bounds,
+                    fill_border_radius,
+                    edges,
+                    transformation,
+                    clip_bounds,
+                )
+            })
+            .flatten();
+        // The widest part of the sides that the corners and the border take.
+        let corner = corner_radii
+            .iter()
+            .fold(border_width, |most, (x, y)| most.max(*x).max(*y));
+        let part = part.or_else(|| {
+            // Inside a border wider than half the box, the corners can be all of the shape.
+            if damage.is_none() || invisible || border_widths.iter().any(|w| *w > border_width) {
+                return None;
+            }
+            middle_part(
+                quad.bounds,
+                corner,
+                drawn_edges(background_path.as_ref().unwrap_or(&path), transform),
+                transformation,
+                clip_bounds,
+            )
+        });
 
         if !invisible {
-            pixels.fill_path(
-                &crate::curve::fine(
-                    part.as_ref().or(background_path.as_ref()).unwrap_or(&path),
+            let path = part.as_ref().or(background_path.as_ref()).unwrap_or(&path);
+            let fill = |pixels: &mut tiny_skia::PixmapMut<'_>| {
+                pixels.fill_path(
+                    &crate::curve::fine(path, transform),
+                    &paint,
+                    tiny_skia::FillRule::EvenOdd,
                     transform,
-                ),
-                &paint,
-                tiny_skia::FillRule::EvenOdd,
-                transform,
-                clip_mask,
-            );
+                    clip_mask,
+                );
+            };
+            match damage {
+                Some(damage) => {
+                    let area = path.bounds();
+                    let area = Rectangle {
+                        x: area.x(),
+                        y: area.y(),
+                        width: area.width(),
+                        height: area.height(),
+                    };
+                    damage.cut(&mut self.saved, pixels, &[area * transformation], fill);
+                }
+                None => fill(pixels),
+            }
         }
 
         if quad.shadow.inset {
             shadow(pixels, mask);
         }
 
-        if border_width > 0.0 {
+        let border = |pixels: &mut tiny_skia::PixmapMut<'_>| {
             let border_paint = tiny_skia::Paint {
                 shader: tiny_skia::Shader::SolidColor(into_color(quad.border.color)),
                 anti_alias: true,
@@ -466,17 +518,32 @@ impl Engine {
                     clip_mask,
                 );
             }
+        };
+        if border_width > 0.0 {
+            match damage {
+                Some(damage) => {
+                    let sides = sides(physical_bounds, corner * transformation.scale_factor());
+                    damage.cut(&mut self.saved, pixels, &sides, border);
+                }
+                None => border(pixels),
+            }
         }
     }
 
+    /// Draws `text`, whose glyphs cover `ink`.
     pub fn draw_text(
         &mut self,
         text: &Text,
         transformation: Transformation,
         pixels: &mut tiny_skia::PixmapMut<'_>,
-        clip_mask: &mut tiny_skia::Mask,
-        clip_bounds: Rectangle,
+        clip: &mut Clip<'_>,
+        layer: &LayerClip,
+        ink: Rectangle,
     ) {
+        let Some(visible) = layer.visible().filter(|area| area.intersects(&ink)) else {
+            return;
+        };
+
         match text {
             Text::Paragraph {
                 paragraph,
@@ -486,26 +553,14 @@ impl Engine {
                 transformation: local_transformation,
             } => {
                 let transformation = transformation * *local_transformation;
-                let Some(clip_bounds) =
-                    clip_bounds.intersection(&(*local_clip_bounds * transformation))
-                else {
+                let Some(clip_bounds) = visible.intersection(&crate::graphics::text::opened(
+                    *local_clip_bounds * transformation,
+                    ink,
+                )) else {
                     return;
                 };
 
-                let physical_bounds =
-                    Rectangle::new(*position, paragraph.min_bounds) * transformation;
-
-                if !clip_bounds.intersects(&physical_bounds) {
-                    return;
-                }
-
-                let clip_mask = match physical_bounds.is_within(&clip_bounds) {
-                    true => None,
-                    false => {
-                        adjust_clip_mask(clip_mask, clip_bounds);
-                        Some(clip_mask as &_)
-                    }
-                };
+                let clip_mask = (!ink.is_within(&clip_bounds)).then(|| clip.rectangle(clip_bounds));
 
                 self.text_pipeline.draw_paragraph(
                     paragraph,
@@ -525,20 +580,21 @@ impl Engine {
             } => {
                 let transformation = transformation * *local_transformation;
 
-                let Some(clip_bounds) =
-                    clip_bounds.intersection(&(*local_clip_bounds * transformation))
-                else {
+                let Some(clip_bounds) = visible.intersection(&crate::graphics::text::opened(
+                    *local_clip_bounds * transformation,
+                    ink,
+                )) else {
                     return;
                 };
 
-                adjust_clip_mask(clip_mask, clip_bounds);
+                let clip_mask = (!ink.is_within(&clip_bounds)).then(|| clip.rectangle(clip_bounds));
 
                 self.text_pipeline.draw_editor(
                     editor,
                     *position,
                     *color,
                     pixels,
-                    Some(clip_mask),
+                    clip_mask,
                     transformation,
                 );
             }
@@ -557,23 +613,14 @@ impl Engine {
                 letter_spacing,
                 clip_bounds: local_clip_bounds,
             } => {
-                let Some(clip_bounds) =
-                    clip_bounds.intersection(&(*local_clip_bounds * transformation))
-                else {
+                let Some(clip_bounds) = visible.intersection(&crate::graphics::text::opened(
+                    *local_clip_bounds * transformation,
+                    ink,
+                )) else {
                     return;
                 };
 
-                // The text's area is known only once it is laid out, so the mask is set then.
-                let clip_mask = move |drawn: Rectangle| {
-                    let clip_mask = clip_mask;
-
-                    if drawn.is_within(&clip_bounds) {
-                        return None;
-                    }
-
-                    adjust_clip_mask(clip_mask, clip_bounds);
-                    Some(&*clip_mask)
-                };
+                let clip_mask = (!ink.is_within(&clip_bounds)).then(|| clip.rectangle(clip_bounds));
 
                 self.text_pipeline.draw_cached(
                     content,
@@ -602,63 +649,63 @@ impl Engine {
                 };
 
                 let transformation = transformation * *local_transformation;
-                let (width, height) = buffer.size();
-
-                let physical_bounds = Rectangle::new(
-                    raw.position,
-                    Size::new(
-                        width.unwrap_or(clip_bounds.width),
-                        height.unwrap_or(clip_bounds.height),
-                    ),
-                ) * transformation;
-
-                if !clip_bounds.intersects(&physical_bounds) {
+                let clip_mask = if let Some(radius) = layer.radius {
+                    let Some(within) = layer.part.intersection(&(raw.clip_bounds * transformation))
+                    else {
+                        return;
+                    };
+                    clip.rounded(layer.bounds, radius, within)
+                } else if let Some(clip_bounds) =
+                    visible.intersection(&(raw.clip_bounds * transformation))
+                {
+                    clip.rectangle(clip_bounds)
+                } else {
                     return;
-                }
-
-                let clip_mask =
-                    (!physical_bounds.is_within(&clip_bounds)).then_some(clip_mask as &_);
+                };
 
                 self.text_pipeline.draw_raw(
                     &buffer,
                     raw.position,
                     raw.color,
                     pixels,
-                    clip_mask,
+                    Some(clip_mask),
                     transformation,
                 );
             }
         }
     }
 
+    /// Draws `primitive` inside `clip_bounds`, what a redraw of `part` of the frame shows of
+    /// `whole_bounds`: where it may draw in a whole frame.
     pub fn draw_primitive(
         &mut self,
         primitive: &Primitive,
         transformation: Transformation,
         pixels: &mut tiny_skia::PixmapMut<'_>,
-        clip_mask: &mut tiny_skia::Mask,
+        clip: &mut Clip<'_>,
         clip_bounds: Rectangle,
+        whole_bounds: Rectangle,
+        part: Rectangle,
     ) {
+        let ink = primitive.ink_bounds(transformation);
+
+        if !clip_bounds.intersects(&ink) {
+            return;
+        }
+
+        // What a whole frame draws without a mask is cut by the part alone, and only if it leaves
+        // it: at an edge between two pixels, the layer's mask would also drop the half that the
+        // shape covers outside, and any mask rounds a hairline's shades apart.
+        let clip_mask = if !primitive.is_drawn_within(&whole_bounds, transformation) {
+            Some(clip.rectangle(clip_bounds))
+        } else if clip_bounds == whole_bounds || primitive.is_drawn_within(&part, transformation) {
+            None
+        } else {
+            Some(clip.rectangle(part))
+        };
+
         match primitive {
             Primitive::Fill { path, paint, rule } => {
-                let physical_bounds = {
-                    let bounds = path.bounds();
-
-                    Rectangle {
-                        x: bounds.x(),
-                        y: bounds.y(),
-                        width: bounds.width(),
-                        height: bounds.height(),
-                    } * transformation
-                };
-
-                if !clip_bounds.intersects(&physical_bounds) {
-                    return;
-                }
-
-                let clip_mask =
-                    (!physical_bounds.is_within(&clip_bounds)).then_some(clip_mask as &_);
-
                 pixels.fill_path(
                     &crate::curve::fine(path, into_transform(transformation)),
                     paint,
@@ -672,24 +719,6 @@ impl Engine {
                 paint,
                 stroke,
             } => {
-                let physical_bounds = {
-                    let bounds = path.bounds();
-
-                    Rectangle {
-                        x: bounds.x() - stroke.width / 2.0,
-                        y: bounds.y() - stroke.width / 2.0,
-                        width: bounds.width() + stroke.width,
-                        height: bounds.height() + stroke.width,
-                    } * transformation
-                };
-
-                if !clip_bounds.intersects(&physical_bounds) {
-                    return;
-                }
-
-                let clip_mask =
-                    (!physical_bounds.is_within(&clip_bounds)).then_some(clip_mask as &_);
-
                 crate::curve::stroke(
                     pixels,
                     path,
@@ -707,8 +736,8 @@ impl Engine {
         image: &Image,
         _transformation: Transformation,
         _pixels: &mut tiny_skia::PixmapMut<'_>,
-        _clip_mask: &mut tiny_skia::Mask,
-        _clip_bounds: Rectangle,
+        _clip: &mut Clip<'_>,
+        _layer: &LayerClip,
     ) {
         match image {
             #[cfg(feature = "image")]
@@ -722,17 +751,20 @@ impl Engine {
                 let physical_bounds = (*local_clip_bounds * _transformation).round();
                 let drawn = (*bounds * _transformation).round();
 
-                let Some(clip_bounds) = physical_bounds.intersection(&_clip_bounds) else {
+                let Some(clip_bounds) = _layer
+                    .visible()
+                    .and_then(|visible| visible.intersection(&physical_bounds))
+                else {
                     return;
                 };
 
-                adjust_clip_mask(_clip_mask, clip_bounds);
+                let _ = _clip.rectangle(clip_bounds);
 
                 let largest = physical_bounds.width.min(physical_bounds.height) / 2.0;
                 let radius = <[f32; 4]>::from(image.border_radius * _transformation.scale_factor())
                     .map(|r| r.min(largest));
                 if radius.iter().any(|r| *r > 0.0) {
-                    _clip_mask.intersect_path(
+                    _clip.edit().intersect_path(
                         &rounded_rectangle(physical_bounds, radius),
                         tiny_skia::FillRule::EvenOdd,
                         true,
@@ -758,37 +790,33 @@ impl Engine {
                     image.opacity,
                     _pixels,
                     transform,
-                    Some(_clip_mask),
+                    Some(_clip.mask()),
                 );
             }
             #[cfg(feature = "svg")]
             Image::Vector { svg, bounds, .. } => {
-                let physical_bounds = *bounds * _transformation;
-
-                if !_clip_bounds.intersects(&physical_bounds) {
-                    return;
-                }
-
+                let transform = into_transform(_transformation);
                 let radians = f32::from(svg.rotation);
-                // A turned image reaches past its bounds at the corners.
-                let (sin, cos) = radians.sin_cos();
-                let reach = Vector::new(
-                    (physical_bounds.width * cos.abs() + physical_bounds.height * sin.abs()
-                        - physical_bounds.width)
-                        / 2.0,
-                    (physical_bounds.width * sin.abs() + physical_bounds.height * cos.abs()
-                        - physical_bounds.height)
-                        / 2.0,
-                );
-                let turned_bounds = Rectangle {
-                    x: physical_bounds.x - reach.x,
-                    y: physical_bounds.y - reach.y,
-                    width: physical_bounds.width + reach.x * 2.0,
-                    height: physical_bounds.height + reach.y * 2.0,
+                // It lands on whole pixels, which may not be those its bounds cover.
+                let drawn = crate::vector::drawn(*bounds, svg.rasterize_size, transform)
+                    .rotate(svg.rotation);
+
+                let Some(visible) = _layer.visible().filter(|area| area.intersects(&drawn)) else {
+                    return;
                 };
 
-                let clip_mask =
-                    (!turned_bounds.is_within(&_clip_bounds)).then_some(_clip_mask as &_);
+                let clip_mask = if !_layer.shows((*bounds * _transformation).rotate(svg.rotation)) {
+                    Some(match _layer.radius {
+                        Some(radius) => _clip.rounded(_layer.bounds, radius, _layer.part),
+                        None => _clip.rectangle(visible),
+                    })
+                } else {
+                    let Some(shown) = _layer.pixels() else {
+                        return;
+                    };
+
+                    (!drawn.is_within(&shown)).then(|| _clip.rectangle(shown))
+                };
 
                 self.vector_pipeline.draw(
                     &svg.handle,
@@ -798,7 +826,7 @@ impl Engine {
                     radians,
                     svg.opacity,
                     _pixels,
-                    into_transform(_transformation),
+                    transform,
                     clip_mask,
                 );
             }
@@ -815,6 +843,8 @@ impl Engine {
 
     pub fn trim(&mut self) {
         self.text_pipeline.trim_cache();
+        self.saved.trim();
+        self.gradients.trim();
 
         #[cfg(feature = "image")]
         self.raster_pipeline.trim_cache();
@@ -887,6 +917,18 @@ pub(crate) fn into_transform(transformation: Transformation) -> tiny_skia::Trans
         sy: transformation.scale_factor(),
         tx: translation.x,
         ty: translation.y,
+    }
+}
+
+/// The whole pixels that `bounds` reaches.
+pub(crate) fn whole_pixels(bounds: Rectangle) -> Rectangle {
+    let (left, top) = (bounds.x.floor(), bounds.y.floor());
+
+    Rectangle {
+        x: left,
+        y: top,
+        width: (bounds.x + bounds.width).ceil() - left,
+        height: (bounds.y + bounds.height).ceil() - top,
     }
 }
 
@@ -1207,6 +1249,92 @@ fn arc_to(
     }
 }
 
+/// The four sides of `bounds`, as wide as `width`: everywhere a border can draw.
+fn sides(bounds: Rectangle, width: f32) -> [Rectangle; 4] {
+    let across = width.min(bounds.width / 2.0);
+    let down = width.min(bounds.height / 2.0);
+    let row = Rectangle {
+        height: down,
+        ..bounds
+    };
+    let column = Rectangle {
+        y: bounds.y + down,
+        width: across,
+        height: bounds.height - 2.0 * down,
+        ..bounds
+    };
+    [
+        row,
+        Rectangle {
+            y: bounds.y + bounds.height - down,
+            ..row
+        },
+        column,
+        Rectangle {
+            x: bounds.x + bounds.width - across,
+            ..column
+        },
+    ]
+}
+
+/// The left, top, right and bottom of `bounds`.
+fn edges(bounds: Rectangle) -> [f32; 4] {
+    [
+        bounds.x,
+        bounds.y,
+        bounds.x + bounds.width,
+        bounds.y + bounds.height,
+    ]
+}
+
+/// The edges `path` is drawn with. Flattening its curves can move them by the last bit,
+/// which at a tie between two pixels' shares is a quarter of a pixel.
+fn drawn_edges(path: &tiny_skia::Path, transform: tiny_skia::Transform) -> [f32; 4] {
+    let bounds = crate::curve::fine(path, transform).bounds();
+    [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()]
+}
+
+/// The part that `clip_bounds` sees of a shape inside `bounds`, when it is away from the
+/// corners of `bounds`: the shape is a plain rectangle with these `edges` there.
+fn middle_part(
+    bounds: Rectangle,
+    corner: f32,
+    edges: [f32; 4],
+    transformation: Transformation,
+    clip_bounds: Rectangle,
+) -> Option<tiny_skia::Path> {
+    let outer = (bounds * transformation).expand(1.0);
+    let corner = corner * transformation.scale_factor() + 2.0;
+    let near = |x: f32, y: f32| {
+        clip_bounds.intersects(&Rectangle {
+            x,
+            y,
+            width: corner,
+            height: corner,
+        })
+    };
+    let (right, bottom) = (
+        outer.x + outer.width - corner,
+        outer.y + outer.height - corner,
+    );
+    if near(outer.x, outer.y)
+        || near(right, outer.y)
+        || near(outer.x, bottom)
+        || near(right, bottom)
+    {
+        return None;
+    }
+
+    let [left, top, right, bottom] = edges;
+    let shape = Rectangle {
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+    };
+    damaged_part(shape, [0.0; 4], edges, transformation, clip_bounds)
+}
+
 /// The part of a rounded rectangle's fill that `clip_bounds` sees, as a smaller
 /// path that rasterises identically there, or `None` to fill the whole shape.
 ///
@@ -1214,9 +1342,11 @@ fn arc_to(
 /// part is cut a whole pixel outside the damage, where the clip mask discards it,
 /// and keeps the shape's own straight edges and arcs, built from the same values
 /// as `rounded_rectangle`, so every pixel the mask lets through is unchanged.
+/// Away from the corners it is a rectangle with the shape's `edges`.
 fn damaged_part(
     bounds: Rectangle,
     radii: [f32; 4],
+    edges: [f32; 4],
     transformation: Transformation,
     clip_bounds: Rectangle,
 ) -> Option<tiny_skia::Path> {
@@ -1268,22 +1398,22 @@ fn damaged_part(
             let left = if clip_left > physical.x {
                 clip_left / scale
             } else {
-                bounds.x
+                edges[0]
             };
             let top = if clip_top > physical.y {
                 clip_top / scale
             } else {
-                bounds.y
+                edges[1]
             };
             let right = if clip_right < physical_right {
                 clip_right / scale
             } else {
-                right
+                edges[2]
             };
             let bottom = if clip_bottom < physical_bottom {
                 clip_bottom / scale
             } else {
-                bottom_edge
+                edges[3]
             };
             return Some(tiny_skia::PathBuilder::from_rect(
                 tiny_skia::Rect::from_ltrb(left, top, right, bottom)?,
@@ -1450,61 +1580,10 @@ fn source_over(
     ])
 }
 
+/// Clips `clip_mask` to `bounds`, as a layer does.
+#[cfg(test)]
 pub fn adjust_clip_mask(clip_mask: &mut tiny_skia::Mask, bounds: Rectangle) {
-    clip_mask.clear();
-
-    let path = tiny_skia::PathBuilder::from_rect(
-        tiny_skia::Rect::from_xywh(bounds.x, bounds.y, bounds.width, bounds.height)
-            .expect("Create clip rectangle"),
-    );
-
-    clip_mask.fill_path(
-        &path,
-        tiny_skia::FillRule::EvenOdd,
-        false,
-        tiny_skia::Transform::default(),
-    );
-}
-
-/// Resets `clip_mask` to a *rounded* rectangle, so primitives drawn against it are
-/// clipped to the rounded corners (like CSS `overflow: hidden` on a rounded box).
-///
-/// `radius` is in the same physical-pixel space as `bounds`.
-/// Only the part `within` is kept, cut as the damage is cleared: a partial redraw
-/// paints its damage and nothing past it.
-pub fn adjust_clip_mask_rounded(
-    clip_mask: &mut tiny_skia::Mask,
-    bounds: Rectangle,
-    radius: crate::core::border::Radius,
-    within: Rectangle,
-) {
-    clip_mask.clear();
-
-    let mut radii = <[f32; 4]>::from(radius);
-    for r in &mut radii {
-        *r = (*r).min(bounds.width / 2.0).min(bounds.height / 2.0);
-    }
-
-    let path = rounded_rectangle(bounds, radii);
-
-    // Anti-alias so the rounded corners are smooth, matching the card border.
-    clip_mask.fill_path(
-        &crate::curve::fine(&path, tiny_skia::Transform::default()),
-        tiny_skia::FillRule::EvenOdd,
-        true,
-        tiny_skia::Transform::default(),
-    );
-
-    if let Some(within) =
-        tiny_skia::Rect::from_xywh(within.x, within.y, within.width, within.height)
-    {
-        clip_mask.intersect_path(
-            &tiny_skia::PathBuilder::from_rect(within),
-            tiny_skia::FillRule::EvenOdd,
-            false,
-            tiny_skia::Transform::default(),
-        );
-    }
+    let _ = Clip::new(clip_mask, &mut crate::clip::Held::default()).rectangle(bounds);
 }
 
 #[cfg(test)]
@@ -1662,7 +1741,8 @@ mod tests {
                 ] {
                     let radii = <[f32; 4]>::from(quad.border.radius);
                     cut += usize::from(
-                        damaged_part(quad.bounds, radii, transformation, clip).is_some(),
+                        damaged_part(quad.bounds, radii, edges(quad.bounds), transformation, clip)
+                            .is_some(),
                     );
 
                     let draw = |force_clip| {
@@ -1674,11 +1754,12 @@ mod tests {
                             &background,
                             transformation,
                             &mut pixmap.as_mut(),
-                            &mut mask,
+                            &mask,
                             clip,
                             force_clip,
                             None,
                             crate::core::css::Only::default(),
+                            None,
                         );
                         pixmap
                     };
@@ -1710,8 +1791,14 @@ mod tests {
                 width: clip.2,
                 height: clip.3,
             };
-            damaged_part(bounds, radii, Transformation::scale(2.0), clip)
-                .map(|path| (path.bounds().height() * 2.0).round())
+            damaged_part(
+                bounds,
+                radii,
+                edges(bounds),
+                Transformation::scale(2.0),
+                clip,
+            )
+            .map(|path| (path.bounds().height() * 2.0).round())
         };
         let rounded = [16.0; 4];
 
@@ -1734,6 +1821,7 @@ mod tests {
             damaged_part(
                 circle,
                 [60.0; 4],
+                edges(circle),
                 Transformation::scale(2.0),
                 Rectangle {
                     x: 0.0,
@@ -1838,6 +1926,71 @@ mod tests {
         }
     }
 
+    /// A gradient drawn again from the cache, whole or in part, between pixels
+    /// and at odd places, is the same bytes as one worked out afresh.
+    #[cfg(feature = "css")]
+    #[test]
+    fn a_gradient_from_the_cache_draws_the_same_pixels() {
+        let quad = Quad {
+            bounds: Rectangle {
+                x: 13.37,
+                y: 7.21,
+                width: 151.3,
+                height: 97.7,
+            },
+            border: Border {
+                radius: 9.5.into(),
+                ..Border::default()
+            },
+            ..Quad::default()
+        };
+        let red = Color::from_rgba(0.9, 0.2, 0.1, 0.8);
+        let background = Background::Gradient(Gradient::Conic(
+            crate::core::gradient::Conic::new(Point::new(0.3, 0.7), 0.4)
+                .add_stop(0.0, red)
+                .add_stop(0.6, Color::from_rgba(0.1, 0.3, 0.9, 0.6))
+                .add_stop(1.0, red),
+        ));
+        let transformation = Transformation::translate(3.3, 5.7) * Transformation::scale(1.37);
+        let whole = Rectangle::new(Point::ORIGIN, Size::new(320.0, 240.0));
+        let draw = |engine: &mut Engine, clip: Rectangle| {
+            let mut pixmap = tiny_skia::Pixmap::new(320, 240).unwrap();
+            let mut mask = tiny_skia::Mask::new(320, 240).unwrap();
+            adjust_clip_mask(&mut mask, clip);
+            engine.draw_quad(
+                &quad,
+                &background,
+                transformation,
+                &mut pixmap.as_mut(),
+                &mask,
+                clip,
+                false,
+                None,
+                crate::core::css::Only::new(true),
+                None,
+            );
+            engine.trim();
+            pixmap
+        };
+
+        let mut kept = Engine::new();
+        let first = draw(&mut kept, whole);
+        assert!(first.pixels().iter().any(|pixel| pixel.alpha() > 0));
+        for clip in [
+            whole,
+            Rectangle::new(Point::new(37.0, 21.0), Size::new(61.0, 43.0)),
+            Rectangle::new(Point::new(101.5, 66.25), Size::new(47.0, 31.0)),
+            Rectangle::new(Point::new(0.0, 90.0), Size::new(320.0, 17.0)),
+        ] {
+            let again = draw(&mut kept, clip);
+            assert!(
+                again.data() == draw(&mut Engine::new(), clip).data(),
+                "{clip:?}"
+            );
+        }
+        assert_eq!(kept.gradients.sampled, 1);
+    }
+
     /// Border widths snap to device pixels as Chrome snaps them: a hairline is
     /// one pixel, anything wider is floored to whole pixels.
     #[test]
@@ -1879,7 +2032,7 @@ mod tests {
 
         for border in [divider, tight, dashed] {
             let mut pixmap = tiny_skia::Pixmap::new(300, 200).unwrap();
-            let mut mask = tiny_skia::Mask::new(300, 200).unwrap();
+            let mask = tiny_skia::Mask::new(300, 200).unwrap();
             Engine::new().draw_quad(
                 &Quad {
                     bounds,
@@ -1889,11 +2042,12 @@ mod tests {
                 &Background::Color(Color::TRANSPARENT),
                 Transformation::scale(2.0),
                 &mut pixmap.as_mut(),
-                &mut mask,
+                &mask,
                 EVERYTHING,
                 false,
                 None,
                 crate::core::css::Only::default(),
+                None,
             );
             let opaque = |x: u32, y: u32| pixmap.pixel(x, y).unwrap().alpha() == 255;
             let blank = |x: u32, y: u32| pixmap.pixel(x, y).unwrap().alpha() == 0;
@@ -1913,7 +2067,7 @@ mod tests {
     #[test]
     fn a_fill_does_not_show_through_an_opaque_borders_edge() {
         let mut pixmap = tiny_skia::Pixmap::new(80, 60).unwrap();
-        let mut mask = tiny_skia::Mask::new(80, 60).unwrap();
+        let mask = tiny_skia::Mask::new(80, 60).unwrap();
         Engine::new().draw_quad(
             &Quad {
                 bounds: Rectangle {
@@ -1931,11 +2085,12 @@ mod tests {
             &Background::Color(Color::from_rgb(0.0, 1.0, 0.0)),
             Transformation::IDENTITY,
             &mut pixmap.as_mut(),
-            &mut mask,
+            &mask,
             EVERYTHING,
             false,
             None,
             crate::core::css::Only::default(),
+            None,
         );
 
         // Along the rounded corner, the outline's part-covered pixels are
@@ -1959,7 +2114,7 @@ mod tests {
     #[test]
     fn a_one_pixel_border_covers_its_rounded_corner_exactly() {
         let mut pixmap = tiny_skia::Pixmap::new(80, 60).unwrap();
-        let mut mask = tiny_skia::Mask::new(80, 60).unwrap();
+        let mask = tiny_skia::Mask::new(80, 60).unwrap();
         Engine::new().draw_quad(
             &Quad {
                 bounds: Rectangle {
@@ -1977,11 +2132,12 @@ mod tests {
             &Background::Color(Color::from_rgb(0.0, 1.0, 0.0)),
             Transformation::IDENTITY,
             &mut pixmap.as_mut(),
-            &mut mask,
+            &mask,
             EVERYTHING,
             false,
             None,
             crate::core::css::Only::default(),
+            None,
         );
 
         // The part of a pixel inside the outline's top-left corner.
@@ -2032,7 +2188,7 @@ mod tests {
         };
         let coverage = |snap: bool| {
             let mut pixmap = tiny_skia::Pixmap::new(80, 60).unwrap();
-            let mut mask = tiny_skia::Mask::new(80, 60).unwrap();
+            let mask = tiny_skia::Mask::new(80, 60).unwrap();
             Engine::new().draw_quad(
                 &Quad {
                     bounds,
@@ -2042,11 +2198,12 @@ mod tests {
                 &Background::Color(Color::WHITE),
                 Transformation::scale(2.0),
                 &mut pixmap.as_mut(),
-                &mut mask,
+                &mask,
                 EVERYTHING,
                 false,
                 None,
                 crate::core::css::Only::default(),
+                None,
             );
             let row = |y: u32| {
                 (0..80)
@@ -2105,11 +2262,12 @@ mod tests {
             &Background::Color(Color::WHITE),
             Transformation::IDENTITY,
             &mut pixmap.as_mut(),
-            &mut mask,
+            &mask,
             strip,
             false,
             None,
             crate::core::css::Only::default(),
+            None,
         );
 
         assert!(pixmap.pixel(80, 101).unwrap().alpha() > 0);
@@ -2139,8 +2297,12 @@ mod tests {
             },
             Transformation::scale(scale),
             &mut pixmap.as_mut(),
-            &mut mask,
-            EVERYTHING,
+            &mut Clip::new(&mut mask, &mut crate::clip::Held::default()),
+            &LayerClip {
+                bounds: EVERYTHING,
+                radius: None,
+                part: EVERYTHING,
+            },
         );
         pixmap
     }
