@@ -352,14 +352,19 @@ fn a_photo_and_a_quad_of_the_same_bounds_share_their_edges() {
         ] {
             let quads = draw_boxes(scale, clip, false, keep_groups);
             let photos = draw_boxes(scale, clip, true, keep_groups);
-            let differ = quads
+            let width = (204.0 * scale).round() as usize;
+            let differ: Vec<_> = quads
                 .chunks(4)
                 .zip(photos.chunks(4))
-                .filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 2))
-                .count();
-            if differ > 0 {
+                .enumerate()
+                .filter(|(_, (a, b))| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 2))
+                .map(|(at, (a, b))| (at % width, at / width, a[1], b[1]))
+                .collect();
+            if let Some(first) = differ.first() {
                 wrong.push(format!(
-                    "{scale}x {clip:?}, groups kept {keep_groups}: {differ} pixels differ"
+                    "{scale}x {clip:?}, groups kept {keep_groups}: {} pixels differ, first (x, y, quad, photo) {first:?}, last {:?}",
+                    differ.len(),
+                    differ.last()
                 ));
             }
         }
