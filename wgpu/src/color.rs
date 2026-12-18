@@ -164,7 +164,9 @@ pub fn convert(
             },
         })],
         depth_stencil_attachment: None,
-        timestamp_writes: crate::profile::pass("iced_wgpu.offscreen.blit.render_pass", view),
+        timestamp_writes: crate::profile::pass("iced_wgpu.offscreen.blit.render_pass", view)
+            .as_ref()
+            .map(crate::profile::Writes::get),
         occlusion_query_set: None,
         multiview_mask: None,
     });
