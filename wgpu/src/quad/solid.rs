@@ -1,5 +1,6 @@
 use crate::Buffer;
 use crate::core::Rectangle;
+use crate::engine::both;
 use crate::graphics::{Shell, color};
 use crate::quad::{self, Quad};
 
@@ -101,6 +102,7 @@ impl Pipeline {
         format: wgpu::TextureFormat,
         constants_layout: &wgpu::BindGroupLayout,
         #[cfg_attr(not(target_os = "android"), allow(unused_variables))] shell: Shell,
+        full: bool,
     ) -> Self {
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("iced_wgpu.quad.solid.pipeline"),
@@ -109,33 +111,44 @@ impl Pipeline {
         });
 
         let shader = crate::shader::QUAD_SOLID.create(device, "iced_wgpu.quad.solid.shader");
-        let plain = build(device, format, &layout, &shader, "solid_fs_plain");
-        let fill = build_with(
-            device,
-            format,
-            &layout,
-            &shader,
-            "solid_vs_split",
-            "solid_fs_fill",
-            false,
-        );
-        let fill_blended = build_with(
-            device,
-            format,
-            &layout,
-            &shader,
-            "solid_vs_split",
-            "solid_fs_fill",
-            true,
-        );
-        let edges = build_with(
-            device,
-            format,
-            &layout,
-            &shader,
-            "solid_vs_split",
-            "solid_fs_plain",
-            true,
+        // Each compiles on its own thread on Android, where a phone's driver takes up to
+        // 150 ms for one without a cache.
+        let split = |fragment, blend| {
+            build_with(
+                device,
+                format,
+                &layout,
+                &shader,
+                "solid_vs_split",
+                fragment,
+                blend,
+            )
+        };
+
+        let ((plain, full), (fill, (fill_blended, edges))) = both(
+            || {
+                both(
+                    || build(device, format, &layout, &shader, "solid_fs_plain"),
+                    || {
+                        full.then(|| {
+                            crate::debug::trace::with("quad full pipeline", || {
+                                build(device, format, &layout, &shader, "solid_fs_main")
+                            })
+                        })
+                    },
+                )
+            },
+            || {
+                both(
+                    || split("solid_fs_fill", false),
+                    || {
+                        both(
+                            || split("solid_fs_fill", true),
+                            || split("solid_fs_plain", true),
+                        )
+                    },
+                )
+            },
         );
 
         Self {
@@ -143,7 +156,7 @@ impl Pipeline {
             fill,
             fill_blended,
             edges,
-            full: Arc::default(),
+            full: Arc::new(full.map(OnceLock::from).unwrap_or_default()),
             #[cfg(target_os = "android")]
             building: Arc::default(),
             #[cfg(target_os = "android")]

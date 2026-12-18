@@ -68,18 +68,27 @@ impl Engine {
 
         let lazy = Arc::new(Lazy::default());
 
-        // The lazy pipelines a first frame is likely to draw with build alongside the others.
+        // The lazy pipelines a first frame is likely to draw with build alongside the others,
+        // each on a thread of its own, so the first frame compiles none.
+        #[cfg(target_os = "android")]
+        let first_frame = pipeline_cache::first_frame().unwrap_or_else(|| {
+            vec![
+                String::from(pipeline_cache::QUAD_GRADIENT),
+                String::from(pipeline_cache::CACHED_DRAW),
+                String::from(pipeline_cache::BLUR),
+            ]
+        });
+        #[cfg(not(target_os = "android"))]
+        let first_frame: Vec<String> = Vec::new();
+
         #[cfg(target_os = "android")]
         let early = || {
-            let names = pipeline_cache::first_frame().unwrap_or_else(|| {
-                vec![
-                    String::from(pipeline_cache::CACHED_DRAW),
-                    String::from(pipeline_cache::BLUR),
-                ]
-            });
-            pipeline_cache::ahead(|| {
-                for name in names {
-                    lazy.build(&name, &device, format);
+            let (lazy, device) = (&lazy, &device);
+            std::thread::scope(|scope| {
+                for name in &first_frame {
+                    let _ = scope.spawn(move || {
+                        pipeline_cache::ahead(|| lazy.build(name, device, format));
+                    });
                 }
             });
         };
@@ -91,7 +100,7 @@ impl Engine {
                 both(
                     || {
                         trace::with("quad pipeline", || {
-                            quad::Pipeline::new(&device, format, shell.clone())
+                            quad::Pipeline::new(&device, format, shell.clone(), &first_frame)
                         })
                     },
                     || {
@@ -439,7 +448,10 @@ fn build<'a, T>(
 /// Runs `a` and `b` at once on Android, where wgpu compiles each pipeline on a GL context of
 /// its own: a phone's driver takes hundreds of milliseconds for some.
 #[cfg(target_os = "android")]
-fn both<A: Send, B: Send>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B + Send) -> (A, B) {
+pub(crate) fn both<A: Send, B: Send>(
+    a: impl FnOnce() -> A + Send,
+    b: impl FnOnce() -> B + Send,
+) -> (A, B) {
     std::thread::scope(|scope| {
         let b = scope.spawn(b);
         let a = a();
@@ -453,7 +465,7 @@ fn both<A: Send, B: Send>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B + 
 /// Runs `a`, then `b`. Only Android builds pipelines on two threads, and a web device is not
 /// `Send`, so nothing here may require it.
 #[cfg(not(target_os = "android"))]
-fn both<A, B>(a: impl FnOnce() -> A, b: impl FnOnce() -> B) -> (A, B) {
+pub(crate) fn both<A, B>(a: impl FnOnce() -> A, b: impl FnOnce() -> B) -> (A, B) {
     (a(), b())
 }
 
