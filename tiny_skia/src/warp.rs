@@ -162,6 +162,7 @@ pub fn through(path: &tiny_skia::Path, map: &Homography) -> Option<tiny_skia::Pa
 /// with perspective.
 pub fn drawable(layer: &Layer, flat: bool) -> bool {
     layer.backdrop.is_none()
+        && layer.cached.is_none()
         && layer.primitives.is_empty()
         && layer.images.is_empty()
         && layer.text.is_empty()
@@ -189,9 +190,10 @@ pub fn draw_layer(
 ) {
     let layout = warp.layout;
     let local = layer.bounds * layout * scale_factor;
-    let radius = layer
-        .bounds_radius
-        .map(|radius| <[f32; 4]>::from(radius * layout.scale_factor() * scale_factor));
+    let radius = layer.bounds_radius.map(|radius| {
+        let radius = <[f32; 4]>::from(radius * layout.scale_factor() * scale_factor);
+        crate::graphics::layer::fitted_radii(radius, local.size())
+    });
     // A browser draws a box with perspective as a picture of what it holds,
     // and smooths only the picture's outline, on the pixels below.
     // Its boxes keep their level rows on whole pixels first.
@@ -290,7 +292,7 @@ pub fn draw_layer(
         };
         match flat {
             Some(flat) => {
-                let mut clip = mask.clone();
+                let clip = mask.clone();
                 // Drawn in the picture's own pixels, so that its background
                 // keeps to them, but placed in the lengths it was laid out in.
                 let quad = &match upright {
@@ -368,11 +370,12 @@ pub fn draw_layer(
                             background,
                             transformation,
                             pixels,
-                            &mut rest,
+                            &rest,
                             bounds,
                             true,
                             Some(flat),
                             css,
+                            None,
                         );
                         let mut pieces = clip.clone();
                         pieces.intersect_path(
@@ -418,11 +421,12 @@ pub fn draw_layer(
                     background,
                     Transformation::scale(scale_factor) * layout,
                     pixels,
-                    &mut clip,
+                    &clip,
                     bounds,
                     true,
                     Some(flat),
                     css,
+                    None,
                 );
             }
             None if matches!(background, Background::Color(_))
@@ -734,11 +738,12 @@ fn cached_corners(
             background,
             Transformation::translate(-x, -y) * transformation,
             &mut picture.as_mut(),
-            &mut mask,
+            &mask,
             Rectangle::with_size(Size::new(columns, rows)),
             false,
             None,
             css,
+            None,
         );
         // Past its outer sides, as far as any smoothing reaches.
         let past = 4.0 / fine;
@@ -1007,11 +1012,12 @@ fn drawn_upright(
         background,
         Transformation::translate(-x, -y) * transformation,
         &mut picture.as_mut(),
-        &mut mask,
+        &mask,
         Rectangle::new(crate::core::Point::ORIGIN, Size::new(width, height)),
         false,
         None,
         css,
+        None,
     );
     Some((picture, x, y))
 }

@@ -26,6 +26,8 @@ web-colors = ["iced_graphics/web-colors"]
 css = ["iced_graphics/css"]
 webgl = ["wgpu/webgl"]
 strict-assertions = []
+# GPU time per pass and per labelled layer, and per-frame counters (see `profile`).
+profile = ["iced_graphics/profile", "dep:tracing"]
 x11 = [
     "dep:as-raw-xcb-connection",
     "dep:raw-window-handle",
@@ -59,6 +61,9 @@ rustc-hash.workspace = true
 thiserror.workspace = true
 wgpu.workspace = true
 
+tracing.workspace = true
+tracing.optional = true
+
 lyon.workspace = true
 lyon.optional = true
 
@@ -71,17 +76,18 @@ bincode.workspace = true
 naga.workspace = true
 wgpu = { workspace = true, features = ["naga-ir"] }
 
-# Vulkan frames carry their present time on Android (see present_time.rs).
+# Vulkan frames carry their present time on Android (see present_time.rs), and the
+# GL surface is told to skip its copy into the window (see `window::compositor`).
 [target.'cfg(target_os = "android")'.dependencies]
 ash = "0.38"
 libc = "0.2"
-wgpu = { workspace = true, features = ["vulkan"] }
+wgpu = { workspace = true, features = ["vulkan", "gles"] }
 
 [build-dependencies]
 bincode.workspace = true
 naga = { workspace = true, features = ["wgsl-in"] }
 
-[target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "redox"), not(target_os = "android")))'.dependencies]
+[target.'cfg(all(unix, not(target_vendor = "apple"), not(target_os = "redox"), not(target_os = "android")))'.dependencies]
 raw-window-handle = { version = "0.6", optional = true }
 rustix = { version = "0.38", features = ["fs"], optional = true }
 smithay-client-toolkit = { version = "0.19", default-features = false, optional = true }
@@ -104,5 +110,7 @@ x11rb = { version = "0.13", features = [
 
 [dev-dependencies]
 futures = { workspace = true, features = ["executor"] }
+# The controls whose looks ease.
+iced_widget.workspace = true
 # The noop backend gives tests a device without a GPU.
 wgpu = { workspace = true, features = ["noop"] }

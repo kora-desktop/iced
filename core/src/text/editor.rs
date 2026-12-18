@@ -46,6 +46,22 @@ pub trait Editor: Sized + Default {
         Vec::new()
     }
 
+    /// Returns whether [`Action::Scroll`] by a positive (down) or negative (up) number
+    /// of `lines` would move the text. `true` when unknown.
+    fn can_scroll(&self, _lines: f32) -> bool {
+        true
+    }
+
+    /// Whether [`Edit::Undo`] has a change to take back.
+    fn can_undo(&self) -> bool {
+        false
+    }
+
+    /// Whether [`Edit::Redo`] has a change to bring back.
+    fn can_redo(&self) -> bool {
+        false
+    }
+
     /// Performs an [`Action`] on the [`Editor`].
     fn perform(&mut self, action: Action);
 

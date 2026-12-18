@@ -40,6 +40,7 @@ pub use iced_accessibility as a11y;
 mod error;
 mod frame_log;
 mod proxy;
+mod scroll;
 mod window;
 
 #[cfg(all(feature = "automation", target_os = "linux"))]
@@ -442,6 +443,21 @@ where
                         Event::EventLoopAwakened(winit::event::Event::AboutToWait),
                     );
                 }
+            }
+        }
+
+        fn device_event(
+            &mut self,
+            event_loop: &winit::event_loop::ActiveEventLoop,
+            device_id: winit::event::DeviceId,
+            event: winit::event::DeviceEvent,
+        ) {
+            // Only raw mouse motion, which a window holding the pointer lock hears.
+            if matches!(event, winit::event::DeviceEvent::MouseMotion { .. }) {
+                self.process_event(
+                    event_loop,
+                    Event::EventLoopAwakened(winit::event::Event::DeviceEvent { device_id, event }),
+                );
             }
         }
 
@@ -1034,6 +1050,69 @@ enum Control {
     SetAutomaticWindowTabbing(bool),
 }
 
+/// Draws `ui` in the size `window` has now without the GPU, for the picture iOS takes of an app in
+/// the background (see `window::still`).
+#[cfg(target_os = "ios")]
+fn draw_still<'a, P, C>(
+    window: &mut window::Window<P, C>,
+    ui: UserInterface<'a, P::Message, P::Theme, P::Renderer>,
+    settings: graphics::Settings,
+    messages: &mut Vec<P::Message>,
+) -> UserInterface<'a, P::Message, P::Theme, P::Renderer>
+where
+    P: Program,
+    C: Compositor<Renderer = P::Renderer>,
+    P::Theme: theme::Base,
+{
+    use crate::core::renderer::Headless;
+    use crate::futures::futures::FutureExt;
+
+    let start = Instant::now();
+    let software = <P::Renderer as Headless>::new(
+        settings.default_font,
+        settings.default_text_size,
+        Some("tiny-skia"),
+    );
+    // Without the software renderer the last frame stays, in its own shape.
+    let Some(mut renderer) = software.now_or_never().flatten() else {
+        return ui;
+    };
+    #[cfg(feature = "hinting")]
+    core::Renderer::hint(&mut renderer, window.state.scale_factor());
+
+    let mut ui = ui.relayout(window.state.logical_size(), &mut renderer);
+    let cursor = window.state.cursor();
+    let redraw = core::Event::Window(window::Event::RedrawRequested(window.frame_time()));
+    let _ = ui.update(slice::from_ref(&redraw), cursor, &mut renderer, messages);
+
+    window.frames.begin(window.state.theme());
+    ui.draw(
+        &mut renderer,
+        window.state.theme(),
+        &renderer::Style {
+            text_color: window.state.text_color(),
+        },
+        cursor,
+    );
+    let _ = core::animation::transition::take_frame_request();
+
+    let size = window.state.physical_size();
+    let pixels = renderer.screenshot(
+        size,
+        window.state.scale_factor(),
+        window.state.background_color(),
+    );
+    window.set_still(&pixels);
+    log::info!(
+        "A still of {}x{} for the app switcher took {:?}",
+        size.width,
+        size.height,
+        start.elapsed()
+    );
+
+    ui
+}
+
 async fn run_instance<P>(
     mut program: program::Instance<P>,
     mut runtime: Runtime<P::Executor, Proxy<P::Message>, Action<P::Message>>,
@@ -1055,6 +1134,9 @@ async fn run_instance<P>(
     use winit::event;
     use winit::event_loop::ControlFlow;
 
+    // Every draw of a window or popup is between `Frames::begin` and `take_frame_request`.
+    core::animation::transition::enable(true);
+
     let is_daemon = first_window.is_none();
     let mut window_manager = WindowManager::new();
     let mut is_window_opening = !is_daemon;
@@ -1075,6 +1157,7 @@ async fn run_instance<P>(
     ))]
     let mut popup_cursor_position: FxHashMap<window::Id, core::Point> = FxHashMap::default();
 
+    let mut scroll_tracker = scroll::Tracker::default();
     let mut compositor = None;
     // How many compositors lost their device, so one that keeps losing it ends the app.
     #[cfg(target_os = "android")]
@@ -1561,11 +1644,13 @@ async fn run_instance<P>(
                         a11y_focus.popup_keyboard(root_window, *focused);
                     }
 
-                    if let Some(event) =
-                        conversion::window_event(event, popup.scale_factor, popup.modifiers)
-                    {
-                        events.push((iced_id, event));
-                    }
+                    let with_scroll = scroll_tracker.around(iced_id, &event);
+
+                    events.extend(with_scroll(conversion::window_event(
+                        event,
+                        popup.scale_factor,
+                        popup.modifiers,
+                    )));
 
                     if let Some(root) = window_manager.get_mut(root_window) {
                         root.request_frame("popup");
@@ -1596,8 +1681,9 @@ async fn run_instance<P>(
                             if window.surface.is_none() {
                                 let size = window.state.physical_size();
 
-                                window.surface = Some(compositor.create_surface(
-                                    window.raw.clone(),
+                                window.surface = Some(window::create_surface(
+                                    compositor,
+                                    &window.raw,
                                     size.width,
                                     size.height,
                                 ));
@@ -1790,8 +1876,9 @@ async fn run_instance<P>(
                             window.surface_errors.reset_outdated();
                         }
 
-                        let redraw_event =
-                            core::Event::Window(window::Event::RedrawRequested(Instant::now()));
+                        let redraw_event = core::Event::Window(window::Event::RedrawRequested(
+                            window.frame_time(),
+                        ));
 
                         let cursor = window.state.cursor();
 
@@ -1855,10 +1942,16 @@ async fn run_instance<P>(
                             }
                             // Move clipboard out of state before dropping it
                             let auto_focus_from_state = state.is_auto_focus_pending();
-                            let mut intermediate_clipboard = match state {
-                                user_interface::State::Updated { clipboard: cb, .. }
-                                | user_interface::State::Outdated { clipboard: cb, .. } => cb,
-                            };
+                            let (user_interface::State::Updated {
+                                clipboard: mut intermediate_clipboard,
+                                input_method,
+                                ..
+                            }
+                            | user_interface::State::Outdated {
+                                clipboard: mut intermediate_clipboard,
+                                input_method,
+                                ..
+                            }) = state;
                             accumulated_clipboard.merge(&mut intermediate_clipboard);
 
                             // A pass that goes round again asks for no frame of its own.
@@ -1872,13 +1965,12 @@ async fn run_instance<P>(
 
                                 // Build a minimal state to break with, carrying
                                 // accumulated clipboard requests.
-                                let (final_state, _) = interface.update(
-                                    &[],
+                                break interface.settle(
+                                    input_method,
                                     cursor,
                                     &mut window.renderer,
                                     &mut messages,
                                 );
-                                break final_state;
                             }
 
                             redraw_count += 1;
@@ -2032,6 +2124,7 @@ async fn run_instance<P>(
 
                         let frame_events = frame_start.elapsed();
                         let draw_span = debug::draw(id);
+                        window.frames.begin(window.state.theme());
                         interface.draw(
                             &mut window.renderer,
                             window.state.theme(),
@@ -2041,11 +2134,14 @@ async fn run_instance<P>(
                             cursor,
                         );
                         draw_span.finish();
+                        if core::animation::transition::take_frame_request() {
+                            window.request_frame("transition");
+                        }
                         let frame_drawn = frame_start.elapsed();
 
                         if let user_interface::State::Updated {
                             redraw_request,
-                            input_method,
+                            mut input_method,
                             mouse_interaction,
                             clipboard: mut clipboard_requests,
                             ..
@@ -2062,6 +2158,14 @@ async fn run_instance<P>(
                             }
 
                             window.request_redraw(redraw_request, "draw");
+                            // Widgets report it before the draw that shows where it is.
+                            let covers = if input_method.has_text_layout() {
+                                interface.input_covers(&window.renderer)
+                            } else {
+                                Vec::new()
+                            };
+                            input_method
+                                .place(core::Renderer::input_place(&window.renderer), covers);
                             window.request_input_method(input_method);
 
                             // Only update the parent window's cursor if no popup
@@ -2170,6 +2274,8 @@ async fn run_instance<P>(
                                 window.surface_errors.reset_outdated();
                                 launch::presented(&window.raw);
                                 first_present();
+                                #[cfg(target_os = "ios")]
+                                window.drew();
                                 frame_log::frame(
                                     frame_start,
                                     frame_events,
@@ -2264,6 +2370,7 @@ async fn run_instance<P>(
                                             let _ = crate::core::frame_trace::take_caller();
 
                                             // Draw the popup
+                                            popup.frames.begin(window.state.theme());
                                             popup_ui.draw(
                                                 renderer,
                                                 window.state.theme(),
@@ -2272,6 +2379,9 @@ async fn run_instance<P>(
                                                 },
                                                 popup_cursor,
                                             );
+                                            if crate::core::animation::transition::take_frame_request() {
+                                                window.request_frame("popup transition");
+                                            }
 
                                             // Update cursor icon on parent window based on popup interaction
                                             if let user_interface::State::Updated {
@@ -2363,12 +2473,11 @@ async fn run_instance<P>(
                                                         );
                                                     }
                                                 } else {
-                                                    window.surface =
-                                                        Some(current_compositor.create_surface(
-                                                            window.raw.clone(),
-                                                            physical_size.width,
-                                                            physical_size.height,
-                                                        ));
+                                                    window.replace_surface(
+                                                        current_compositor,
+                                                        physical_size.width,
+                                                        physical_size.height,
+                                                    );
                                                 }
                                             }),
                                         );
@@ -2387,12 +2496,14 @@ async fn run_instance<P>(
                                         }
 
                                         window.request_frame("surface recover");
-                                    } else if error == compositor::SurfaceError::Outdated {
+                                    } else {
+                                        // Without a frame nothing recovers the surface until
+                                        // something else asks for one, so the window freezes.
                                         window.request_redraw(
                                             crate::core::window::RedrawRequest::At(
-                                                now + Duration::from_secs(1),
+                                                now + window::SurfaceErrors::PAUSE,
                                             ),
-                                            "surface outdated",
+                                            "surface failing",
                                         );
                                     }
                                 }
@@ -2527,6 +2638,15 @@ async fn run_instance<P>(
                                 window.request_frame("window event");
                             }
 
+                            #[cfg(target_os = "ios")]
+                            if matches!(window_event, winit::event::WindowEvent::Resized(_))
+                                && window.needs_still()
+                                && let Some(ui) = user_interfaces.remove(&id)
+                            {
+                                let ui = draw_still(window, ui, graphics_settings, &mut messages);
+                                let _ = user_interfaces.insert(id, ui);
+                            }
+
                             // winit tells every other platform's widgets itself.
                             if cfg!(target_os = "android") && modifiers != window.state.modifiers()
                             {
@@ -2597,14 +2717,30 @@ async fn run_instance<P>(
                                 );
                             }
 
-                            if let Some(event) = conversion::window_event(
+                            let with_scroll = scroll_tracker.around(id, &window_event);
+                            let event = conversion::window_event(
                                 window_event,
                                 window.state.scale_factor(),
                                 window.state.modifiers(),
                             )
-                            .filter(|_| !resized_to_same_size)
-                            {
-                                events.push((id, event));
+                            .filter(|_| !resized_to_same_size);
+
+                            events.extend(with_scroll(event));
+                        }
+                    }
+                    event::Event::DeviceEvent {
+                        event: winit::event::DeviceEvent::MouseMotion { delta: (x, y) },
+                        ..
+                    } => {
+                        #[allow(clippy::cast_possible_truncation)]
+                        let delta = core::Vector::new(x as f32, y as f32);
+                        for (id, window) in window_manager.iter_mut() {
+                            if window.pointer_locked {
+                                events.push((
+                                    id,
+                                    core::Event::Mouse(core::mouse::Event::Movement { delta }),
+                                ));
+                                window.request_frame("pointer movement");
                             }
                         }
                     }
@@ -3200,7 +3336,9 @@ async fn run_instance<P>(
                                     && adapter.is_active()
                                 {
                                     let mut builder = a11y::TreeBuilder::new(window.state.title())
-                                        .with_scale_factor(window.state.scale_factor());
+                                        .with_scale_factor(
+                                            adapter.tree_scale(window.state.scale_factor()),
+                                        );
                                     ui.operate(&window.renderer, &mut builder);
                                     let mut tree = builder.build();
                                     log::debug!(
@@ -3422,8 +3560,12 @@ where
         window.renderer = compositor.create_renderer();
         #[cfg(feature = "hinting")]
         window.renderer.hint(window.state.scale_factor());
-        window.surface =
-            Some(compositor.create_surface(window.raw.clone(), size.width, size.height));
+        window.surface = Some(window::create_surface(
+            &mut compositor,
+            &window.raw,
+            size.width,
+            size.height,
+        ));
         window.surface_version = window.state.surface_version();
         window.request_frame("new surface");
     }
@@ -3959,6 +4101,24 @@ fn run_action<'a, P, C>(
                 if let Some(window) = window_manager.get_mut(id) {
                     window.raw.set_window_level(conversion::window_level(level));
                 }
+            }
+            window::Action::LockPointer(id, lock, channel) => {
+                let held = window_manager.get_mut(id).is_some_and(|window| {
+                    use winit::window::CursorGrabMode;
+                    let held = if lock {
+                        window
+                            .raw
+                            .set_cursor_grab(CursorGrabMode::Locked)
+                            .or_else(|_| window.raw.set_cursor_grab(CursorGrabMode::Confined))
+                            .is_ok()
+                    } else {
+                        let _ = window.raw.set_cursor_grab(CursorGrabMode::None);
+                        false
+                    };
+                    window.pointer_locked = held;
+                    held
+                });
+                let _ = channel.send(held);
             }
             window::Action::ShowSystemMenu(id) => {
                 if let Some(window) = window_manager.get_mut(id)

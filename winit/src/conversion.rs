@@ -152,6 +152,10 @@ pub fn window_attributes(
             if settings.platform_specific.wayland_modal {
                 attributes = attributes.with_wayland_modal(true);
             }
+
+            if settings.platform_specific.picture_in_picture {
+                attributes = attributes.with_picture_in_picture(true);
+            }
         }
     }
 
@@ -1226,6 +1230,11 @@ pub fn ime_purpose(purpose: input_method::Purpose) -> winit::window::ImePurpose 
         input_method::Purpose::Normal => winit::window::ImePurpose::Normal,
         input_method::Purpose::Secure => winit::window::ImePurpose::Password,
         input_method::Purpose::Terminal => winit::window::ImePurpose::Terminal,
+        input_method::Purpose::Email => winit::window::ImePurpose::Email,
+        input_method::Purpose::Url => winit::window::ImePurpose::Url,
+        input_method::Purpose::Number => winit::window::ImePurpose::Number,
+        input_method::Purpose::Digits => winit::window::ImePurpose::Digits,
+        input_method::Purpose::Phone => winit::window::ImePurpose::Phone,
     }
 }
 
@@ -1249,7 +1258,10 @@ pub fn ime_text_layout(layout: &input_method::TextLayout) -> winit::window::ImeT
 
     winit::window::ImeTextLayout {
         area: rect(&layout.area),
+        touch: rect(&layout.touch),
+        covers: layout.covers.iter().map(rect).collect(),
         boxes: layout.boxes.iter().map(rect).collect(),
+        tint: Some([layout.tint.r, layout.tint.g, layout.tint.b, layout.tint.a]),
     }
 }
 

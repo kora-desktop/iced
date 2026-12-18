@@ -6,6 +6,7 @@ use gradient::Gradient;
 use renderer::Panel;
 use solid::Solid;
 
+use crate::Buffer;
 use crate::core::css;
 use crate::core::renderer;
 use crate::core::{Background, Color, Rectangle, Transformation};
@@ -20,7 +21,7 @@ use bytemuck::{Pod, Zeroable};
 use std::mem;
 use std::sync::{Arc, OnceLock};
 
-const INITIAL_INSTANCES: usize = 2_000;
+const INITIAL_INSTANCES: usize = 64;
 
 /// A rounded clip region applied to a whole quad layer, in physical pixels.
 ///
@@ -50,6 +51,8 @@ pub struct Warp {
     pub layout: Transformation,
     /// The scale factor.
     pub scale_factor: f32,
+    /// The opacity of the groups folded into what it draws.
+    pub opacity: f32,
 }
 
 /// A rounded rectangle clipping a [`Warp`], in the pixels `back` takes the
@@ -84,6 +87,10 @@ impl Warp {
         match *self {}
     }
 
+    fn opacity(&self) -> f32 {
+        match *self {}
+    }
+
     fn quad(&self, _quad: Quad) -> Quad {
         match *self {}
     }
@@ -111,6 +118,11 @@ impl Warp {
     /// How much its layout stretches the layer's lengths.
     fn stretch(&self) -> f32 {
         self.layout.scale_factor()
+    }
+
+    /// The opacity its draws are multiplied by.
+    fn opacity(&self) -> f32 {
+        self.opacity
     }
 
     /// From the layer's pixels to the target's.
@@ -302,7 +314,7 @@ pub struct Pipeline {
 #[derive(Default)]
 pub struct State {
     layers: Vec<Layer>,
-    prepare_layer: usize,
+    shared: Option<Shared>,
 }
 
 impl State {
@@ -314,19 +326,12 @@ impl State {
         &mut self,
         pipeline: &Pipeline,
         device: &wgpu::Device,
-        belt: &mut wgpu::util::StagingBelt,
-        encoder: &mut wgpu::CommandEncoder,
         quads: &Batch,
         transformation: Transformation,
         scale: f32,
         clip: Clip,
         warp: Option<&Warp>,
     ) {
-        if self.layers.len() <= self.prepare_layer {
-            self.layers
-                .push(Layer::new(device, &pipeline.constant_layout));
-        }
-
         for (kind, _) in &quads.order {
             match kind {
                 Kind::Gradient => {
@@ -345,19 +350,81 @@ impl State {
             let _ = pipeline.solid.effects();
         }
 
-        let layer = &mut self.layers[self.prepare_layer];
-        layer.prepare(
-            device,
-            encoder,
-            belt,
-            quads,
-            transformation,
-            scale,
-            clip,
-            warp,
-        );
+        let shared = self.shared.get_or_insert_with(|| Shared {
+            constants: Constants::new(device, &pipeline.constant_layout),
+            solid: solid::Instances::new(device),
+            gradient: None,
+            panel: css::Only::default(),
+        });
 
-        self.prepare_layer += 1;
+        let solid = shared.solid.len();
+        match warp {
+            Some(warp) => shared.solid.extend(quads.solids.iter().map(|solid| Solid {
+                quad: warp.quad(solid.quad),
+                ..*solid
+            })),
+            None => shared.solid.extend(quads.solids.iter().copied()),
+        }
+
+        let mut gradient = 0;
+        if !quads.gradients.is_empty() {
+            let gradients = shared
+                .gradient
+                .get_or_insert_with(|| gradient::Instances::new(device));
+            gradient = gradients.len();
+            match warp {
+                Some(warp) => gradients.extend(
+                    quads
+                        .gradients
+                        .iter()
+                        .map(|gradient| Gradient::new(gradient.gradient, warp.quad(gradient.quad))),
+                ),
+                None => gradients.extend(quads.gradients.iter().copied()),
+            }
+        }
+
+        let mut panel = 0;
+        if let Some(panels) = quads.panels.get()
+            && !panels.is_empty()
+            && let Some(shared) = shared.panel.get_mut()
+        {
+            panel = shared
+                .get_or_insert_with(|| panel::Instances::new(device))
+                .extend(panels, scale, warp);
+        }
+
+        self.layers.push(Layer {
+            constants: shared
+                .constants
+                .push(&Uniforms::new(transformation, scale, clip, warp)),
+            scale,
+            unclipped: warp.is_none()
+                && clip.bounds == Clip::NONE.bounds
+                && clip.radius == Clip::NONE.radius,
+            solid,
+            gradient,
+            panel,
+        });
+    }
+
+    /// Sends what the layers prepared to the GPU, once for all of them.
+    pub fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        belt: &mut wgpu::util::StagingBelt,
+    ) {
+        let Some(shared) = &mut self.shared else {
+            return;
+        };
+        shared.constants.upload(device, encoder, belt);
+        shared.solid.upload(device, encoder, belt);
+        if let Some(gradient) = &mut shared.gradient {
+            gradient.upload(device, encoder, belt);
+        }
+        if let Some(Some(panel)) = shared.panel.get_mut() {
+            panel.upload(device, encoder, belt);
+        }
     }
 
     pub fn render<'a>(
@@ -366,16 +433,31 @@ impl State {
         layer: usize,
         bounds: Rectangle<u32>,
         quads: &Batch,
+        skip: usize,
         render_pass: &mut wgpu::RenderPass<'a>,
     ) {
-        if let Some(layer) = self.layers.get(layer) {
+        if let (Some(layer), Some(shared)) = (self.layers.get(layer), &self.shared) {
+            let constants = (&shared.constants.bind_group, layer.constants);
             render_pass.set_scissor_rect(bounds.x, bounds.y, bounds.width, bounds.height);
 
+            // The first `skip` solids lead the order (see `Batch::ground`), so dropping them
+            // only shortens the first run.
+            let mut skip = skip;
             let mut solid_offset = 0;
             let mut gradient_offset = 0;
             let mut panel_offset = 0;
 
-            for (kind, count) in &quads.order {
+            for &(kind, count) in &quads.order {
+                let mut count = count;
+                if kind == Kind::Solid && skip > 0 {
+                    let dropped = skip.min(count);
+                    skip -= dropped;
+                    solid_offset += dropped;
+                    count -= dropped;
+                    if count == 0 {
+                        continue;
+                    }
+                }
                 match kind {
                     Kind::Solid if layer.unclipped => {
                         let solids = &quads.solids[solid_offset..solid_offset + count];
@@ -387,18 +469,18 @@ impl State {
                             if piece[0].has_effects() {
                                 pipeline.solid.render(
                                     render_pass,
-                                    &layer.constants,
-                                    &layer.solid,
-                                    offset..offset + piece.len(),
+                                    constants,
+                                    &shared.solid,
+                                    layer.solid + offset..layer.solid + offset + piece.len(),
                                     true,
                                 );
                             } else {
                                 pipeline.solid.render_split(
                                     render_pass,
-                                    &layer.constants,
-                                    &layer.solid,
+                                    constants,
+                                    &shared.solid,
                                     piece,
-                                    offset,
+                                    layer.solid + offset,
                                     layer.scale,
                                 );
                             }
@@ -410,44 +492,50 @@ impl State {
                     Kind::Solid => {
                         pipeline.solid.render(
                             render_pass,
-                            &layer.constants,
-                            &layer.solid,
-                            solid_offset..(solid_offset + count),
+                            constants,
+                            &shared.solid,
+                            layer.solid + solid_offset..(layer.solid + solid_offset + count),
                             quads.effects,
                         );
 
                         solid_offset += count;
                     }
                     Kind::Gradient => {
-                        pipeline.gradient().render(
-                            render_pass,
-                            &layer.constants,
-                            &layer.gradient,
-                            gradient_offset..(gradient_offset + count),
-                        );
+                        if let Some(gradients) = &shared.gradient {
+                            pipeline.gradient().render(
+                                render_pass,
+                                constants,
+                                gradients,
+                                layer.gradient + gradient_offset
+                                    ..(layer.gradient + gradient_offset + count),
+                            );
+                        }
 
                         gradient_offset += count;
                     }
                     Kind::CssGradient => {
-                        if let Some(pipeline) = pipeline.css_gradient() {
+                        if let Some(pipeline) = pipeline.css_gradient()
+                            && let Some(gradients) = &shared.gradient
+                        {
                             pipeline.render(
                                 render_pass,
-                                &layer.constants,
-                                &layer.gradient,
-                                gradient_offset..(gradient_offset + count),
+                                constants,
+                                gradients,
+                                layer.gradient + gradient_offset
+                                    ..(layer.gradient + gradient_offset + count),
                             );
                         }
                         gradient_offset += count;
                     }
                     Kind::Panel => {
                         if let Some(pipeline) = pipeline.panel()
-                            && let Some(Some(panels)) = layer.panel.get()
+                            && let Some(Some(panels)) = shared.panel.get()
                         {
                             pipeline.render(
                                 render_pass,
-                                &layer.constants,
+                                constants,
                                 panels,
-                                panel_offset..(panel_offset + count),
+                                layer.panel + panel_offset..(layer.panel + panel_offset + count),
                             );
                         }
                         panel_offset += count;
@@ -457,13 +545,45 @@ impl State {
         }
     }
 
+    /// The bytes its buffers take on the GPU.
+    #[cfg(test)]
+    pub fn bytes(&self) -> u64 {
+        self.shared.as_ref().map_or(0, |shared| {
+            let panel = shared.panel.get().and_then(Option::as_ref);
+            shared.constants.buffer.size()
+                + shared.solid.bytes()
+                + shared
+                    .gradient
+                    .as_ref()
+                    .map_or(0, gradient::Instances::bytes)
+                + panel.map_or(0, panel::Instances::bytes)
+        })
+    }
+
     pub fn trim(&mut self) {
-        self.prepare_layer = 0;
+        self.layers.clear();
+        if let Some(shared) = &mut self.shared {
+            shared.constants.bytes.clear();
+            shared.solid.clear();
+            if let Some(gradient) = &mut shared.gradient {
+                gradient.clear();
+            }
+            if let Some(Some(panel)) = shared.panel.get_mut() {
+                panel.clear();
+            }
+        }
     }
 }
 
 impl Pipeline {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, shell: Shell) -> Pipeline {
+    /// The quad pipeline, with the lazy ones `ahead` names already built, all at once on
+    /// Android.
+    pub fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        shell: Shell,
+        ahead: &[String],
+    ) -> Pipeline {
         let constant_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("iced_wgpu::quad uniforms layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -472,7 +592,7 @@ impl Pipeline {
                 visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
+                    has_dynamic_offset: true,
                     min_binding_size: wgpu::BufferSize::new(
                         mem::size_of::<Uniforms>() as wgpu::BufferAddress
                     ),
@@ -481,9 +601,27 @@ impl Pipeline {
             }],
         });
 
+        let named = |name: &str| ahead.iter().any(|ahead| ahead == name);
+        let full = named(crate::pipeline_cache::QUAD_FULL);
+        let (solid, gradient) = crate::engine::both(
+            || solid::Pipeline::new(device, format, &constant_layout, shell, full),
+            || {
+                named(crate::pipeline_cache::QUAD_GRADIENT).then(|| {
+                    crate::debug::trace::with("quad gradient pipeline", || {
+                        gradient::Pipeline::new(
+                            device,
+                            format,
+                            &constant_layout,
+                            crate::shader::QUAD_GRADIENT,
+                        )
+                    })
+                })
+            },
+        );
+
         Self {
-            solid: solid::Pipeline::new(device, format, &constant_layout, shell),
-            gradient: Arc::default(),
+            solid,
+            gradient: Arc::new(gradient.map(OnceLock::from).unwrap_or_default()),
             css_gradient: css::Only::default(),
             panel: css::Only::default(),
             constant_layout,
@@ -533,145 +671,178 @@ impl Pipeline {
         )
     }
 
-    #[cfg(any(
-        target_os = "android",
-        target_os = "ios",
-        all(test, target_os = "macos")
-    ))]
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn full(&self) -> &wgpu::RenderPipeline {
         self.solid.full()
     }
 }
 
+/// Where the quads of a layer are in the buffers all layers share.
 #[derive(Debug)]
-pub struct Layer {
-    constants: wgpu::BindGroup,
+struct Layer {
+    /// Where its constants are, in bytes.
+    constants: u32,
     /// The scale factor of the quads, in physical pixels per logical one.
     scale: f32,
     /// Whether the layer has no rounded clip, so its quads can draw split.
     unclipped: bool,
-    constants_buffer: wgpu::Buffer,
-    solid: solid::Layer,
-    gradient: gradient::Layer,
-    panel: css::Only<Option<panel::Layer>>,
+    solid: usize,
+    gradient: usize,
+    panel: usize,
 }
 
-impl Layer {
-    pub fn new(device: &wgpu::Device, constant_layout: &wgpu::BindGroupLayout) -> Self {
-        let constants_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("iced_wgpu::quad uniforms buffer"),
-            size: mem::size_of::<Uniforms>() as wgpu::BufferAddress,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+/// The constants of every layer, one after the other.
+#[derive(Debug)]
+struct Constants {
+    buffer: Buffer<u8>,
+    bind_group: wgpu::BindGroup,
+    layout: wgpu::BindGroupLayout,
+    /// The bytes from the constants of one layer to those of the next.
+    step: usize,
+    bytes: Vec<u8>,
+}
 
-        let constants = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("iced_wgpu::quad uniforms bind group"),
-            layout: constant_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: constants_buffer.as_entire_binding(),
-            }],
-        });
-
+impl Constants {
+    fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> Self {
+        let step = mem::size_of::<Uniforms>()
+            .next_multiple_of(device.limits().min_uniform_buffer_offset_alignment as usize);
+        let buffer = Buffer::new(
+            device,
+            "iced_wgpu::quad uniforms buffer",
+            step,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        );
         Self {
-            constants,
-            scale: 1.0,
-            unclipped: true,
-            constants_buffer,
-            solid: solid::Layer::new(device),
-            gradient: gradient::Layer::new(device),
-            panel: css::Only::default(),
+            bind_group: Self::bind(device, layout, &buffer),
+            buffer,
+            layout: layout.clone(),
+            step,
+            bytes: Vec::new(),
         }
     }
 
-    pub fn prepare(
+    fn bind(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        buffer: &Buffer<u8>,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("iced_wgpu::quad uniforms bind group"),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &buffer.raw,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(mem::size_of::<Uniforms>() as u64),
+                }),
+            }],
+        })
+    }
+
+    /// Adds the constants of a layer, unless they are those of the last one. Returns where
+    /// they are.
+    fn push(&mut self, uniforms: &Uniforms) -> u32 {
+        let new = bytemuck::bytes_of(uniforms);
+        let last = self.bytes.len().checked_sub(self.step);
+        if let Some(last) = last
+            && &self.bytes[last..last + new.len()] == new
+        {
+            return last as u32;
+        }
+        let at = self.bytes.len();
+        self.bytes.extend_from_slice(new);
+        self.bytes.resize(at + self.step, 0);
+        at as u32
+    }
+
+    fn upload(
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         belt: &mut wgpu::util::StagingBelt,
-        quads: &Batch,
-        transformation: Transformation,
-        scale: f32,
-        clip: Clip,
-        warp: Option<&Warp>,
     ) {
-        self.update(encoder, belt, transformation, scale, clip, warp);
-
-        if !quads.solids.is_empty() {
-            match warp {
-                Some(warp) => {
-                    let solids: Vec<Solid> = quads
-                        .solids
-                        .iter()
-                        .map(|solid| Solid {
-                            quad: warp.quad(solid.quad),
-                            ..*solid
-                        })
-                        .collect();
-                    self.solid.prepare(device, encoder, belt, &solids);
-                }
-                None => self.solid.prepare(device, encoder, belt, &quads.solids),
-            }
+        if self.buffer.hold(device, self.bytes.len().max(self.step)) {
+            self.bind_group = Self::bind(device, &self.layout, &self.buffer);
         }
-
-        if !quads.gradients.is_empty() {
-            match warp {
-                Some(warp) => {
-                    let gradients: Vec<Gradient> = quads
-                        .gradients
-                        .iter()
-                        .map(|gradient| Gradient {
-                            quad: warp.quad(gradient.quad),
-                            ..*gradient
-                        })
-                        .collect();
-                    self.gradient.prepare(device, encoder, belt, &gradients);
-                }
-                None => self
-                    .gradient
-                    .prepare(device, encoder, belt, &quads.gradients),
-            }
+        if !self.bytes.is_empty() {
+            let _ = self.buffer.write(encoder, belt, 0, &self.bytes);
         }
+    }
+}
 
-        if let Some(panels) = quads.panels.get()
-            && !panels.is_empty()
-            && let Some(layer) = self.panel.get_mut()
-        {
-            layer
-                .get_or_insert_with(|| panel::Layer::new(device))
-                .prepare(device, encoder, belt, panels, scale, warp);
+/// What every layer draws from.
+#[derive(Debug)]
+struct Shared {
+    constants: Constants,
+    solid: solid::Instances,
+    gradient: Option<gradient::Instances>,
+    panel: css::Only<Option<panel::Instances>>,
+}
+
+/// What a [`Batch`] draws, for folding a group's opacity into it.
+#[cfg(feature = "css")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lone {
+    /// Nothing.
+    None,
+    /// One solid or gradient quad without a border.
+    Borderless,
+    /// More, or a quad with a border, or a panel.
+    Other,
+}
+
+/// Where a quad can draw: its bounds, its shadow, and a pixel around them that
+/// antialiasing and snapping can reach.
+fn area(quad: &Quad) -> Rectangle {
+    let at = Rectangle::new(quad.position.into(), quad.size.into());
+    let at = if quad.shadow_color.components()[3] > 0.0 && quad.shadow_inset == 0 {
+        let reach = 1.5 * quad.shadow_blur_radius.max(0.0) + quad.shadow_spread_radius.max(0.0);
+        at.union(&Rectangle {
+            x: at.x + quad.shadow_offset[0] - reach,
+            y: at.y + quad.shadow_offset[1] - reach,
+            width: at.width + 2.0 * reach,
+            height: at.height + 2.0 * reach,
+        })
+    } else {
+        at
+    };
+    at.expand(1.0)
+}
+
+/// A quad of a [`Batch`].
+#[derive(Clone, Copy)]
+enum Drawn<'a> {
+    Solid(&'a Solid),
+    Gradient(Kind, &'a Gradient),
+    Panel(&'a (Panel, bool)),
+}
+
+impl Drawn<'_> {
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Solid(a), Self::Solid(b)) => bytemuck::bytes_of(*a) == bytemuck::bytes_of(*b),
+            (Self::Gradient(kind_a, a), Self::Gradient(kind_b, b)) => {
+                kind_a == kind_b
+                    && a.gradient == b.gradient
+                    && bytemuck::bytes_of(&a.quad) == bytemuck::bytes_of(&b.quad)
+            }
+            (Self::Panel(a), Self::Panel(b)) => a == b,
+            _ => false,
         }
     }
 
-    pub fn update(
-        &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        belt: &mut wgpu::util::StagingBelt,
-        transformation: Transformation,
-        scale: f32,
-        clip: Clip,
-        warp: Option<&Warp>,
-    ) {
-        self.scale = scale;
-        self.unclipped =
-            warp.is_none() && clip.bounds == Clip::NONE.bounds && clip.radius == Clip::NONE.radius;
-
-        let uniforms = Uniforms::new(transformation, scale, clip, warp);
-        let bytes = bytemuck::bytes_of(&uniforms);
-
-        belt.write_buffer(
-            encoder,
-            &self.constants_buffer,
-            0,
-            (bytes.len() as u64).try_into().expect("Sized uniforms"),
-        )
-        .copy_from_slice(bytes);
+    fn area(&self) -> Rectangle {
+        match self {
+            Self::Solid(solid) => area(&solid.quad),
+            Self::Gradient(_, gradient) => area(&gradient.quad),
+            Self::Panel((panel, _)) => panel.bounds.expand(1.0),
+        }
     }
 }
 
 /// A group of [`Quad`]s rendered together.
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub struct Batch {
     /// The solid quads of the [`Layer`].
     solids: Vec<Solid>,
@@ -697,6 +868,15 @@ type Order = Vec<(Kind, usize)>;
 impl Batch {
     /// Scales the backgrounds and borders by `opacity`, as recording them
     /// inside a scaled opacity group does.
+    /// Its solids and gradients, panels counted as solids.
+    pub fn counts(&self) -> (usize, usize) {
+        (self.solids.len() + self.panel_count(), self.gradients.len())
+    }
+
+    fn panel_count(&self) -> usize {
+        self.panels.get().map_or(0, Vec::len)
+    }
+
     pub fn scale_opacity(&mut self, opacity: f32) {
         for solid in &mut self.solids {
             solid.color = solid.color.scale_alpha(opacity);
@@ -723,6 +903,25 @@ impl Batch {
                 .gradients
                 .iter()
                 .all(|gradient| shadowless(&gradient.quad))
+    }
+
+    /// Whether the batch holds no quad, one solid or gradient quad without a
+    /// border, or anything else.
+    #[cfg(feature = "css")]
+    pub fn lone(&self) -> Lone {
+        let panels = self.panels.get().map_or(0, Vec::len);
+        let quad = match (self.solids.as_slice(), self.gradients.as_slice()) {
+            _ if panels > 0 => return Lone::Other,
+            ([], []) => return Lone::None,
+            ([solid], []) => &solid.quad,
+            ([], [gradient]) => &gradient.quad,
+            _ => return Lone::Other,
+        };
+        if quad.border_widths.iter().all(|width| *width == 0.0) {
+            Lone::Borderless
+        } else {
+            Lone::Other
+        }
     }
 
     /// Returns true if there are no quads of any type in [`Quads`].
@@ -761,10 +960,140 @@ impl Batch {
             .reduce(|a, b| a.union(&b))
     }
 
+    /// How many leading solids a frame can leave out because the last of them covers
+    /// `target` (physical pixels) with an opaque plain color, and that color: clearing to it
+    /// draws the same pixels without shading them.
+    pub fn ground(&self, scale: f32, target: Rectangle) -> Option<(usize, color::Packed)> {
+        let &(Kind::Solid, count) = self.order.first()? else {
+            return None;
+        };
+
+        let last = self.solids[..count]
+            .iter()
+            .rposition(|solid| solid.covers(scale, target))?;
+
+        Some((last + 1, self.solids[last].color))
+    }
+
+    /// Draws the [`ground`](Self::ground) of `target` in the color a clear to it leaves.
+    pub fn store_ground(&mut self, scale: f32, target: Rectangle) {
+        if let Some((count, color)) = self.ground(scale, target) {
+            self.solids[count - 1].color = crate::stored(color);
+        }
+    }
+
+    /// Puts a solid of `color` over `bounds` under all the quads: inside it, drawing the
+    /// batch then draws what clearing to an opaque `color` and drawing the batch would.
+    pub fn underlay(&mut self, color: Color, bounds: Rectangle) {
+        let mut quad = Quad::zeroed();
+        quad.position = [bounds.x, bounds.y];
+        quad.size = [bounds.width, bounds.height];
+        self.solids.insert(
+            0,
+            Solid {
+                color: crate::stored(color::pack(color)),
+                quad,
+            },
+        );
+        match self.order.first_mut() {
+            Some((Kind::Solid, count)) => *count += 1,
+            _ => self.order.insert(0, (Kind::Solid, 1)),
+        }
+    }
+
+    /// Adds where the quads that differ between `previous` and `current` draw, in the
+    /// layer's lengths, to `damage`.
+    pub fn damage(previous: &Self, current: &Self, damage: &mut Vec<Rectangle>) {
+        crate::graphics::damage::changes(
+            &previous.drawn().collect::<Vec<_>>(),
+            &current.drawn().collect::<Vec<_>>(),
+            Drawn::same,
+            |drawn| damage.push(drawn.area()),
+        );
+    }
+
+    /// Each quad, in the order they are drawn.
+    fn drawn(&self) -> impl Iterator<Item = Drawn<'_>> {
+        let mut solids = self.solids.iter();
+        let mut gradients = self.gradients.iter();
+        let mut panels = self.panels.get().into_iter().flatten();
+
+        self.order
+            .iter()
+            .flat_map(|&(kind, count)| std::iter::repeat_n(kind, count))
+            .filter_map(move |kind| match kind {
+                Kind::Solid => solids.next().map(Drawn::Solid),
+                Kind::Gradient | Kind::CssGradient => gradients
+                    .next()
+                    .map(|gradient| Drawn::Gradient(kind, gradient)),
+                Kind::Panel => panels.next().map(Drawn::Panel),
+            })
+    }
+
+    /// Where each quad can draw, in the layer's lengths.
+    pub fn areas(&self) -> impl Iterator<Item = Rectangle> + '_ {
+        self.solids
+            .iter()
+            .map(|solid| area(&solid.quad))
+            .chain(self.gradients.iter().map(|gradient| area(&gradient.quad)))
+            .chain(
+                self.panels
+                    .get()
+                    .into_iter()
+                    .flatten()
+                    .map(|(panel, _)| panel.bounds.expand(1.0)),
+            )
+    }
+
     pub fn is_empty(&self) -> bool {
         self.solids.is_empty()
             && self.gradients.is_empty()
             && self.panels.get().is_none_or(Vec::is_empty)
+    }
+
+    /// How many quads the [`Layer`] holds.
+    pub fn len(&self) -> usize {
+        self.order.iter().map(|(_, count)| count).sum()
+    }
+
+    /// Whether [`Self::scale_opacity`] fades all the quads draw: it leaves a shadow as it
+    /// is, a faded fill shows through a faded border, and a panel's sides overlap.
+    pub fn fades(&self) -> bool {
+        let fades = |quad: &Quad, filled: bool| {
+            let bordered = quad.border_widths.iter().any(|width| *width > 0.0)
+                && quad.border_color.components()[3] > 0.0;
+
+            !(bordered && filled) && quad.shadow_color.components()[3] <= 0.0
+        };
+        self.solids
+            .iter()
+            .all(|solid| fades(&solid.quad, solid.color.components()[3] > 0.0))
+            && self
+                .gradients
+                .iter()
+                .all(|gradient| fades(&gradient.quad, true))
+            && self.panels.get().is_none_or(Vec::is_empty)
+    }
+
+    /// The box the quads draw in, in the coordinates of their positions, or None when a
+    /// shadow or a panel may draw outside their boxes.
+    pub fn boxes(&self) -> Option<Rectangle> {
+        let boxed = |quad: &Quad| {
+            (quad.shadow_color.components()[3] <= 0.0)
+                .then(|| Rectangle::new(quad.position.into(), quad.size.into()))
+        };
+
+        if self.panels.get().is_some_and(|panels| !panels.is_empty()) {
+            return None;
+        }
+
+        self.solids
+            .iter()
+            .map(|solid| &solid.quad)
+            .chain(self.gradients.iter().map(|gradient| &gradient.quad))
+            .map(boxed)
+            .reduce(|all, quad| Some(all?.union(&quad?)))
+            .flatten()
     }
 
     /// Adds a [`Quad`] with the provided `Background` type to the quad [`Layer`].
@@ -799,7 +1128,7 @@ impl Batch {
                 let mut gradient = graphics::gradient::pack(gradient, bounds);
                 gradient.repeats(copies);
                 let is_css = gradient.is_css();
-                self.gradients.push(Gradient { gradient, quad });
+                self.gradients.push(Gradient::new(gradient, quad));
 
                 if is_css {
                     Kind::CssGradient
@@ -870,7 +1199,7 @@ enum Kind {
 fn color_target_state(format: wgpu::TextureFormat) -> [Option<wgpu::ColorTargetState>; 1] {
     [Some(wgpu::ColorTargetState {
         format,
-        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+        blend: Some(crate::blend::OVER),
         write_mask: wgpu::ColorWrites::ALL,
     })]
 }
@@ -882,9 +1211,11 @@ struct Uniforms {
     scale: f32,
     // How much a `Warp`'s layout stretches its lengths, one otherwise.
     layout: f32,
+    // The opacity a `Warp` folds into every draw, one otherwise.
+    opacity: f32,
     // Padding so the `vec4`-aligned clip fields below land on a 16-byte
     // boundary (matching `Globals` in the WGSL).
-    _padding: [f32; 2],
+    _padding: f32,
     // Rounded clip region (physical px): `[x, y, w, h]` and per-corner radii.
     clip_bounds: [f32; 4],
     clip_radius: [f32; 4],
@@ -933,7 +1264,8 @@ impl Uniforms {
             transform: *transformation.as_ref(),
             scale,
             layout: warp.map_or(1.0, Warp::stretch),
-            _padding: [0.0; 2],
+            opacity: warp.map_or(1.0, Warp::opacity),
+            _padding: 0.0,
             clip_bounds: clip.bounds,
             clip_radius: clip.radius,
             forward: columns(&forward),
@@ -951,7 +1283,8 @@ impl Default for Uniforms {
             transform: *Transformation::IDENTITY.as_ref(),
             scale: 1.0,
             layout: 1.0,
-            _padding: [0.0; 2],
+            opacity: 1.0,
+            _padding: 0.0,
             clip_bounds: Clip::NONE.bounds,
             clip_radius: Clip::NONE.radius,
             forward: columns(&IDENTITY),
@@ -960,5 +1293,202 @@ impl Default for Uniforms {
             _clip_padding: [0; 3],
             clips: [[0.0; 20]; WARP_CLIPS],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SCREEN: Rectangle = Rectangle {
+        x: 0.0,
+        y: 0.0,
+        width: 360.0,
+        height: 800.0,
+    };
+
+    fn solid(batch: &mut Batch, bounds: Rectangle, color: Color, change: impl FnOnce(&mut Quad)) {
+        let mut quad = Quad::zeroed();
+        quad.position = [bounds.x, bounds.y];
+        quad.size = [bounds.width, bounds.height];
+        change(&mut quad);
+        batch.add(quad, &Background::Color(color));
+    }
+
+    fn ground(batch: &mut Batch) {
+        solid(batch, SCREEN, Color::from_rgb(0.1, 0.1, 0.1), |_| {});
+    }
+
+    /// The window's and the chat pane's grounds, then bubbles and a translucent bar.
+    fn chat() -> Batch {
+        let mut batch = Batch::default();
+        ground(&mut batch);
+        ground(&mut batch);
+        for row in 0..6 {
+            let y = 60.0 + row as f32 * 110.0;
+            solid(
+                &mut batch,
+                Rectangle::new([16.0, y].into(), [280.0, 90.0].into()),
+                Color::from_rgb(0.15, 0.15, 0.15),
+                |quad| {
+                    quad.border_radius = [16.0; 4];
+                },
+            );
+        }
+        solid(
+            &mut batch,
+            Rectangle::new([0.0, 0.0].into(), [360.0, 48.0].into()),
+            Color::from_rgba(0.0, 0.0, 0.0, 0.5),
+            |_| {},
+        );
+        batch
+    }
+
+    fn area(solid: &Solid, scale: f32) -> f32 {
+        solid.quad.size[0] * solid.quad.size[1] * scale * scale
+    }
+
+    #[test]
+    fn a_chat_clears_to_its_grounds_and_shades_under_half_the_screen() {
+        let scale = 2.0;
+        let batch = chat();
+        let target = SCREEN * scale;
+
+        let (skipped, color) = batch.ground(scale, target).expect("a ground");
+        assert_eq!(skipped, 2);
+        assert_eq!(
+            color.components(),
+            color::pack(Color::from_rgb(0.1, 0.1, 0.1)).components()
+        );
+
+        let screen = target.width * target.height;
+        let all: f32 = batch.solids.iter().map(|solid| area(solid, scale)).sum();
+        let drawn: f32 = batch.solids[skipped..]
+            .iter()
+            .map(|solid| area(solid, scale))
+            .sum();
+        assert!(
+            all / screen > 2.0,
+            "the scene stacks two grounds: {}",
+            all / screen
+        );
+        assert!(
+            drawn / screen < 0.6,
+            "shaded {} of the screen",
+            drawn / screen
+        );
+    }
+
+    #[test]
+    fn only_a_plain_opaque_quad_over_the_whole_target_is_a_ground() {
+        let target = SCREEN;
+        let cases: [(&str, Box<dyn Fn(&mut Batch)>); 6] = [
+            (
+                "translucent",
+                Box::new(|b| solid(b, SCREEN, Color::from_rgba(0.1, 0.1, 0.1, 0.9), |_| {})),
+            ),
+            (
+                "rounded",
+                Box::new(|b| solid(b, SCREEN, Color::BLACK, |q| q.border_radius = [4.0; 4])),
+            ),
+            (
+                "bordered",
+                Box::new(|b| {
+                    solid(b, SCREEN, Color::BLACK, |q| {
+                        q.border_widths = [1.0; 4];
+                        q.border_color = color::pack(Color::WHITE);
+                    });
+                }),
+            ),
+            (
+                "shadowed",
+                Box::new(|b| {
+                    solid(b, SCREEN, Color::BLACK, |q| {
+                        q.shadow_color = color::pack(Color::BLACK);
+                        q.shadow_blur_radius = 4.0;
+                    });
+                }),
+            ),
+            (
+                "short",
+                Box::new(|b| {
+                    solid(
+                        b,
+                        Rectangle {
+                            height: 799.0,
+                            ..SCREEN
+                        },
+                        Color::BLACK,
+                        |_| {},
+                    );
+                }),
+            ),
+            (
+                "moved",
+                Box::new(|b| solid(b, Rectangle { x: 0.5, ..SCREEN }, Color::BLACK, |_| {})),
+            ),
+        ];
+
+        for (name, add) in cases {
+            let mut batch = Batch::default();
+            add(&mut batch);
+            assert!(batch.ground(1.0, target).is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_snapped_edge_on_a_half_pixel_rounds_as_the_shader_does() {
+        // The shader snaps an edge to round(edge + 0.001), and WGSL rounds a half to even.
+        let landing_on = |half: f32| {
+            (-8..=8)
+                .map(|step| f32::from_bits((half - 0.001).to_bits().wrapping_add_signed(step)))
+                .find(|edge| edge + 0.001 == half)
+                .expect("an edge that lands on the half")
+        };
+        let cases = [
+            // 2.5 rounds to 2: the third column is left unpainted.
+            (2.5, 3.0, false),
+            // 3.5 rounds to 4: the fourth column is painted.
+            (3.5, 4.0, true),
+        ];
+
+        for (half, width, covers) in cases {
+            let mut batch = Batch::default();
+            let size = Rectangle::new([0.0, 0.0].into(), [landing_on(half), 4.0].into());
+            solid(&mut batch, size, Color::BLACK, |quad| quad.snap = 1);
+            let target = Rectangle::new([0.0, 0.0].into(), [width, 4.0].into());
+
+            assert_eq!(batch.ground(1.0, target).is_some(), covers, "{half}");
+        }
+    }
+
+    #[test]
+    fn a_ground_after_other_kinds_is_drawn() {
+        let mut batch = Batch::default();
+        let gradient = crate::core::gradient::Linear::new(0.0)
+            .add_stop(0.0, Color::BLACK)
+            .add_stop(1.0, Color::WHITE);
+        batch.add(Quad::zeroed(), &Background::Gradient(gradient.into()));
+        ground(&mut batch);
+        assert!(batch.ground(1.0, SCREEN).is_none());
+    }
+
+    #[test]
+    fn the_last_covering_quad_of_the_leading_run_is_the_ground() {
+        let mut batch = Batch::default();
+        ground(&mut batch);
+        solid(&mut batch, SCREEN, Color::from_rgb(0.3, 0.2, 0.1), |_| {});
+        solid(
+            &mut batch,
+            Rectangle::new([10.0, 10.0].into(), [20.0, 20.0].into()),
+            Color::WHITE,
+            |_| {},
+        );
+        let (skipped, color) = batch.ground(1.0, SCREEN).expect("a ground");
+        assert_eq!(skipped, 2);
+        assert_eq!(
+            color.components(),
+            color::pack(Color::from_rgb(0.3, 0.2, 0.1)).components()
+        );
     }
 }

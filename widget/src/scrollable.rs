@@ -246,6 +246,35 @@ where
         self
     }
 
+    /// How far a wheel turned by `delta` moves the offsets, and whether it is in
+    /// lines, which ease in.
+    fn wheel_delta(&self, delta: mouse::ScrollDelta, state: &State) -> (Vector, bool) {
+        let (delta, is_lines) = match delta {
+            mouse::ScrollDelta::Lines { x, y } => {
+                let is_shift_pressed = state.keyboard_modifiers.shift();
+
+                // macOS automatically inverts the axes when Shift is pressed
+                let (x, y) = if cfg!(target_os = "macos") && is_shift_pressed {
+                    (y, x)
+                } else {
+                    (x, y)
+                };
+
+                let movement = if !is_shift_pressed {
+                    Vector::new(x, y)
+                } else {
+                    Vector::new(y, x)
+                };
+
+                (-movement * SmoothScroll::LINE, true)
+            }
+            // Touchpads already scroll smoothly; easing them again would lag.
+            mouse::ScrollDelta::Pixels { x, y } => (-Vector::new(x, y), false),
+        };
+
+        (self.direction.align(delta), is_lines)
+    }
+
     /// Automatically scrolls the focused child into view whenever focus
     /// changes inside this [`Scrollable`].
     ///
@@ -649,29 +678,13 @@ where
 
         let last_offsets = (state.offset_x, state.offset_y);
 
-        if let Some(last_scrolled) = state.last_scrolled {
-            let clear_transaction = match event {
-                Event::Mouse(
-                    mouse::Event::ButtonPressed(_)
-                    | mouse::Event::ButtonReleased(_)
-                    | mouse::Event::CursorLeft,
-                ) => true,
-                Event::Mouse(mouse::Event::CursorMoved { .. }) => {
-                    last_scrolled.elapsed() > Duration::from_millis(100)
-                }
-                _ => last_scrolled.elapsed() > Duration::from_millis(1500),
-            };
-
-            if clear_transaction {
-                state.last_scrolled = None;
-            }
-        }
+        state.latch.hear(event);
 
         let mut update = || {
             // Stepped before the content sees the frame, so it gets this frame's translation.
             if let Event::Window(window::Event::RedrawRequested(now)) = event {
                 if state.step_wheel(*now, bounds, content_bounds) {
-                    let _ = notify_scroll(state, &self.on_scroll, bounds, content_bounds, shell);
+                    let _ = notify_viewport(state, &self.on_scroll, bounds, content_bounds, shell);
                 }
 
                 // Asked for on every pass of a frame, which may deliver its instant more than once.
@@ -695,7 +708,7 @@ where
                                 content_bounds,
                             );
 
-                            let _ = notify_scroll(
+                            let _ = notify_viewport(
                                 state,
                                 &self.on_scroll,
                                 bounds,
@@ -727,7 +740,7 @@ where
 
                             state.interaction = Interaction::YScrollerGrabbed(scroller_grabbed_at);
 
-                            let _ = notify_scroll(
+                            let _ = notify_viewport(
                                 state,
                                 &self.on_scroll,
                                 bounds,
@@ -757,7 +770,7 @@ where
                                 content_bounds,
                             );
 
-                            let _ = notify_scroll(
+                            let _ = notify_viewport(
                                 state,
                                 &self.on_scroll,
                                 bounds,
@@ -789,7 +802,7 @@ where
 
                             state.interaction = Interaction::XScrollerGrabbed(scroller_grabbed_at);
 
-                            let _ = notify_scroll(
+                            let _ = notify_viewport(
                                 state,
                                 &self.on_scroll,
                                 bounds,
@@ -820,9 +833,11 @@ where
                 return;
             }
 
-            if state.last_scrolled.is_none()
-                || !matches!(event, Event::Mouse(mouse::Event::WheelScrolled { .. }))
-            {
+            // The rest of a scroll that moved this is not for what slid under the pointer.
+            let holds_wheel = matches!(event, Event::Mouse(mouse::Event::WheelScrolled { .. }))
+                && state.latch.holds(cursor, bounds, Instant::now());
+
+            if !holds_wheel {
                 let translation = state.translation(self.direction, bounds, content_bounds);
 
                 let cursor = match cursor_over_scrollable {
@@ -891,49 +906,31 @@ where
 
             match event {
                 Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
-                    if cursor_over_scrollable.is_none() {
-                        return;
+                    let (delta, is_lines) = self.wheel_delta(*delta, state);
+                    let is_eased = self.smooth_scroll && is_lines;
+
+                    if !holds_wheel {
+                        let can_move =
+                            state.can_move(self.direction, delta, is_eased, bounds, content_bounds);
+
+                        // At its end the wheel is for whatever is around it.
+                        if cursor_over_scrollable.is_none() || !state.latch.begins(delta, can_move)
+                        {
+                            return;
+                        }
+
+                        state.latch.take();
                     }
 
-                    let (delta, is_lines) = match *delta {
-                        mouse::ScrollDelta::Lines { x, y } => {
-                            let is_shift_pressed = state.keyboard_modifiers.shift();
-
-                            // macOS automatically inverts the axes when Shift is pressed
-                            let (x, y) = if cfg!(target_os = "macos") && is_shift_pressed {
-                                (y, x)
-                            } else {
-                                (x, y)
-                            };
-
-                            let movement = if !is_shift_pressed {
-                                Vector::new(x, y)
-                            } else {
-                                Vector::new(y, x)
-                            };
-
-                            (-movement * SmoothScroll::LINE, true)
-                        }
-                        // Touchpads already scroll smoothly; easing them again would lag.
-                        mouse::ScrollDelta::Pixels { x, y } => (-Vector::new(x, y), false),
-                    };
-
-                    let delta = self.direction.align(delta);
-
-                    if self.smooth_scroll && is_lines {
+                    if is_eased {
                         state.scroll_smoothly(delta, bounds, content_bounds);
                     } else {
                         state.scroll(delta, bounds, content_bounds);
                     }
 
-                    let has_scrolled =
-                        notify_scroll(state, &self.on_scroll, bounds, content_bounds, shell);
+                    let _ = notify_viewport(state, &self.on_scroll, bounds, content_bounds, shell);
 
-                    let in_transaction = state.last_scrolled.is_some() || state.is_wheel_easing();
-
-                    if has_scrolled || in_transaction {
-                        shell.capture_event();
-                    }
+                    shell.capture_event();
 
                     if state.is_wheel_easing() {
                         shell.request_redraw();
@@ -970,6 +967,9 @@ where
                                 finger: *id,
                                 at: *position,
                             };
+
+                            shell.capture_around();
+                            return;
                         }
                         touch::Event::FingerMoved { id, position } => {
                             // Only the finger that started the scroll moves it; the
@@ -993,7 +993,7 @@ where
                             };
 
                             // TODO: bubble up touch movements if not consumed.
-                            let _ = notify_scroll(
+                            let _ = notify_viewport(
                                 state,
                                 &self.on_scroll,
                                 bounds,
@@ -1080,7 +1080,7 @@ where
                                 content_bounds,
                             );
 
-                            let has_scrolled = notify_scroll(
+                            let has_scrolled = notify_viewport(
                                 state,
                                 &self.on_scroll,
                                 bounds,
@@ -1134,7 +1134,7 @@ where
                         }
 
                         let _ =
-                            notify_scroll(state, &self.on_scroll, bounds, content_bounds, shell);
+                            notify_viewport(state, &self.on_scroll, bounds, content_bounds, shell);
                     }
                 }
                 _ => {}
@@ -1587,22 +1587,6 @@ where
     }
 }
 
-fn notify_scroll<Message>(
-    state: &mut State,
-    on_scroll: &Option<Box<dyn Fn(Viewport) -> Message + '_>>,
-    bounds: Rectangle,
-    content_bounds: Rectangle,
-    shell: &mut Shell<'_, Message>,
-) -> bool {
-    if notify_viewport(state, on_scroll, bounds, content_bounds, shell) {
-        state.last_scrolled = Some(Instant::now());
-
-        true
-    } else {
-        false
-    }
-}
-
 fn notify_viewport<Message>(
     state: &mut State,
     on_scroll: &Option<Box<dyn Fn(Viewport) -> Message + '_>>,
@@ -1659,7 +1643,7 @@ struct State {
     interaction: Interaction,
     keyboard_modifiers: keyboard::Modifiers,
     last_notified: Option<Viewport>,
-    last_scrolled: Option<Instant>,
+    latch: mouse::ScrollLatch,
     is_scrollbar_visible: bool,
     /// Active scroll animation state.
     scroll_animation: Option<ActiveScrollAnimation>,
@@ -1708,7 +1692,7 @@ impl Default for State {
             interaction: Interaction::None,
             keyboard_modifiers: keyboard::Modifiers::default(),
             last_notified: None,
-            last_scrolled: None,
+            latch: mouse::ScrollLatch::default(),
             is_scrollbar_visible: true,
             scroll_animation: None,
             last_focused_bounds: None,
@@ -1905,7 +1889,39 @@ impl State {
     }
 
     fn is_wheel_easing(&self) -> bool {
-        matches!(self.scroll_animation, Some(ActiveScrollAnimation::Wheel(_)))
+        self.wheel_destination().is_some()
+    }
+
+    /// Where a running wheel animation ends.
+    fn wheel_destination(&self) -> Option<Vector> {
+        match self.scroll_animation {
+            Some(ActiveScrollAnimation::Wheel(wheel)) => wheel.destination(),
+            _ => None,
+        }
+    }
+
+    /// Whether a wheel that turns by `delta` can move each axis the way it turns. An
+    /// eased one counts from where the notches before it are heading.
+    fn can_move(
+        &self,
+        direction: Direction,
+        delta: Vector,
+        is_eased: bool,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+    ) -> [bool; 2] {
+        let max = Self::max_offset(bounds, content_bounds);
+        let offset = self
+            .wheel_destination()
+            .filter(|_| is_eased)
+            .unwrap_or_else(|| self.absolute(bounds, content_bounds));
+
+        [
+            direction.horizontal().is_some()
+                && mouse::ScrollLatch::can_move(offset.x, delta.x, max.x),
+            direction.vertical().is_some()
+                && mouse::ScrollLatch::can_move(offset.y, delta.y, max.y),
+        ]
     }
 
     fn absolute(&self, bounds: Rectangle, content_bounds: Rectangle) -> Vector {

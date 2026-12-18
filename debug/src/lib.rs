@@ -104,6 +104,11 @@ pub fn time(name: impl Into<String>) -> Span {
     internal::time(name)
 }
 
+/// Sends a time measured elsewhere, such as on the GPU, as a span called `name`.
+pub fn timed(name: impl FnOnce() -> String, duration: std::time::Duration) {
+    internal::timed(name, duration);
+}
+
 pub fn time_with<T>(name: impl Into<String>, f: impl FnOnce() -> T) -> T {
     let span = time(name);
     let result = f();
@@ -248,6 +253,15 @@ mod internal {
 
     pub fn present(window: window::Id) -> Span {
         span(span::Stage::Present(window))
+    }
+
+    pub fn timed(name: impl FnOnce() -> String, duration: std::time::Duration) {
+        if ENABLED.load(atomic::Ordering::Relaxed) {
+            BEACON.log(client::Event::SpanFinished(
+                span::Stage::Custom(name()),
+                duration,
+            ));
+        }
     }
 
     pub fn time(name: impl Into<String>) -> Span {
@@ -418,6 +432,8 @@ mod internal {
     pub fn present(_window: window::Id) -> Span {
         Span::new("present")
     }
+
+    pub fn timed(_name: impl FnOnce() -> String, _duration: std::time::Duration) {}
 
     pub fn time(name: impl Into<String>) -> Span {
         Span(crate::trace::section(&name.into()))

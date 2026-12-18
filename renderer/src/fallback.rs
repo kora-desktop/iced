@@ -60,6 +60,14 @@ where
         delegate!(self, renderer, renderer.end_layer());
     }
 
+    fn push_label(&mut self, label: core::profile::Label) {
+        delegate!(self, renderer, renderer.push_label(label));
+    }
+
+    fn pop_label(&mut self) {
+        delegate!(self, renderer, renderer.pop_label());
+    }
+
     fn start_transformation(&mut self, transformation: Transformation) {
         delegate!(
             self,
@@ -70,6 +78,18 @@ where
 
     fn end_transformation(&mut self) {
         delegate!(self, renderer, renderer.end_transformation());
+    }
+
+    fn place_input(&mut self, place: core::input_method::Place) {
+        delegate!(self, renderer, renderer.place_input(place));
+    }
+
+    fn input_place(&self) -> Option<core::input_method::Place> {
+        delegate!(self, renderer, renderer.input_place())
+    }
+
+    fn painted_over_input(&self) -> &[Rectangle] {
+        delegate!(self, renderer, renderer.painted_over_input())
     }
 
     fn start_opacity(&mut self, bounds: Rectangle, opacity: f32) {
@@ -157,8 +177,16 @@ where
         delegate!(self, renderer, renderer.start_cached_draw(key, bounds));
     }
 
-    fn end_cached_draw(&mut self) {
-        delegate!(self, renderer, renderer.end_cached_draw());
+    fn end_cached_draw(&mut self) -> bool {
+        delegate!(self, renderer, renderer.end_cached_draw())
+    }
+
+    fn is_cached(&self, key: u64) -> bool {
+        delegate!(self, renderer, renderer.is_cached(key))
+    }
+
+    fn keep_cached(&mut self, key: u64) -> bool {
+        delegate!(self, renderer, renderer.keep_cached(key))
     }
 
     fn draw_cached(&mut self, key: u64, bounds: Rectangle, opacity: f32) {
@@ -207,6 +235,19 @@ where
 
     fn draw_backdrop_filter(&mut self, filter: core::renderer::BackdropFilter) {
         delegate!(self, renderer, renderer.draw_backdrop_filter(filter));
+    }
+
+    fn draw_backdrop_filters(
+        &mut self,
+        bounds: Rectangle,
+        border_radius: [f32; 4],
+        filters: &[core::renderer::Filter],
+    ) {
+        delegate!(
+            self,
+            renderer,
+            renderer.draw_backdrop_filters(bounds, border_radius, filters)
+        );
     }
 
     fn has_post_blur_content(&self) -> bool {
@@ -548,6 +589,18 @@ where
         delegate!(self, compositor, compositor.is_lost())
     }
 
+    fn on_frame_queued(&mut self, surface: &mut Self::Surface, queued: compositor::FrameQueued) {
+        match (self, surface) {
+            (Self::Primary(compositor), Surface::Primary(surface)) => {
+                compositor.on_frame_queued(surface, queued);
+            }
+            (Self::Secondary(compositor), Surface::Secondary(surface)) => {
+                compositor.on_frame_queued(surface, queued);
+            }
+            _ => {}
+        }
+    }
+
     fn present(
         &mut self,
         renderer: &mut Self::Renderer,
@@ -647,7 +700,20 @@ mod geometry {
                 (Self::Secondary(renderer), Geometry::Secondary(geometry)) => {
                     renderer.draw_geometry(geometry);
                 }
-                _ => unreachable!(),
+                // Made by the other backend and kept without a `Cache`.
+                _ => {}
+            }
+        }
+
+        fn accepts(&self, geometry: &Self::Geometry) -> bool {
+            match (self, geometry) {
+                (Self::Primary(renderer), Geometry::Primary(geometry)) => {
+                    renderer.accepts(geometry)
+                }
+                (Self::Secondary(renderer), Geometry::Secondary(geometry)) => {
+                    renderer.accepts(geometry)
+                }
+                _ => false,
             }
         }
     }
@@ -677,14 +743,11 @@ mod geometry {
                 (Self::Primary(geometry), Some(Geometry::Primary(previous))) => {
                     Geometry::Primary(geometry.cache(group, Some(previous)))
                 }
-                (Self::Primary(geometry), None) => Geometry::Primary(geometry.cache(group, None)),
+                (Self::Primary(geometry), _) => Geometry::Primary(geometry.cache(group, None)),
                 (Self::Secondary(geometry), Some(Geometry::Secondary(previous))) => {
                     Geometry::Secondary(geometry.cache(group, Some(previous)))
                 }
-                (Self::Secondary(geometry), None) => {
-                    Geometry::Secondary(geometry.cache(group, None))
-                }
-                _ => unreachable!(),
+                (Self::Secondary(geometry), _) => Geometry::Secondary(geometry.cache(group, None)),
             }
         }
     }
@@ -845,6 +908,35 @@ where
             }
         }
     }
+
+    fn render(&mut self, size: Size<u32>, scale_factor: f32, background_color: Color) {
+        match self {
+            crate::fallback::Renderer::Primary(renderer) => {
+                renderer.render(size, scale_factor, background_color);
+            }
+            crate::fallback::Renderer::Secondary(renderer) => {
+                renderer.render(size, scale_factor, background_color);
+            }
+        }
+    }
+
+    fn submit(&mut self, size: Size<u32>, scale_factor: f32, background_color: Color) {
+        match self {
+            crate::fallback::Renderer::Primary(renderer) => {
+                renderer.submit(size, scale_factor, background_color);
+            }
+            crate::fallback::Renderer::Secondary(renderer) => {
+                renderer.submit(size, scale_factor, background_color);
+            }
+        }
+    }
+
+    fn finish(&mut self) {
+        match self {
+            crate::fallback::Renderer::Primary(renderer) => renderer.finish(),
+            crate::fallback::Renderer::Secondary(renderer) => renderer.finish(),
+        }
+    }
 }
 
 impl<A, B> compositor::Default for Renderer<A, B>
@@ -853,4 +945,41 @@ where
     B: compositor::Default,
 {
     type Compositor = Compositor<A::Compositor, B::Compositor>;
+}
+
+#[cfg(all(test, feature = "geometry", feature = "tiny-skia"))]
+mod tests {
+    use crate::core::{Color, Font, Pixels, Size};
+    use crate::graphics::geometry::{Cache, Renderer as _};
+
+    use std::cell::Cell;
+
+    type Renderer = super::Renderer<iced_tiny_skia::Renderer, iced_tiny_skia::Renderer>;
+
+    #[test]
+    fn a_cache_draws_again_for_the_other_backend() {
+        let backend = || iced_tiny_skia::Renderer::new(Font::DEFAULT, Pixels(16.0));
+        let mut primary = Renderer::Primary(backend());
+        let mut secondary = Renderer::Secondary(backend());
+        let cache = Cache::<Renderer>::new();
+        let drawn = Cell::new(0);
+        let size = Size::new(8.0, 8.0);
+
+        let draw = |renderer: &mut Renderer| {
+            let geometry = cache.draw(renderer, size, |frame| {
+                drawn.set(drawn.get() + 1);
+                frame.fill_rectangle(crate::core::Point::ORIGIN, size, Color::WHITE);
+            });
+            assert!(renderer.accepts(&geometry));
+            renderer.draw_geometry(geometry);
+        };
+
+        draw(&mut primary);
+        draw(&mut primary);
+        assert_eq!(drawn.get(), 1);
+
+        draw(&mut secondary);
+        draw(&mut primary);
+        assert_eq!(drawn.get(), 3);
+    }
 }

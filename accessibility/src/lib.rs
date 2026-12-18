@@ -29,7 +29,7 @@ use crate::core::widget::operation::accessible::{
     Accessible, Live as IcedLive, Orientation as IcedOrientation, Role as IcedRole,
     Value as IcedValue,
 };
-use crate::core::widget::operation::{Focusable, Scrollable, TextInput};
+use crate::core::widget::operation::{Focusable, ReadsAccessible, Scrollable, TextInput};
 use crate::core::widget::{self, Operation};
 use crate::core::window;
 use crate::core::{Rectangle, Size, Vector};
@@ -137,9 +137,23 @@ pub type Waker = Arc<dyn Fn() + Send + Sync>;
 /// iOS. Elsewhere it is inert. Dropping it unregisters the window.
 pub struct Adapter {
     platform: Option<platform::Adapter>,
+    // Wayland's compositor and screen readers place things in logical pixels.
+    logical: bool,
     action_queue: Arc<Mutex<Vec<A11yActionRequest>>>,
     active: Arc<AtomicBool>,
     activated: Arc<AtomicBool>,
+}
+
+/// Whether `window` is a Wayland surface.
+fn is_wayland(window: Option<&dyn raw_window_handle::HasWindowHandle>) -> bool {
+    window
+        .and_then(|window| window.window_handle().ok())
+        .is_some_and(|handle| {
+            matches!(
+                handle.as_raw(),
+                raw_window_handle::RawWindowHandle::Wayland(_)
+            )
+        })
 }
 
 impl std::fmt::Debug for Adapter {
@@ -181,6 +195,7 @@ impl Adapter {
         wake: Waker,
         window: Option<&dyn raw_window_handle::HasWindowHandle>,
     ) -> Self {
+        let logical = is_wayland(window);
         let action_queue = Arc::new(Mutex::new(Vec::new()));
         let active = Arc::new(AtomicBool::new(false));
         let activated = Arc::new(AtomicBool::new(false));
@@ -205,6 +220,7 @@ impl Adapter {
 
         Self {
             platform,
+            logical,
             action_queue,
             active,
             activated,
@@ -222,6 +238,12 @@ impl Adapter {
     /// When `false`, the tree walk and build can be skipped entirely.
     pub fn is_active(&self) -> bool {
         self.active.load(Ordering::Acquire)
+    }
+
+    /// The scale to build this window's tree at: none on Wayland, where the pointer
+    /// position a screen reader hit-tests with is in logical pixels.
+    pub fn tree_scale(&self, scale_factor: f32) -> f32 {
+        if self.logical { 1.0 } else { scale_factor }
     }
 
     /// Tells assistive technology whether the window has keyboard focus.
@@ -1269,8 +1291,11 @@ impl Operation for TreeBuilder {
         &mut self,
         _id: Option<&widget::Id>,
         _bounds: Rectangle,
-        _state: &mut dyn std::any::Any,
+        state: &mut dyn std::any::Any,
     ) {
+        if let Some(reads) = state.downcast_mut::<ReadsAccessible>() {
+            reads.0 = true;
+        }
     }
 
     fn finish(&self) -> crate::core::widget::operation::Outcome<()> {
@@ -1282,6 +1307,32 @@ impl Operation for TreeBuilder {
 mod tests {
     use super::*;
     use accesskit::Action;
+
+    struct Surface(raw_window_handle::RawWindowHandle);
+
+    impl raw_window_handle::HasWindowHandle for Surface {
+        #[allow(unsafe_code)]
+        fn window_handle(
+            &self,
+        ) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+            // Never dereferenced: only the handle's kind is read.
+            Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(self.0) })
+        }
+    }
+
+    #[test]
+    fn a_wayland_window_keeps_its_tree_in_logical_pixels() {
+        use raw_window_handle::{RawWindowHandle, WaylandWindowHandle, XlibWindowHandle};
+
+        let wayland = Surface(RawWindowHandle::Wayland(WaylandWindowHandle::new(
+            std::ptr::NonNull::dangling(),
+        )));
+        let xlib = Surface(RawWindowHandle::Xlib(XlibWindowHandle::new(7)));
+
+        assert!(is_wayland(Some(&wayland)));
+        assert!(!is_wayland(Some(&xlib)));
+        assert!(!is_wayland(None));
+    }
 
     #[test]
     fn initial_tree_has_window_root() {
@@ -3658,6 +3709,19 @@ mod tests {
         .into_iter()
         .filter(|action| node.supports_action(*action))
         .collect()
+    }
+
+    #[test]
+    fn only_a_tree_asks_a_page_for_its_nodes() {
+        use crate::core::widget::operation::{self, focusable};
+
+        let mut builder = TreeBuilder::new("Test Window");
+        assert!(ReadsAccessible::asked::<()>(&mut builder));
+        assert!(ReadsAccessible::asked::<()>(&mut operation::black_box(
+            &mut builder
+        )));
+        let mut unfocus = focusable::unfocus::<()>();
+        assert!(!ReadsAccessible::asked::<()>(&mut unfocus));
     }
 
     #[test]

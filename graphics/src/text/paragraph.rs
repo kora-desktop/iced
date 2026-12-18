@@ -8,7 +8,7 @@ use crate::core::{Font, Pixels, Point, Rectangle, Size};
 use crate::text;
 
 use std::fmt;
-use std::sync::{self, Arc};
+use std::sync::{self, Arc, OnceLock};
 
 /// A bunch of text.
 #[derive(Clone, PartialEq)]
@@ -40,6 +40,8 @@ struct Internal {
     /// What the paragraph was made from, when it was made from plain text and
     /// may be found again in [`shared`].
     shape: Option<Arc<shared::Shape>>,
+    /// Around everything it draws, once asked for.
+    ink: OnceLock<Option<super::ink::Ink>>,
 }
 
 #[derive(Clone)]
@@ -65,6 +67,17 @@ impl Paragraph {
         self.internal().scale
     }
 
+    /// Around everything the [`Paragraph`] draws, in its buffer's units from its top left
+    /// corner.
+    pub(super) fn ink(&self) -> Option<super::ink::Ink> {
+        *self.internal().ink.get_or_init(|| {
+            text::font_system()
+                .write()
+                .expect("Write font system")
+                .ink(self.buffer())
+        })
+    }
+
     /// Creates a [`Weak`] reference to the [`Paragraph`].
     ///
     /// This is useful to avoid cloning the [`Paragraph`] when
@@ -83,6 +96,12 @@ impl Paragraph {
 
     fn internal(&self) -> &Arc<Internal> {
         &self.0
+    }
+
+    fn internal_mut(&mut self) -> &mut Internal {
+        let internal = Arc::make_mut(&mut self.0);
+        internal.ink = OnceLock::new();
+        internal
     }
 }
 
@@ -171,6 +190,7 @@ impl Paragraph {
             selection: None,
             line_starts,
             shape: None,
+            ink: OnceLock::new(),
         }))
     }
 }
@@ -305,11 +325,12 @@ impl core::text::Paragraph for Paragraph {
             selection: None,
             line_starts: rich_line_starts(text.content),
             shape: None,
+            ink: OnceLock::new(),
         }))
     }
 
     fn resize(&mut self, new_bounds: Size) {
-        let paragraph = Arc::make_mut(&mut self.0);
+        let paragraph = self.internal_mut();
 
         let mut font_system = text::font_system().write().expect("Write font system");
 
@@ -483,7 +504,7 @@ impl core::text::Paragraph for Paragraph {
             target
         };
 
-        let paragraph = Arc::make_mut(&mut self.0);
+        let paragraph = self.internal_mut();
         let hint_factor = paragraph.hint_factor;
         let mut font_system = text::font_system().write().expect("Write font system");
 
@@ -521,7 +542,7 @@ impl core::text::Paragraph for Paragraph {
     }
 
     fn select_all(&mut self) {
-        let paragraph = Arc::make_mut(&mut self.0);
+        let paragraph = self.internal_mut();
 
         let start = cosmic_text::Cursor::new(0, 0);
         let end = cosmic_text::Cursor::new(
@@ -543,7 +564,7 @@ impl core::text::Paragraph for Paragraph {
 
     fn deselect(&mut self) {
         if self.internal().selection.is_some() {
-            Arc::make_mut(&mut self.0).selection = None;
+            self.internal_mut().selection = None;
         }
     }
 
@@ -558,7 +579,7 @@ impl core::text::Paragraph for Paragraph {
     fn copy(&mut self) -> Option<String> {
         use cosmic_text::Edit;
 
-        let paragraph = Arc::make_mut(&mut self.0);
+        let paragraph = self.internal_mut();
         let selection = paragraph.selection.clone()?;
 
         let mut editor =
@@ -884,6 +905,7 @@ impl Default for Internal {
             selection: None,
             line_starts: Vec::new(),
             shape: None,
+            ink: OnceLock::new(),
         }
     }
 }
@@ -922,6 +944,7 @@ impl Drop for Internal {
             selection: None,
             line_starts: std::mem::take(&mut self.line_starts),
             shape: Some(shape),
+            ink: std::mem::take(&mut self.ink),
         });
     }
 }
@@ -1195,7 +1218,7 @@ mod shared {
 
         if paragraph.0.bounds != text.bounds {
             // Lay it out from where a new paragraph starts.
-            for line in &mut Arc::make_mut(&mut paragraph.0).buffer.lines {
+            for line in &mut paragraph.internal_mut().buffer.lines {
                 let _ = line.set_align(None);
             }
 

@@ -10,7 +10,7 @@
 //! are scaled one by one instead, and a stretch is dropped. Both renderers
 //! decide this here, so they draw the same picture.
 use crate::core::css;
-use crate::core::renderer::Group;
+use crate::core::renderer::{Filter, Group};
 use crate::core::{Matrix, Rectangle, Transformation};
 use crate::group::{self, Picture, Place, Placement};
 use crate::layer;
@@ -19,6 +19,9 @@ use crate::stretch::Stretch;
 /// How many pictures drawn directly may hold one another. Each one clips
 /// what it holds in its own lengths, and a renderer keeps only so many clips.
 pub const MAX_DIRECT_DEPTH: usize = 3;
+
+/// Above this opacity a group changes no 8-bit channel by more than rounding.
+const SHOWN_OPAQUE: f32 = 1.0 - 0.5 / 255.0;
 
 /// Whether a matrix turns, slants or tilts what it draws.
 fn turned(matrix: Matrix) -> bool {
@@ -38,6 +41,9 @@ pub struct Direct {
     pub layout: Transformation,
     /// How many pictures drawn directly hold it, itself included.
     pub depth: usize,
+    /// The opacity folded into what it draws, through every picture around
+    /// it that is drawn directly too.
+    pub opacity: f32,
 }
 
 /// Whether a matrix keeps lines that are apart parallel: no perspective.
@@ -74,6 +80,9 @@ impl Region {
 pub enum Start {
     /// Fully opaque: nothing to do.
     Pass,
+    /// Too opaque to change a pixel, but apart from what is drawn around it:
+    /// start a fresh layer and draw in place.
+    Split,
     /// Start a fresh layer and report its index with [`Groups::open`].
     Composite,
 }
@@ -83,13 +92,16 @@ pub enum Start {
 pub enum End {
     /// Nothing to undo.
     Pass,
+    /// Start a fresh layer for what comes after the group.
+    Split,
     /// The group's layers end here; report the end with [`Groups::close`].
     Close,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Open {
     Pass,
+    Split,
     Composite {
         start: usize,
         opacity: f32,
@@ -98,10 +110,15 @@ enum Open {
     },
     /// A group recorded in place, under a transformation.
     Moved,
+    /// A group recorded in place, under a transformation, with every clip in it cut to the
+    /// one it started in.
+    Held,
     /// A group recorded in a picture of its own.
     Picture {
         start: usize,
         picture: usize,
+        /// Where the focused input drawn before it is.
+        input: layer::Input,
     },
 }
 
@@ -146,6 +163,13 @@ impl Groups {
             return Start::Pass;
         }
 
+        // Composited, it would show the same 8-bit pixels at a cost, and a
+        // page asks for it to keep a layer apart.
+        if opacity > SHOWN_OPAQUE {
+            self.open.push(Open::Split);
+            return Start::Split;
+        }
+
         self.open.push(Open::Composite {
             start: usize::MAX,
             opacity,
@@ -183,9 +207,13 @@ impl Groups {
     /// Ends the innermost group.
     pub fn end(&mut self) -> End {
         match self.open.last() {
-            None | Some(Open::Pass | Open::Moved | Open::Picture { .. }) => {
+            None | Some(Open::Pass | Open::Moved | Open::Held | Open::Picture { .. }) => {
                 let _ = self.open.pop();
                 End::Pass
+            }
+            Some(Open::Split) => {
+                let _ = self.open.pop();
+                End::Split
             }
             Some(Open::Composite { .. }) => End::Close,
         }
@@ -226,6 +254,35 @@ impl Groups {
         None
     }
 
+    /// The first layer of the group [`End::Close`] asked to close, when its
+    /// opacity alone composites it: no stretch, and no backdrop inside.
+    pub fn fading(&self) -> Option<usize> {
+        match self.open.last() {
+            Some(Open::Composite {
+                start,
+                stretch: None,
+                backdrop: false,
+                ..
+            }) => Some(*start),
+            _ => None,
+        }
+    }
+
+    /// Closes the group [`End::Close`] asked for as one whose recorded layers
+    /// are scaled by its opacity instead of composited. Only a group that
+    /// draws nothing over itself looks the same that way.
+    pub fn close_scaled(&mut self, end: usize) -> Option<Scaled> {
+        let Some(Open::Composite { start, opacity, .. }) = self.open.pop() else {
+            return None;
+        };
+
+        (opacity < 1.0 && end > start).then_some(Scaled {
+            start,
+            end,
+            opacity,
+        })
+    }
+
     /// Records a backdrop blur, or a layer drawn over one: every open group
     /// holds it and is scaled instead of composited.
     pub fn mark_backdrop(&mut self) {
@@ -258,14 +315,51 @@ impl Groups {
                 layers.push_transformation(transformation);
                 self.open.push(Open::Moved);
             }
+            Placement::Held(transformation) => {
+                layers.push_transformation(transformation);
+                layers.hold_clip();
+                self.open.push(Open::Held);
+            }
             Placement::Picture(picture, transformation) => {
                 self.open.push(Open::Picture {
+                    input: layers.replace_input(layer::Input::default()),
                     start: layers.push_picture(picture.size, transformation),
                     picture: pictures.all.len(),
                 });
                 pictures.all.push(picture);
             }
         }
+    }
+
+    /// Records glass in `layers`: what was drawn before it behind `bounds`,
+    /// through `filters`, cut to corners of `radii`. Returns its region and
+    /// its picture, unless nothing of it shows.
+    pub fn draw_glass<T: layer::Layer>(
+        &mut self,
+        layers: &mut layer::Stack<T>,
+        bounds: Rectangle,
+        radii: [f32; 4],
+        filters: &[Filter],
+        scale_factor: f32,
+    ) -> Option<(Region, &Picture)> {
+        let at = layers.place(scale_factor);
+        let Pictures { all, budget } = self.pictures.get_mut()?;
+        let picture = group::glass(bounds, radii, filters, &at, budget)?;
+        budget.close(&picture);
+
+        // Nothing is drawn in its layer, which holds its place among the others.
+        let start = layers.push_picture(picture.size, Transformation::IDENTITY);
+        let region = Region {
+            start,
+            end: layers.pop_picture(),
+            opacity: 1.0,
+            stretch: None,
+            picture: css::Only::new(Some(all.len())),
+        };
+        self.regions.push(region);
+        all.push(picture);
+
+        Some((region, &all[all.len() - 1]))
     }
 
     /// Ends the innermost group in `layers`. Returns its layers and the
@@ -275,7 +369,11 @@ impl Groups {
         layers: &mut layer::Stack<T>,
     ) -> Option<(Region, &Picture)> {
         match self.open.pop()? {
-            Open::Picture { start, picture } => {
+            Open::Picture {
+                start,
+                picture,
+                input,
+            } => {
                 let region = Region {
                     start,
                     end: layers.pop_picture(),
@@ -288,13 +386,38 @@ impl Groups {
                 let Pictures { all, budget } = self.pictures.get_mut()?;
                 let picture = &all[picture];
                 budget.close(picture);
+
+                // What was recorded in the picture is where the picture lands.
+                let inside = layers.replace_input(input);
+                if let Some(place) = inside.place.and_then(|place| place.through(picture.matrix)) {
+                    let painted = inside.painted.into_iter();
+                    let _ = layers.replace_input(layer::Input {
+                        place: Some(place.clip(picture.clip)),
+                        painted: painted
+                            .filter_map(|bounds| picture.matrix.bounds(bounds))
+                            .filter_map(|bounds| bounds.intersection(&picture.clip))
+                            .collect(),
+                    });
+                } else if let Some(bounds) = picture
+                    .matrix
+                    .bounds(Rectangle::with_size(picture.size))
+                    .and_then(|bounds| bounds.intersection(&picture.clip))
+                {
+                    layers.paint_over_input(bounds);
+                }
+
                 Some((region, picture))
             }
             Open::Moved => {
                 layers.pop_transformation();
                 None
             }
-            Open::Pass | Open::Composite { .. } => None,
+            Open::Held => {
+                layers.release_clip();
+                layers.pop_transformation();
+                None
+            }
+            Open::Pass | Open::Split | Open::Composite { .. } => None,
         }
     }
 
@@ -303,22 +426,28 @@ impl Groups {
         self.pictures.get().map_or(&[], |pictures| &pictures.all)
     }
 
-    /// Whether a group blends with the frame itself.
-    pub fn blends_frame(&self) -> bool {
+    /// Whether a group blends with the frame itself, or glass sees it.
+    pub fn reads_frame(&self) -> bool {
         let pictures = self.pictures();
         if pictures.is_empty() {
             return false;
         }
+        let picture = |region: &Region| region.picture().map(|picture| &pictures[picture]);
 
         self.regions.iter().enumerate().any(|(index, region)| {
-            let blends = region
-                .picture()
-                .is_some_and(|picture| group::blends(pictures[picture].blend));
+            let Some(this) = picture(region) else {
+                return false;
+            };
+            let glass = this.glass.is_some();
+            if !glass && !group::blends(this.blend) {
+                return false;
+            }
             // The regions around one come after it.
-            blends
-                && !self.regions[index + 1..]
-                    .iter()
-                    .any(|outer| outer.start <= region.start && outer.end >= region.end)
+            !self.regions[index + 1..].iter().any(|outer| {
+                outer.start <= region.start
+                    && outer.end >= region.end
+                    && (!glass || picture(outer).is_some_and(|outer| outer.root))
+            })
         })
     }
 
@@ -328,7 +457,7 @@ impl Groups {
             && self
                 .open
                 .iter()
-                .any(|open| matches!(open, Open::Moved | Open::Picture { .. }))
+                .any(|open| matches!(open, Open::Moved | Open::Held | Open::Picture { .. }))
     }
 
     /// Whether what is drawn now goes into a group's picture.
@@ -394,42 +523,66 @@ impl Groups {
     /// range through a matrix, flat or with perspective.
     ///
     /// Only a picture that composites plainly qualifies (no opacity, filter,
-    /// blend, mask or tile), and only with every group inside it drawn
-    /// directly too.
+    /// blend, mask or tile), or one that only fades when `folds` says its
+    /// layers draw one thing, whose opacity then multiplies that draw as a
+    /// browser folds it; and only with every group inside it drawn directly
+    /// too.
     pub fn direct(
         &self,
         drawable: impl Fn(std::ops::Range<usize>, bool) -> bool,
+        folds: impl Fn(std::ops::Range<usize>) -> bool,
+        cuts_glass: bool,
     ) -> Vec<Option<Direct>> {
         let pictures = self.pictures();
         let regions = &self.regions;
-        let inside = |outer: usize, inner: usize| {
-            let (o, i) = (&regions[outer], &regions[inner]);
-            outer != inner && i.start >= o.start && i.end <= o.end
-        };
-        let plain = |region: &Region| {
-            region
-                .picture()
-                .is_some_and(|picture| pictures[picture].plain())
-        };
+        let (order, containers) = nesting(regions);
+        let mut place = vec![0; regions.len()];
+        for (at, index) in order.iter().enumerate() {
+            place[*index] = at;
+        }
+        let eligible: Vec<bool> = regions
+            .iter()
+            .map(|region| {
+                region.picture().is_some_and(|picture| {
+                    let picture = &pictures[picture];
+                    picture.plain() || (picture.fades_only() && folds(region.start..region.end))
+                })
+            })
+            .collect();
+        // A renderer that cuts glass draws it onto the target below with the group it is in,
+        // unless the glass sees only the group.
+        let glass: Vec<bool> = regions
+            .iter()
+            .map(|region| {
+                cuts_glass
+                    && region
+                        .picture()
+                        .is_some_and(|at| pictures[at].glass.is_some())
+            })
+            .collect();
         let mut banned = vec![false; regions.len()];
+        for inner in (0..regions.len()).filter(|inner| glass[*inner]) {
+            for outer in &containers[inner] {
+                let plain = regions[*outer]
+                    .picture()
+                    .is_some_and(|at| pictures[at].plain() && !pictures[at].root);
+                banned[*outer] |= !plain;
+            }
+        }
 
         loop {
             // A region qualifies only with everything inside it qualifying.
+            let mut spoilt = vec![false; regions.len()];
+            for inner in (0..regions.len())
+                .filter(|inner| !glass[*inner] && (banned[*inner] || !eligible[*inner]))
+            {
+                for outer in &containers[inner] {
+                    spoilt[*outer] = true;
+                }
+            }
             let candidate: Vec<bool> = (0..regions.len())
-                .map(|index| {
-                    !banned[index]
-                        && plain(&regions[index])
-                        && (0..regions.len())
-                            .filter(|inner| inside(index, *inner))
-                            .all(|inner| !banned[inner] && plain(&regions[inner]))
-                })
+                .map(|index| !banned[index] && eligible[index] && !spoilt[index])
                 .collect();
-
-            let mut order: Vec<usize> = (0..regions.len()).collect();
-            order.sort_by(|a, b| {
-                let (a, b) = (&regions[*a], &regions[*b]);
-                a.start.cmp(&b.start).then(b.end.cmp(&a.end))
-            });
 
             let mut direct: Vec<Option<Direct>> = vec![None; regions.len()];
             let mut changed = false;
@@ -438,22 +591,25 @@ impl Groups {
                     continue;
                 }
                 let picture = &pictures[regions[index].picture().unwrap_or_default()];
-                let parent = order
+                // The innermost group around it that is drawn directly.
+                let parent = containers[index]
                     .iter()
-                    .rev()
-                    .filter(|outer| inside(**outer, index))
-                    .find_map(|outer| direct[*outer]);
+                    .filter(|outer| direct[**outer].is_some())
+                    .max_by_key(|outer| place[**outer])
+                    .and_then(|outer| direct[*outer]);
                 // Drawn in the lengths it was laid out in rather than in the
                 // pixels of its picture.
                 let placed =
                     Matrix::translate(picture.to_grid.x, picture.to_grid.y) * picture.matrix;
-                let (outer, layout, depth) = match parent {
+                let own = picture.opacity.clamp(0.0, 1.0);
+                let (outer, layout, depth, opacity) = match parent {
                     Some(parent) => (
                         parent.matrix * Matrix::from(parent.layout) * placed,
                         parent.layout * picture.unscale,
                         parent.depth + 1,
+                        parent.opacity * own,
                     ),
-                    None => (placed, picture.unscale, 1),
+                    None => (placed, picture.unscale, 1, own),
                 };
                 let matrix = outer * Matrix::from(layout.inverse());
                 let region = &regions[index];
@@ -467,6 +623,7 @@ impl Groups {
                     matrix,
                     layout,
                     depth,
+                    opacity,
                 });
             }
 
@@ -490,6 +647,31 @@ impl Groups {
                 .any(|open| matches!(open, Open::Composite { .. } | Open::Picture { .. }))
     }
 
+    /// The closed groups whose layers are all in `layers`, with their indices
+    /// counted from its start, to draw those layers again on their own.
+    pub fn within(&self, layers: std::ops::Range<usize>) -> Self {
+        let mut within = Self::new();
+        within.regions = self
+            .regions
+            .iter()
+            .filter(|region| region.start >= layers.start && region.end <= layers.end)
+            .map(|region| Region {
+                start: region.start - layers.start,
+                end: region.end - layers.start,
+                ..*region
+            })
+            .collect();
+        if within
+            .regions
+            .iter()
+            .any(|region| region.picture().is_some())
+            && let Some(pictures) = within.pictures.get_mut()
+        {
+            pictures.all = self.pictures().to_vec();
+        }
+        within
+    }
+
     /// Forgets every group, for a new frame.
     pub fn clear(&mut self) {
         self.open.clear();
@@ -499,6 +681,42 @@ impl Groups {
             pictures.budget = group::Budget::default();
         }
     }
+}
+
+/// The regions in drawing order, outer before inner where they start together, and for each
+/// region the others that hold all of its layers. Groups nest, so each region is held by the
+/// few still open where it starts rather than by every region before it.
+fn nesting(regions: &[Region]) -> (Vec<usize>, Vec<Vec<usize>>) {
+    let mut order: Vec<usize> = (0..regions.len()).collect();
+    order.sort_by(|a, b| {
+        let (a, b) = (&regions[*a], &regions[*b]);
+        a.start.cmp(&b.start).then(b.end.cmp(&a.end))
+    });
+    let holds = |outer: usize, inner: usize| {
+        let (o, i) = (&regions[outer], &regions[inner]);
+        outer != inner && i.start >= o.start && i.end <= o.end
+    };
+    let mut containers = vec![Vec::new(); regions.len()];
+    let mut open: Vec<usize> = Vec::new();
+    let mut at = 0;
+    while at < order.len() {
+        let start = regions[order[at]].start;
+        let same = order[at..]
+            .iter()
+            .take_while(|index| regions[**index].start == start)
+            .count();
+        open.retain(|outer| regions[*outer].end >= start);
+        open.extend_from_slice(&order[at..at + same]);
+        for &inner in &order[at..at + same] {
+            containers[inner] = open
+                .iter()
+                .copied()
+                .filter(|outer| holds(*outer, inner))
+                .collect();
+        }
+        at += same;
+    }
+    (order, containers)
 }
 
 /// Pairs each composited region with the groups opening and closing at each
@@ -542,6 +760,38 @@ mod tests {
         assert_eq!(groups.end(), End::Pass);
         assert!(groups.regions().is_empty());
         assert!(!groups.tracks_layers());
+    }
+
+    #[test]
+    fn a_group_too_opaque_to_show_draws_in_place() {
+        let mut groups = Groups::new();
+        assert_eq!(groups.start(1.0 - f32::EPSILON / 2.0), Start::Split);
+        assert_eq!(groups.start(0.5), Start::Composite);
+        groups.open(1);
+        assert_eq!(groups.end(), End::Close);
+        assert_eq!(groups.close(2), None);
+        assert_eq!(groups.end(), End::Split);
+        assert_eq!(groups.regions().len(), 1);
+        assert!(groups.end() == End::Pass && groups.regions()[0].opacity == 0.5);
+        assert_eq!(groups.start(254.0 / 255.0), Start::Composite);
+    }
+
+    #[test]
+    fn a_group_that_draws_once_is_scaled_instead() {
+        let mut groups = Groups::new();
+        assert_eq!(groups.start(0.5), Start::Composite);
+        groups.open(2);
+        assert_eq!(groups.end(), End::Close);
+        assert_eq!(groups.fading(), Some(2));
+        assert_eq!(
+            groups.close_scaled(3),
+            Some(Scaled {
+                start: 2,
+                end: 3,
+                opacity: 0.5,
+            })
+        );
+        assert!(groups.regions().is_empty());
     }
 
     #[test]
@@ -652,5 +902,135 @@ mod tests {
         ]);
         let ends: Vec<usize> = walk.opening(2).map(|region| region.end).collect();
         assert_eq!(ends, [5, 3]);
+    }
+
+    /// The least a stack of layers needs to place groups.
+    #[cfg(feature = "css")]
+    #[derive(Debug)]
+    struct Plain(Rectangle);
+
+    #[cfg(feature = "css")]
+    impl Default for Plain {
+        fn default() -> Self {
+            Self(Rectangle::INFINITE)
+        }
+    }
+
+    #[cfg(feature = "css")]
+    impl layer::Layer for Plain {
+        fn with_bounds(bounds: Rectangle) -> Self {
+            Self(bounds)
+        }
+
+        fn bounds(&self) -> Rectangle {
+            self.0
+        }
+
+        fn flush(&mut self) {}
+
+        fn resize(&mut self, bounds: Rectangle) {
+            self.0 = bounds;
+        }
+
+        fn reset(&mut self) {}
+
+        fn start(&self) -> usize {
+            0
+        }
+
+        fn end(&self) -> usize {
+            0
+        }
+
+        fn merge(&mut self, _layer: &mut Self) {}
+    }
+
+    /// The groups of a box turned in a box, the inner one faded.
+    #[cfg(feature = "css")]
+    fn turned_and_faded(outer: f32, inner: f32) -> Groups {
+        use crate::core::{Radians, Size};
+
+        let frame = Rectangle::with_size(Size::new(200.0, 200.0));
+        let bounds = Rectangle::new([40.0, 40.0].into(), Size::new(40.0, 40.0));
+        let mut layers = layer::Stack::<Plain>::new();
+        layers.reset(frame);
+        let mut groups = Groups::new();
+        let group = |opacity| Group {
+            transform: Matrix::rotate(Radians(0.3)),
+            opacity,
+            ..Group::default()
+        };
+        groups.start_group(&mut layers, &group(outer), bounds, 1.0);
+        groups.start_group(&mut layers, &group(inner), bounds, 1.0);
+        let _ = groups.end_group(&mut layers);
+        let _ = groups.end_group(&mut layers);
+        groups
+    }
+
+    #[cfg(feature = "css")]
+    #[test]
+    fn a_faded_group_of_one_draw_is_drawn_through_its_matrix_faded() {
+        let groups = turned_and_faded(1.0, 0.5);
+        let direct = groups.direct(|_, _| true, |_| true, true);
+        let opacities: Vec<f32> = direct.iter().flatten().map(|d| d.opacity).collect();
+        assert_eq!(opacities, [0.5, 1.0]);
+
+        let groups = turned_and_faded(0.5, 0.4);
+        let direct = groups.direct(|_, _| true, |_| true, true);
+        let mut opacities: Vec<f32> = direct.iter().flatten().map(|d| d.opacity).collect();
+        opacities.sort_by(f32::total_cmp);
+        assert_eq!(opacities, [0.2, 0.5]);
+    }
+
+    #[cfg(feature = "css")]
+    #[test]
+    fn a_faded_group_of_more_draws_is_composited() {
+        let groups = turned_and_faded(1.0, 0.5);
+        let direct = groups.direct(|_, _| true, |_| false, true);
+        assert!(direct.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn nesting_finds_every_region_that_holds_another() {
+        // Nested, side by side, the same layers twice, and empty ones on an edge.
+        let spans = [
+            (0, 10),
+            (0, 10),
+            (0, 3),
+            (3, 5),
+            (3, 3),
+            (5, 5),
+            (5, 9),
+            (6, 7),
+            (6, 7),
+            (9, 10),
+            (10, 10),
+            (2, 2),
+        ];
+        let regions: Vec<Region> = spans
+            .iter()
+            .map(|(start, end)| Region {
+                start: *start,
+                end: *end,
+                opacity: 1.0,
+                stretch: None,
+                picture: css::Only::default(),
+            })
+            .collect();
+        let (order, containers) = nesting(&regions);
+        assert_eq!(order.len(), regions.len());
+        for (inner, found) in containers.iter().enumerate() {
+            let i = &regions[inner];
+            let mut want: Vec<usize> = (0..regions.len())
+                .filter(|outer| {
+                    let o = &regions[*outer];
+                    *outer != inner && i.start >= o.start && i.end <= o.end
+                })
+                .collect();
+            let mut found = found.clone();
+            want.sort_unstable();
+            found.sort_unstable();
+            assert_eq!(found, want, "the regions holding {:?}", spans[inner]);
+        }
     }
 }

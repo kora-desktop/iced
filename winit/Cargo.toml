@@ -61,13 +61,13 @@ image.optional = true
 image.features = ["png"]
 
 # Offers several MIME types in one clipboard write; arboard has one per write
-[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "emscripten"))))'.dependencies]
+[target.'cfg(all(unix, not(any(target_vendor = "apple", target_os = "android", target_os = "emscripten"))))'.dependencies]
 wl-clipboard-rs.workspace = true
 wl-clipboard-rs.optional = true
 
 [target.'cfg(target_os = "ios")'.dependencies]
 objc2 = "0.5.2"
-objc2-foundation = { version = "0.2.2", default-features = false, features = ["std", "NSString"] }
+objc2-foundation = { version = "0.2.2", default-features = false, features = ["std", "NSGeometry", "NSString"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"

@@ -3,6 +3,7 @@ use crate::cached_draw;
 use crate::cached_scale;
 use crate::debug::trace;
 use crate::filter;
+use crate::glass;
 use crate::gradient_fade;
 use crate::graphics::{Antialiasing, Shell};
 use crate::group;
@@ -67,18 +68,27 @@ impl Engine {
 
         let lazy = Arc::new(Lazy::default());
 
-        // The lazy pipelines a first frame is likely to draw with build alongside the others.
+        // The lazy pipelines a first frame is likely to draw with build alongside the others,
+        // each on a thread of its own, so the first frame compiles none.
+        #[cfg(target_os = "android")]
+        let first_frame = pipeline_cache::first_frame().unwrap_or_else(|| {
+            vec![
+                String::from(pipeline_cache::QUAD_GRADIENT),
+                String::from(pipeline_cache::CACHED_DRAW),
+                String::from(pipeline_cache::BLUR),
+            ]
+        });
+        #[cfg(not(target_os = "android"))]
+        let first_frame: Vec<String> = Vec::new();
+
         #[cfg(target_os = "android")]
         let early = || {
-            let names = pipeline_cache::first_frame().unwrap_or_else(|| {
-                vec![
-                    String::from(pipeline_cache::CACHED_DRAW),
-                    String::from(pipeline_cache::BLUR),
-                ]
-            });
-            pipeline_cache::ahead(|| {
-                for name in names {
-                    lazy.build(&name, &device, format);
+            let (lazy, device) = (&lazy, &device);
+            std::thread::scope(|scope| {
+                for name in first_frame.iter().filter(|name| Lazy::builds(name)) {
+                    let _ = scope.spawn(move || {
+                        pipeline_cache::ahead(|| lazy.build(name, device, format));
+                    });
                 }
             });
         };
@@ -90,7 +100,7 @@ impl Engine {
                 both(
                     || {
                         trace::with("quad pipeline", || {
-                            quad::Pipeline::new(&device, format, shell.clone())
+                            quad::Pipeline::new(&device, format, shell.clone(), &first_frame)
                         })
                     },
                     || {
@@ -166,6 +176,11 @@ impl Engine {
         self.lazy.group(&self.device, self.format)
     }
 
+    pub(crate) fn glass_pipeline(&self) -> &glass::Pipeline {
+        pipeline_cache::used(pipeline_cache::GLASS);
+        self.lazy.glass(&self.device, self.format)
+    }
+
     pub(crate) fn blur_pipeline(&self) -> &blur::Pipeline {
         pipeline_cache::used(pipeline_cache::BLUR);
         self.lazy.blur(&self.device, self.format)
@@ -218,11 +233,7 @@ impl Engine {
                 self.build_lazy(&name);
             }
             if !recorded {
-                trace::with("build other pipelines", || {
-                    for name in pipeline_cache::LAZY {
-                        self.build_lazy(name);
-                    }
-                });
+                self.build_every_lazy();
             }
         });
 
@@ -231,11 +242,7 @@ impl Engine {
         pipeline_cache::record_first_frame();
 
         if recorded {
-            trace::with("build other pipelines", || {
-                for name in pipeline_cache::LAZY {
-                    self.build_lazy(name);
-                }
-            });
+            self.build_every_lazy();
         }
         drop(saving);
         pipeline_cache::save(&self.device);
@@ -244,12 +251,18 @@ impl Engine {
         crate::metal::report("warm-up");
     }
 
+    /// Builds the lazy pipelines that do not exist yet.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn build_every_lazy(&self) {
+        trace::with("build other pipelines", || {
+            for name in pipeline_cache::LAZY {
+                self.build_lazy(name);
+            }
+        });
+    }
+
     /// Builds the lazy pipeline a launch recorded as `name`, unless it exists.
-    #[cfg(any(
-        target_os = "android",
-        target_os = "ios",
-        all(test, target_os = "macos")
-    ))]
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn build_lazy(&self, name: &str) {
         match name {
             pipeline_cache::QUAD_FULL => {
@@ -266,10 +279,32 @@ impl Engine {
         }
     }
 
-    /// Tells [`warm_up`](Self::warm_up) a window presented a frame.
-    pub(crate) fn presented(&self) {
+    /// Notes that a window presented a frame. A phone's `warm_up` waits for it; elsewhere the
+    /// first one starts the returned thread, which builds the lazy pipelines before a page that
+    /// casts a shadow or fades needs them.
+    pub(crate) fn presented(&self) -> Option<std::thread::JoinHandle<()>> {
         pipeline_cache::presented();
-        self.presented.set();
+        let first = self.presented.set();
+
+        if !first || cfg!(any(target_os = "android", target_os = "ios")) {
+            return None;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let engine = self.clone();
+            std::thread::Builder::new()
+                .name(String::from("iced_wgpu warm"))
+                .spawn(move || {
+                    // One save at the end, not one per pipeline.
+                    let saving = pipeline_cache::hold_saves();
+                    engine.build_every_lazy();
+                    drop(saving);
+                    pipeline_cache::save(&engine.device);
+                })
+                .ok()
+        }
+        #[cfg(target_arch = "wasm32")]
+        None
     }
 
     #[cfg(all(
@@ -306,6 +341,7 @@ struct Lazy {
     blur: OnceLock<blur::Pipeline>,
     filter: OnceLock<filter::Pipeline>,
     group: OnceLock<group::Pipeline>,
+    glass: OnceLock<glass::Pipeline>,
 }
 
 impl Lazy {
@@ -360,12 +396,29 @@ impl Lazy {
         })
     }
 
+    fn glass(&self, device: &wgpu::Device, format: wgpu::TextureFormat) -> &glass::Pipeline {
+        build(&self.glass, "glass pipeline", device, || {
+            glass::Pipeline::new(device, format)
+        })
+    }
+
+    /// Whether [`build`](Self::build) builds the pipeline a launch recorded as `name`.
+    #[cfg(target_os = "android")]
+    fn builds(name: &str) -> bool {
+        match name {
+            pipeline_cache::GRADIENT_FADE
+            | pipeline_cache::CACHED_SCALE
+            | pipeline_cache::CACHED_DRAW
+            | pipeline_cache::BLUR => true,
+            pipeline_cache::FILTER | pipeline_cache::GROUP | pipeline_cache::GLASS => {
+                crate::core::css::ENABLED
+            }
+            _ => false,
+        }
+    }
+
     /// Builds the pipeline a launch recorded as `name`, if it is one of these.
-    #[cfg(any(
-        target_os = "android",
-        target_os = "ios",
-        all(test, target_os = "macos")
-    ))]
+    #[cfg(not(target_arch = "wasm32"))]
     fn build(&self, name: &str, device: &wgpu::Device, format: wgpu::TextureFormat) {
         match name {
             pipeline_cache::GRADIENT_FADE => {
@@ -385,6 +438,9 @@ impl Lazy {
             }
             pipeline_cache::GROUP if crate::core::css::ENABLED => {
                 let _ = self.group(device, format);
+            }
+            pipeline_cache::GLASS if crate::core::css::ENABLED => {
+                let _ = self.glass(device, format);
             }
             _ => {}
         }
@@ -407,7 +463,10 @@ fn build<'a, T>(
 /// Runs `a` and `b` at once on Android, where wgpu compiles each pipeline on a GL context of
 /// its own: a phone's driver takes hundreds of milliseconds for some.
 #[cfg(target_os = "android")]
-fn both<A: Send, B: Send>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B + Send) -> (A, B) {
+pub(crate) fn both<A: Send, B: Send>(
+    a: impl FnOnce() -> A + Send,
+    b: impl FnOnce() -> B + Send,
+) -> (A, B) {
     std::thread::scope(|scope| {
         let b = scope.spawn(b);
         let a = a();
@@ -421,7 +480,7 @@ fn both<A: Send, B: Send>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B + 
 /// Runs `a`, then `b`. Only Android builds pipelines on two threads, and a web device is not
 /// `Send`, so nothing here may require it.
 #[cfg(not(target_os = "android"))]
-fn both<A, B>(a: impl FnOnce() -> A, b: impl FnOnce() -> B) -> (A, B) {
+pub(crate) fn both<A, B>(a: impl FnOnce() -> A, b: impl FnOnce() -> B) -> (A, B) {
     (a(), b())
 }
 
@@ -437,12 +496,14 @@ impl Presented {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     const LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
-    fn set(&self) {
+    /// Returns whether this is the first time.
+    fn set(&self) -> bool {
         let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
-        if !*done {
-            *done = true;
+        let first = !std::mem::replace(&mut *done, true);
+        if first {
             self.changed.notify_all();
         }
+        first
     }
 
     #[cfg(any(target_os = "android", target_os = "ios"))]

@@ -285,10 +285,25 @@ sleep 1
 shot resumed-tap
 
 note "GLES backend"
+# iced's GL path asks for compute shaders, which need OpenGL ES 3.1. The emulator's GPU may
+# offer less; then iced falls back to software, which says nothing about the GL path.
+gles=$(adb shell dumpsys SurfaceFlinger | sed -n 's/.*OpenGL ES \([0-9][0-9.]*\).*/\1/p' | head -1)
+gles_has_compute() { awk -v v="${gles:-99}" 'BEGIN { split(v, p, "."); exit !(p[1] > 3 || (p[1] == 3 && p[2] >= 1)) }'; }
 adb shell setprop debug.iced.backend gl
 adb shell am force-stop $app
+since=$(($(adb logcat -d -s iced:I | wc -l) + 1))
 launch 6
 check "app running on GLES" running
+# The renderer is chosen before the window's video layer is attached.
+for _ in $(seq 40); do adb logcat -d -s iced:I | tail -n "+$since" | grep -q 'video: layer on window' && break; sleep 0.5; done
+gl_fell_back() { adb logcat -d -s iced:I | tail -n "+$since" | grep -q 'Falling back to the secondary renderer'; }
+if gl_fell_back && ! gles_has_compute; then
+    gl_draws=0
+    note "SKIP app draws with GLES: the emulator offers OpenGL ES ${gles:-?} without compute shaders, so iced drew in software"
+else
+    gl_draws=1
+    check "app draws with GLES, not in software (OpenGL ES ${gles:-?})" "! gl_fell_back"
+fi
 shot gles
 adb shell setprop debug.iced.backend "''"
 
@@ -552,10 +567,14 @@ sleep 3
 # runner can leave one launch without a single frame, while a pacing regression fails both.
 check "3a redraws follow the display's vsync" 'pacing default || { note "pacing default failed; measuring once more"; pacing default-retry; }'
 pacing default-unpaced 0 || true
-adb shell setprop debug.iced.backend gl
-check "3a redraws follow the display's vsync on GLES" 'pacing gl || { note "pacing gl failed; measuring once more"; pacing gl-retry; }'
-pacing gl-unpaced 0 || true
-adb shell setprop debug.iced.backend "''"
+if [ $gl_draws = 1 ]; then
+    adb shell setprop debug.iced.backend gl
+    check "3a redraws follow the display's vsync on GLES" 'pacing gl || { note "pacing gl failed; measuring once more"; pacing gl-retry; }'
+    pacing gl-unpaced 0 || true
+    adb shell setprop debug.iced.backend "''"
+else
+    note "SKIP 3a redraws follow the display's vsync on GLES: iced cannot draw with this emulator's GLES"
+fi
 adb shell wm size reset
 adb shell wm density reset
 

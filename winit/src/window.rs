@@ -1,4 +1,8 @@
+#[cfg(target_os = "ios")]
+mod layer;
 mod state;
+#[cfg(target_os = "ios")]
+mod still;
 
 use state::State;
 
@@ -6,6 +10,7 @@ pub use crate::core::window::{Event, Id, RedrawRequest, Settings};
 
 use crate::conversion;
 use crate::core::alignment;
+use crate::core::animation::transition;
 use crate::core::input_method;
 use crate::core::mouse;
 use crate::core::renderer;
@@ -23,6 +28,35 @@ use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::monitor::MonitorHandle;
 
 use std::collections::BTreeMap;
+
+/// Creates the surface of `window`. On Android it tells winit when each frame is queued, which
+/// paces redraws before API 33: the raster thread queues frames after their redraw ends.
+pub(crate) fn create_surface<C: Compositor>(
+    compositor: &mut C,
+    window: &Arc<winit::window::Window>,
+    width: u32,
+    height: u32,
+) -> C::Surface {
+    #[allow(unused_mut)]
+    let mut surface = compositor.create_surface(window.clone(), width, height);
+
+    #[cfg(target_os = "android")]
+    {
+        use winit::platform::android::WindowExtAndroid;
+
+        let window = Arc::downgrade(window);
+        compositor.on_frame_queued(
+            &mut surface,
+            Arc::new(move || {
+                if let Some(window) = window.upgrade() {
+                    window.frame_queued();
+                }
+            }),
+        );
+    }
+
+    surface
+}
 use std::sync::Arc;
 
 pub struct WindowManager<P, C>
@@ -60,8 +94,13 @@ where
         let state = State::new(program, id, &window, system_theme);
         let surface_size = state.physical_size();
         let surface_version = state.surface_version();
-        let surface =
-            compositor.create_surface(window.clone(), surface_size.width, surface_size.height);
+        #[cfg(target_os = "ios")]
+        let before = layer::all(&window);
+        let surface = create_surface(compositor, &window, surface_size.width, surface_size.height);
+        #[cfg(target_os = "ios")]
+        let surface_layer = layer::added(&window, &before);
+        #[cfg(target_os = "ios")]
+        still::never_stretch(&window);
         let renderer = compositor.create_renderer();
 
         let _ = self.aliases.insert(window.id(), id);
@@ -72,7 +111,14 @@ where
                 raw: window,
                 state,
                 exit_on_close_request,
+                frames: transition::Frames::default(),
                 surface: Some(surface),
+                #[cfg(target_os = "ios")]
+                surface_layer,
+                #[cfg(target_os = "ios")]
+                still: None,
+                #[cfg(target_os = "ios")]
+                drawn: None,
                 surface_version,
                 surface_errors: SurfaceErrors::default(),
                 safe_area: crate::core::Padding::ZERO,
@@ -80,11 +126,14 @@ where
                 renderer,
                 mouse_interaction: mouse::Interaction::None,
                 redraw_at: None,
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                last_frame: None,
                 #[cfg(all(feature = "automation", target_os = "linux"))]
                 redraw_requested_at: None,
                 preedit: None,
                 ime_state: None,
                 ime_surrounding: None,
+                pointer_locked: false,
                 activation_tokens: Vec::new(),
                 #[cfg(feature = "a11y")]
                 adapter: None,
@@ -172,9 +221,20 @@ where
     pub raw: Arc<winit::window::Window>,
     pub state: State<P>,
     pub exit_on_close_request: bool,
+    /// The frames drawn so far, for the transitions of its widgets.
+    pub frames: transition::Frames,
     pub mouse_interaction: mouse::Interaction,
     /// `None` while the app is suspended: Android destroys the native window then.
     pub surface: Option<C::Surface>,
+    /// The Metal layer wgpu added to the view for `surface`.
+    #[cfg(target_os = "ios")]
+    surface_layer: Option<layer::Layer>,
+    /// What lies over that layer while its frame has another shape than the window.
+    #[cfg(target_os = "ios")]
+    still: Option<still::Still>,
+    /// The size and ground of the last frame on that layer.
+    #[cfg(target_os = "ios")]
+    drawn: Option<(Size<u32>, Color)>,
     pub surface_version: u64,
     pub surface_errors: SurfaceErrors,
     /// The last safe area the program was told about, in logical pixels.
@@ -183,12 +243,17 @@ where
     pub occluded: bool,
     pub renderer: P::Renderer,
     pub redraw_at: Option<Instant>,
+    /// The time the last frame was drawn for.
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    last_frame: Option<Instant>,
     /// When a frame was last asked for and not yet drawn, for the automation door.
     #[cfg(all(feature = "automation", target_os = "linux"))]
     pub redraw_requested_at: Option<Instant>,
     preedit: Option<Preedit<P::Renderer>>,
     ime_state: Option<(Rectangle, input_method::Purpose)>,
     ime_surrounding: Option<input_method::Surrounding>,
+    /// Whether the window holds the pointer lock, so hears the mouse's raw motion.
+    pub pointer_locked: bool,
     /// Activation tokens asked of the windowing system and not yet delivered.
     pub activation_tokens: Vec<(
         winit::event_loop::AsyncRequestSerial,
@@ -224,6 +289,30 @@ where
         self.state.logical_size()
     }
 
+    /// The time to draw the frame that begins now for. A phone's frames begin up to a few
+    /// milliseconds after their vsync, and what moves by the time they begin at moves unevenly, so
+    /// there it is the vsync's own time: the one the frame follows on Android, the one that shows
+    /// it on iOS. The clock when no vsync is behind the frame, and never earlier than the last.
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub fn frame_time(&mut self) -> Instant {
+        #[cfg(target_os = "android")]
+        use winit::platform::android::WindowExtAndroid;
+        #[cfg(target_os = "ios")]
+        use winit::platform::ios::WindowExtIOS;
+
+        let time = self.raw.frame_time().unwrap_or_else(Instant::now);
+        let time = self.last_frame.map_or(time, |last| last.max(time));
+        self.last_frame = Some(time);
+
+        time
+    }
+
+    /// The time to draw the frame that begins now for: the clock, since no vsync's time is known.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn frame_time(&mut self) -> Instant {
+        Instant::now()
+    }
+
     /// Reads the platform's safe area and returns it when it changed.
     pub fn update_safe_area(&mut self) -> Option<crate::core::Padding> {
         let safe_area = safe_area(&self.raw, self.state.scale_factor());
@@ -250,6 +339,85 @@ where
             // The oldest frame still undrawn: asking again doesn't restart it
             // (see `iced_automation::frame_due`).
             let _ = self.redraw_requested_at.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// Draws into a new surface from now on.
+    ///
+    /// On iOS the old one's layer leaves the view with it: wgpu leaves it there, over what the
+    /// app put under its own layer, with the last picture it showed.
+    pub fn replace_surface(&mut self, compositor: &mut C, width: u32, height: u32) {
+        #[cfg(target_os = "ios")]
+        let before = layer::all(&self.raw);
+
+        self.surface = Some(create_surface(compositor, &self.raw, width, height));
+
+        #[cfg(target_os = "ios")]
+        if let Some(added) = layer::added(&self.raw, &before)
+            && let Some(old) = self.surface_layer.replace(added)
+        {
+            layer::remove(&old);
+        }
+
+        #[cfg(target_os = "ios")]
+        still::never_stretch(&self.raw);
+    }
+
+    /// Covers a frame of another shape with the still of this one, after the window was sized.
+    /// Returns whether a still has to be drawn: the app is in the background, where iOS takes a
+    /// picture of the window in this shape and the GPU is out of reach.
+    #[cfg(target_os = "ios")]
+    pub fn needs_still(&self) -> bool {
+        let size = self.state.physical_size();
+        let drawn = self.drawn.is_some_and(|(drawn, _)| drawn == size);
+        let kept = self
+            .still
+            .as_ref()
+            .is_some_and(|still| still.size() == size);
+
+        if let Some(still) = &self.still {
+            still.show(kept && !drawn);
+        }
+
+        self.occluded
+            && !drawn
+            && !kept
+            && size.width > 0
+            && size.height > 0
+            && still::in_background()
+    }
+
+    /// Shows `pixels`, premultiplied RGBA of the window's size, until the GPU draws again.
+    #[cfg(target_os = "ios")]
+    pub fn set_still(&mut self, pixels: &[u8]) {
+        if let Some(still) = self.still.take() {
+            still.remove();
+        }
+
+        self.still = still::Still::new(
+            &self.raw,
+            pixels,
+            self.state.physical_size(),
+            self.state.scale_factor(),
+        );
+    }
+
+    /// Notes that the GPU drew a frame of the window's size, which ends a still.
+    #[cfg(target_os = "ios")]
+    pub fn drew(&mut self) {
+        let drawn = (self.state.physical_size(), self.state.background_color());
+
+        if self.drawn.is_none_or(|(_, ground)| ground != drawn.1) {
+            still::ground(&self.raw, drawn.1);
+        }
+        self.drawn = Some(drawn);
+
+        if let Some(still) = self.still.take() {
+            if still.size() == drawn.0 {
+                still.fade();
+            } else {
+                still.remove();
+            }
         }
     }
 
@@ -364,7 +532,10 @@ where
             self.ime_state = Some((cursor, purpose));
         }
 
-        let surrounding = surrounding.filter(|_| purpose != input_method::Purpose::Secure);
+        // Where the platform selects text, a password field tells the bullets it draws.
+        let surrounding = surrounding.filter(|surrounding| {
+            purpose != input_method::Purpose::Secure || surrounding.layout.is_some()
+        });
 
         if self.ime_surrounding != surrounding {
             self.raw.set_ime_surrounding_text(
@@ -373,12 +544,28 @@ where
                     .map(conversion::ime_surrounding_text)
                     .as_ref(),
             );
+            let history = surrounding
+                .as_ref()
+                .map(|surrounding| surrounding.history)
+                .unwrap_or_default();
+            self.raw.set_ime_history(history.undo, history.redo);
+            self.raw.set_ime_takes_files(
+                surrounding
+                    .as_ref()
+                    .is_some_and(|surrounding| surrounding.takes_files),
+            );
+
             self.raw.set_ime_text_layout(
                 surrounding
                     .as_ref()
                     .and_then(|surrounding| surrounding.layout.as_ref())
                     .map(conversion::ime_text_layout)
                     .as_ref(),
+            );
+            input_method::set_platform_selects(
+                surrounding
+                    .as_ref()
+                    .is_some_and(|surrounding| surrounding.layout.is_some()),
             );
 
             self.ime_surrounding = surrounding;
@@ -388,7 +575,9 @@ where
     fn disable_ime(&mut self) {
         if self.ime_state.is_some() {
             self.raw.set_ime_allowed(false);
+            self.raw.set_ime_history(false, false);
             self.ime_state = None;
+            input_method::set_platform_selects(false);
         }
 
         self.ime_surrounding = None;
@@ -583,6 +772,10 @@ impl SurfaceErrors {
     /// How many times in a row an outdated surface is recovered at once.
     const OUTDATED_IN_A_ROW: u32 = 5;
 
+    /// The time between two recoveries of a surface that keeps failing. A failure that is not
+    /// recovered at once must ask for a frame after it, or nothing draws the window again.
+    pub const PAUSE: Duration = Duration::from_secs(1);
+
     /// Whether to recover a surface that failed to present with `error`, and draw again.
     ///
     /// A window that changed under its surface gets a new frame at once, a few times in a
@@ -596,7 +789,7 @@ impl SurfaceErrors {
 
         let due = self
             .recovered_at
-            .is_none_or(|last| now.saturating_duration_since(last) > Duration::from_secs(1));
+            .is_none_or(|last| now.saturating_duration_since(last) >= Self::PAUSE);
 
         if due {
             self.recovered_at = Some(now);
@@ -655,6 +848,27 @@ mod tests {
                 [0, 63, 126, 189],
                 "{error:?}"
             );
+        }
+    }
+
+    /// The frame asked for after a failure that was not recovered finds the surface due, so a
+    /// failing surface costs two frames a second and is never given up.
+    #[test]
+    fn the_frame_after_the_pause_recovers_the_surface() {
+        for error in [
+            SurfaceError::Panicked,
+            SurfaceError::Lost,
+            SurfaceError::Other,
+        ] {
+            let mut errors = SurfaceErrors::default();
+            let mut now = Instant::now();
+
+            for _ in 0..5 {
+                assert!(errors.recover(&error, now), "{error:?}");
+                now += Duration::from_millis(16);
+                assert!(!errors.recover(&error, now), "{error:?}");
+                now += SurfaceErrors::PAUSE;
+            }
         }
     }
 

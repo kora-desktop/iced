@@ -13,6 +13,7 @@ mod settings;
 mod viewport;
 
 pub mod cache;
+pub mod cached;
 pub mod color;
 pub mod compositor;
 pub mod damage;
@@ -28,6 +29,7 @@ pub mod layer;
 pub mod mesh;
 pub mod opacity;
 pub mod panel;
+pub mod profile;
 pub mod shell;
 pub mod stretch;
 #[cfg(feature = "svg")]

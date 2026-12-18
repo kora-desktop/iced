@@ -209,3 +209,55 @@ fn a_group_over_a_backdrop_is_composited() {
     let label = pixel(&pixels, 20, 10);
     assert!(close(label, [128, 128, 255]), "label {label:?}");
 }
+
+#[test]
+fn a_group_too_opaque_to_show_draws_in_place_below_what_follows() {
+    use crate::core::text::{
+        Alignment, Ellipsis, LineHeight, Renderer as _, Shaping, Text, Wrapping,
+    };
+    use crate::core::{Point, alignment};
+
+    const NEARLY: f32 = 1.0 - f32::EPSILON / 2.0;
+    let label = |renderer: &mut Renderer| {
+        renderer.fill_text(
+            Text {
+                content: "WWW".to_owned(),
+                bounds: Size::new(WIDTH as f32, HEIGHT as f32),
+                size: Pixels(16.0),
+                line_height: LineHeight::default(),
+                font: Font::DEFAULT,
+                align_x: Alignment::Left,
+                align_y: alignment::Vertical::Top,
+                shaping: Shaping::default(),
+                wrapping: Wrapping::None,
+                ellipsis: Ellipsis::default(),
+                hint_factor: None,
+                letter_spacing: None,
+            },
+            Point::ORIGIN,
+            Color::BLACK,
+            Rectangle::INFINITE,
+        );
+    };
+
+    let mut grouped = renderer();
+    page(&mut grouped);
+    grouped.with_opacity(Rectangle::INFINITE, NEARLY, button);
+    let mut plain = renderer();
+    page(&mut plain);
+    button(&mut plain);
+    assert_eq!(render(&mut grouped).data(), render(&mut plain).data());
+
+    // The page over the label hides it, as it comes after.
+    let mut covered = renderer();
+    covered.with_opacity(Rectangle::INFINITE, NEARLY, label);
+    page(&mut covered);
+    let pixels = render(&mut covered);
+    assert!(
+        pixels
+            .pixels()
+            .iter()
+            .all(|p| p.red() == 255 && p.alpha() == 255),
+        "the label shows through"
+    );
+}

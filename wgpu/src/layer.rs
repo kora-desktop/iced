@@ -1,3 +1,4 @@
+use crate::cached_draw::Cached;
 use crate::core::{self, Background, Color, Point, Rectangle, Svg, Transformation, renderer};
 use crate::graphics;
 use crate::graphics::Mesh;
@@ -28,11 +29,39 @@ pub struct Layer {
     /// Quads drawn *after* the text of this layer (e.g. strikethrough), so they
     /// overlay the glyphs instead of being occluded by them.
     pub overlay_quads: quad::Batch,
+    /// Captured content, in a layer of its own.
+    pub cached: Option<Cached>,
     pending_meshes: Vec<Mesh>,
     pending_text: Vec<Text>,
+    /// What started this layer, for the frame profiler.
+    #[cfg(feature = "profile")]
+    pub(crate) label: Option<crate::core::profile::Label>,
 }
 
 impl Layer {
+    /// What started this layer, for the frame profiler.
+    #[inline]
+    pub(crate) fn label(&self) -> Option<crate::core::profile::Label> {
+        #[cfg(feature = "profile")]
+        {
+            self.label
+        }
+        #[cfg(not(feature = "profile"))]
+        {
+            None
+        }
+    }
+
+    /// How many primitives this layer draws, for the frame profiler.
+    pub(crate) fn primitive_count(&self) -> u32 {
+        (self.quads.len()
+            + self.overlay_quads.len()
+            + self.triangles.len()
+            + self.primitives.len()
+            + self.images.len()
+            + self.text.len()) as u32
+    }
+
     /// Around what this layer draws, in its lengths: the rectangles a browser
     /// joins into a picture's outline.
     #[cfg(feature = "css")]
@@ -58,6 +87,7 @@ impl Layer {
         self.quads
             .bounds()
             .into_iter()
+            .chain(self.cached.as_ref().map(|cached| cached.target))
             .chain(self.overlay_quads.bounds())
             .chain(self.text.iter().filter_map(|item| item.bounds(cache)))
             .chain(self.images.iter().map(Image::bounds))
@@ -68,7 +98,8 @@ impl Layer {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.quads.is_empty()
+        self.cached.is_none()
+            && self.quads.is_empty()
             && self.triangles.is_empty()
             && self.primitives.is_empty()
             && self.images.is_empty()
@@ -468,8 +499,13 @@ impl graphics::Layer for Layer {
         self.text.clear();
         self.images.clear();
         self.overlay_quads.clear();
+        self.cached = None;
         self.pending_meshes.clear();
         self.pending_text.clear();
+        #[cfg(feature = "profile")]
+        {
+            self.label = None;
+        }
     }
 
     fn set_clip_radius(&mut self, radius: core::border::Radius) {
@@ -481,6 +517,11 @@ impl graphics::Layer for Layer {
     }
 
     fn start(&self) -> usize {
+        // It has a layer of its own: nothing merges above or below it.
+        if self.cached.is_some() {
+            return 0;
+        }
+
         if !self.quads.is_empty() {
             return 1;
         }
@@ -509,6 +550,10 @@ impl graphics::Layer for Layer {
     }
 
     fn end(&self) -> usize {
+        if self.cached.is_some() {
+            return usize::MAX;
+        }
+
         if !self.overlay_quads.is_empty() {
             return 7;
         }
@@ -560,8 +605,11 @@ impl Default for Layer {
             text: text::Batch::default(),
             images: image::Batch::default(),
             overlay_quads: quad::Batch::default(),
+            cached: None,
             pending_meshes: Vec::new(),
             pending_text: Vec::new(),
+            #[cfg(feature = "profile")]
+            label: None,
         }
     }
 }
