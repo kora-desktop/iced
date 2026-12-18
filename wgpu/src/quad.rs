@@ -691,7 +691,7 @@ impl Pipeline {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn full(&self) -> &wgpu::RenderPipeline {
+    pub(crate) fn full(&self) -> Option<&wgpu::RenderPipeline> {
         self.solid.full()
     }
 }
