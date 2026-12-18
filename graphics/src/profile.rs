@@ -295,7 +295,7 @@ mod imp {
     struct Output {
         named: bool,
         log: bool,
-        file: Option<std::io::BufWriter<std::fs::File>>,
+        file: Option<std::fs::File>,
         line: String,
     }
 
@@ -444,23 +444,14 @@ mod imp {
         output.file = open(path);
     }
 
-    /// Writes out what [`set_output`] holds back.
-    pub fn flush() {
-        let mut output = OUTPUT
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(file) = &mut output.file {
-            let _ = file.flush();
-        }
-    }
-
-    fn open(path: &std::path::Path) -> Option<std::io::BufWriter<std::fs::File>> {
+    fn open(path: &std::path::Path) -> Option<std::fs::File> {
         match std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)
         {
-            Ok(file) => Some(std::io::BufWriter::new(file)),
+            // Unbuffered: one whole line per frame, so a process that exits loses none.
+            Ok(file) => Some(file),
             Err(error) => {
                 log::warn!("profile: cannot write {}: {error}", path.display());
                 None
