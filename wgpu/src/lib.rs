@@ -1924,7 +1924,9 @@ impl Renderer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: crate::profile::pass("iced_wgpu render pass", frame),
+                timestamp_writes: crate::profile::pass("iced_wgpu render pass", frame)
+                    .as_ref()
+                    .map(crate::profile::Writes::get),
                 occlusion_query_set: None,
                 multiview_mask: None,
             }),
@@ -1964,8 +1966,8 @@ impl Renderer {
                             scale_applied[i] = true;
                         }
                     }
-                    render_pass =
-                        ManuallyDrop::new(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    render_pass = ManuallyDrop::new(
+                        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("iced_wgpu render pass"),
                             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                                 view: &current,
@@ -1980,10 +1982,13 @@ impl Renderer {
                             timestamp_writes: crate::profile::pass(
                                 "iced_wgpu render pass",
                                 &current,
-                            ),
+                            )
+                            .as_ref()
+                            .map(crate::profile::Writes::get),
                             occlusion_query_set: None,
                             multiview_mask: None,
-                        }));
+                        }),
+                    );
                 }
             }
 
@@ -2284,8 +2289,8 @@ impl Renderer {
                 );
                 render_span.finish();
 
-                render_pass =
-                    ManuallyDrop::new(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                render_pass = ManuallyDrop::new(
+                    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("iced_wgpu render pass"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                             view: &current,
@@ -2297,10 +2302,13 @@ impl Renderer {
                             },
                         })],
                         depth_stencil_attachment: None,
-                        timestamp_writes: crate::profile::pass("iced_wgpu render pass", &current),
+                        timestamp_writes: crate::profile::pass("iced_wgpu render pass", &current)
+                            .as_ref()
+                            .map(crate::profile::Writes::get),
                         occlusion_query_set: None,
                         multiview_mask: None,
-                    }));
+                    }),
+                );
             }
 
             if !layer.primitives.is_empty() {
@@ -2376,8 +2384,8 @@ impl Renderer {
                         );
                     }
 
-                    render_pass =
-                        ManuallyDrop::new(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    render_pass = ManuallyDrop::new(
+                        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("iced_wgpu render pass"),
                             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                                 view: &current,
@@ -2392,10 +2400,13 @@ impl Renderer {
                             timestamp_writes: crate::profile::pass(
                                 "iced_wgpu render pass",
                                 &current,
-                            ),
+                            )
+                            .as_ref()
+                            .map(crate::profile::Writes::get),
                             occlusion_query_set: None,
                             multiview_mask: None,
-                        }));
+                        }),
+                    );
                 }
 
                 render_span.finish();
@@ -3036,8 +3047,8 @@ impl Renderer {
         #[cfg(test)]
         pass_tests::began();
         // Create a render pass for post-blur content
-        let mut render_pass =
-            std::mem::ManuallyDrop::new(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut render_pass = std::mem::ManuallyDrop::new(
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("iced_wgpu post-blur render pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: frame,
@@ -3049,10 +3060,13 @@ impl Renderer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: crate::profile::pass("iced_wgpu post-blur render pass", frame),
+                timestamp_writes: crate::profile::pass("iced_wgpu post-blur render pass", frame)
+                    .as_ref()
+                    .map(crate::profile::Writes::get),
                 occlusion_query_set: None,
                 multiview_mask: None,
-            }));
+            }),
+        );
 
         if let Some(blurred) = blurred {
             self.engine
@@ -3219,8 +3233,8 @@ impl Renderer {
                     scale,
                 );
 
-                render_pass = std::mem::ManuallyDrop::new(encoder.begin_render_pass(
-                    &wgpu::RenderPassDescriptor {
+                render_pass = std::mem::ManuallyDrop::new(
+                    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("iced_wgpu post-blur render pass"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                             view: &target,
@@ -3235,11 +3249,13 @@ impl Renderer {
                         timestamp_writes: crate::profile::pass(
                             "iced_wgpu post-blur render pass",
                             &target,
-                        ),
+                        )
+                        .as_ref()
+                        .map(crate::profile::Writes::get),
                         occlusion_query_set: None,
                         multiview_mask: None,
-                    },
-                ));
+                    }),
+                );
             }
 
             // Custom shader primitives are prepared with the rest of the
@@ -3320,8 +3336,8 @@ impl Renderer {
                         );
                     }
 
-                    render_pass = std::mem::ManuallyDrop::new(encoder.begin_render_pass(
-                        &wgpu::RenderPassDescriptor {
+                    render_pass = std::mem::ManuallyDrop::new(
+                        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("iced_wgpu post-blur render pass"),
                             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                                 view: &target,
@@ -3336,11 +3352,13 @@ impl Renderer {
                             timestamp_writes: crate::profile::pass(
                                 "iced_wgpu post-blur render pass",
                                 &target,
-                            ),
+                            )
+                            .as_ref()
+                            .map(crate::profile::Writes::get),
                             occlusion_query_set: None,
                             multiview_mask: None,
-                        },
-                    ));
+                        }),
+                    );
                 }
 
                 render_span.finish();
@@ -3466,7 +3484,9 @@ impl Renderer {
                 timestamp_writes: crate::profile::pass(
                     "iced_wgpu.gradient_fade.clear_pass",
                     offscreen_view,
-                ),
+                )
+                .as_ref()
+                .map(crate::profile::Writes::get),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -3477,8 +3497,8 @@ impl Renderer {
             use std::mem::ManuallyDrop;
 
             let offscreen_view = self.gradient_fade.texture_view().unwrap();
-            let mut render_pass =
-                ManuallyDrop::new(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut render_pass = ManuallyDrop::new(
+                encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("iced_wgpu.gradient_fade.layer_render_pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: offscreen_view,
@@ -3493,10 +3513,13 @@ impl Renderer {
                     timestamp_writes: crate::profile::pass(
                         "iced_wgpu.gradient_fade.layer_render_pass",
                         offscreen_view,
-                    ),
+                    )
+                    .as_ref()
+                    .map(crate::profile::Writes::get),
                     occlusion_query_set: None,
                     multiview_mask: None,
-                }));
+                }),
+            );
 
             // Set viewport and scissor for the offscreen render pass
             render_pass.set_viewport(
@@ -3734,7 +3757,9 @@ impl Renderer {
                 timestamp_writes: crate::profile::pass(
                     "iced_wgpu.cached_scale.clear_pass",
                     offscreen_view,
-                ),
+                )
+                .as_ref()
+                .map(crate::profile::Writes::get),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -3746,8 +3771,8 @@ impl Renderer {
             use std::mem::ManuallyDrop;
 
             let offscreen_view = self.cached_scale_state.texture_view().unwrap();
-            let mut render_pass =
-                ManuallyDrop::new(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut render_pass = ManuallyDrop::new(
+                encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("iced_wgpu.cached_scale.layer_render_pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: offscreen_view,
@@ -3762,10 +3787,13 @@ impl Renderer {
                     timestamp_writes: crate::profile::pass(
                         "iced_wgpu.cached_scale.layer_render_pass",
                         offscreen_view,
-                    ),
+                    )
+                    .as_ref()
+                    .map(crate::profile::Writes::get),
                     occlusion_query_set: None,
                     multiview_mask: None,
-                }));
+                }),
+            );
 
             render_pass.set_viewport(
                 0.0,
