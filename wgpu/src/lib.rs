@@ -939,7 +939,7 @@ impl Renderer {
             readable
         };
 
-        let texture = crate::color::convert(
+        let (texture, swapped) = crate::color::convert(
             &self.engine.device,
             &mut encoder,
             texture,
@@ -986,12 +986,19 @@ impl Renderer {
             .get_mapped_range()
             .expect("the buffer is mapped for reading");
 
-        mapped_buffer
-            .chunks(dimensions.padded_bytes_per_row)
-            .fold(vec![], |mut acc, row| {
-                acc.extend(&row[..dimensions.unpadded_bytes_per_row]);
-                acc
-            })
+        let mut pixels =
+            mapped_buffer
+                .chunks(dimensions.padded_bytes_per_row)
+                .fold(vec![], |mut acc, row| {
+                    acc.extend(&row[..dimensions.unpadded_bytes_per_row]);
+                    acc
+                });
+        if swapped {
+            for pixel in pixels.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+        }
+        pixels
     }
 
     fn prepare(
@@ -4418,7 +4425,20 @@ impl core::Renderer for Renderer {
     }
 
     fn fill_quad(&mut self, mut quad: core::renderer::Quad, background: impl Into<Background>) {
-        let background = background.into();
+        let mut background = background.into();
+        let css = self.css.get().is_some_and(|depth| *depth > 0);
+        // Without its pipeline, a gradient is drawn in the average of its colors.
+        if let Background::Gradient(gradient) = &background {
+            let pipeline = &self.engine.quad_pipeline;
+            let refused = if css {
+                pipeline.css_gradient().is_none()
+            } else {
+                pipeline.gradient().is_none()
+            };
+            if refused {
+                background = Background::Color(average(gradient));
+            }
+        }
         if !matches!(background, Background::Color(color) if color.a == 0.0) {
             self.layers.paint_over_input(quad.bounds);
         }
@@ -4438,7 +4458,6 @@ impl core::Renderer for Renderer {
         } else {
             quad
         };
-        let css = self.css.get().is_some_and(|depth| *depth > 0);
         layer.draw_quad(quad, background, transformation, core::css::Only::new(css));
     }
 
@@ -4458,6 +4477,24 @@ impl core::Renderer for Renderer {
 
     #[cfg(feature = "css")]
     fn fill_panel(&mut self, panel: core::renderer::Panel) {
+        // Without its pipeline, a panel is drawn as a quad with the border of its top side.
+        if self.engine.quad_pipeline.panel().is_none() {
+            let side = panel.sides[0];
+            self.fill_quad(
+                core::renderer::Quad {
+                    bounds: panel.bounds,
+                    border: core::Border {
+                        color: side.color,
+                        width: side.width,
+                        radius: panel.radii[0].width.into(),
+                        ..core::Border::default()
+                    },
+                    ..core::renderer::Quad::default()
+                },
+                panel.color,
+            );
+            return;
+        }
         self.layers.paint_over_input(panel.bounds);
         let scale_factor = self.scale_factor.unwrap_or(1.0);
         // A picture that may be drawn through its matrix lands its boxes then.
@@ -4575,11 +4612,13 @@ impl core::Renderer for Renderer {
 
     #[cfg(feature = "css")]
     fn start_group(&mut self, bounds: Rectangle, group: &core::renderer::Group) {
-        self.groups.start_group(
+        let engine = &self.engine;
+        self.groups.start_group_with(
             &mut self.layers,
             group,
             bounds,
             self.scale_factor.unwrap_or(1.0),
+            || engine.group_pipeline().is_some(),
         );
     }
 
@@ -4622,6 +4661,10 @@ impl core::Renderer for Renderer {
         fade_end: f32,
         overflow_margin: f32,
     ) {
+        // Without its pipeline, what fades is drawn plain where it is.
+        if self.engine.gradient_fade_pipeline().is_none() {
+            return;
+        }
         self.groups.fill_picture();
         // A texture has lengths of its own.
         let bounds = if self.cached_draw_state.is_apart() {
@@ -4653,6 +4696,9 @@ impl core::Renderer for Renderer {
     }
 
     fn end_gradient_fade(&mut self) {
+        if self.engine.gradient_fade_pipeline().is_none() {
+            return;
+        }
         // Flush current layer to ensure all gradient fade content is committed
         self.layers.flush();
         let layer_count = self.layers.active_count();
@@ -4667,6 +4713,10 @@ impl core::Renderer for Renderer {
         display_scale: f32,
         blur_radius: f32,
     ) {
+        // Without its pipeline, what scales is drawn plain where it is, at its own size.
+        if self.engine.cached_scale_pipeline().is_none() {
+            return;
+        }
         self.groups.fill_picture();
         // Get the current transformation (e.g. scroll offset) BEFORE flushing
         // so we can transform bounds from content-space to screen-space.
@@ -4719,6 +4769,9 @@ impl core::Renderer for Renderer {
     }
 
     fn end_cached_scale(&mut self) {
+        if self.engine.cached_scale_pipeline().is_none() {
+            return;
+        }
         // Pop the render_scale transformation if one was pushed.
         // Check if the active region has a render_scale != 1.0.
         if self
@@ -5368,4 +5421,28 @@ mod stacked_blur_tests {
 
         assert_eq!(rendered, [false, false, true, true, true, true]);
     }
+}
+
+/// The average of the colors of a gradient's stops.
+fn average(gradient: &core::Gradient) -> Color {
+    let stops = match gradient {
+        core::Gradient::Linear(linear) => &linear.stops,
+        core::Gradient::Radial(radial) => &radial.stops,
+        core::Gradient::Conic(conic) => &conic.stops,
+    };
+    let (sum, count) = stops
+        .iter()
+        .flatten()
+        .fold(([0.0; 4], 0.0), |(sum, count), stop| {
+            let [r, g, b, a] = stop.color.into_linear();
+            (
+                [sum[0] + r, sum[1] + g, sum[2] + b, sum[3] + a],
+                count + 1.0,
+            )
+        });
+    if count == 0.0 {
+        return Color::TRANSPARENT;
+    }
+    let [r, g, b, a] = sum.map(|part| part / count);
+    Color::from_linear_rgba(r, g, b, a)
 }
