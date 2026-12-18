@@ -440,6 +440,7 @@ const FIRST_FRAME_FILE: &str = "iced_wgpu-first-frame.txt";
 mod tests {
     use super::*;
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn adapter(backend: wgpu::Backend, driver_info: &str) -> wgpu::AdapterInfo {
         wgpu::AdapterInfo {
             vendor: 0x5143,
@@ -459,6 +460,7 @@ mod tests {
         assert!(!keeps_cache(wgpu::Backend::Metal, false));
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_new_driver_or_build_starts_a_new_file() {
         let vulkan = adapter(wgpu::Backend::Vulkan, "Driver Build: 0762.10");
@@ -477,6 +479,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn another_library_is_another_build() {
         assert_ne!(
