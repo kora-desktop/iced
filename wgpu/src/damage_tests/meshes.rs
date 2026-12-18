@@ -80,12 +80,11 @@ fn a_chart_that_stays_is_left_alone() {
         assert_eq!(drawn(chart, true), Some(0.0), "{chart:?}");
     }
 
-    // Too much to compare is drawn again.
+    // Many lines are compared too: the frame shares their meshes rather than copying them.
     let many = Chart {
         lines: 4000,
         ..CHART
     };
-    for _ in 0..2 {
-        assert_ne!(drawn(many, true), Some(0.0));
-    }
+    assert_ne!(drawn(many, true), Some(0.0));
+    assert_eq!(drawn(many, true), Some(0.0));
 }
