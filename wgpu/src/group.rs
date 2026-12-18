@@ -690,6 +690,7 @@ impl Pass {
             _ => &pipeline.over,
         });
         pass.set_bind_group(0, &bindings, &[]);
+        crate::profile::draw_call();
         pass.draw(0..6, 0..1);
         drop(pass);
 
@@ -799,7 +800,7 @@ pub(crate) fn begin_pass<'a>(
             },
         })],
         depth_stencil_attachment: None,
-        timestamp_writes: None,
+        timestamp_writes: crate::profile::pass("iced_wgpu group pass", view),
         occlusion_query_set: None,
         multiview_mask: None,
     })
@@ -917,31 +918,34 @@ impl Pipeline {
         let shader = crate::shader::GROUP.create(device, "iced_wgpu.group.shader");
 
         let pipeline = |vertex, fragment, blend| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("iced_wgpu.group.pipeline"),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some(vertex),
-                    buffers: &[],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+            crate::profile::render_pipeline(
+                device,
+                &wgpu::RenderPipelineDescriptor {
+                    label: Some("iced_wgpu.group.pipeline"),
+                    layout: Some(&pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some(vertex),
+                        buffers: &[],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some(fragment),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: crate::pipeline_cache::get(device).as_ref(),
                 },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some(fragment),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: crate::pipeline_cache::get(device).as_ref(),
-            })
+            )
         };
         let component = |src_factor, dst_factor| wgpu::BlendComponent {
             src_factor,

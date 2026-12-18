@@ -233,6 +233,8 @@ impl Pipeline {
         render_pass.set_bind_group(0, constants, &[offset]);
         render_pass.set_vertex_buffer(0, instances.buffer.slice(..));
 
+        crate::profile::draw_call();
+
         render_pass.draw(0..6, range.start as u32..range.end as u32);
     }
 
@@ -264,8 +266,10 @@ impl Pipeline {
                 &self.fill_blended
             };
             render_pass.set_pipeline(fill);
+            crate::profile::draw_call();
             render_pass.draw(48..54, instances.clone());
             render_pass.set_pipeline(&self.edges);
+            crate::profile::draw_call();
             render_pass.draw(0..48, instances);
 
             start = end;
@@ -413,66 +417,69 @@ fn build_with(
         target.blend = None;
     }
 
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("iced_wgpu.quad.solid.pipeline"),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module: shader,
-            entry_point: Some(vertex),
-            buffers: &[Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<Solid>() as u64,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &wgpu::vertex_attr_array!(
-                    // Color
-                    0 => Float32x4,
-                    // Position
-                    1 => Float32x2,
-                    // Size
-                    2 => Float32x2,
-                    // Border color
-                    3 => Float32x4,
-                    // Border radius
-                    4 => Float32x4,
-                    // Border widths [top, right, bottom, left]
-                    5 => Float32x4,
-                    // Shadow color
-                    6 => Float32x4,
-                    // Shadow offset
-                    7 => Float32x2,
-                    // Shadow blur radius
-                    8 => Float32,
-                    // Shadow inset
-                    9 => Uint32,
-                    // Shadow spread radius
-                    10 => Float32,
-                    // Snap
-                    11 => Uint32,
-                    // Border only (unused by the solid pipeline)
-                    12 => Uint32,
-                    // Border dash [on, off]
-                    13 => Float32x2,
-                ),
-            })],
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
+    crate::profile::render_pipeline(
+        device,
+        &wgpu::RenderPipelineDescriptor {
+            label: Some("iced_wgpu.quad.solid.pipeline"),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some(vertex),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Solid>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array!(
+                        // Color
+                        0 => Float32x4,
+                        // Position
+                        1 => Float32x2,
+                        // Size
+                        2 => Float32x2,
+                        // Border color
+                        3 => Float32x4,
+                        // Border radius
+                        4 => Float32x4,
+                        // Border widths [top, right, bottom, left]
+                        5 => Float32x4,
+                        // Shadow color
+                        6 => Float32x4,
+                        // Shadow offset
+                        7 => Float32x2,
+                        // Shadow blur radius
+                        8 => Float32,
+                        // Shadow inset
+                        9 => Uint32,
+                        // Shadow spread radius
+                        10 => Float32,
+                        // Snap
+                        11 => Uint32,
+                        // Border only (unused by the solid pipeline)
+                        12 => Uint32,
+                        // Border dash [on, off]
+                        13 => Float32x2,
+                    ),
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some(fragment),
+                targets: &targets,
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Cw,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState {
+                count: 1,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview_mask: None,
+            cache: crate::pipeline_cache::get(device).as_ref(),
         },
-        fragment: Some(wgpu::FragmentState {
-            module: shader,
-            entry_point: Some(fragment),
-            targets: &targets,
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            front_face: wgpu::FrontFace::Cw,
-            ..Default::default()
-        },
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState {
-            count: 1,
-            mask: !0,
-            alpha_to_coverage_enabled: false,
-        },
-        multiview_mask: None,
-        cache: crate::pipeline_cache::get(device).as_ref(),
-    })
+    )
 }

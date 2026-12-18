@@ -486,6 +486,7 @@ async fn open(
     }
 
     required_features |= crate::pipeline_cache::feature(adapter);
+    required_features |= crate::profile::features(adapter);
 
     let mut errors = Vec::new();
 
