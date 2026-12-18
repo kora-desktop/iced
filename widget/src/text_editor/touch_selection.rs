@@ -1,6 +1,7 @@
 //! Selecting text with a finger, as phones do.
 //!
-//! A finger dragged over the text scrolls it instead of selecting. Held still
+//! A finger dragged over the text scrolls it instead of selecting, until it lifts. Where
+//! the text has nowhere to go that way, the drag is left to what holds the field. Held still
 //! for [`LONG_PRESS`], it selects the word under it, and moving on extends the
 //! selection word by word. A selection made this way shows a handle at each
 //! end that drags that end, and a floating menu to cut, copy, paste and
@@ -15,6 +16,7 @@
 //! [`Action::Click`]: crate::text_editor::Action::Click
 use crate::core::alignment;
 use crate::core::border;
+use crate::core::input_method;
 use crate::core::layout::{self, Layout};
 use crate::core::mouse;
 use crate::core::overlay;
@@ -24,12 +26,79 @@ use crate::core::text::{self, LineHeight, Text, Wrapping};
 use crate::core::time::{Duration, Instant};
 use crate::core::touch::{self, Finger};
 use crate::core::window::RedrawRequest;
-use crate::core::{Color, Event, Pixels, Point, Rectangle, Shadow, Shell, Size, Vector};
+use crate::core::{
+    Color, Event, Padding, Pixels, Point, Reach, Rectangle, Shadow, Shell, Size, Vector,
+};
 
 /// Whether the platform selects text itself, with its own handles, magnifier and edit
 /// menu: iOS, through the text's layout given to the input method. A focused field then
 /// leaves taps and long presses to it, and shows no handles or menu of its own.
 pub const SYSTEM: bool = cfg!(target_os = "ios");
+
+/// Whether the platform places the caret for a tap at `position` in the focused field at
+/// `bounds`. It does not where it was told no layout: in a password, or with the caret covered.
+pub(crate) fn takes_tap(bounds: Rectangle, position: Point) -> bool {
+    SYSTEM && input_method::platform_selects() && bounds.contains(position)
+}
+
+/// The least height of what a finger is meant to press.
+const FINGER: f32 = 44.0;
+
+/// Where a finger's press is meant for a field at `bounds`, unless something else takes it
+/// there: a low field also has a margin above and below it.
+pub(crate) fn touch_area(bounds: Rectangle) -> Rectangle {
+    let margin = ((FINGER - bounds.height) / 2.0).max(0.0);
+
+    bounds.expand(Padding::ZERO.vertical(margin))
+}
+
+/// Tells iced's search for what covers the focused field, at `bounds`, whether `cursor` is on it.
+pub(crate) fn probe(bounds: Rectangle, cursor: mouse::Cursor) {
+    if cursor.is_over(bounds) {
+        input_method::found(input_method::Found::Input);
+    } else if cursor.is_over(touch_area(bounds)) {
+        input_method::found(input_method::Found::Margin);
+    }
+}
+
+/// The point of `bounds` nearest to `at`.
+fn nearest(at: Point, bounds: Rectangle) -> Point {
+    // `Rectangle::contains` leaves out the far edges.
+    const INSET: f32 = 0.01;
+
+    Point::new(
+        at.x.min(bounds.x + bounds.width - INSET).max(bounds.x),
+        at.y.min(bounds.y + bounds.height - INSET).max(bounds.y),
+    )
+}
+
+/// What a finger's press means to a field; see [`Touch::aim`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Aim {
+    /// It is on the field, at this point.
+    Field(Point),
+    /// It is this far beside the field, whose nearest point this is.
+    Near(Point, f32),
+    /// It is on something drawn over the field, which takes it.
+    Cover,
+    /// It is elsewhere, at this point.
+    Outside(Point),
+}
+
+/// Whether the platform draws the caret and the selection of the focused field, which then draws
+/// none: iOS's follow the space bar and the magnifier, and it draws them in any case.
+pub(crate) fn platform_draws() -> bool {
+    SYSTEM || input_method::platform_selects()
+}
+
+/// The colour of a field's caret and selection where the platform draws them: its `caret`'s own,
+/// or that of its `selection` without the transparency, which the platform adds.
+pub(crate) fn tint(caret: Option<Color>, selection: Color) -> Color {
+    caret.unwrap_or(Color {
+        a: 1.0,
+        ..selection
+    })
+}
 
 /// How long a finger must stay still to select the word under it.
 pub const LONG_PRESS: Duration = Duration::from_millis(500);
@@ -83,6 +152,14 @@ impl Item {
         }
     }
 
+    /// The entries offered, without those that take the text out where it `is_secret`.
+    fn allowed(is_range: bool, is_secret: bool) -> impl Iterator<Item = Item> {
+        Self::offered(is_range)
+            .iter()
+            .copied()
+            .filter(move |item| !is_secret || !matches!(item, Item::Cut | Item::Copy))
+    }
+
     /// The label shown, in the platform's words.
     pub fn label(self) -> &'static str {
         match self {
@@ -106,8 +183,10 @@ pub enum Outcome {
     SelectWord(Point),
     /// Move the selection's moving end here.
     Drag(Point),
-    /// Scroll the text down by this many pixels; negative scrolls up.
-    Scroll(f32),
+    /// Scroll the text by this many pixels, right and down; negative scrolls back.
+    Scroll(Vector),
+    /// Nothing to do, but the move is the field's: nothing around it may take it.
+    Hold,
     /// A tap outside the editor: let go of the focus.
     Unfocus,
 }
@@ -157,9 +236,46 @@ pub struct Touch {
     touched_at: Option<Instant>,
     /// How far the caret's handle has faded, from 0 (shown) to 1 (gone).
     faded: f32,
+    /// From where the window has the pressed finger to where the field sees it.
+    shift: Vector,
+    /// The press beside the field that waits to be given to it.
+    near: Option<Near>,
+}
+
+/// A press beside a field; see [`Touch::press_near`].
+#[derive(Debug, Clone)]
+struct Near {
+    reach: Reach,
+    is_focused: bool,
 }
 
 impl Touch {
+    /// Where a finger's press at `position` is for a field at `bounds` that sees `cursor`.
+    ///
+    /// What holds a field moves or hides the cursor, never the event's position.
+    pub(crate) fn aim(position: Point, cursor: mouse::Cursor, bounds: Rectangle) -> Aim {
+        match cursor.position() {
+            Some(at) if bounds.contains(at) => Aim::Field(at),
+            Some(at) if touch_area(bounds).contains(at) => {
+                let nearest = nearest(at, bounds);
+                Aim::Near(nearest, at.distance(nearest))
+            }
+            None if bounds.contains(position) => Aim::Cover,
+            at => Aim::Outside(at.unwrap_or(position)),
+        }
+    }
+
+    /// Takes the press of a finger at `position` in the window, which the field sees at `at`:
+    /// [`follow`](Self::follow) then finds the rest of its way.
+    pub(crate) fn anchor(&mut self, position: Point, at: Point) {
+        self.shift = at - position;
+    }
+
+    /// Where the field sees the pressed finger once it is at `position` in the window.
+    pub(crate) fn follow(&self, position: Point) -> Point {
+        position + self.shift
+    }
+
     /// Whether the handles show.
     pub fn has_handles(&self) -> bool {
         self.handles
@@ -196,10 +312,15 @@ impl Touch {
         self.faded = 0.0;
     }
 
-    /// When the caret's handle next needs a redraw, to fade out or to go: the
-    /// time it has been idle for [`CARET_IDLE`], then each frame of the fade.
-    /// Nothing once the handle is hidden or while it is not due to fade.
+    /// When the next redraw is due: when a finger that is down has been held for long enough, or
+    /// the caret's handle fades out or goes, which is when it has been idle for [`CARET_IDLE`],
+    /// then each frame of the fade. Nothing once the handle is hidden or while it is not due to
+    /// fade.
     pub fn wake(&self, now: Instant) -> Option<RedrawRequest> {
+        if let Phase::Pressed { since, .. } = self.phase {
+            let held = since + LONG_PRESS;
+            return (now < held).then_some(RedrawRequest::At(held));
+        }
         let since = self.idle_since()?;
         let deadline = since + CARET_IDLE;
         Some(if now < deadline {
@@ -241,6 +362,7 @@ impl Touch {
 
     /// A finger went down on the text at `at`. Returns when to call [`Self::tick`].
     pub fn press(&mut self, finger: Finger, at: Point, now: Instant) -> Instant {
+        self.near = None;
         self.phase = Phase::Pressed {
             finger,
             from: at,
@@ -249,8 +371,40 @@ impl Touch {
         now + LONG_PRESS
     }
 
+    /// A finger went down beside the field, whose nearest point is `at`. The press counts
+    /// as one on the field if `reach` is granted, and as one outside it otherwise.
+    pub(crate) fn press_near(
+        &mut self,
+        finger: Finger,
+        at: Point,
+        now: Instant,
+        reach: Reach,
+        is_focused: bool,
+    ) -> Instant {
+        let wake = self.press(finger, at, now);
+        self.near = Some(Near { reach, is_focused });
+        wake
+    }
+
+    /// Gives up a press beside the field that something else took.
+    fn settle(&mut self) {
+        let Some(Near { is_focused, .. }) = self.near.take_if(|near| !near.reach.is_granted())
+        else {
+            return;
+        };
+
+        if let Phase::Pressed { finger, from, .. } = self.phase {
+            self.phase = if is_focused {
+                Phase::Outside { finger, from }
+            } else {
+                Phase::Idle
+            };
+        }
+    }
+
     /// A finger went down outside the editor, at `at`.
     pub fn press_outside(&mut self, finger: Finger, at: Point) {
+        self.near = None;
         self.phase = Phase::Outside { finger, from: at };
     }
 
@@ -270,6 +424,7 @@ impl Touch {
     /// Time passed; a finger held still long enough selects its word.
     pub fn tick(&mut self, now: Instant) -> Outcome {
         self.fade_caret(now);
+        self.settle();
 
         match self.phase {
             Phase::Pressed {
@@ -292,21 +447,64 @@ impl Touch {
         }
     }
 
-    /// A finger moved to `at`.
-    pub fn moved(&mut self, finger: Finger, at: Point) -> Outcome {
+    /// [`Self::tick`] for a field that is `focused` or not. Where the platform selects text, it
+    /// does so only in the focused field: a hold on another one focuses it.
+    pub(crate) fn held(&mut self, now: Instant, focused: bool) -> Outcome {
+        if SYSTEM {
+            self.focus_held(now, focused)
+        } else {
+            self.tick(now)
+        }
+    }
+
+    fn focus_held(&mut self, now: Instant, focused: bool) -> Outcome {
+        self.settle();
+
+        match self.phase {
+            Phase::Pressed { from, since, .. } if !focused && now >= since + LONG_PRESS => {
+                self.phase = Phase::Idle;
+                Outcome::Click(from)
+            }
+            _ => Outcome::None,
+        }
+    }
+
+    /// A finger moved to `at`. `has_room` tells whether the text can scroll by a distance.
+    ///
+    /// Once past the [`SLOP`], a drag is the text's or of what holds the field, and stays so
+    /// until the finger lifts.
+    pub fn moved(
+        &mut self,
+        finger: Finger,
+        at: Point,
+        has_room: impl FnOnce(Vector) -> bool,
+    ) -> Outcome {
         match &mut self.phase {
+            // The platform selects with a finger held for so long.
+            Phase::Pressed {
+                finger: f, since, ..
+            } if SYSTEM && *f == finger && since.elapsed() >= LONG_PRESS => Outcome::Hold,
             Phase::Pressed {
                 finger: f, from, ..
             } if *f == finger => {
-                if from.distance(at) < SLOP {
-                    return Outcome::None;
+                let scroll = *from - at;
+                let is_drag = from.distance(at) >= SLOP;
+
+                match (is_drag, has_room(scroll)) {
+                    (false, false) => Outcome::None,
+                    (false, true) => Outcome::Hold,
+                    (true, false) => {
+                        self.phase = Phase::Idle;
+                        Outcome::None
+                    }
+                    (true, true) => {
+                        self.phase = Phase::Scrolling { finger, last: at };
+                        Outcome::Scroll(scroll)
+                    }
                 }
-                let scroll = from.y - at.y;
-                self.phase = Phase::Scrolling { finger, last: at };
-                Outcome::Scroll(scroll)
             }
             Phase::Scrolling { finger: f, last } if *f == finger => {
-                let scroll = last.y - at.y;
+                let scroll = *last - at;
                 *last = at;
                 Outcome::Scroll(scroll)
             }
@@ -316,7 +514,7 @@ impl Touch {
                 moved,
             } if *f == finger => {
                 if !*moved && from.distance(at) < SLOP {
-                    return Outcome::None;
+                    return Outcome::Hold;
                 }
                 *moved = true;
                 Outcome::Drag(at)
@@ -344,6 +542,13 @@ impl Touch {
                 }
             }
             _ => Outcome::None,
+        }
+    }
+
+    /// The text's own space went `by` under a finger that scrolls it.
+    pub(crate) fn scrolled(&mut self, by: Vector) {
+        if let Phase::Scrolling { last, .. } = &mut self.phase {
+            *last += by;
         }
     }
 
@@ -505,6 +710,11 @@ pub(crate) trait Target<Message> {
     /// The caret or the selection, in the text's own space.
     fn selection(&self) -> Selection;
 
+    /// Whether the text is a password, which is never copied.
+    fn is_secret(&self) -> bool {
+        false
+    }
+
     /// Does what the handles or the menu ask.
     fn request(&mut self, request: Request, shell: &mut Shell<'_, Message>);
 }
@@ -576,8 +786,7 @@ where
             return Vec::new();
         };
 
-        let widths: Vec<_> = Item::offered(is_range)
-            .iter()
+        let widths: Vec<_> = Item::allowed(is_range, self.target.is_secret())
             .map(|item| {
                 let label = Renderer::Paragraph::with_text(Text {
                     content: item.label(),
@@ -593,7 +802,7 @@ where
                     hint_factor: renderer.scale_factor(),
                     letter_spacing: None,
                 });
-                (*item, label.min_width().ceil() + Self::MENU_PADDING * 2.0)
+                (item, label.min_width().ceil() + Self::MENU_PADDING * 2.0)
             })
             .collect();
 
@@ -792,7 +1001,11 @@ where
                 }
             }
             touch::Event::FingerMoved { id, position } if self.target.touch().is_dragging(id) => {
-                match self.target.touch_mut().moved(id, position - origin) {
+                match self
+                    .target
+                    .touch_mut()
+                    .moved(id, position - origin, |_| false)
+                {
                     Outcome::Drag(at) => self.target.request(Request::Drag(at), shell),
                     Outcome::Click(at) => self.target.request(Request::Click(at), shell),
                     _ => {}
@@ -900,6 +1113,67 @@ mod tests {
     }
 
     #[test]
+    fn where_the_platform_selects_a_hold_only_focuses() {
+        let at = Point::new(10.0, 5.0);
+        let (mut touch, now) = pressed(at);
+        let early = now + Duration::from_millis(100);
+        assert_eq!(touch.focus_held(early, false), Outcome::None);
+        assert_eq!(
+            touch.focus_held(now + LONG_PRESS, false),
+            Outcome::Click(at)
+        );
+        assert_eq!(touch.lifted(F, now + LONG_PRESS), Outcome::None, "once");
+
+        let (mut touch, now) = pressed(at);
+        assert_eq!(touch.focus_held(now + LONG_PRESS, true), Outcome::None);
+    }
+
+    #[test]
+    fn where_the_platform_selects_a_press_beside_the_field_can_be_anothers() {
+        let at = Point::new(10.0, 5.0);
+        for is_granted in [true, false] {
+            let mut messages: Vec<()> = Vec::new();
+            let reach = Shell::new(&mut messages).reach(4.0);
+            if is_granted {
+                reach.grant();
+            }
+            let mut touch = Touch::default();
+            let now = Instant::now();
+            let _ = touch.press_near(F, at, now, reach, false);
+            let _ = touch.focus_held(now, false);
+
+            let tap = if is_granted {
+                Outcome::Click(at)
+            } else {
+                Outcome::None
+            };
+            assert_eq!(touch.lifted(F, now), tap);
+        }
+    }
+
+    #[test]
+    fn a_frame_during_a_press_keeps_the_hold_due() {
+        let (touch, now) = pressed(Point::new(10.0, 5.0));
+        let due = Some(RedrawRequest::At(now + LONG_PRESS));
+        assert_eq!(touch.wake(now + Duration::from_millis(100)), due);
+        assert_eq!(touch.wake(now + LONG_PRESS), None);
+    }
+
+    #[test]
+    fn a_password_offers_neither_cut_nor_copy() {
+        let items = |secret| Item::allowed(true, secret).collect::<Vec<_>>();
+        assert_eq!(items(true), [Item::Paste, Item::SelectAll]);
+        assert_eq!(items(false), Item::offered(true));
+    }
+
+    #[test]
+    fn the_platform_draws_in_the_fields_colours() {
+        let selection = Color::from_rgba(0.1, 0.2, 0.9, 0.3);
+        assert_eq!(tint(None, selection), Color::from_rgb(0.1, 0.2, 0.9));
+        assert_eq!(tint(Some(Color::WHITE), selection), Color::WHITE);
+    }
+
+    #[test]
     fn a_long_press_selects_the_word_and_lifting_opens_the_menu() {
         let (mut touch, now) = pressed(Point::new(10.0, 5.0));
         assert_eq!(touch.tick(now + Duration::from_millis(100)), Outcome::None);
@@ -909,7 +1183,7 @@ mod tests {
         );
         assert!(touch.has_handles());
         assert_eq!(
-            touch.moved(F, Point::new(40.0, 5.0)),
+            touch.moved(F, Point::new(40.0, 5.0), |_| false),
             Outcome::Drag(Point::new(40.0, 5.0))
         );
         assert!(!touch.has_menu());
@@ -921,15 +1195,16 @@ mod tests {
     fn a_finger_held_still_after_a_long_press_keeps_the_word() {
         let (mut touch, now) = pressed(Point::new(10.0, 5.0));
         let _ = touch.tick(now + LONG_PRESS);
-        assert_eq!(touch.moved(F, Point::new(12.0, 6.0)), Outcome::None);
-        assert_eq!(touch.moved(F, Point::new(9.0, 3.0)), Outcome::None);
+        for jitter in [Point::new(12.0, 6.0), Point::new(9.0, 3.0)] {
+            assert_eq!(touch.moved(F, jitter, |_| false), Outcome::Hold);
+        }
         assert_eq!(
-            touch.moved(F, Point::new(20.0, 5.0)),
+            touch.moved(F, Point::new(20.0, 5.0), |_| false),
             Outcome::Drag(Point::new(20.0, 5.0))
         );
         // Past the threshold, it follows the finger even back near the start.
         assert_eq!(
-            touch.moved(F, Point::new(11.0, 5.0)),
+            touch.moved(F, Point::new(11.0, 5.0), |_| false),
             Outcome::Drag(Point::new(11.0, 5.0))
         );
     }
@@ -937,14 +1212,16 @@ mod tests {
     #[test]
     fn a_drag_scrolls_instead_of_selecting() {
         let (mut touch, now) = pressed(Point::new(10.0, 50.0));
-        assert_eq!(touch.moved(F, Point::new(10.0, 48.0)), Outcome::None);
+        let down = |by: Vector| by.y > 0.0;
+        assert_eq!(touch.moved(F, Point::new(10.0, 48.0), down), Outcome::Hold);
         assert_eq!(
-            touch.moved(F, Point::new(10.0, 30.0)),
-            Outcome::Scroll(20.0)
+            touch.moved(F, Point::new(10.0, 30.0), down),
+            Outcome::Scroll(Vector::new(0.0, 20.0))
         );
+        // It is the text's until the finger lifts, with room or not.
         assert_eq!(
-            touch.moved(F, Point::new(10.0, 40.0)),
-            Outcome::Scroll(-10.0)
+            touch.moved(F, Point::new(10.0, 40.0), down),
+            Outcome::Scroll(Vector::new(0.0, -10.0))
         );
         // Holding after the drag selects nothing.
         assert_eq!(touch.tick(now + LONG_PRESS * 2), Outcome::None);
@@ -953,12 +1230,27 @@ mod tests {
     }
 
     #[test]
+    fn a_drag_the_text_has_no_room_for_is_not_its_own() {
+        let (mut touch, now) = pressed(Point::new(10.0, 50.0));
+        let up = |by: Vector| by.y < 0.0;
+        assert_eq!(touch.moved(F, Point::new(10.0, 48.0), up), Outcome::None);
+        assert_eq!(touch.moved(F, Point::new(10.0, 30.0), up), Outcome::None);
+        // Nor once it turns to where there is room: it belongs to something else by then.
+        assert_eq!(touch.moved(F, Point::new(10.0, 90.0), up), Outcome::None);
+        assert_eq!(touch.tick(now + LONG_PRESS * 2), Outcome::None);
+        assert_eq!(touch.lifted(F, Instant::now()), Outcome::None);
+    }
+
+    #[test]
     fn a_tap_outside_unfocuses_and_a_scroll_outside_does_not() {
         let mut touch = Touch::default();
         touch.press_outside(F, Point::new(0.0, -300.0));
         assert_eq!(touch.lifted(F, Instant::now()), Outcome::Unfocus);
         touch.press_outside(F, Point::new(0.0, -300.0));
-        assert_eq!(touch.moved(F, Point::new(0.0, -200.0)), Outcome::None);
+        assert_eq!(
+            touch.moved(F, Point::new(0.0, -200.0), |_| false),
+            Outcome::None
+        );
         assert_eq!(touch.lifted(F, Instant::now()), Outcome::None);
     }
 
@@ -968,9 +1260,12 @@ mod tests {
         let target = Point::new(50.0, 10.0);
         touch.press_handle(F, Handle::End, Point::new(58.0, 30.0), target);
         assert!(touch.is_dragging(F));
-        assert_eq!(touch.moved(F, Point::new(60.0, 30.0)), Outcome::None);
         assert_eq!(
-            touch.moved(F, Point::new(78.0, 30.0)),
+            touch.moved(F, Point::new(60.0, 30.0), |_| false),
+            Outcome::None
+        );
+        assert_eq!(
+            touch.moved(F, Point::new(78.0, 30.0), |_| false),
             Outcome::Drag(Point::new(70.0, 10.0))
         );
         assert_eq!(touch.lifted(F, Instant::now()), Outcome::None);

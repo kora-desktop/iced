@@ -26,14 +26,14 @@ fn measures_text() -> bool {
 
 #[derive(Debug, Clone)]
 enum Message {
-    Input(String),
-    Edit(text_editor::Action),
+    Input,
+    Edit,
 }
 
 fn input<'a>(value: &'a str, secure: bool) -> Element<'a, Message, Theme, Renderer> {
     container(
         text_input("", value)
-            .on_input(Message::Input)
+            .on_input(|_| Message::Input)
             .secure(secure),
     )
     .height(40)
@@ -132,7 +132,8 @@ fn a_text_editor_publishes_its_selection_when_the_press_ends() {
     // performs none, so the selection made beforehand stays.
     let mut content = Content::with_text("Hello world");
     content.perform(text_editor::Action::SelectAll);
-    let mut ui = Simulator::new(container(editor(&content).on_action(Message::Edit)).height(80));
+    let mut ui =
+        Simulator::new(container(editor(&content).on_action(|_| Message::Edit)).height(80));
 
     press(&mut ui, Point::new(2.0, 10.0));
     assert_eq!(ui.primary_selection(), None);

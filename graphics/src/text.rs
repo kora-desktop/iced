@@ -7,6 +7,7 @@ mod wrap;
 
 pub use cache::Cache;
 pub use editor::Editor;
+pub use ink::opened;
 pub use paragraph::Paragraph;
 
 pub use cosmic_text;
@@ -628,7 +629,7 @@ impl FontSystem {
     }
 
     /// Around everything `buffer` draws, in its own units from its top left corner.
-    fn ink(&mut self, buffer: &cosmic_text::Buffer) -> Option<Rectangle> {
+    fn ink(&mut self, buffer: &cosmic_text::Buffer) -> Option<ink::Ink> {
         self.inks.around(&mut self.raw, buffer)
     }
 
@@ -636,7 +637,7 @@ impl FontSystem {
     fn reaches(
         &mut self,
         buffer: &cosmic_text::Buffer,
-        place: impl Fn(Rectangle) -> Option<Rectangle>,
+        place: impl Fn(ink::Ink) -> Option<Rectangle>,
         cut: impl FnMut(Rectangle) -> bool,
     ) -> bool {
         self.inks.reaches(&mut self.raw, buffer, place, cut)

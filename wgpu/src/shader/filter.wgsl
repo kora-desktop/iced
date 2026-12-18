@@ -18,6 +18,9 @@ struct Uniforms {
     // The box, left top right bottom, a sharp shadow moved part of a pixel is
     // resampled in; empty for any other.
     within: vec4<f32>,
+    // x: 1 to find the edge pixels repeated past the source, rather than
+    // nothing.
+    edge: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -36,12 +39,18 @@ fn inside(position: vec2<f32>) -> f32 {
     return select(0.0, 1.0, all(position > vec2<f32>(0.0)) && all(position < u.source.xy));
 }
 
-fn source(position: vec2<f32>) -> vec4<f32> {
+fn held(position: vec2<f32>) -> vec2<f32> {
+    return select(position, clamp(position, vec2<f32>(0.5), u.source.xy - 0.5), u.edge.x > 0.5);
+}
+
+fn source(wanted: vec2<f32>) -> vec4<f32> {
+    let position = held(wanted);
     let size = vec2<f32>(textureDimensions(u_source));
     return textureSampleLevel(u_source, u_sampler, position / size, 0.0) * inside(position);
 }
 
-fn shadow(position: vec2<f32>) -> f32 {
+fn shadow(wanted: vec2<f32>) -> f32 {
+    let position = held(wanted);
     let size = vec2<f32>(textureDimensions(u_shadow));
     return textureSampleLevel(u_shadow, u_sampler, position / size, 0.0).a * inside(position);
 }

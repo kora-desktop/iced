@@ -83,10 +83,19 @@ enum Item {
         border: f32,
         shadow: Shadow,
     },
+    /// A box as CSS draws it.
+    #[cfg(feature = "css")]
+    Panel {
+        bounds: Rectangle,
+        color: Color,
+        border: f32,
+    },
+    /// Its letters reach past a line of under about 1.2 times their size.
     Text {
         at: Point,
         color: Color,
         words: &'static str,
+        line: f32,
     },
     /// A picture turned on its centre and cut to a rounded card in its bounds.
     #[cfg(feature = "image")]
@@ -121,7 +130,8 @@ impl Item {
             0 => Self::Text {
                 at: Point::new(dice.unit() * 60.0, dice.unit() * 50.0),
                 color: dice.color(),
-                words: ["Salt", "Grain 42", "Keepers of the tide"][dice.below(3) as usize],
+                words: ["Salt", "Grain 42", "Keepers of the tide", "gypÂÅ"][dice.below(4) as usize],
+                line: [1.3, 1.0, 0.6, 0.2][dice.below(4) as usize],
             },
             #[cfg(feature = "image")]
             1 => Self::Picture {
@@ -148,6 +158,12 @@ impl Item {
                     width: [0.0, 0.5, 2.0, 7.0][dice.below(4) as usize],
                 }
             }
+            #[cfg(feature = "css")]
+            4 => Self::Panel {
+                bounds: dice.rectangle(),
+                color: dice.color(),
+                border: [0.0, 1.0, 3.0][dice.below(3) as usize],
+            },
             6.. => {
                 let bounds = dice.rectangle();
                 let by = Vector::new(dice.unit() * 6.0 - 3.0, dice.unit() * 6.0 - 3.0);
@@ -196,6 +212,14 @@ impl Item {
                 2 => *shadow = dice.shadow(),
                 _ => *radius = dice.unit() * 10.0,
             },
+            #[cfg(feature = "css")]
+            Self::Panel { bounds, color, .. } => {
+                if dice.below(2) == 0 {
+                    *bounds = *bounds + Vector::new(dice.unit() * 4.0 - 2.0, dice.unit() * 3.0);
+                } else {
+                    *color = dice.color();
+                }
+            }
             #[cfg(feature = "image")]
             Self::Picture {
                 bounds,
@@ -232,10 +256,17 @@ impl Item {
                 opacity,
                 items,
                 ..
-            } => match dice.below(4) {
+            } => match dice.below(6) {
                 0 => *by += Vector::new(dice.unit() * 2.0 - 1.0, dice.unit() * 2.0 - 1.0),
                 1 => *opacity = 0.2 + 0.8 * dice.unit(),
                 2 => *radius = dice.unit() * 10.0,
+                3 => items.insert(
+                    dice.below(items.len() as u64 + 1) as usize,
+                    Self::random(dice, 2),
+                ),
+                4 if items.len() > 1 => {
+                    drop(items.remove(dice.below(items.len() as u64) as usize));
+                }
                 _ => {
                     let at = dice.below(items.len() as u64) as usize;
                     items[at].mutate(dice);
@@ -266,6 +297,22 @@ impl Item {
                 },
                 *color,
             ),
+            #[cfg(feature = "css")]
+            Self::Panel {
+                bounds,
+                color,
+                border,
+            } => renderer.fill_panel(crate::core::renderer::Panel {
+                bounds: *bounds,
+                radii: [Size::new(6.0, 4.0); 4],
+                sides: [crate::core::renderer::Side {
+                    width: *border,
+                    style: crate::core::renderer::SideStyle::Solid,
+                    color: Color::BLACK,
+                }; 4],
+                color: *color,
+                exact: false,
+            }),
             #[cfg(feature = "image")]
             Self::Picture {
                 bounds,
@@ -318,12 +365,17 @@ impl Item {
                     renderer.draw_geometry(line);
                 });
             }
-            Self::Text { at, color, words } => renderer.fill_text(
+            Self::Text {
+                at,
+                color,
+                words,
+                line,
+            } => renderer.fill_text(
                 text::Text {
                     content: (*words).to_owned(),
                     bounds: Size::new(80.0, 30.0),
                     size: Pixels(11.0),
-                    line_height: LineHeight::default(),
+                    line_height: LineHeight::Relative(*line),
                     font: Font::DEFAULT,
                     align_x: Alignment::Default,
                     align_y: alignment::Vertical::Top,
@@ -400,13 +452,21 @@ fn damage_matches_a_full_redraw(scale: f32) {
             let before = format!("{scene:?}");
             for _ in 0..1 + dice.below(2) {
                 match dice.below(8) {
-                    0 => scene.push(Item::random(&mut dice, 0)),
+                    0 => {
+                        let at = dice.below(scene.len() as u64 + 1) as usize;
+                        scene.insert(at, Item::random(&mut dice, 0));
+                    }
                     1 if scene.len() > 1 => {
                         let at = dice.below(scene.len() as u64) as usize;
                         drop(scene.remove(at));
                     }
                     // Some frames change nothing.
                     2 => {}
+                    // Neighbours swap places, as rows that are sorted again.
+                    3 if scene.len() > 1 => {
+                        let at = dice.below(scene.len() as u64 - 1) as usize;
+                        scene.swap(at, at + 1);
+                    }
                     _ => {
                         let at = dice.below(scene.len() as u64) as usize;
                         scene[at].mutate(&mut dice);
@@ -564,6 +624,13 @@ fn what_reaches_past_its_box_matches_a_full_redraw() {
         opacity: 1.0,
         items,
     };
+    let faded = |items| Item::Layer {
+        bounds: screen(),
+        radius: 0.0,
+        by: Vector::ZERO,
+        opacity: 0.5,
+        items,
+    };
     let square = |bounds, shadow| Item::Quad {
         bounds,
         color: Color::BLACK,
@@ -595,6 +662,13 @@ fn what_reaches_past_its_box_matches_a_full_redraw() {
         at: Point::new(40.0, 30.0),
         color: Color::BLACK,
         words: "Salt",
+        line: 1.3,
+    };
+    let tight = |x| Item::Text {
+        at: Point::new(x, 30.0),
+        color: Color::BLACK,
+        words: "gypÂÅ",
+        line: 0.2,
     };
     let page = rectangle(20.0, 10.0, 60.0, 40.0);
 
@@ -637,6 +711,21 @@ fn what_reaches_past_its_box_matches_a_full_redraw() {
             "a drawing in the corner of a round layer",
             vec![layer(page, 12.0, vec![drawing(page, 0.0)]), dot(20.0, 10.0)],
             vec![layer(page, 12.0, vec![drawing(page, 0.0)]), dot(21.0, 10.0)],
+        ),
+        (
+            "letters past their line",
+            vec![tight(20.0)],
+            vec![tight(60.0)],
+        ),
+        (
+            "a change under letters past their line",
+            vec![tight(20.0), dot(26.0, 36.0)],
+            vec![tight(20.0), dot(28.0, 36.0)],
+        ),
+        (
+            "letters past their line in a faded group",
+            vec![faded(vec![tight(20.0)])],
+            vec![faded(vec![tight(22.0)])],
         ),
         (
             "a text in place of a canvas",
@@ -689,6 +778,260 @@ fn what_reaches_past_its_box_matches_a_full_redraw() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A list of which one row is lit, as the one under the pointer is: the light is a box more.
+#[test]
+fn a_box_that_comes_or_goes_is_redrawn_alone() {
+    let mut renderer = Renderer::new(Font::DEFAULT, Pixels(16.0));
+    let mut layers = |lit: Option<usize>| {
+        renderer.reset(screen());
+        for row in 0..200 {
+            let mut fill = |x, width, color: Color| {
+                let bounds = Rectangle::new(Point::new(x, row as f32 * 0.3), Size::new(width, 0.2));
+                renderer.fill_quad(
+                    Quad {
+                        bounds,
+                        ..Quad::default()
+                    },
+                    color,
+                );
+            };
+            if lit == Some(row) {
+                fill(10.0, 80.0, Color::WHITE);
+            }
+            fill(20.0, 4.0, Color::BLACK);
+        }
+        renderer.layers().to_vec()
+    };
+    let (plain, third, last) = (layers(None), layers(Some(2)), layers(Some(199)));
+    let changed = |previous: &[crate::Layer], current: &[crate::Layer]| {
+        crate::graphics::damage::diff(
+            previous,
+            current,
+            |layer| vec![layer.drawn_area()],
+            crate::Layer::damage,
+        )
+        .len()
+    };
+
+    assert_eq!(changed(&plain, &plain), 0);
+    assert_eq!(changed(&plain, &third), 1);
+    assert_eq!(changed(&last, &plain), 1);
+    assert_eq!(changed(&third, &last), 2);
+}
+
+/// A panel and a box that overlap swap places and back. Only their order changes, so the
+/// damage comes from comparing them in the order they are drawn.
+#[test]
+#[cfg(feature = "css")]
+fn a_panel_and_a_box_that_swap_places_match_a_full_redraw() {
+    let panel = Item::Panel {
+        bounds: rectangle(10.0, 12.4, 40.6, 30.3),
+        color: Color::from_rgb(0.9, 0.1, 0.1),
+        border: 1.0,
+    };
+    let quad = Item::Quad {
+        bounds: rectangle(22.0, 20.4, 40.6, 30.3),
+        color: Color::from_rgb(0.1, 0.1, 0.9),
+        radius: 0.0,
+        border: 0.0,
+        shadow: Shadow::default(),
+    };
+    let up = [panel.clone(), quad.clone()];
+    let down = [quad, panel];
+
+    let mut damaged = Renderer::new(Font::DEFAULT, Pixels(16.0));
+    for (frame, scene) in [&up, &down, &up].into_iter().enumerate() {
+        let drawn = shot(&mut damaged, scene, 1.0);
+        let expected = shot(&mut Renderer::new(Font::DEFAULT, Pixels(16.0)), scene, 1.0);
+        assert!(drawn == expected, "frame {frame}");
+    }
+}
+
+/// A text whose widget is gone when the next frame is drawn, as one that a page replaces.
+#[test]
+fn a_text_that_is_gone_leaves_nothing_behind() {
+    use crate::graphics::text::Paragraph;
+    use text::Paragraph as _;
+
+    let paragraph = |words| {
+        Paragraph::with_text(text::Text {
+            content: words,
+            bounds: Size::new(80.0, 30.0),
+            size: Pixels(16.0),
+            line_height: LineHeight::Relative(0.2),
+            font: Font::DEFAULT,
+            align_x: Alignment::Default,
+            align_y: alignment::Vertical::Top,
+            shaping: Shaping::Advanced,
+            wrapping: Wrapping::Word,
+            ellipsis: text::Ellipsis::None,
+            hint_factor: None,
+            letter_spacing: None,
+        })
+    };
+    for scale in [1.0, 1.25, 2.0] {
+        let draw = |renderer: &mut Renderer, words| {
+            let paragraph = paragraph(words);
+            let size = Size::new(
+                (WIDTH as f32 * scale) as u32,
+                (HEIGHT as f32 * scale) as u32,
+            );
+            renderer.reset(screen());
+            renderer.fill_paragraph(&paragraph, Point::new(10.0, 30.0), Color::BLACK, screen());
+            renderer.screenshot(size, scale, Color::WHITE)
+        };
+        let new = || Renderer::new(Font::DEFAULT, Pixels(16.0));
+
+        let mut damaged = new();
+        let before = draw(&mut damaged, "gypÂÅ");
+        let after = draw(&mut damaged, "nnn");
+        assert!(before != after, "both are drawn");
+        assert!(after == draw(&mut new(), "nnn"), "at scale {scale}");
+    }
+}
+
+/// Raw text whose letters reach below its own clip, in a layer with and without round
+/// corners, as it moves. Nothing is drawn past the clip, so a redraw of what changed leaves nothing behind.
+#[test]
+fn raw_text_past_its_clip_is_cut_there() {
+    use crate::graphics::text::{Raw, Renderer as _, cosmic_text, font_system};
+    use std::sync::Arc;
+
+    let buffer = {
+        let mut fonts = font_system().write().unwrap();
+        let mut buffer =
+            cosmic_text::Buffer::new(fonts.raw(), cosmic_text::Metrics::new(30.0, 30.0));
+        buffer.set_size(fonts.raw(), Some(60.0), Some(200.0));
+        buffer.set_text(
+            fonts.raw(),
+            "gypj",
+            &cosmic_text::Attrs::new(),
+            cosmic_text::Shaping::Advanced,
+            None,
+        );
+        buffer.shape_until_scroll(fonts.raw(), false);
+        Arc::new(buffer)
+    };
+    // The clip ends at y 22; the letters reach about 20 pixels further.
+    let draw = |renderer: &mut Renderer, x: f32, radius: f32| {
+        renderer.reset(screen());
+        let layer = rectangle(4.0, 4.0, 88.0, 56.0);
+        let text = |renderer: &mut Renderer| {
+            renderer.fill_raw(Raw {
+                buffer: Arc::downgrade(&buffer),
+                position: Point::new(x, 10.0),
+                color: Color::BLACK,
+                clip_bounds: rectangle(x, 10.0, 60.0, 12.0),
+            });
+        };
+        if radius > 0.0 {
+            renderer.with_layer_rounded(layer, radius.into(), text);
+        } else {
+            renderer.with_layer(layer, text);
+        }
+        renderer.screenshot(Size::new(WIDTH, HEIGHT), 1.0, Color::WHITE)
+    };
+    let new = || Renderer::new(Font::DEFAULT, Pixels(16.0));
+    let below_the_clip = |pixels: &[u8]| {
+        pixels
+            .chunks(4)
+            .skip(23 * WIDTH as usize)
+            .filter(|pixel| pixel[0] < 255)
+            .count()
+    };
+
+    for radius in [0.0, 8.0] {
+        let mut damaged = new();
+        for x in [10.0, 40.0, 10.0] {
+            let drawn = draw(&mut damaged, x, radius);
+            let at = format!("at x {x} in a layer of radius {radius}");
+            assert_eq!(below_the_clip(&drawn), 0, "nothing past the clip {at}");
+            assert!(
+                drawn == draw(&mut new(), x, radius),
+                "as a full redraw {at}"
+            );
+        }
+    }
+}
+
+/// A line of letters that reach below it, as a label in a box that clips to its line. The
+/// clip cuts the line where it runs out of the box, never the letters below it, whether the
+/// frame is drawn whole or in part.
+#[test]
+fn letters_below_a_line_at_the_edge_of_its_clip_are_drawn_whole() {
+    use crate::graphics::text::Paragraph;
+    use text::Paragraph as _;
+
+    let paragraph = |words| {
+        Paragraph::with_text(text::Text {
+            content: words,
+            bounds: Size::INFINITE,
+            size: Pixels(16.0),
+            line_height: LineHeight::Relative(0.8),
+            font: Font::DEFAULT,
+            align_x: Alignment::Default,
+            align_y: alignment::Vertical::Top,
+            shaping: Shaping::Advanced,
+            wrapping: Wrapping::None,
+            ellipsis: text::Ellipsis::None,
+            hint_factor: None,
+            letter_spacing: None,
+        })
+    };
+    let position = Point::new(10.0, 20.0);
+
+    for scale in [1.0, 1.25, 2.0] {
+        let size = Size::new(
+            (WIDTH as f32 * scale) as u32,
+            (HEIGHT as f32 * scale) as u32,
+        );
+        let draw = |renderer: &mut Renderer, words| {
+            let paragraph = paragraph(words);
+            let clip = Rectangle::new(position, Size::new(40.0, paragraph.min_bounds().height));
+            renderer.reset(screen());
+            renderer.fill_paragraph(&paragraph, position, Color::BLACK, clip);
+            (renderer.screenshot(size, scale, Color::WHITE), clip * scale)
+        };
+        let inked = |pixels: &[u8], rows: std::ops::Range<f32>, columns: std::ops::Range<f32>| {
+            let width = size.width as usize;
+            pixels
+                .chunks(4)
+                .enumerate()
+                .filter(|(at, pixel)| {
+                    let (x, y) = ((at % width) as f32, (at / width) as f32);
+                    rows.contains(&y) && columns.contains(&x) && pixel[0] < 255
+                })
+                .count()
+        };
+        let new = || Renderer::new(Font::DEFAULT, Pixels(16.0));
+        let at = format!("at scale {scale}");
+
+        let (drawn, clip) = draw(&mut new(), "jgyp jgyp jgyp");
+        let bottom = (clip.y + clip.height).ceil() + 1.0;
+        let right = (clip.x + clip.width).ceil() + 1.0;
+        assert!(
+            inked(&drawn, bottom..f32::MAX, 0.0..f32::MAX) > 0,
+            "the letters below the line are drawn {at}"
+        );
+        assert_eq!(
+            inked(&drawn, 0.0..f32::MAX, right..f32::MAX),
+            0,
+            "the line is cut where it runs out of its box {at}"
+        );
+
+        let mut damaged = new();
+        let _ = draw(&mut damaged, "nnnn");
+        assert!(
+            draw(&mut damaged, "jgyp jgyp jgyp").0 == drawn,
+            "drawn in part as whole {at}"
+        );
+        assert!(
+            draw(&mut damaged, "nnnn").0 == draw(&mut new(), "nnnn").0,
+            "nothing is left below the line {at}"
+        );
+    }
 }
 
 /// A drawing in a layer of its own size, as an icon in a box that clips, at every 64th of a

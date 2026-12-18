@@ -40,7 +40,7 @@ pub struct BackdropBlur {
 }
 
 /// A backdrop blur region with layer indices for tracking which layers to render.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BlurRegion {
     /// The blur configuration
     pub blur: BackdropBlur,
@@ -374,6 +374,37 @@ pub(crate) fn levels(sigma: f32) -> usize {
     levels
 }
 
+/// Which blurs are drawn on a halved backdrop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Halving {
+    /// None: each is blurred at full resolution.
+    Never,
+    /// One that a single halving is enough for, and that lies inside the window. The eye cannot
+    /// tell it from full resolution, which it can from the others.
+    Once,
+    /// Each, as often as [`levels`] says.
+    Fully,
+}
+
+impl Halving {
+    /// How many times the backdrop of `blur` is halved.
+    pub fn levels(self, blur: &BackdropBlur, viewport: &Viewport) -> usize {
+        let scale_factor = viewport.scale_factor();
+        let levels = levels(blur.radius * scale_factor);
+        let inside = || {
+            let window = Rectangle::with_size(viewport.physical_size());
+            blur.physical_bounds(scale_factor)
+                .is_within(&Rectangle::<f32>::from(window).expand(1.0))
+        };
+
+        match self {
+            Self::Never => 0,
+            Self::Once => usize::from(levels == 1 && inside()),
+            Self::Fully => levels,
+        }
+    }
+}
+
 /// The size of a backdrop halved `level` times.
 pub(crate) fn level_size(size: Size<u32>, level: usize) -> Size<u32> {
     Size::new(
@@ -431,6 +462,60 @@ fn build_level_uniforms(
     all.push(last);
 
     all
+}
+
+/// A region's blurred backdrop, ready for [`Pipeline::composite`].
+#[derive(Debug)]
+pub struct Composite {
+    constants: wgpu::BindGroup,
+    stride: u32,
+    /// Whether the second block puts back what the fades leave of the scene.
+    restores: bool,
+    /// The block that adds the blur.
+    last: u32,
+    scene: wgpu::BindGroup,
+    blurred: wgpu::BindGroup,
+}
+
+/// What the blur of `blur` reads, in whole physical pixels of the window.
+pub fn reads(blur: &BackdropBlur, levels: usize, viewport: &Viewport) -> Option<Rectangle<u32>> {
+    let window = Rectangle::with_size(Size::new(
+        viewport.physical_width() as f32,
+        viewport.physical_height() as f32,
+    ));
+    // A halved copy averages texels that can lie past its edge.
+    let edge = (2u32 << levels) as f32;
+    let reach = blur.radius * viewport.scale_factor() * 3.0 + edge;
+    blur.physical_bounds(viewport.scale_factor())
+        .expand(reach)
+        .intersection(&window)?
+        .snap()
+}
+
+fn begin_pass<'a>(
+    encoder: &'a mut wgpu::CommandEncoder,
+    target: &wgpu::TextureView,
+) -> wgpu::RenderPass<'a> {
+    #[cfg(test)]
+    crate::pass_tests::began();
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("iced_wgpu.blur.render_pass"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: target,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: crate::profile::pass("iced_wgpu.blur.render_pass", target)
+            .as_ref()
+            .map(crate::profile::Writes::get),
+        occlusion_query_set: None,
+        multiview_mask: None,
+    })
 }
 
 /// Which pipeline/blend mode to use for a blur pass.
@@ -524,126 +609,124 @@ impl Pipeline {
 
         let shader = crate::shader::BLUR.create(device, "iced_wgpu.blur.shader");
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("iced_wgpu.blur.pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
+        let pipeline = crate::profile::render_pipeline(
+            device,
+            &wgpu::RenderPipelineDescriptor {
+                label: Some("iced_wgpu.blur.pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None, // No blending for intermediate passes
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Cw,
+                    ..wgpu::PrimitiveState::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: crate::pipeline_cache::get(device).as_ref(),
             },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None, // No blending for intermediate passes
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Cw,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: crate::pipeline_cache::get(device).as_ref(),
-        });
+        );
 
         // Pipeline with destination-out blending for erasing the target region.
         // Blend: src * 0 + dst * (1 - src_alpha)
         // This erases the target content within the SDF-clipped region,
         // so the subsequent blur pass can write without sharp content bleeding through.
-        let pipeline_erase = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("iced_wgpu.blur.pipeline_erase"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
+        let pipeline_erase = crate::profile::render_pipeline(
+            device,
+            &wgpu::RenderPipelineDescriptor {
+                label: Some("iced_wgpu.blur.pipeline_erase"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(crate::blend::ERASE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Cw,
+                    ..wgpu::PrimitiveState::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: crate::pipeline_cache::get(device).as_ref(),
             },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::Zero,
-                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::Zero,
-                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                    }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Cw,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: crate::pipeline_cache::get(device).as_ref(),
-        });
+        );
 
         // Pipeline with additive blending (src + dst) for crossfade compositing.
         // Used for the restore pass (original * (1-fade) * sdf) and the final
         // blur draw pass (blurred * fade * sdf). The sum gives a perfect crossfade
         // without the alpha deficit that premultiplied blending causes on
         // semi-transparent content.
-        let pipeline_additive = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("iced_wgpu.blur.pipeline_additive"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
+        let pipeline_additive = crate::profile::render_pipeline(
+            device,
+            &wgpu::RenderPipelineDescriptor {
+                label: Some("iced_wgpu.blur.pipeline_additive"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState {
+                            color: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::One,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                            alpha: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::One,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                        }),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Cw,
+                    ..wgpu::PrimitiveState::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: crate::pipeline_cache::get(device).as_ref(),
             },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::One,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::One,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                    }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Cw,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: crate::pipeline_cache::get(device).as_ref(),
-        });
+        );
 
         let uniform_alignment = device.limits().min_uniform_buffer_offset_alignment;
 
@@ -676,6 +759,8 @@ impl Pipeline {
         target_height: f32,
         mode: BlurPassMode,
     ) {
+        #[cfg(test)]
+        crate::pass_tests::began();
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("iced_wgpu.blur.render_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -688,7 +773,9 @@ impl Pipeline {
                 },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes: crate::profile::pass("iced_wgpu.blur.render_pass", target)
+                .as_ref()
+                .map(crate::profile::Writes::get),
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -705,6 +792,7 @@ impl Pipeline {
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, constant_bind_group, &[dynamic_offset]);
         pass.set_bind_group(1, source_bind_group, &[]);
+        crate::profile::draw_call();
         pass.draw(0..6, 0..1); // 6 vertices for bounds quad
     }
 
@@ -788,6 +876,11 @@ impl Pipeline {
         blur: &BackdropBlur,
         viewport: &Viewport,
     ) {
+        let scale = viewport.scale_factor();
+        crate::profile::count(|counters| {
+            counters.blurred_area +=
+                (blur.bounds.width * scale * blur.bounds.height * scale).max(0.0) as u64;
+        });
         let intermediate_texture = match scratch {
             Scratch::Full(intermediate) => intermediate,
             Scratch::Levels(levels) => {
@@ -936,54 +1029,74 @@ impl Pipeline {
         blur: &BackdropBlur,
         viewport: &Viewport,
     ) {
-        let geometry = PassGeometry::new(blur, viewport);
-        let alpha = blur.alpha.clamp(0.0, 1.0);
+        let blurred = self.blur_levels(device, encoder, source_texture, levels, &[blur], viewport);
+
+        let mut pass = begin_pass(encoder, target);
+        for composite in &blurred {
+            self.composite(&mut pass, composite);
+        }
+    }
+
+    /// Blurs what `blurs` show of `source` on halved copies of it, all in the same passes: they
+    /// must not reach each other, or be blurred as much.
+    pub fn blur_levels(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &wgpu::TextureView,
+        levels: &[&Level],
+        blurs: &[&BackdropBlur],
+        viewport: &Viewport,
+    ) -> Vec<Composite> {
         let (chain, spare) = levels.split_at(levels.len() - 1);
         let sizes: Vec<_> = chain.iter().map(|level| level.size).collect();
-
-        let uniforms = build_level_uniforms(
-            &geometry,
-            &sizes,
-            blur.fade_direction,
-            blur.fade_start,
-            blur.fade_end,
-            alpha,
-            blur.saturation.max(0.0),
-            self.srgb_flag(),
-        );
-        let (constant_bg, stride) = self.create_packed_uniforms(device, &uniforms);
-        let source_bg = self.create_texture_bind_group(device, source_texture);
+        let source_bg = self.create_texture_bind_group(device, source);
         let level_bgs: Vec<_> = levels
             .iter()
             .map(|level| self.create_texture_bind_group(device, &level.view))
             .collect();
+        let smallest = chain.len() - 1;
 
-        let mut idx: u32 = 0;
-        let mut pass = |source: &wgpu::BindGroup,
-                        target: &wgpu::TextureView,
-                        size: Size<f32>,
-                        mode: BlurPassMode| {
-            let Size { width, height } = size;
-            self.blur_pass(
-                encoder,
-                &constant_bg,
-                idx * stride,
-                source,
-                target,
-                width,
-                height,
-                mode,
+        // Each region's uniform blocks, and where its copies start among them.
+        let regions: Vec<_> = blurs
+            .iter()
+            .map(|blur| {
+                let uniforms = build_level_uniforms(
+                    &PassGeometry::new(blur, viewport),
+                    &sizes,
+                    blur.fade_direction,
+                    blur.fade_start,
+                    blur.fade_end,
+                    blur.alpha.clamp(0.0, 1.0),
+                    blur.saturation.max(0.0),
+                    self.srgb_flag(),
+                );
+                let copies = uniforms.len() - chain.len() - 7;
+                let (constants, stride) = self.create_packed_uniforms(device, &uniforms);
+                (constants, stride, copies as u32, uniforms.len() as u32)
+            })
+            .collect();
+
+        let mut step = 0;
+        let mut draw = |from: &wgpu::BindGroup, to: &Level| {
+            let mut pass = begin_pass(encoder, &to.view);
+            pass.set_viewport(
+                0.0,
+                0.0,
+                to.size.width as f32,
+                to.size.height as f32,
+                0.0,
+                1.0,
             );
-            idx += 1;
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(1, from, &[]);
+            for (constants, stride, copies, _) in &regions {
+                pass.set_bind_group(0, constants, &[(copies + step) * stride]);
+                crate::profile::draw_call();
+                pass.draw(0..6, 0..1);
+            }
+            step += 1;
         };
-        let full = Size::new(geometry.tex_width, geometry.tex_height);
-        let level_size =
-            |level: &Level| Size::new(level.size.width as f32, level.size.height as f32);
-
-        pass(&source_bg, target, full, BlurPassMode::Erase);
-        if restores(blur.fade_start, blur.fade_end, alpha) {
-            pass(&source_bg, target, full, BlurPassMode::Additive);
-        }
 
         for (i, level) in chain.iter().enumerate() {
             let from = if i == 0 {
@@ -991,32 +1104,55 @@ impl Pipeline {
             } else {
                 &level_bgs[i - 1]
             };
-            pass(
-                from,
-                &level.view,
-                level_size(level),
-                BlurPassMode::Intermediate,
-            );
+            draw(from, level);
         }
 
         // Ping-pong between the smallest level and the spare, ending on the level.
-        let smallest = chain.len() - 1;
-        let spare_bg = &level_bgs[chain.len()];
         for direction in 0..6 {
-            let (from, to) = if direction % 2 == 0 {
-                (&level_bgs[smallest], &spare[0].view)
+            if direction % 2 == 0 {
+                draw(&level_bgs[smallest], spare[0]);
             } else {
-                (spare_bg, &chain[smallest].view)
-            };
-            pass(
-                from,
-                to,
-                level_size(chain[smallest]),
-                BlurPassMode::Intermediate,
-            );
+                draw(&level_bgs[chain.len()], chain[smallest]);
+            }
         }
 
-        pass(&level_bgs[smallest], target, full, BlurPassMode::Additive);
+        regions
+            .into_iter()
+            .map(|(constants, stride, copies, count)| Composite {
+                constants,
+                stride,
+                restores: copies == 2,
+                last: count - 1,
+                scene: source_bg.clone(),
+                blurred: level_bgs[smallest].clone(),
+            })
+            .collect()
+    }
+
+    /// Draws a blurred backdrop in place of what is under it: the region is erased, what its
+    /// fades leave of the scene is put back, and the blur is added.
+    pub fn composite(&self, pass: &mut wgpu::RenderPass<'_>, composite: &Composite) {
+        let Composite {
+            constants,
+            stride,
+            restores,
+            last,
+            scene,
+            blurred,
+        } = composite;
+        let mut draw = |pipeline: &wgpu::RenderPipeline, index: u32, source: &wgpu::BindGroup| {
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, constants, &[index * stride]);
+            pass.set_bind_group(1, source, &[]);
+            crate::profile::draw_call();
+            pass.draw(0..6, 0..1);
+        };
+
+        draw(&self.pipeline_erase, 0, scene);
+        if *restores {
+            draw(&self.pipeline_additive, 1, scene);
+        }
+        draw(&self.pipeline_additive, *last, blurred);
     }
 
     /// Copies (blits) content from source to destination using viewport.
@@ -1137,7 +1273,7 @@ impl Pipeline {
 }
 
 /// Represents content that should be rendered after blur effects.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PostBlurContent {
     /// The bounds of this post-blur layer
     pub bounds: Rectangle,
@@ -1145,6 +1281,240 @@ pub struct PostBlurContent {
     pub start_layer: usize,
     /// The layer index where this content ends (exclusive)
     pub end_layer: Option<usize>,
+}
+
+/// The glass of a frame: what it blurs, and the layers drawn over that.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Glass {
+    pub regions: Vec<BlurRegion>,
+    pub content: Vec<PostBlurContent>,
+}
+
+impl Glass {
+    /// Whether drawing `part` again, in physical pixels, changes what a blur reads or what is
+    /// drawn over one. `levels` is how often a blur halves what it reads, and `reach` where a
+    /// layer draws, in physical pixels.
+    pub fn is_reached(
+        &self,
+        part: Rectangle,
+        viewport: &Viewport,
+        levels: impl Fn(&BackdropBlur) -> usize,
+        reach: impl Fn(usize) -> Option<Rectangle>,
+        layers: usize,
+    ) -> bool {
+        self.regions.iter().any(|region| {
+            reads(&region.blur, levels(&region.blur), viewport)
+                .is_some_and(|strip| Rectangle::<f32>::from(strip).intersects(&part))
+        }) || self.content.iter().any(|content| {
+            (content.start_layer..content.end_layer.unwrap_or(layers))
+                .filter_map(&reach)
+                .any(|reach| reach.intersects(&part))
+        })
+    }
+
+    /// The glass each of `parts` lies on, and the layers drawn over that glass, when only
+    /// those layers changed: no other glass reads a part, and nothing else covers it, as the
+    /// last frame or this one drew it. `changed` are the layers that differ from the last
+    /// frame's, and `reach` where a layer draws in either.
+    pub fn holds(
+        &self,
+        parts: &[Rectangle],
+        changed: &[usize],
+        viewport: &Viewport,
+        levels: impl Fn(&BackdropBlur) -> usize,
+        reach: impl Fn(usize) -> Option<Rectangle>,
+        layers: usize,
+    ) -> Option<Over> {
+        let range = |content: &PostBlurContent| {
+            content.start_layer..content.end_layer.unwrap_or(layers).min(layers)
+        };
+        let own: Vec<Vec<_>> = if self.regions.len() == 1 {
+            vec![self.content.iter().map(range).collect()]
+        } else {
+            self.regions
+                .iter()
+                .map(|region| {
+                    crate::content_for_blur_region(region, &self.content, layers)
+                        .iter()
+                        .map(range)
+                        .collect()
+                })
+                .collect()
+        };
+        let is_own = |index: usize, layer: &usize| own[index].iter().any(|own| own.contains(layer));
+        let all: Vec<usize> = self.content.iter().flat_map(range).collect();
+
+        let on = parts
+            .iter()
+            .map(|part| {
+                self.regions.iter().enumerate().position(|(index, region)| {
+                    part.is_within(&region.blur.physical_bounds(viewport.scale_factor()))
+                        // A blur before this glass read the frame before what is over it.
+                        && !self.regions.iter().enumerate().any(|(other, later)| {
+                            other != index
+                                && later.layer_index > region.layer_index
+                                && reads(&later.blur, levels(&later.blur), viewport).is_some_and(
+                                    |strip| Rectangle::<f32>::from(strip).intersects(part),
+                                )
+                        })
+                        && !all
+                            .iter()
+                            .filter(|layer| !is_own(index, layer))
+                            .filter_map(|layer| reach(*layer))
+                            .any(|reach| reach.intersects(part))
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+
+        changed
+            .iter()
+            .all(|layer| on.iter().any(|index| is_own(*index, layer)))
+            .then(|| {
+                let mut layers: Vec<_> = on.iter().flat_map(|index| own[*index].clone()).collect();
+                layers.sort_by_key(|layers| layers.start);
+                layers.dedup();
+                Over { on, layers }
+            })
+    }
+}
+
+/// What a frame draws again over the glass kept from the last one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Over {
+    /// The region each part of the frame lies on.
+    pub on: Vec<usize>,
+    /// The layers drawn over those regions.
+    pub layers: Vec<std::ops::Range<usize>>,
+}
+
+/// Each bar of glass as a frame left it, before what goes over it was drawn, one under another
+/// in a texture: a caret on the glass is drawn again over this, and nothing is blurred.
+#[derive(Debug)]
+pub struct Backdrops {
+    texture: wgpu::Texture,
+    /// Where each region is in the frame, and how far down the texture.
+    strips: Vec<(Rectangle<u32>, u32)>,
+}
+
+impl Backdrops {
+    /// Room for `regions` of a frame, in `last` when it fits. `None` without a region to keep, or
+    /// with more of them than a texture holds.
+    pub fn new(
+        last: Option<Self>,
+        regions: &[BlurRegion],
+        frame: &wgpu::Texture,
+        viewport: &Viewport,
+        device: &wgpu::Device,
+    ) -> Option<Self> {
+        let window = Rectangle::<f32>::from(Rectangle::with_size(viewport.physical_size()));
+        let mut size = Size::new(0, 0);
+        let strips: Vec<_> = regions
+            .iter()
+            .map(|region| {
+                let strip = region
+                    .blur
+                    .physical_bounds(viewport.scale_factor())
+                    .intersection(&window)
+                    .and_then(Rectangle::snap)
+                    .unwrap_or_default();
+                let down = size.height;
+                size = Size::new(size.width.max(strip.width), down + strip.height);
+                (strip, down)
+            })
+            .collect();
+        let most = device.limits().max_texture_dimension_2d;
+        if size.width == 0 || size.height == 0 || size.height > most {
+            return None;
+        }
+
+        let texture = last
+            .map(|last| last.texture)
+            .filter(|texture| {
+                texture.format() == frame.format()
+                    && texture.width() == size.width
+                    && texture.height() == size.height
+            })
+            .unwrap_or_else(|| {
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("iced_wgpu.blur.backdrops"),
+                    size: wgpu::Extent3d {
+                        width: size.width,
+                        height: size.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: frame.format(),
+                    usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                })
+            });
+
+        Some(Self { texture, strips })
+    }
+
+    /// Keeps region `index` as `frame` has it now.
+    pub fn keep(&self, index: usize, frame: &wgpu::Texture, encoder: &mut wgpu::CommandEncoder) {
+        if let Some((strip, down)) = self.strips.get(index) {
+            self.copy(
+                frame,
+                (strip.x, strip.y),
+                &self.texture,
+                (0, *down),
+                strip,
+                encoder,
+            );
+        }
+    }
+
+    /// Puts `part` of region `index` back into `frame`.
+    pub fn put_back(
+        &self,
+        index: usize,
+        part: Rectangle<u32>,
+        frame: &wgpu::Texture,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        if let Some((strip, down)) = self.strips.get(index)
+            && let Some(part) = Rectangle::<f32>::from(part)
+                .intersection(&Rectangle::from(*strip))
+                .and_then(Rectangle::snap)
+        {
+            let from = (part.x - strip.x, part.y - strip.y + down);
+            self.copy(&self.texture, from, frame, (part.x, part.y), &part, encoder);
+        }
+    }
+
+    fn copy(
+        &self,
+        from: &wgpu::Texture,
+        (from_x, from_y): (u32, u32),
+        to: &wgpu::Texture,
+        (to_x, to_y): (u32, u32),
+        size: &Rectangle<u32>,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        let at = |texture, x, y| wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d { x, y, z: 0 },
+            aspect: wgpu::TextureAspect::All,
+        };
+        encoder.copy_texture_to_texture(
+            at(from, from_x, from_y),
+            at(to, to_x, to_y),
+            wgpu::Extent3d {
+                width: size.width,
+                height: size.height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
 }
 
 /// State for managing blur rendering.
@@ -1196,6 +1566,14 @@ impl State {
     #[cfg(feature = "css")]
     pub(crate) fn recorded(&self) -> usize {
         self.regions.len() + self.post_blur_content.len()
+    }
+
+    /// The pending blur regions, and the content that goes over them.
+    pub fn glass(&self) -> Glass {
+        Glass {
+            regions: self.regions.clone(),
+            content: self.post_blur_content.clone(),
+        }
     }
 
     /// Returns true if there are pending blur regions.
