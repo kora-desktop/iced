@@ -1562,6 +1562,12 @@ impl State {
         std::mem::take(&mut self.regions)
     }
 
+    /// How many effects it recorded this frame.
+    #[cfg(feature = "css")]
+    pub(crate) fn recorded(&self) -> usize {
+        self.regions.len() + self.post_blur_content.len()
+    }
+
     /// The pending blur regions, and the content that goes over them.
     pub fn glass(&self) -> Glass {
         Glass {

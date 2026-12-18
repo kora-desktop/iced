@@ -894,6 +894,30 @@ impl Batch {
         }
     }
 
+    /// Moves every quad.
+    #[cfg(feature = "css")]
+    pub fn translate(&mut self, by: crate::core::Vector) {
+        let moved = |quad: &mut Quad| {
+            quad.position[0] += by.x;
+            quad.position[1] += by.y;
+        };
+        for solid in &mut self.solids {
+            moved(&mut solid.quad);
+        }
+        for Gradient { gradient, quad, .. } in &mut self.gradients {
+            moved(quad);
+            gradient.translate([by.x, by.y]);
+            // A tile is where a shadow would be.
+            if quad.shadow_inset == 1 && quad.shadow_color.components()[3] <= 0.0 {
+                quad.shadow_offset[0] += by.x;
+                quad.shadow_offset[1] += by.y;
+            }
+        }
+        for (panel, _) in self.panels.get_mut().into_iter().flatten() {
+            *panel = *panel * Transformation::translate(by.x, by.y);
+        }
+    }
+
     /// Whether every quad can be drawn through a map with perspective: none
     /// has a shadow, which reaches past it.
     pub fn projectable(&self) -> bool {

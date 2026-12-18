@@ -193,6 +193,7 @@ impl Storage {
                             bounds,
                             new_transformation,
                             None,
+                            None,
                         );
                     }
 
@@ -229,6 +230,7 @@ impl Storage {
                         &cache.text,
                         bounds,
                         new_transformation,
+                        None,
                         None,
                     );
                 }
@@ -392,6 +394,7 @@ impl State {
         layer_bounds: Rectangle,
         layer_transformation: Transformation,
         region: Option<Rectangle>,
+        rounded: Option<cryoglyph::RoundedBounds>,
     ) {
         let mut atlas = pipeline.atlas.write().expect("Write to text atlas");
 
@@ -423,6 +426,7 @@ impl State {
                         layer_bounds * layer_transformation,
                         layer_transformation * *transformation,
                         region,
+                        rounded,
                     );
 
                     if let Err(cryoglyph::PrepareError::AtlasFull) = result {
@@ -494,6 +498,38 @@ impl State {
         inks
     }
 
+    /// Whether `cut` says yes to something a text of `item` draws at `scale_factor`, in
+    /// physical pixels: asked of each text, then of its lines, and of the glyphs of a line it
+    /// says yes to.
+    #[cfg(feature = "css")]
+    pub fn reaches(
+        &mut self,
+        item: &Item,
+        scale_factor: f32,
+        mut cut: impl FnMut(Rectangle) -> bool,
+    ) -> bool {
+        let (transformation, texts) = item.texts();
+        let transformation = Transformation::scale(scale_factor) * transformation;
+        let uploaded = match item {
+            Item::Cached { cache, .. } => self.storage.uploads.get_mut(&cache.id),
+            Item::Group { .. } => None,
+        }
+        .map(|upload| &mut upload.buffer_cache);
+        let trims = uploaded.is_some();
+        let buffers = uploaded.unwrap_or(&mut self.cache);
+
+        let reaches = texts
+            .iter()
+            .any(|text| text.reaches(buffers, transformation, &mut cut));
+
+        // As in `inks`.
+        if trims {
+            buffers.trim();
+        }
+
+        reaches
+    }
+
     pub fn render<'a>(
         &'a self,
         pipeline: &'a Pipeline,
@@ -563,6 +599,7 @@ fn prepare(
     layer_bounds: Rectangle,
     layer_transformation: Transformation,
     region: Option<Rectangle>,
+    rounded: Option<cryoglyph::RoundedBounds>,
 ) -> Result<(), cryoglyph::PrepareError> {
     // A text that draws in `region` is prepared as for the whole frame: the atlas leaves out
     // lines by their box, and a glyph can reach into the region from a line outside of it.
@@ -741,21 +778,22 @@ fn prepare(
                 transformation,
                 layer_transformation,
             );
+            let clip_bounds = crate::on_pixels(clip_bounds);
             let bounds = cryoglyph::TextBounds {
-                left: clip_bounds.x.round() as i32,
-                top: clip_bounds.y.round() as i32,
-                right: (clip_bounds.x + clip_bounds.width).round() as i32,
-                bottom: (clip_bounds.y + clip_bounds.height).round() as i32,
+                left: clip_bounds.x as i32,
+                top: clip_bounds.y as i32,
+                right: (clip_bounds.x + clip_bounds.width) as i32,
+                bottom: (clip_bounds.y + clip_bounds.height) as i32,
             };
 
             Some(cryoglyph::TextArea {
                 text: buffer.layout_runs(),
-                left: position.x,
-                top: position.y,
+                left: crate::on_grid(position.x),
+                top: crate::on_grid(position.y),
                 scale,
                 bounds,
                 default_color: to_color(color),
-                rounded: None,
+                rounded,
             })
         });
 

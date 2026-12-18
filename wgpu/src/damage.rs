@@ -15,7 +15,7 @@ const GROUP_EDGE: f32 = 2.0;
 #[derive(Debug)]
 pub struct Shot {
     bounds: Rectangle,
-    radius: Option<border::Radius>,
+    rounded: Option<(Rectangle, border::Radius)>,
     quads: quad::Batch,
     overlay_quads: quad::Batch,
     text: Vec<TextShot>,
@@ -169,7 +169,7 @@ impl Shot {
         let mut shot = Self {
             reach: None,
             bounds: layer.bounds,
-            radius: layer.bounds_radius,
+            rounded: layer.rounded,
             quads: layer.quads.clone(),
             overlay_quads: layer.overlay_quads.clone(),
             text,
@@ -327,7 +327,7 @@ pub fn diff(previous: &[Shot], current: &[Shot]) -> Vec<Rectangle> {
 
 /// Where one layer differs.
 pub fn layer(previous: &Shot, current: &Shot, damage: &mut Vec<Rectangle>) {
-    if previous.bounds != current.bounds || previous.radius != current.radius {
+    if previous.bounds != current.bounds || previous.rounded != current.rounded {
         damage.extend(
             [previous, current]
                 .into_iter()
