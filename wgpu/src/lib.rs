@@ -108,6 +108,8 @@ mod profile_tests;
 #[cfg(test)]
 mod quad_buffer_tests;
 #[cfg(test)]
+mod refused_tests;
+#[cfg(test)]
 mod text_clip_tests;
 #[cfg(test)]
 mod warm_tests;
@@ -4510,6 +4512,13 @@ impl core::Renderer for Renderer {
     }
 
     fn start_opacity(&mut self, _bounds: Rectangle, opacity: f32) {
+        // Without the pipeline that composites a group, it draws at full opacity: a missing
+        // fade is better than missing content.
+        let opacity = if opacity < 1.0 && self.engine.cached_draw_pipeline().is_none() {
+            1.0
+        } else {
+            opacity
+        };
         match self.groups.start(opacity) {
             graphics::opacity::Start::Pass => {}
             graphics::opacity::Start::Split => self.layers.split_in_place(),
@@ -4566,7 +4575,12 @@ impl core::Renderer for Renderer {
             bounds: bounds * self.layers.transformation(),
             intensity,
         };
-        match self.groups.start_stretch(stretch) {
+        let start = if self.engine.cached_draw_pipeline().is_some() {
+            self.groups.start_stretch(stretch)
+        } else {
+            self.groups.start(1.0)
+        };
+        match start {
             graphics::opacity::Start::Pass => {}
             graphics::opacity::Start::Split => self.layers.split_in_place(),
             graphics::opacity::Start::Composite => {
