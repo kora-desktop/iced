@@ -106,6 +106,26 @@ pub struct Surrounding {
     /// handles, magnifier and edit menu then work on it. `None` leaves selecting to the
     /// widget.
     pub layout: Option<TextLayout>,
+    /// What the input can undo and redo, for platforms with their own ways to ask for it (iOS):
+    /// they press [`Named::Undo`] and [`Named::Redo`].
+    ///
+    /// [`Named::Undo`]: crate::keyboard::key::Named::Undo
+    /// [`Named::Redo`]: crate::keyboard::key::Named::Redo
+    pub history: History,
+    /// Whether the input takes pasted pictures and files, for platforms whose own menu pastes
+    /// (iOS): each arrives as a [`FileDropped`].
+    ///
+    /// [`FileDropped`]: crate::window::Event::FileDropped
+    pub takes_files: bool,
+}
+
+/// Whether an input has edits to undo and to redo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct History {
+    /// Whether there is an edit to undo.
+    pub undo: bool,
+    /// Whether there is an undone edit to redo.
+    pub redo: bool,
 }
 
 /// Where an input draws the text of its [`Surrounding`].
@@ -432,7 +452,7 @@ impl InputMethod {
     ///     cursor: Rectangle::new(Point::ORIGIN, Size::UNIT),
     ///     purpose: Purpose::Normal,
     ///     preedit: Some(Preedit { content: "1".to_owned(), selection: None, text_size: None }),
-    ///     surrounding: Some(Surrounding { text: "Find".to_owned(), cursor: 4, anchor: 4, layout: None }),
+    ///     surrounding: Some(Surrounding { text: "Find".to_owned(), cursor: 4, anchor: 4, ..Default::default() }),
     /// };
     ///
     /// let open_2 = InputMethod::Enabled {
@@ -619,6 +639,8 @@ mod tests {
                 text: "a".to_owned(),
                 cursor: 1,
                 anchor: 1,
+                history: History::default(),
+                takes_files: false,
                 layout: Some(TextLayout {
                     area: rectangle(20.0, 300.0, 200.0, 80.0),
                     touch: rectangle(20.0, 300.0, 200.0, 80.0),

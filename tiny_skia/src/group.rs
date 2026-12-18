@@ -268,19 +268,19 @@ fn put(
 }
 
 /// A repeated picture, in its own pixels.
-struct Tiles {
+pub struct Tiles {
     area: Rectangle,
     step: Size,
     size: Size,
 }
 
-enum Sampler {
+pub enum Sampler {
     Aligned(i32, i32),
     Projected([f32; 16], Option<Tiles>, Option<Rectangle>),
 }
 
 impl Sampler {
-    fn sample(&self, source: &Source<'_>, x: usize, y: usize) -> [f32; 4] {
+    pub fn sample(&self, source: &Source<'_>, x: usize, y: usize) -> [f32; 4] {
         match self {
             Self::Aligned(left, top) => source.pixel(x as i32 - left, y as i32 - top),
             Self::Projected(m, tiles, outline) => source.projected(
@@ -294,14 +294,33 @@ impl Sampler {
     }
 }
 
-struct Source<'a> {
+pub struct Source<'a> {
     data: &'a [u8],
     stride: usize,
     width: i32,
     height: i32,
 }
 
-impl Source<'_> {
+impl<'a> Source<'a> {
+    pub fn new(pixmap: tiny_skia::PixmapRef<'a>) -> Self {
+        Self {
+            data: pixmap.data(),
+            stride: pixmap.width() as usize,
+            width: pixmap.width() as i32,
+            height: pixmap.height() as i32,
+        }
+    }
+
+    /// Copies `width` pixels from `(left, y)` to `skip` pixels into `row`, if it has them all.
+    pub fn copy(&self, row: &mut [u8], skip: usize, width: usize, left: i32, y: i32) -> bool {
+        if left < 0 || y < 0 || y >= self.height || left as usize + width > self.width as usize {
+            return false;
+        }
+        let from = (y as usize * self.stride + left as usize) * 4;
+        row[skip * 4..(skip + width) * 4].copy_from_slice(&self.data[from..from + width * 4]);
+        true
+    }
+
     /// The pixel at a place, clear outside the picture.
     fn pixel(&self, x: i32, y: i32) -> [f32; 4] {
         if x < 0 || y < 0 || x >= self.width || y >= self.height {
@@ -373,7 +392,7 @@ impl Source<'_> {
 }
 
 /// Premultiplied source over.
-fn over(target: &mut [u8], color: [f32; 4]) {
+pub fn over(target: &mut [u8], color: [f32; 4]) {
     let keep = 1.0 - color[3] / 255.0;
     for (out, value) in target.iter_mut().zip(color) {
         *out = crate::filter::round(value + f32::from(*out) * keep).min(255.0) as u8;

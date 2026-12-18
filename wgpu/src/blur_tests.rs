@@ -2,9 +2,11 @@
 //! `cargo test -p iced_wgpu -- --ignored blur_tests` on a machine with one, and
 //! with `WGPU_BACKEND=gl` for the GL backend.
 use crate::Renderer;
+use crate::blur::Halving;
 use crate::core::renderer::{Headless, Quad};
 use crate::core::{Color, Font, Pixels, Rectangle, Renderer as _, Size};
 use crate::graphics::Viewport;
+use crate::pass_tests;
 
 const WIDTH: u32 = 64;
 const HEIGHT: u32 = 32;
@@ -166,7 +168,11 @@ fn a_tint_under_two_blurred_surfaces_stays_under_them() {
 /// or not.
 fn wide_blur(downsample: bool) -> Vec<u8> {
     let mut renderer = renderer();
-    renderer.blur_downsample = downsample;
+    renderer.blur_halving = if downsample {
+        Halving::Fully
+    } else {
+        Halving::Never
+    };
     stripes(&mut renderer);
     renderer.draw_backdrop_blur(
         Rectangle::new([16.0, 4.0].into(), Size::new(32.0, 24.0)),
@@ -238,4 +244,153 @@ fn a_blur_inside_another_one_does_not_reach_its_own_content() {
     );
     assert_eq!(red(&pixels, 32, 16), 0);
     assert!(red(&pixels, 25, 16) > 250, "a blurred copy is beside it");
+}
+
+const PAGE: Size<u32> = Size::new(360, 640);
+
+fn bar(renderer: &mut Renderer, bounds: Rectangle, radius: f32, fade: (u8, f32, f32)) {
+    let corners = [bounds.height.min(bounds.width) / 2.0; 4];
+    renderer.draw_backdrop_blur_with_fade(bounds, radius, corners, fade.0, fade.1, fade.2, 1.4);
+    renderer.start_post_blur_layer(bounds);
+    renderer.fill_quad(
+        Quad {
+            bounds: bounds.shrink(6.0),
+            ..Quad::default()
+        },
+        Color::from_rgba(1.0, 1.0, 1.0, 0.5),
+    );
+    renderer.end_post_blur_layer();
+}
+
+/// A page of colored rows, scrolled by `offset`, under the glass of `bars`.
+fn glass(renderer: &mut Renderer, offset: f32, bars: &[(Rectangle, f32, (u8, f32, f32))]) {
+    let screen = Rectangle::with_size(Size::new(PAGE.width as f32, PAGE.height as f32));
+    renderer.fill_quad(
+        Quad {
+            bounds: screen,
+            ..Quad::default()
+        },
+        Color::WHITE,
+    );
+    for row in 0..60 {
+        let y = row as f32 * 13.0 - offset;
+        let hue = (row * 37 % 100) as f32 / 100.0;
+        renderer.fill_quad(
+            Quad {
+                bounds: Rectangle::new([hue * 90.0, y].into(), Size::new(200.0, 9.0)),
+                ..Quad::default()
+            },
+            Color::from_rgb(hue, 1.0 - hue, 0.3),
+        );
+    }
+    for (bounds, radius, fade) in bars {
+        bar(renderer, *bounds, *radius, *fade);
+    }
+}
+
+/// Glass drawn in place, only where it is, holds the same pixels as the whole window copied for
+/// each, whatever the blurs share, and takes fewer passes.
+#[test]
+#[ignore = "draws on a GPU"]
+fn glass_drawn_in_place_matches_the_window_copied_for_each() {
+    let rect = |x: f32, y: f32, width: f32, height: f32| {
+        Rectangle::new([x, y].into(), Size::new(width, height))
+    };
+    let (even, faded) = ((0, 1.0, 0.0), (1, 0.0, 1.0));
+    let header = (rect(0.0, 0.0, 360.0, 60.0), 12.0, faded);
+    let tabs = (rect(40.0, 560.0, 280.0, 56.0), 12.0, even);
+    let scenes: [(&str, Vec<_>, u32); 7] = [
+        ("a header", vec![header], 10),
+        // Apart: they share their passes.
+        ("a header and tabs", vec![header, tabs], 11),
+        // The second reads what the first draws.
+        (
+            "two buttons side by side",
+            vec![
+                (rect(10.0, 300.0, 44.0, 44.0), 12.0, even),
+                (rect(60.0, 300.0, 44.0, 44.0), 12.0, even),
+            ],
+            17,
+        ),
+        (
+            "glass on glass",
+            vec![tabs, (rect(60.0, 570.0, 60.0, 30.0), 12.0, even), header],
+            19,
+        ),
+        (
+            "blurred more and less",
+            vec![header, (rect(0.0, 500.0, 360.0, 140.0), 40.0, even)],
+            19,
+        ),
+        // Too little to halve, which needs passes of its own.
+        ("a small blur", vec![(header.0, 3.0, faded), tabs], 19),
+        (
+            "past the window's edges",
+            vec![
+                (rect(-30.0, -20.0, 100.0, 60.0), 12.0, even),
+                (rect(300.0, 600.0, 100.0, 60.0), 12.0, even),
+                (rect(0.0, 700.0, 100.0, 60.0), 12.0, even),
+            ],
+            11,
+        ),
+    ];
+
+    let mut counts = Vec::new();
+    let mut within = true;
+    for halving in [Halving::Fully, Halving::Once, Halving::Never] {
+        for scale in [1.0, 2.0, 3.0] {
+            let viewport = Viewport::with_physical_size(
+                Size::new(
+                    (PAGE.width as f32 * scale) as u32,
+                    (PAGE.height as f32 * scale) as u32,
+                ),
+                scale,
+            );
+            for (name, bars, passes) in &scenes {
+                let mut place = renderer();
+                let mut apart = renderer();
+                let mut full = renderer();
+                place.blur_halving = halving;
+                apart.blur_halving = halving;
+                full.blur_halving = Halving::Never;
+                for offset in [0.0, 3.5, 120.0] {
+                    let drawn = |renderer: &mut Renderer, usage| {
+                        renderer.reset(Rectangle::with_size(viewport.logical_size()));
+                        glass(renderer, offset, bars);
+                        renderer.screenshot_from(&viewport, Color::WHITE, usage)
+                    };
+                    let off =
+                        |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max();
+                    let _ = pass_tests::take();
+                    let pixels = drawn(&mut place, wgpu::TextureUsages::COPY_SRC);
+                    let taken = pass_tests::take();
+                    let expected = drawn(&mut apart, wgpu::TextureUsages::empty());
+                    let before = pass_tests::take();
+                    assert_eq!(
+                        off(&pixels, &expected),
+                        Some(0),
+                        "{name} at {scale}, scrolled {offset}, halved {halving:?}"
+                    );
+                    if halving != Halving::Never {
+                        let fine = drawn(&mut full, wgpu::TextureUsages::COPY_SRC);
+                        let off = off(&pixels, &fine).unwrap_or_default();
+                        eprintln!(
+                            "HALVED {halving:?} {name} at {scale}, scrolled {offset}: off by {off}"
+                        );
+                        // Halved once, the eye cannot tell.
+                        assert!(
+                            halving == Halving::Fully || off <= 3,
+                            "{name} at {scale} is off by {off}"
+                        );
+                    }
+                    if scale == 2.0 && offset == 0.0 {
+                        eprintln!("PASSES halved {halving:?} {name}: {taken}, before {before}");
+                        counts.push((*name, taken, before));
+                        within &= halving != Halving::Fully || taken <= *passes;
+                    }
+                }
+            }
+        }
+    }
+    assert!(within, "passes now and before: {counts:?}");
 }

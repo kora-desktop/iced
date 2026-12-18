@@ -486,6 +486,7 @@ async fn open(
     }
 
     required_features |= crate::pipeline_cache::feature(adapter);
+    required_features |= crate::profile::features(adapter);
 
     let mut errors = Vec::new();
 
@@ -513,7 +514,7 @@ async fn open(
                 ]
                 .map(|filter| device.push_error_scope(filter));
 
-                crate::pipeline_cache::open(adapter, &device);
+                crate::pipeline_cache::open(adapter, &device).await;
 
                 let engine = crate::debug::trace::with("iced_wgpu engine", || {
                     Engine::new(adapter, device, queue, format, antialiasing, shell)

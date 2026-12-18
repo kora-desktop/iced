@@ -892,7 +892,9 @@ fn render<'a>(
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: crate::profile::pass("iced_wgpu.triangle.render_pass", target)
+                    .as_ref()
+                    .map(crate::profile::Writes::get),
                 occlusion_query_set: None,
                 multiview_mask: None,
             })
@@ -1211,6 +1213,7 @@ impl Prepared<'_> {
             }
             bound = Some((is_solid, draw.uniforms));
 
+            crate::profile::draw_call();
             render_pass.draw_indexed(draw.indices.clone(), 0, 0..1);
         }
     }
@@ -1219,7 +1222,7 @@ impl Prepared<'_> {
 fn fragment_target(texture_format: wgpu::TextureFormat) -> wgpu::ColorTargetState {
     wgpu::ColorTargetState {
         format: texture_format,
-        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+        blend: Some(crate::blend::OVER),
         write_mask: wgpu::ColorWrites::ALL,
     }
 }
@@ -1363,36 +1366,39 @@ mod solid {
             let shader =
                 crate::shader::TRIANGLE_SOLID.create(device, "iced_wgpu.triangle.solid.shader");
 
-            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("iced_wgpu::triangle::solid pipeline"),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("solid_vs_main"),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<mesh::SolidVertex2D>() as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array!(
-                            // Position
-                            0 => Float32x2,
-                            // Color
-                            1 => Float32x4,
-                        ),
-                    })],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+            let pipeline = crate::profile::render_pipeline(
+                device,
+                &wgpu::RenderPipelineDescriptor {
+                    label: Some("iced_wgpu::triangle::solid pipeline"),
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("solid_vs_main"),
+                        buffers: &[Some(wgpu::VertexBufferLayout {
+                            array_stride: std::mem::size_of::<mesh::SolidVertex2D>() as u64,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &wgpu::vertex_attr_array!(
+                                // Position
+                                0 => Float32x2,
+                                // Color
+                                1 => Float32x4,
+                            ),
+                        })],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some("solid_fs_main"),
+                        targets: &[Some(triangle::fragment_target(format))],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    }),
+                    primitive: triangle::primitive_state(),
+                    depth_stencil: None,
+                    multisample: triangle::multisample_state(antialiasing),
+                    multiview_mask: None,
+                    cache: crate::pipeline_cache::get(device).as_ref(),
                 },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("solid_fs_main"),
-                    targets: &[Some(triangle::fragment_target(format))],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                primitive: triangle::primitive_state(),
-                depth_stencil: None,
-                multisample: triangle::multisample_state(antialiasing),
-                multiview_mask: None,
-                cache: crate::pipeline_cache::get(device).as_ref(),
-            });
+            );
 
             Self {
                 pipeline,
@@ -1517,48 +1523,51 @@ mod gradient {
             let shader = crate::shader::TRIANGLE_GRADIENT
                 .create(device, "iced_wgpu.triangle.gradient.shader");
 
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("iced_wgpu.triangle.gradient.pipeline"),
-                layout: Some(&self.layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("gradient_vs_main"),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<mesh::GradientVertex2D>() as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array!(
-                            // Position
-                            0 => Float32x2,
-                            // Colors 1-2
-                            1 => Uint32x4,
-                            // Colors 3-4
-                            2 => Uint32x4,
-                            // Colors 5-6
-                            3 => Uint32x4,
-                            // Colors 7-8
-                            4 => Uint32x4,
-                            // Offsets
-                            5 => Uint32x4,
-                            // Direction
-                            6 => Float32x4,
-                            // Gradient type
-                            7 => Uint32
-                        ),
-                    })],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+            crate::profile::render_pipeline(
+                device,
+                &wgpu::RenderPipelineDescriptor {
+                    label: Some("iced_wgpu.triangle.gradient.pipeline"),
+                    layout: Some(&self.layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("gradient_vs_main"),
+                        buffers: &[Some(wgpu::VertexBufferLayout {
+                            array_stride: std::mem::size_of::<mesh::GradientVertex2D>() as u64,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &wgpu::vertex_attr_array!(
+                                // Position
+                                0 => Float32x2,
+                                // Colors 1-2
+                                1 => Uint32x4,
+                                // Colors 3-4
+                                2 => Uint32x4,
+                                // Colors 5-6
+                                3 => Uint32x4,
+                                // Colors 7-8
+                                4 => Uint32x4,
+                                // Offsets
+                                5 => Uint32x4,
+                                // Direction
+                                6 => Float32x4,
+                                // Gradient type
+                                7 => Uint32
+                            ),
+                        })],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some("gradient_fs_main"),
+                        targets: &[Some(triangle::fragment_target(format))],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    }),
+                    primitive: triangle::primitive_state(),
+                    depth_stencil: None,
+                    multisample: triangle::multisample_state(antialiasing),
+                    multiview_mask: None,
+                    cache: crate::pipeline_cache::get(device).as_ref(),
                 },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("gradient_fs_main"),
-                    targets: &[Some(triangle::fragment_target(format))],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                primitive: triangle::primitive_state(),
-                depth_stencil: None,
-                multisample: triangle::multisample_state(antialiasing),
-                multiview_mask: None,
-                cache: crate::pipeline_cache::get(device).as_ref(),
-            })
+            )
         }
     }
 }

@@ -13,7 +13,12 @@ use crate::graphics::Viewport;
 #[cfg(feature = "geometry")]
 mod canvas;
 mod cases;
+#[cfg(feature = "css")]
+mod css_glass;
 mod easing;
+mod glass;
+#[cfg(feature = "geometry")]
+mod meshes;
 #[cfg(all(feature = "image", feature = "svg"))]
 mod pictures;
 mod random;
@@ -594,4 +599,21 @@ fn a_faded_group_that_changes_or_is_reached_is_drawn_whole() {
         assert_eq!(regions[step], None, "step {step}: {regions:?}");
     }
     assert!(partial(&regions[6]), "{regions:?}");
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn a_layer_for_over_a_blur_is_drawn_on_a_frame_without_one() {
+    let mut renderer = renderer();
+    let viewport = viewport(1.0);
+    let bar = Rectangle::new([100.0, 100.0].into(), Size::new(80.0, 40.0));
+    renderer.reset(screen());
+    renderer.with_post_blur_layer(bar, |renderer| {
+        quad(renderer, bar, 0.0, Color::from_rgb(1.0, 0.0, 0.0));
+    });
+
+    let pixels = renderer.screenshot(&viewport, Color::WHITE);
+    let middle = ((120 * WIDTH + 140) * 4) as usize;
+
+    assert_eq!(&pixels[middle..middle + 4], &[255, 0, 0, 255]);
 }
