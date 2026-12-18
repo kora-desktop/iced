@@ -31,6 +31,7 @@ pub mod layout;
 pub mod mouse;
 pub mod overlay;
 pub mod padding;
+pub mod profile;
 pub mod renderer;
 pub mod special_action;
 pub mod surface_visibility;

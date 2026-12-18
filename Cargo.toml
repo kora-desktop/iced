@@ -49,6 +49,8 @@ debug = ["iced_winit/debug", "dep:iced_devtools"]
 time-travel = ["debug", "iced_devtools/time-travel"]
 # Per-frame sections in the system trace (Instruments on iOS, Perfetto on Android), for profiling builds
 frame-trace = ["iced_debug/frame-trace", "iced_winit/frame-trace"]
+# Per-element GPU and CPU time and per-frame counters, for profiling builds (see `iced_graphics::profile`)
+profile = ["iced_renderer/profile", "iced_core/profile"]
 # Enables hot reloading (very experimental!)
 hot = ["debug", "iced_debug/hot"]
 # Enables the tester developer tool for recording and playing tests (press F12)

@@ -29,6 +29,7 @@ pub mod gradient_fade;
 pub mod health;
 pub mod layer;
 pub mod primitive;
+pub mod profile;
 pub mod settings;
 pub mod window;
 
@@ -102,6 +103,8 @@ mod mesh_tests;
 mod opacity_tests;
 #[cfg(test)]
 mod pass_tests;
+#[cfg(all(test, feature = "profile"))]
+mod profile_tests;
 #[cfg(test)]
 mod quad_buffer_tests;
 #[cfg(test)]
@@ -141,6 +144,9 @@ use crate::graphics::{Shell, Viewport};
 /// [`iced`]: https://github.com/iced-rs/iced
 pub struct Renderer {
     engine: Engine,
+    /// The labels pushed and not popped yet, for the frame profiler.
+    #[cfg(feature = "profile")]
+    labels: Vec<core::profile::Label>,
 
     default_font: Font,
     default_text_size: Pixels,
@@ -334,6 +340,8 @@ fn stored(color: graphics::color::Packed) -> graphics::color::Packed {
 impl Renderer {
     pub fn new(engine: Engine, default_font: Font, default_text_size: Pixels) -> Self {
         Self {
+            #[cfg(feature = "profile")]
+            labels: Vec::new(),
             default_font,
             default_text_size,
             layers: layer::Stack::new(),
@@ -410,6 +418,15 @@ impl Renderer {
     }
 
     /// The errors and loss of this renderer's device.
+    /// Gives the layer just started the innermost label, for the frame profiler.
+    #[inline]
+    fn label_layer(&mut self) {
+        #[cfg(feature = "profile")]
+        if let Some(label) = self.labels.last().copied() {
+            self.layers.current_mut().0.label = Some(label);
+        }
+    }
+
     pub fn health(&self) -> &std::sync::Arc<Health> {
         self.engine.health()
     }
@@ -499,6 +516,7 @@ impl Renderer {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("iced_wgpu encoder"),
                 });
+        profile::begin(&self.engine.device, &self.engine.queue);
 
         let keep = self.keep.take();
         if keep == Some(damage::Target::Window) {
@@ -521,6 +539,8 @@ impl Renderer {
             }
             self.region = None;
             self.trim_frame();
+            profile::damaged(0);
+            profile::end(&mut encoder);
             return encoder;
         }
 
@@ -538,6 +558,11 @@ impl Renderer {
             (Some(texture), Some(view)) => (view, Some(texture)),
             _ => (target, target_texture),
         };
+        profile::target(target_texture);
+        profile::damaged(self.region.map_or_else(
+            || u64::from(viewport.physical_width()) * u64::from(viewport.physical_height()),
+            |region| (region.width.max(0.0) * region.height.max(0.0)) as u64,
+        ));
 
         // Platform-specific blur handling:
         // - Native: render to swapchain, copy from swapchain, blur (COPY_SRC supported)
@@ -590,6 +615,7 @@ impl Renderer {
         }
         self.region = None;
         self.trim_frame();
+        profile::end(&mut encoder);
 
         encoder
     }
@@ -1898,7 +1924,7 @@ impl Renderer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: crate::profile::pass("iced_wgpu render pass", frame),
                 occlusion_query_set: None,
                 multiview_mask: None,
             }),
@@ -1951,7 +1977,10 @@ impl Renderer {
                                 },
                             })],
                             depth_stencil_attachment: None,
-                            timestamp_writes: None,
+                            timestamp_writes: crate::profile::pass(
+                                "iced_wgpu render pass",
+                                &current,
+                            ),
                             occlusion_query_set: None,
                             multiview_mask: None,
                         }));
@@ -2176,8 +2205,23 @@ impl Renderer {
                 continue;
             };
             let scissor_rect = groups.clip(scissor_rect);
+            profile::layer_label(layer.label());
+            profile::layer(layer.label(), layer.primitive_count());
+            profile::count(|counters| {
+                let (solids, gradients) = layer.quads.counts();
+                let (over_solids, over_gradients) = layer.overlay_quads.counts();
+                counters.quads += (solids + over_solids) as u32;
+                counters.gradients += (gradients + over_gradients) as u32;
+                counters.meshes += layer.triangles.len() as u32;
+                counters.images += layer.images.len() as u32;
+                counters.text += layer.text.len() as u32;
+                counters.shaders += layer.primitives.len() as u32;
+            });
             // Drawn again in parts, the layer is drawn into each part it reaches.
-            let scissors: Vec<Rectangle<u32>> = if self.region.is_some() {
+            let scissors: Vec<Rectangle<u32>> = if profile::skips(layer.label()) {
+                // Left out to measure what it costs.
+                Vec::new()
+            } else if self.region.is_some() {
                 let reach = self.reach.get(layer_index).copied().flatten();
                 self.parts
                     .iter()
@@ -2194,6 +2238,7 @@ impl Renderer {
 
             if !layer.quads.is_empty() {
                 let render_span = debug::render(debug::Primitive::Quad);
+                profile::segment(&mut render_pass, layer.label(), profile::Kind::Quads);
                 for scissor_rect in &scissors {
                     self.quad.render(
                         &self.engine.quad_pipeline,
@@ -2209,6 +2254,9 @@ impl Renderer {
                 quad_layer += 1;
             }
 
+            if !layer.triangles.is_empty() {
+                profile::segment(&mut render_pass, layer.label(), profile::Kind::Meshes);
+            }
             if !layer.triangles.is_empty()
                 && let Some(layers) = self.triangle.render_in_pass(
                     &self.engine.triangle_pipeline,
@@ -2249,7 +2297,7 @@ impl Renderer {
                             },
                         })],
                         depth_stencil_attachment: None,
-                        timestamp_writes: None,
+                        timestamp_writes: crate::profile::pass("iced_wgpu render pass", &current),
                         occlusion_query_set: None,
                         multiview_mask: None,
                     }));
@@ -2257,6 +2305,7 @@ impl Renderer {
 
             if !layer.primitives.is_empty() {
                 let render_span = debug::render(debug::Primitive::Shader);
+                profile::segment(&mut render_pass, layer.label(), profile::Kind::Shaders);
 
                 let primitive_storage = self
                     .engine
@@ -2340,7 +2389,10 @@ impl Renderer {
                                 },
                             })],
                             depth_stencil_attachment: None,
-                            timestamp_writes: None,
+                            timestamp_writes: crate::profile::pass(
+                                "iced_wgpu render pass",
+                                &current,
+                            ),
                             occlusion_query_set: None,
                             multiview_mask: None,
                         }));
@@ -2352,6 +2404,7 @@ impl Renderer {
             #[cfg(any(feature = "svg", feature = "image"))]
             if !layer.images.is_empty() {
                 let render_span = debug::render(debug::Primitive::Image);
+                profile::segment(&mut render_pass, layer.label(), profile::Kind::Images);
                 for scissor_rect in &scissors {
                     self.image.render(
                         &self.engine.image_pipeline,
@@ -2367,6 +2420,7 @@ impl Renderer {
 
             if !layer.text.is_empty() {
                 let render_span = debug::render(debug::Primitive::Text);
+                profile::segment(&mut render_pass, layer.label(), profile::Kind::Text);
                 let mut drawn = layer
                     .text
                     .iter()
@@ -2390,6 +2444,7 @@ impl Renderer {
             // render after the glyphs so they are not occluded by them.
             if !layer.overlay_quads.is_empty() {
                 let render_span = debug::render(debug::Primitive::Quad);
+                profile::segment(&mut render_pass, layer.label(), profile::Kind::Quads);
                 for scissor_rect in &scissors {
                     self.overlay_quad.render(
                         &self.engine.quad_pipeline,
@@ -2994,7 +3049,7 @@ impl Renderer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: crate::profile::pass("iced_wgpu post-blur render pass", frame),
                 occlusion_query_set: None,
                 multiview_mask: None,
             }));
@@ -3177,7 +3232,10 @@ impl Renderer {
                             },
                         })],
                         depth_stencil_attachment: None,
-                        timestamp_writes: None,
+                        timestamp_writes: crate::profile::pass(
+                            "iced_wgpu post-blur render pass",
+                            &target,
+                        ),
                         occlusion_query_set: None,
                         multiview_mask: None,
                     },
@@ -3275,7 +3333,10 @@ impl Renderer {
                                 },
                             })],
                             depth_stencil_attachment: None,
-                            timestamp_writes: None,
+                            timestamp_writes: crate::profile::pass(
+                                "iced_wgpu post-blur render pass",
+                                &target,
+                            ),
                             occlusion_query_set: None,
                             multiview_mask: None,
                         },
@@ -3402,7 +3463,10 @@ impl Renderer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: crate::profile::pass(
+                    "iced_wgpu.gradient_fade.clear_pass",
+                    offscreen_view,
+                ),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -3426,7 +3490,10 @@ impl Renderer {
                         },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: crate::profile::pass(
+                        "iced_wgpu.gradient_fade.layer_render_pass",
+                        offscreen_view,
+                    ),
                     occlusion_query_set: None,
                     multiview_mask: None,
                 }));
@@ -3664,7 +3731,10 @@ impl Renderer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: crate::profile::pass(
+                    "iced_wgpu.cached_scale.clear_pass",
+                    offscreen_view,
+                ),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -3689,7 +3759,10 @@ impl Renderer {
                         },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: crate::profile::pass(
+                        "iced_wgpu.cached_scale.layer_render_pass",
+                        offscreen_view,
+                    ),
                     occlusion_query_set: None,
                     multiview_mask: None,
                 }));
@@ -4230,6 +4303,17 @@ fn rounded_clip(layer: &Layer, scale_factor: f32) -> quad::Clip {
 impl core::Renderer for Renderer {
     fn start_layer(&mut self, bounds: Rectangle) {
         self.layers.push_clip(bounds);
+        self.label_layer();
+    }
+
+    #[cfg(feature = "profile")]
+    fn push_label(&mut self, label: core::profile::Label) {
+        self.labels.push(label);
+    }
+
+    #[cfg(feature = "profile")]
+    fn pop_label(&mut self) {
+        let _ = self.labels.pop();
     }
 
     fn start_layer_rounded(&mut self, bounds: Rectangle, radius: crate::core::border::Radius) {
@@ -4241,6 +4325,7 @@ impl core::Renderer for Renderer {
             bounds
         };
         self.layers.push_clip_rounded(bounds, radius);
+        self.label_layer();
     }
 
     fn end_layer(&mut self) {
@@ -4349,6 +4434,8 @@ impl core::Renderer for Renderer {
 
     fn reset(&mut self, new_bounds: Rectangle) {
         self.layers.reset(new_bounds);
+        #[cfg(feature = "profile")]
+        self.labels.clear();
         self.groups.clear();
         self.gradient_fade.clear();
         self.cached_scale_state.clear();
@@ -5078,7 +5165,7 @@ impl renderer::Headless for Renderer {
                     {
                         features |= wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
                     }
-                    features
+                    features | profile::features(&adapter)
                 },
                 required_limits: wgpu::Limits {
                     max_bind_groups: window::compositor::bind_groups(&adapter.limits()),

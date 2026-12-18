@@ -2992,6 +2992,7 @@ dependencies = [
  "smithay-client-toolkit",
  "thiserror 2.0.19",
  "tiny-xlib",
+ "tracing",
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",

@@ -26,6 +26,8 @@ web-colors = ["iced_graphics/web-colors"]
 css = ["iced_graphics/css"]
 webgl = ["wgpu/webgl"]
 strict-assertions = []
+# GPU time per pass and per labelled layer, and per-frame counters (see `profile`).
+profile = ["iced_graphics/profile", "dep:tracing"]
 x11 = [
     "dep:as-raw-xcb-connection",
     "dep:raw-window-handle",
@@ -58,6 +60,9 @@ log.workspace = true
 rustc-hash.workspace = true
 thiserror.workspace = true
 wgpu.workspace = true
+
+tracing.workspace = true
+tracing.optional = true
 
 lyon.workspace = true
 lyon.optional = true
