@@ -151,37 +151,37 @@ impl Engine {
         }
     }
 
-    pub(crate) fn gradient_fade_pipeline(&self) -> &gradient_fade::Pipeline {
+    pub(crate) fn gradient_fade_pipeline(&self) -> Option<&gradient_fade::Pipeline> {
         pipeline_cache::used(pipeline_cache::GRADIENT_FADE);
         self.lazy.gradient_fade(&self.device, self.format)
     }
 
-    pub(crate) fn cached_scale_pipeline(&self) -> &cached_scale::Pipeline {
+    pub(crate) fn cached_scale_pipeline(&self) -> Option<&cached_scale::Pipeline> {
         pipeline_cache::used(pipeline_cache::CACHED_SCALE);
         self.lazy.cached_scale(&self.device, self.format)
     }
 
-    pub(crate) fn cached_draw_pipeline(&self) -> &cached_draw::Pipeline {
+    pub(crate) fn cached_draw_pipeline(&self) -> Option<&cached_draw::Pipeline> {
         pipeline_cache::used(pipeline_cache::CACHED_DRAW);
         self.lazy.cached_draw(&self.device, self.format)
     }
 
-    pub(crate) fn filter_pipeline(&self) -> &filter::Pipeline {
+    pub(crate) fn filter_pipeline(&self) -> Option<&filter::Pipeline> {
         pipeline_cache::used(pipeline_cache::FILTER);
         self.lazy.filter(&self.device, self.format)
     }
 
-    pub(crate) fn group_pipeline(&self) -> &group::Pipeline {
+    pub(crate) fn group_pipeline(&self) -> Option<&group::Pipeline> {
         pipeline_cache::used(pipeline_cache::GROUP);
         self.lazy.group(&self.device, self.format)
     }
 
-    pub(crate) fn glass_pipeline(&self) -> &glass::Pipeline {
+    pub(crate) fn glass_pipeline(&self) -> Option<&glass::Pipeline> {
         pipeline_cache::used(pipeline_cache::GLASS);
         self.lazy.glass(&self.device, self.format)
     }
 
-    pub(crate) fn blur_pipeline(&self) -> &blur::Pipeline {
+    pub(crate) fn blur_pipeline(&self) -> Option<&blur::Pipeline> {
         pipeline_cache::used(pipeline_cache::BLUR);
         self.lazy.blur(&self.device, self.format)
     }
@@ -335,13 +335,13 @@ impl Engine {
 /// phone's GL driver every pipeline costs milliseconds at start-up.
 #[derive(Default)]
 struct Lazy {
-    gradient_fade: OnceLock<gradient_fade::Pipeline>,
-    cached_scale: OnceLock<cached_scale::Pipeline>,
-    cached_draw: OnceLock<cached_draw::Pipeline>,
-    blur: OnceLock<blur::Pipeline>,
-    filter: OnceLock<filter::Pipeline>,
-    group: OnceLock<group::Pipeline>,
-    glass: OnceLock<glass::Pipeline>,
+    gradient_fade: OnceLock<Option<gradient_fade::Pipeline>>,
+    cached_scale: OnceLock<Option<cached_scale::Pipeline>>,
+    cached_draw: OnceLock<Option<cached_draw::Pipeline>>,
+    blur: OnceLock<Option<blur::Pipeline>>,
+    filter: OnceLock<Option<filter::Pipeline>>,
+    group: OnceLock<Option<group::Pipeline>>,
+    glass: OnceLock<Option<glass::Pipeline>>,
 }
 
 impl Lazy {
@@ -349,7 +349,7 @@ impl Lazy {
         &self,
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
-    ) -> &gradient_fade::Pipeline {
+    ) -> Option<&gradient_fade::Pipeline> {
         build(
             &self.gradient_fade,
             "gradient fade pipeline",
@@ -362,7 +362,7 @@ impl Lazy {
         &self,
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
-    ) -> &cached_scale::Pipeline {
+    ) -> Option<&cached_scale::Pipeline> {
         build(&self.cached_scale, "cached scale pipeline", device, || {
             cached_scale::Pipeline::new(device, format)
         })
@@ -372,31 +372,43 @@ impl Lazy {
         &self,
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
-    ) -> &cached_draw::Pipeline {
+    ) -> Option<&cached_draw::Pipeline> {
         build(&self.cached_draw, "cached draw pipeline", device, || {
             cached_draw::Pipeline::new(device, format)
         })
     }
 
-    fn blur(&self, device: &wgpu::Device, format: wgpu::TextureFormat) -> &blur::Pipeline {
+    fn blur(&self, device: &wgpu::Device, format: wgpu::TextureFormat) -> Option<&blur::Pipeline> {
         build(&self.blur, "blur pipeline", device, || {
             blur::Pipeline::new(device, format)
         })
     }
 
-    fn filter(&self, device: &wgpu::Device, format: wgpu::TextureFormat) -> &filter::Pipeline {
+    fn filter(
+        &self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> Option<&filter::Pipeline> {
         build(&self.filter, "filter pipeline", device, || {
             filter::Pipeline::new(device, format)
         })
     }
 
-    fn group(&self, device: &wgpu::Device, format: wgpu::TextureFormat) -> &group::Pipeline {
+    fn group(
+        &self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> Option<&group::Pipeline> {
         build(&self.group, "group pipeline", device, || {
             group::Pipeline::new(device, format)
         })
     }
 
-    fn glass(&self, device: &wgpu::Device, format: wgpu::TextureFormat) -> &glass::Pipeline {
+    fn glass(
+        &self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> Option<&glass::Pipeline> {
         build(&self.glass, "glass pipeline", device, || {
             glass::Pipeline::new(device, format)
         })
@@ -448,16 +460,90 @@ impl Lazy {
 }
 
 fn build<'a, T>(
-    pipeline: &'a OnceLock<T>,
+    pipeline: &'a OnceLock<Option<T>>,
     name: &str,
     device: &wgpu::Device,
     new: impl FnOnce() -> T,
-) -> &'a T {
-    pipeline.get_or_init(|| {
-        let pipeline = trace::with(name, new);
-        pipeline_cache::built(device);
-        pipeline
-    })
+) -> Option<&'a T> {
+    pipeline
+        .get_or_init(|| {
+            let pipeline = trace::with(name, || refusable(device, name, new));
+            pipeline_cache::built(device);
+            pipeline
+        })
+        .as_ref()
+}
+
+/// Builds a pipeline after start-up under error scopes of its own. One the driver refuses is
+/// `None`, so its feature draws without it: drawing with it would void every frame's commands.
+pub(crate) fn refusable<T>(
+    device: &wgpu::Device,
+    name: &str,
+    new: impl FnOnce() -> T,
+) -> Option<T> {
+    // WebGPU reports the error later; the device's uncaptured error handler logs it.
+    if device.adapter_info().backend == wgpu::Backend::BrowserWebGpu {
+        return Some(new());
+    }
+
+    let scopes = [wgpu::ErrorFilter::Validation, wgpu::ErrorFilter::Internal]
+        .map(|filter| device.push_error_scope(filter));
+    let pipeline = new();
+    #[cfg(test)]
+    refuse::provoke(device, name);
+
+    let mut refused = None;
+    for scope in scopes.into_iter().rev() {
+        if let Some(error) = ready(scope.pop()) {
+            refused = refused.or(Some(error));
+        }
+    }
+
+    match refused {
+        None => Some(pipeline),
+        Some(error) => {
+            log::error!("the GPU refused the {name}, drawing without it: {error}");
+            None
+        }
+    }
+}
+
+/// The output of a future that is ready at once, as popping an error scope is on every
+/// backend but WebGPU.
+fn ready<T>(future: impl std::future::Future<Output = Option<T>>) -> Option<T> {
+    let mut future = std::pin::pin!(future);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    match future.as_mut().poll(&mut context) {
+        std::task::Poll::Ready(output) => output,
+        std::task::Poll::Pending => None,
+    }
+}
+
+/// Makes the driver refuse one named pipeline on this thread, through a real error in its
+/// scope.
+#[cfg(test)]
+pub(crate) mod refuse {
+    use std::cell::Cell;
+
+    thread_local! {
+        static NAME: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+
+    pub(crate) fn set(name: Option<&'static str>) {
+        NAME.set(name);
+    }
+
+    pub(super) fn provoke(device: &wgpu::Device, name: &str) {
+        if NAME.get() == Some(name) {
+            // Mapped at creation, a size that is not a multiple of four is invalid.
+            let _ = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("iced_wgpu refused on purpose"),
+                size: 3,
+                usage: wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: true,
+            });
+        }
+    }
 }
 
 /// Runs `a` and `b` at once on Android, where wgpu compiles each pipeline on a GL context of

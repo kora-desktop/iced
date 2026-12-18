@@ -303,9 +303,9 @@ pub struct Pipeline {
     solid: solid::Pipeline,
     /// Built when a gradient is first drawn: its shader is the costliest to compile, and most
     /// first frames have none.
-    gradient: Arc<OnceLock<gradient::Pipeline>>,
-    css_gradient: css::Only<Arc<OnceLock<gradient::Pipeline>>>,
-    panel: css::Only<Arc<OnceLock<panel::Pipeline>>>,
+    gradient: Arc<OnceLock<Option<gradient::Pipeline>>>,
+    css_gradient: css::Only<Arc<OnceLock<Option<gradient::Pipeline>>>>,
+    panel: css::Only<Arc<OnceLock<Option<panel::Pipeline>>>>,
     constant_layout: wgpu::BindGroupLayout,
     device: wgpu::Device,
     format: wgpu::TextureFormat,
@@ -501,8 +501,10 @@ impl State {
                         solid_offset += count;
                     }
                     Kind::Gradient => {
-                        if let Some(gradients) = &shared.gradient {
-                            pipeline.gradient().render(
+                        if let Some(gradients) = &shared.gradient
+                            && let Some(pipeline) = pipeline.gradient()
+                        {
+                            pipeline.render(
                                 render_pass,
                                 constants,
                                 gradients,
@@ -621,7 +623,11 @@ impl Pipeline {
 
         Self {
             solid,
-            gradient: Arc::new(gradient.map(OnceLock::from).unwrap_or_default()),
+            gradient: Arc::new(
+                gradient
+                    .map(|gradient| OnceLock::from(Some(gradient)))
+                    .unwrap_or_default(),
+            ),
             css_gradient: css::Only::default(),
             panel: css::Only::default(),
             constant_layout,
@@ -630,45 +636,58 @@ impl Pipeline {
         }
     }
 
-    pub(crate) fn gradient(&self) -> &gradient::Pipeline {
+    pub(crate) fn gradient(&self) -> Option<&gradient::Pipeline> {
         crate::pipeline_cache::used(crate::pipeline_cache::QUAD_GRADIENT);
-        self.gradient.get_or_init(|| {
-            let pipeline = crate::debug::trace::with("quad gradient pipeline", || {
-                gradient::Pipeline::new(
-                    &self.device,
-                    self.format,
-                    &self.constant_layout,
-                    crate::shader::QUAD_GRADIENT,
-                )
-            });
-            crate::pipeline_cache::built(&self.device);
-            pipeline
-        })
+        self.gradient
+            .get_or_init(|| {
+                let name = "quad gradient pipeline";
+                let pipeline = crate::debug::trace::with(name, || {
+                    crate::engine::refusable(&self.device, name, || {
+                        gradient::Pipeline::new(
+                            &self.device,
+                            self.format,
+                            &self.constant_layout,
+                            crate::shader::QUAD_GRADIENT,
+                        )
+                    })
+                });
+                crate::pipeline_cache::built(&self.device);
+                pipeline
+            })
+            .as_ref()
     }
 
     pub(crate) fn css_gradient(&self) -> Option<&gradient::Pipeline> {
         let pipeline = self.css_gradient.get()?;
         crate::pipeline_cache::used(crate::pipeline_cache::QUAD_GRADIENT_CSS);
-        Some(pipeline.get_or_init(|| {
-            let pipeline = crate::debug::trace::with("quad CSS gradient pipeline", || {
-                gradient::Pipeline::new(
-                    &self.device,
-                    self.format,
-                    &self.constant_layout,
-                    crate::shader::QUAD_GRADIENT_CSS,
-                )
-            });
-            crate::pipeline_cache::built(&self.device);
-            pipeline
-        }))
+        pipeline
+            .get_or_init(|| {
+                let name = "quad CSS gradient pipeline";
+                let pipeline = crate::debug::trace::with(name, || {
+                    crate::engine::refusable(&self.device, name, || {
+                        gradient::Pipeline::new(
+                            &self.device,
+                            self.format,
+                            &self.constant_layout,
+                            crate::shader::QUAD_GRADIENT_CSS,
+                        )
+                    })
+                });
+                crate::pipeline_cache::built(&self.device);
+                pipeline
+            })
+            .as_ref()
     }
 
     fn panel(&self) -> Option<&panel::Pipeline> {
-        Some(
-            self.panel.get()?.get_or_init(|| {
-                panel::Pipeline::new(&self.device, self.format, &self.constant_layout)
-            }),
-        )
+        self.panel
+            .get()?
+            .get_or_init(|| {
+                crate::engine::refusable(&self.device, "quad panel pipeline", || {
+                    panel::Pipeline::new(&self.device, self.format, &self.constant_layout)
+                })
+            })
+            .as_ref()
     }
 
     #[cfg(not(target_arch = "wasm32"))]

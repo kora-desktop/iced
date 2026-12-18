@@ -567,9 +567,16 @@ impl Renderer {
         // Platform-specific blur handling:
         // - Native: render to swapchain, copy from swapchain, blur (COPY_SRC supported)
         // - WASM: render to offscreen texture, blur from that (no COPY_SRC on swapchain)
+        // Without its pipeline a backdrop blur draws plain, and nothing can be copied offscreen.
+        let needs_blur = self.blur_state.has_regions() || self.groups.reads_frame();
+        let blurs = needs_blur && self.engine.blur_pipeline().is_some();
+        if needs_blur && !blurs {
+            self.blur_state.clear();
+        }
+
         #[cfg(target_arch = "wasm32")]
         {
-            if self.blur_state.has_regions() || self.groups.reads_frame() {
+            if blurs {
                 // WASM path: render background to scene_copy, blur, then render to swapchain
                 self.draw_with_offscreen_blur(&mut encoder, target, clear_color, viewport);
             } else {
@@ -583,7 +590,7 @@ impl Renderer {
             // A frame that cannot be a copy source (any GL surface) is blurred
             // offscreen, as on WebGL; copying from it is a validation error.
             // So is one that a group blends with, which is sampled too.
-            let blends = self.groups.reads_frame();
+            let blends = blurs && self.groups.reads_frame();
             let copyable = target_texture
                 .is_some_and(|texture| texture.usage().contains(wgpu::TextureUsages::COPY_SRC));
             if (self.blur_state.has_regions() && !copyable) || blends {
@@ -915,13 +922,15 @@ impl Renderer {
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             });
-            self.engine.blur_pipeline().blit_full(
-                &self.engine.device,
-                &mut encoder,
-                &view,
-                &readable.create_view(&wgpu::TextureViewDescriptor::default()),
-                viewport.physical_size(),
-            );
+            if let Some(pipeline) = self.engine.blur_pipeline() {
+                pipeline.blit_full(
+                    &self.engine.device,
+                    &mut encoder,
+                    &view,
+                    &readable.create_view(&wgpu::TextureViewDescriptor::default()),
+                    viewport.physical_size(),
+                );
+            }
             readable
         };
 
@@ -2024,15 +2033,17 @@ impl Renderer {
                     // Its texture may hold other groups elsewhere on the frame.
                     let extent = group.extent;
                     render_pass.set_scissor_rect(extent.x, extent.y, extent.width, extent.height);
-                    self.engine.cached_draw_pipeline().draw_stretched(
-                        &self.engine.device,
-                        &mut render_pass,
-                        lifted_targets[target].view(),
-                        Rectangle::with_size(viewport.logical_size()),
-                        group.region.opacity,
-                        group.region.stretch,
-                        viewport,
-                    );
+                    if let Some(pipeline) = self.engine.cached_draw_pipeline() {
+                        pipeline.draw_stretched(
+                            &self.engine.device,
+                            &mut render_pass,
+                            lifted_targets[target].view(),
+                            Rectangle::with_size(viewport.logical_size()),
+                            group.region.opacity,
+                            group.region.stretch,
+                            viewport,
+                        );
+                    }
                 }
 
                 // Its layers were prepared, and keep their place in the buffers.
@@ -2538,13 +2549,9 @@ impl Renderer {
             .unwrap()
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        self.engine.blur_pipeline().blit_full(
-            &self.engine.device,
-            encoder,
-            &source,
-            target,
-            physical_size,
-        );
+        if let Some(pipeline) = self.engine.blur_pipeline() {
+            pipeline.blit_full(&self.engine.device, encoder, &source, target, physical_size);
+        }
 
         let levels = self.blur_levels(&region.blur, viewport);
         let scratch = self.blur_cache.scratch(
@@ -2553,15 +2560,17 @@ impl Renderer {
             self.engine.format,
             levels,
         );
-        self.engine.blur_pipeline().render(
-            &self.engine.device,
-            encoder,
-            &source,
-            scratch,
-            target,
-            &region.blur,
-            viewport,
-        );
+        if let Some(pipeline) = self.engine.blur_pipeline() {
+            pipeline.render(
+                &self.engine.device,
+                encoder,
+                &source,
+                scratch,
+                target,
+                &region.blur,
+                viewport,
+            );
+        }
 
         if !post_blur_content.is_empty() {
             self.render_post_blur_layers(encoder, target, viewport, post_blur_content, &[], None);
@@ -2629,13 +2638,15 @@ impl Renderer {
                 }
             }
 
-            self.engine.blur_pipeline().blit_full(
-                &self.engine.device,
-                encoder,
-                &source,
-                &destination,
-                physical_size,
-            );
+            if let Some(pipeline) = self.engine.blur_pipeline() {
+                pipeline.blit_full(
+                    &self.engine.device,
+                    encoder,
+                    &source,
+                    &destination,
+                    physical_size,
+                );
+            }
             {
                 let levels = self.blur_levels(&region.blur, viewport);
                 let scratch = self.blur_cache.scratch(
@@ -2644,15 +2655,17 @@ impl Renderer {
                     self.engine.format,
                     levels,
                 );
-                self.engine.blur_pipeline().render(
-                    &self.engine.device,
-                    encoder,
-                    &source,
-                    scratch,
-                    &destination,
-                    &region.blur,
-                    viewport,
-                );
+                if let Some(pipeline) = self.engine.blur_pipeline() {
+                    pipeline.render(
+                        &self.engine.device,
+                        encoder,
+                        &source,
+                        scratch,
+                        &destination,
+                        &region.blur,
+                        viewport,
+                    );
+                }
             }
 
             if let Some(content) = content_for_blur_region(region, post_blur_content, layer_count) {
@@ -2684,13 +2697,15 @@ impl Renderer {
                 .get_scene_copy_texture()
                 .unwrap()
                 .create_view(&wgpu::TextureViewDescriptor::default());
-            self.engine.blur_pipeline().blit_full(
-                &self.engine.device,
-                encoder,
-                &composite,
-                &scene_copy,
-                physical_size,
-            );
+            if let Some(pipeline) = self.engine.blur_pipeline() {
+                pipeline.blit_full(
+                    &self.engine.device,
+                    encoder,
+                    &composite,
+                    &scene_copy,
+                    physical_size,
+                );
+            }
         }
 
         let final_scene = self
@@ -2709,13 +2724,15 @@ impl Renderer {
                 None,
             );
         }
-        self.engine.blur_pipeline().blit_full(
-            &self.engine.device,
-            encoder,
-            &final_scene,
-            target,
-            physical_size,
-        );
+        if let Some(pipeline) = self.engine.blur_pipeline() {
+            pipeline.blit_full(
+                &self.engine.device,
+                encoder,
+                &final_scene,
+                target,
+                physical_size,
+            );
+        }
     }
 
     /// Draw with offscreen blur support, for a frame that cannot be copied from.
@@ -2763,13 +2780,15 @@ impl Renderer {
 
         match regions.as_slice() {
             [] => {
-                self.engine.blur_pipeline().blit_full(
-                    &self.engine.device,
-                    encoder,
-                    &scene_view,
-                    target,
-                    physical_size,
-                );
+                if let Some(pipeline) = self.engine.blur_pipeline() {
+                    pipeline.blit_full(
+                        &self.engine.device,
+                        encoder,
+                        &scene_view,
+                        target,
+                        physical_size,
+                    );
+                }
             }
             // What is drawn over the blur can look at the frame again.
             [region] if !self.groups.reads_frame() => self.render_single_backdrop_blur(
@@ -2953,25 +2972,32 @@ impl Renderer {
             let blurred = match scratch {
                 blur::Scratch::Levels(levels) => {
                     let blurs: Vec<_> = batch.iter().map(|region| &region.blur).collect();
-                    self.engine.blur_pipeline().blur_levels(
-                        &self.engine.device,
-                        encoder,
-                        &source,
-                        &levels,
-                        &blurs,
-                        viewport,
-                    )
+                    self.engine
+                        .blur_pipeline()
+                        .map(|pipeline| {
+                            pipeline.blur_levels(
+                                &self.engine.device,
+                                encoder,
+                                &source,
+                                &levels,
+                                &blurs,
+                                viewport,
+                            )
+                        })
+                        .unwrap_or_default()
                 }
                 full @ blur::Scratch::Full(_) => {
-                    self.engine.blur_pipeline().render(
-                        &self.engine.device,
-                        encoder,
-                        &source,
-                        full,
-                        target,
-                        &batch[0].blur,
-                        viewport,
-                    );
+                    if let Some(pipeline) = self.engine.blur_pipeline() {
+                        pipeline.render(
+                            &self.engine.device,
+                            encoder,
+                            &source,
+                            full,
+                            target,
+                            &batch[0].blur,
+                            viewport,
+                        );
+                    }
                     Vec::new()
                 }
             };
@@ -3068,10 +3094,10 @@ impl Renderer {
             }),
         );
 
-        if let Some(blurred) = blurred {
-            self.engine
-                .blur_pipeline()
-                .composite(&mut render_pass, blurred);
+        if let Some(blurred) = blurred
+            && let Some(pipeline) = self.engine.blur_pipeline()
+        {
+            pipeline.composite(&mut render_pass, blurred);
         }
 
         // Then every target these layers are drawn on is one of ours, which can be sampled.
@@ -3698,14 +3724,16 @@ impl Renderer {
         // Composite the offscreen texture back to the main target with gradient fade
         {
             let offscreen_view = self.gradient_fade.texture_view().unwrap();
-            self.engine.gradient_fade_pipeline().render(
-                &self.engine.device,
-                encoder,
-                offscreen_view,
-                target,
-                &region.fade,
-                viewport,
-            );
+            if let Some(pipeline) = self.engine.gradient_fade_pipeline() {
+                pipeline.render(
+                    &self.engine.device,
+                    encoder,
+                    offscreen_view,
+                    target,
+                    &region.fade,
+                    viewport,
+                );
+            }
         }
     }
 
@@ -3980,15 +4008,17 @@ impl Renderer {
 
             let offscreen_view = self.cached_scale_state.texture_view().unwrap();
             let intermediate = self.cached_scale_state.blur_intermediate_view();
-            self.engine.cached_scale_pipeline().render(
-                &self.engine.device,
-                encoder,
-                offscreen_view,
-                intermediate,
-                target,
-                region,
-                viewport,
-            );
+            if let Some(pipeline) = self.engine.cached_scale_pipeline() {
+                pipeline.render(
+                    &self.engine.device,
+                    encoder,
+                    offscreen_view,
+                    intermediate,
+                    target,
+                    region,
+                    viewport,
+                );
+            }
         }
     }
 
@@ -4003,7 +4033,9 @@ impl Renderer {
         let Some(cached) = &layer.cached else {
             return;
         };
-        let pipeline = self.engine.cached_draw_pipeline();
+        let Some(pipeline) = self.engine.cached_draw_pipeline() else {
+            return;
+        };
         let clip = rounded_clip(layer, viewport.scale_factor());
         let Some(placed) = pipeline.place(&self.engine.device, cached, &clip, viewport) else {
             return;
@@ -4689,6 +4721,10 @@ impl core::Renderer for Renderer {
 
         let target = bounds * transformation;
         let mut take = self.cached_draw_state.take(key, target, apart);
+        // Without its pipeline nothing drawn ahead can be placed: it is drawn live.
+        if self.engine.cached_draw_pipeline().is_none() {
+            take = Take::Live;
+        }
         let area = match take {
             Take::Apart(apart) => bounds * apart,
             Take::Placed | Take::Live => target,
