@@ -104,6 +104,7 @@ impl<T: bytemuck::Pod> Buffer<T> {
     ) -> usize {
         let bytes: &[u8] = bytemuck::cast_slice(contents);
         let mut bytes_written = 0;
+        crate::profile::uploaded(bytes.len() as u64);
 
         // Split write into multiple chunks if necessary
         while bytes_written + MAX_WRITE_SIZE < bytes.len() {

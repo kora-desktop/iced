@@ -181,8 +181,9 @@ impl Pipeline {
         });
         let shader = crate::shader::QUAD_PANEL.create(device, "iced_wgpu.quad.panel.shader");
 
-        Self(
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        Self(crate::profile::render_pipeline(
+            device,
+            &wgpu::RenderPipelineDescriptor {
                 label: Some("iced_wgpu.quad.panel.pipeline"),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState {
@@ -222,8 +223,8 @@ impl Pipeline {
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
                 cache: crate::pipeline_cache::get(device).as_ref(),
-            }),
-        )
+            },
+        ))
     }
 
     pub fn render<'a>(
@@ -243,6 +244,7 @@ impl Pipeline {
         render_pass.set_pipeline(&self.0);
         render_pass.set_bind_group(0, constants, &[offset]);
         render_pass.set_vertex_buffer(0, layer.buffer.slice(..));
+        crate::profile::draw_call();
         render_pass.draw(0..6, *start..*end);
     }
 }

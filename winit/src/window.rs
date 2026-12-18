@@ -544,6 +544,17 @@ where
                     .map(conversion::ime_surrounding_text)
                     .as_ref(),
             );
+            let history = surrounding
+                .as_ref()
+                .map(|surrounding| surrounding.history)
+                .unwrap_or_default();
+            self.raw.set_ime_history(history.undo, history.redo);
+            self.raw.set_ime_takes_files(
+                surrounding
+                    .as_ref()
+                    .is_some_and(|surrounding| surrounding.takes_files),
+            );
+
             self.raw.set_ime_text_layout(
                 surrounding
                     .as_ref()
@@ -564,6 +575,7 @@ where
     fn disable_ime(&mut self) {
         if self.ime_state.is_some() {
             self.raw.set_ime_allowed(false);
+            self.raw.set_ime_history(false, false);
             self.ime_state = None;
             input_method::set_platform_selects(false);
         }

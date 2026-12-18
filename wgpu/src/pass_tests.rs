@@ -16,11 +16,23 @@ const HEIGHT: u32 = 80;
 
 thread_local! {
     static BEGUN: Cell<u32> = const { Cell::new(0) };
+    static RESUMED: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Counts a pass that the frame or one of its groups begins.
 pub(crate) fn began() {
     BEGUN.with(|begun| begun.set(begun.get() + 1));
+}
+
+/// Counts a pass that stopped for something else and goes on.
+pub(crate) fn resumed() {
+    RESUMED.with(|resumed| resumed.set(resumed.get() + 1));
+}
+
+/// The passes that went on since the last call.
+#[cfg(feature = "css")]
+pub(crate) fn take_resumed() -> u32 {
+    RESUMED.with(|resumed| resumed.replace(0))
 }
 
 /// The passes counted since the last call.

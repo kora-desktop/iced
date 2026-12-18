@@ -54,10 +54,11 @@ struct TextShot {
 /// Meshes as the last frame drew them.
 #[derive(Debug, Clone)]
 enum MeshShot {
-    /// Meshes recorded anew each frame.
+    /// Meshes recorded anew each frame, as a canvas without a cache does.
     Fresh {
         meshes: Arc<[Mesh]>,
         transformation: Transformation,
+        scale_factor: f32,
         /// Around all of them.
         area: Option<Rectangle>,
     },
@@ -78,6 +79,7 @@ impl MeshShot {
             } => Self::Fresh {
                 meshes: meshes.clone(),
                 transformation: *transformation,
+                scale_factor,
                 area: meshes::areas(meshes, *transformation, scale_factor)
                     .reduce(|a, b| a.union(&b)),
             },
@@ -88,11 +90,7 @@ impl MeshShot {
                 id: cache.id(),
                 version: cache.version(),
                 transformation: *transformation,
-                area: cache
-                    .batch()
-                    .iter()
-                    .map(|mesh| mesh.clip_bounds() * *transformation)
-                    .reduce(|a, b| a.union(&b)),
+                area: mesh_area(item),
             },
         }
     }
@@ -104,25 +102,31 @@ impl MeshShot {
     }
 
     /// Adds where this and the `current` ones draw differently to `damage`.
-    fn damage(&self, current: &Self, scale_factor: f32, damage: &mut Vec<Rectangle>) {
+    fn damage(&self, current: &Self, damage: &mut Vec<Rectangle>) {
         match (self, current) {
             (
                 Self::Fresh {
                     meshes: before,
                     transformation: transformation_before,
+                    scale_factor: scale_before,
                     ..
                 },
                 Self::Fresh {
                     meshes,
                     transformation,
+                    scale_factor,
                     ..
                 },
-            ) => meshes::damage(
-                (before, *transformation_before),
-                (meshes, *transformation),
-                scale_factor,
-                damage,
-            ),
+            ) if scale_before == scale_factor => {
+                if !(transformation_before == transformation && Arc::ptr_eq(before, meshes)) {
+                    meshes::damage(
+                        (before, *transformation_before),
+                        (meshes, *transformation),
+                        *scale_factor,
+                        damage,
+                    );
+                }
+            }
             (
                 Self::Cached {
                     id,
@@ -196,8 +200,12 @@ impl Shot {
         shot
     }
 
+    pub fn bounds(&self) -> Rectangle {
+        self.bounds
+    }
+
     /// Where each thing it holds draws.
-    fn areas(&self) -> impl Iterator<Item = Rectangle> + '_ {
+    pub fn areas(&self) -> impl Iterator<Item = Rectangle> + '_ {
         self.quads
             .areas()
             .chain(self.overlay_quads.areas())
@@ -294,11 +302,11 @@ impl TextShot {
 }
 
 /// Where the frame `current` holds differs from the one `previous` did, in logical pixels.
-pub fn diff(previous: &[Shot], current: &[Shot], scale_factor: f32) -> Vec<Rectangle> {
+pub fn diff(previous: &[Shot], current: &[Shot]) -> Vec<Rectangle> {
     let mut damage = Vec::new();
 
     for (previous, current) in previous.iter().zip(current) {
-        layer(previous, current, scale_factor, &mut damage);
+        layer(previous, current, &mut damage);
     }
 
     let (fewer, more) = if previous.len() < current.len() {
@@ -316,7 +324,8 @@ pub fn diff(previous: &[Shot], current: &[Shot], scale_factor: f32) -> Vec<Recta
     damage
 }
 
-fn layer(previous: &Shot, current: &Shot, scale_factor: f32, damage: &mut Vec<Rectangle>) {
+/// Where one layer differs.
+pub fn layer(previous: &Shot, current: &Shot, damage: &mut Vec<Rectangle>) {
     if previous.bounds != current.bounds || previous.radius != current.radius {
         damage.extend(
             [previous, current]
@@ -355,7 +364,7 @@ fn layer(previous: &Shot, current: &Shot, scale_factor: f32, damage: &mut Vec<Re
 
     for index in 0..previous.meshes.len().max(current.meshes.len()) {
         match (previous.meshes.get(index), current.meshes.get(index)) {
-            (Some(before), Some(mesh)) => before.damage(mesh, scale_factor, &mut changed),
+            (Some(before), Some(mesh)) => before.damage(mesh, &mut changed),
             (before, mesh) => changed.extend(before.or(mesh).and_then(MeshShot::area)),
         }
     }
@@ -379,12 +388,58 @@ fn layer(previous: &Shot, current: &Shot, scale_factor: f32, damage: &mut Vec<Re
     );
 }
 
+/// Where `layer` can draw, without measuring its texts; `None` when it draws nothing.
+pub fn reach(layer: &Layer) -> Option<Rectangle> {
+    if !layer.text.is_empty() || !layer.primitives.is_empty() || layer.cached.is_some() {
+        return Some(layer.bounds);
+    }
+    layer
+        .quads
+        .areas()
+        .chain(layer.overlay_quads.areas())
+        .chain(layer.images.iter().filter_map(image_area))
+        .chain(layer.triangles.iter().filter_map(mesh_area))
+        .reduce(|a, b| a.union(&b))?
+        .intersection(&layer.bounds)
+}
+
+/// Where `item` draws.
+fn mesh_area(item: &triangle::Item) -> Option<Rectangle> {
+    let (transformation, meshes): (_, &[mesh::Mesh]) = match item {
+        triangle::Item::Group {
+            transformation,
+            meshes,
+        } => (*transformation, meshes),
+        triangle::Item::Cached {
+            transformation,
+            cache,
+        } => (*transformation, cache.batch()),
+    };
+    meshes
+        .iter()
+        .map(|mesh| mesh.clip_bounds() * transformation)
+        .reduce(|a, b| a.union(&b))
+}
+
 fn image_area(image: &image::Image) -> Option<Rectangle> {
     image.visible_bounds().map(|bounds| bounds.expand(1.0))
 }
 
 /// The most parts a frame is drawn again in; past it, their union is.
 const MAX_PARTS: usize = 64;
+
+/// The layers that differ from the last frame's; `None` when there are more or fewer of them.
+pub fn changed(previous: &[Shot], current: &[Shot]) -> Option<Vec<usize>> {
+    (previous.len() == current.len()).then(|| {
+        (0..current.len())
+            .filter(|&index| {
+                let mut damage = Vec::new();
+                layer(&previous[index], &current[index], &mut damage);
+                !damage.is_empty()
+            })
+            .collect()
+    })
+}
 
 /// Where to draw a frame again, in physical pixels: rectangles out to even pixels that do
 /// not overlap, so nothing is drawn twice; none when nothing changed. `None` when they
@@ -555,6 +610,10 @@ pub struct History {
     pub key: Key,
     pub layers: Vec<Shot>,
     pub groups: Vec<Region>,
+    pub glass: crate::blur::Glass,
+    /// Whether the kept texture holds the frame. One with glass that still moves is drawn
+    /// straight to the window, which saves copying it there.
+    pub held: bool,
 }
 
 /// Whether the opacity groups look as they did in the last frame, and none of them reaches into

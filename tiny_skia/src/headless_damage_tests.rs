@@ -956,6 +956,84 @@ fn raw_text_past_its_clip_is_cut_there() {
     }
 }
 
+/// A line of letters that reach below it, as a label in a box that clips to its line. The
+/// clip cuts the line where it runs out of the box, never the letters below it, whether the
+/// frame is drawn whole or in part.
+#[test]
+fn letters_below_a_line_at_the_edge_of_its_clip_are_drawn_whole() {
+    use crate::graphics::text::Paragraph;
+    use text::Paragraph as _;
+
+    let paragraph = |words| {
+        Paragraph::with_text(text::Text {
+            content: words,
+            bounds: Size::INFINITE,
+            size: Pixels(16.0),
+            line_height: LineHeight::Relative(0.8),
+            font: Font::DEFAULT,
+            align_x: Alignment::Default,
+            align_y: alignment::Vertical::Top,
+            shaping: Shaping::Advanced,
+            wrapping: Wrapping::None,
+            ellipsis: text::Ellipsis::None,
+            hint_factor: None,
+            letter_spacing: None,
+        })
+    };
+    let position = Point::new(10.0, 20.0);
+
+    for scale in [1.0, 1.25, 2.0] {
+        let size = Size::new(
+            (WIDTH as f32 * scale) as u32,
+            (HEIGHT as f32 * scale) as u32,
+        );
+        let draw = |renderer: &mut Renderer, words| {
+            let paragraph = paragraph(words);
+            let clip = Rectangle::new(position, Size::new(40.0, paragraph.min_bounds().height));
+            renderer.reset(screen());
+            renderer.fill_paragraph(&paragraph, position, Color::BLACK, clip);
+            (renderer.screenshot(size, scale, Color::WHITE), clip * scale)
+        };
+        let inked = |pixels: &[u8], rows: std::ops::Range<f32>, columns: std::ops::Range<f32>| {
+            let width = size.width as usize;
+            pixels
+                .chunks(4)
+                .enumerate()
+                .filter(|(at, pixel)| {
+                    let (x, y) = ((at % width) as f32, (at / width) as f32);
+                    rows.contains(&y) && columns.contains(&x) && pixel[0] < 255
+                })
+                .count()
+        };
+        let new = || Renderer::new(Font::DEFAULT, Pixels(16.0));
+        let at = format!("at scale {scale}");
+
+        let (drawn, clip) = draw(&mut new(), "jgyp jgyp jgyp");
+        let bottom = (clip.y + clip.height).ceil() + 1.0;
+        let right = (clip.x + clip.width).ceil() + 1.0;
+        assert!(
+            inked(&drawn, bottom..f32::MAX, 0.0..f32::MAX) > 0,
+            "the letters below the line are drawn {at}"
+        );
+        assert_eq!(
+            inked(&drawn, 0.0..f32::MAX, right..f32::MAX),
+            0,
+            "the line is cut where it runs out of its box {at}"
+        );
+
+        let mut damaged = new();
+        let _ = draw(&mut damaged, "nnnn");
+        assert!(
+            draw(&mut damaged, "jgyp jgyp jgyp").0 == drawn,
+            "drawn in part as whole {at}"
+        );
+        assert!(
+            draw(&mut damaged, "nnnn").0 == draw(&mut new(), "nnnn").0,
+            "nothing is left below the line {at}"
+        );
+    }
+}
+
 /// A drawing in a layer of its own size, as an icon in a box that clips, at every 64th of a
 /// pixel. Its first pixel can begin before the layer does.
 #[test]

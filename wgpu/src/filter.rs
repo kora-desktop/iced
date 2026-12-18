@@ -19,6 +19,7 @@ struct Uniforms {
     source: [f32; 4],
     params: [f32; 4],
     within: [f32; 4],
+    edge: [f32; 4],
 }
 
 const COPY: f32 = 0.0;
@@ -90,29 +91,32 @@ impl Pipeline {
         let sheet = crate::shader::SHEET.create(device, "iced_wgpu.sheet.shader");
 
         let pipeline = |vertex, topology| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("iced_wgpu.filter.pipeline"),
-                layout: Some(&pipeline_layout),
-                vertex,
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_main"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology,
-                    ..wgpu::PrimitiveState::default()
+            crate::profile::render_pipeline(
+                device,
+                &wgpu::RenderPipelineDescriptor {
+                    label: Some("iced_wgpu.filter.pipeline"),
+                    layout: Some(&pipeline_layout),
+                    vertex,
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some("fs_main"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology,
+                        ..wgpu::PrimitiveState::default()
+                    },
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: crate::pipeline_cache::get(device).as_ref(),
                 },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: crate::pipeline_cache::get(device).as_ref(),
-            })
+            )
         };
 
         Self {
@@ -151,6 +155,8 @@ pub struct Filters<'a, 'b> {
     pub encoder: &'a mut wgpu::CommandEncoder,
     /// Where the blurred picture holds anything, when that is known. The rest is left empty.
     pub parts: Option<&'a [Part]>,
+    /// Whether the edge pixels repeat past the source, rather than nothing.
+    pub repeats: bool,
 }
 
 /// How many times a picture is halved before it is blurred by `sigma` pixels, and by how much it
@@ -306,6 +312,7 @@ impl Filters<'_, '_> {
         let pipeline = self.compositor.engine.filter_pipeline();
         let target = self.pool.acquire(self.compositor, size, false, true);
 
+        uniforms.edge[0] = f32::from(u8::from(self.repeats));
         uniforms.source[0] = source_size.width as f32;
         uniforms.source[1] = source_size.height as f32;
         let uniforms = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -374,7 +381,9 @@ impl Filters<'_, '_> {
                 },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes: crate::profile::pass("iced_wgpu.filter.pass", target.view())
+                .as_ref()
+                .map(crate::profile::Writes::get),
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -386,10 +395,12 @@ impl Filters<'_, '_> {
             Some((parts, count)) => {
                 pass.set_pipeline(&pipeline.parts);
                 pass.set_vertex_buffer(0, parts.slice(..));
+                crate::profile::draw_call();
                 pass.draw(0..4, 0..*count);
             }
             None => {
                 pass.set_pipeline(&pipeline.pipeline);
+                crate::profile::draw_call();
                 pass.draw(0..3, 0..1);
             }
         }
