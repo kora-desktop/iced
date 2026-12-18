@@ -59,11 +59,13 @@ mod engine;
 mod filter;
 mod glass;
 mod group;
+mod ink;
 mod metal;
 mod pipeline_cache;
 mod quad;
 mod raster;
 mod shader;
+mod sheet;
 mod text;
 mod triangle;
 
@@ -167,6 +169,8 @@ pub struct Renderer {
     /// Where the last frame was drawn again, when not all of it was.
     #[cfg(test)]
     drawn_region: Option<Rectangle>,
+    /// Whether this frame holds nothing that keeps it from being drawn in part.
+    plain: bool,
     /// How many CSS scopes the quads drawn now are in.
     css: core::css::Only<usize>,
     groups: graphics::opacity::Groups,
@@ -412,6 +416,7 @@ impl Renderer {
             ground_skipped: 0,
             #[cfg(test)]
             drawn_region: None,
+            plain: false,
 
             engine,
         }
@@ -1053,17 +1058,17 @@ impl Renderer {
         self.region = None;
         self.over_glass = None;
         self.keeps_backdrops = false;
+        self.plain = !effects
+            && warps.iter().all(Option::is_none)
+            && self
+                .groups
+                .regions()
+                .iter()
+                .all(|group| group.picture().is_none() && group.stretch.is_none())
+            && !self.groups.reads_frame()
+            && self.layers.iter().all(|layer| layer.primitives.is_empty());
         if let Some(target) = keep {
-            let plain = !effects
-                && warps.iter().all(Option::is_none)
-                && self
-                    .groups
-                    .regions()
-                    .iter()
-                    .all(|group| group.picture().is_none() && group.stretch.is_none())
-                && !self.groups.reads_frame()
-                && self.layers.iter().all(|layer| layer.primitives.is_empty());
-            if plain {
+            if self.plain {
                 match self.damaged(target, viewport, background) {
                     Some(parts) => {
                         self.region = Some(damage::union(&parts));
@@ -1227,6 +1232,13 @@ impl Renderer {
                 prepare_span.finish();
             }
         }
+
+        self.triangle.upload(
+            &self.engine.triangle_pipeline,
+            &self.engine.device,
+            &mut self.staging_belt,
+            encoder,
+        );
 
         #[cfg(any(feature = "svg", feature = "image"))]
         if let Some(history) = &mut self.history {
@@ -1772,6 +1784,155 @@ impl Renderer {
         (lifted, targets, rest)
     }
 
+    /// Draws the groups that blur a few meshes side by side on shared textures, ahead of the
+    /// frame. Returns where each one is, what composites them, the textures, and the groups left
+    /// to the walk over the layers.
+    fn sheets(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        viewport: &Viewport,
+        mut regions: Vec<graphics::opacity::Region>,
+    ) -> (
+        sheet::Plan,
+        Option<sheet::Drawn>,
+        Vec<group::Target>,
+        Vec<graphics::opacity::Region>,
+    ) {
+        let scale_factor = viewport.scale_factor();
+        let frame = viewport.physical_size();
+        let physical_bounds = Rectangle::<f32>::from(Rectangle::with_size(frame));
+        let layers = self.layers.as_slice();
+        let pictures = self.groups.pictures();
+
+        let shares = |region: &graphics::opacity::Region| {
+            let picture = &pictures[region.picture()?];
+            let landing = sheet::shares(picture, scale_factor)?;
+            let drawn = layers.get(region.start..region.end)?;
+            let meshes = !drawn.is_empty()
+                && drawn.iter().all(|layer| {
+                    layer.holds_meshes_alone()
+                        && (layer.triangles.is_empty()
+                            || self.triangle.is_ahead(&layer.triangles)
+                            || physical_bounds
+                                .intersection(&(layer.bounds * scale_factor))
+                                .is_none())
+                })
+                && !(region.start..region.end)
+                    .any(|layer| self.blur_state.is_layer_in_post_blur(layer));
+
+            meshes.then(|| {
+                let size = group::physical_size(picture, scale_factor);
+                (*region, size, landing)
+            })
+        };
+        // The outer one first, so that a group that holds another comes right before one it holds.
+        let mut sorted: Vec<_> = regions.iter().collect();
+        sorted.sort_by_key(|region| (region.start, std::cmp::Reverse(region.end)));
+        let found: Vec<_> = sorted
+            .iter()
+            .enumerate()
+            .filter(|(index, region)| {
+                sorted
+                    .get(index + 1)
+                    .is_none_or(|next| next.start >= region.end)
+            })
+            .filter_map(|(_, region)| shares(region))
+            .collect();
+
+        if found.is_empty() {
+            return (sheet::Plan::default(), None, Vec::new(), regions);
+        }
+
+        let plan = sheet::Plan::new(found, pictures, frame, scale_factor);
+        let mut targets = Vec::with_capacity(plan.sheets.len());
+        let parts: Vec<_> = plan
+            .entries
+            .iter()
+            .map(|entry| {
+                let (_, filters) = &plan.sheets[entry.sheet];
+                let drawn = &layers[entry.region.start..entry.region.end];
+
+                ink::parts(
+                    drawn.iter().map(|layer| &layer.triangles),
+                    entry.size,
+                    sheet::reach(filters, scale_factor),
+                    scale_factor,
+                )
+            })
+            .collect();
+
+        for (index, (size, filters)) in plan.sheets.iter().enumerate() {
+            let compositor = compositor(
+                &self.engine,
+                &self.groups,
+                &self.direct,
+                &self.outlines,
+                &self.glass,
+                viewport,
+            );
+            let target = self.group_pool.acquire(compositor, *size, false, false);
+            let mut pass = group::begin_pass(
+                encoder,
+                target.view(),
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            );
+            // Meshes are placed as on the whole frame.
+            pass.set_viewport(0.0, 0.0, frame.width as f32, frame.height as f32, 0.0, 1.0);
+            for entry in plan.entries.iter().filter(|entry| entry.sheet == index) {
+                for layer in &layers[entry.region.start..entry.region.end] {
+                    self.triangle.render_moved(
+                        &self.engine.triangle_pipeline,
+                        &mut pass,
+                        &layer.triangles,
+                        entry.size,
+                        entry.at,
+                    );
+                }
+            }
+            drop(pass);
+
+            let taken: Vec<_> = plan
+                .entries
+                .iter()
+                .zip(&parts)
+                .filter(|(entry, _)| entry.sheet == index)
+                .flat_map(|(entry, parts)| {
+                    let (x, y) = (entry.at.x as i32, entry.at.y as i32);
+                    parts
+                        .iter()
+                        .map(move |part| [part[0] + x, part[1] + y, part[2] + x, part[3] + y])
+                })
+                .collect();
+            targets.push(
+                filter::Filters {
+                    pool: &mut self.group_pool,
+                    compositor,
+                    encoder,
+                    parts: Some(&taken),
+                    repeats: false,
+                }
+                .run(target, *size, filters, None),
+            );
+        }
+
+        let drawn = sheet::Drawn::new(
+            &self.engine.device,
+            self.engine.sheet_pipeline(),
+            &plan,
+            &parts,
+            &targets,
+            pictures,
+            frame,
+            scale_factor,
+        );
+        regions.retain(|region| {
+            plan.find(region.start)
+                .is_none_or(|(_, entry)| entry.region != *region)
+        });
+
+        (plan, Some(drawn), targets, regions)
+    }
+
     fn render(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -1819,16 +1980,20 @@ impl Renderer {
         };
 
         let layer_count = self.layers.as_slice().len();
+        let whole = Rectangle::<f32>::from(Rectangle::with_size(viewport.physical_size()));
 
         self.triangle.prerender(
             &self.engine.triangle_pipeline,
+            &self.engine.device,
             encoder,
             self.layers.as_slice().iter().filter_map(|layer| {
                 (!layer.triangles.is_empty())
                     .then_some(&layer.triangles)
-                    .zip(physical_bounds.intersection(&(layer.bounds * scale_factor)))
+                    .zip(whole.intersection(&(layer.bounds * scale_factor)))
             }),
             scale,
+            self.region.and_then(Rectangle::snap),
+            !self.plain,
         );
 
         #[cfg(any(feature = "svg", feature = "image"))]
@@ -1863,6 +2028,12 @@ impl Renderer {
             (Vec::new(), Vec::new(), self.groups.regions().to_vec())
         } else {
             self.lift(encoder, viewport)
+        };
+        // An effect draws its layers again, groups and all.
+        let (sheets, drawn_sheets, sheet_targets, regions) = if effects || self.keeps_groups() {
+            (sheet::Plan::default(), None, Vec::new(), regions)
+        } else {
+            self.sheets(encoder, viewport, regions)
         };
 
         // Composited opacity groups: each draws into its own texture, which
@@ -2200,6 +2371,29 @@ impl Renderer {
                 );
             }
 
+            // A picture drawn ahead on a shared texture is composited where its first layer comes.
+            let shared = sheets.find(layer_index);
+            if let Some((index, entry)) = shared
+                && layer_index == entry.region.start
+                && let Some(drawn) = &drawn_sheets
+            {
+                let scissor = groups.clip(Rectangle::with_size(viewport.physical_size()));
+                if scissor.width > 0 && scissor.height > 0 {
+                    render_pass.set_scissor_rect(
+                        scissor.x,
+                        scissor.y,
+                        scissor.width,
+                        scissor.height,
+                    );
+                    drawn.draw(
+                        self.engine.sheet_pipeline(),
+                        &mut render_pass,
+                        index,
+                        entry.sheet,
+                    );
+                }
+            }
+
             let Some(physical_bounds) =
                 physical_bounds.intersection(&(layer.bounds * scale_factor))
             else {
@@ -2209,6 +2403,10 @@ impl Renderer {
             let Some(scissor_rect) = physical_bounds.snap() else {
                 continue;
             };
+            if shared.is_some() {
+                mesh_layer += triangle::groups(&layer.triangles);
+                continue;
+            }
             let scissor_rect = groups.clip(scissor_rect);
             profile::layer_label(layer.label());
             profile::layer(layer.label(), layer.primitive_count());
@@ -2474,7 +2672,7 @@ impl Renderer {
 
         let _ = ManuallyDrop::into_inner(render_pass);
 
-        for target in lifted_targets {
+        for target in lifted_targets.into_iter().chain(sheet_targets) {
             self.group_pool.release(target);
         }
 
@@ -4346,13 +4544,20 @@ impl core::Renderer for Renderer {
 
     fn start_layer_rounded(&mut self, bounds: Rectangle, radius: crate::core::border::Radius) {
         // A browser clips a rounded box on whole pixels, unless it lands turned.
-        let bounds = if crate::core::css::ENABLED && !self.groups.in_turned_picture() {
+        let whole = crate::core::css::ENABLED && !self.groups.in_turned_picture();
+        let bounds = if whole {
             self.layers
                 .on_whole_pixels(bounds, self.scale_factor.unwrap_or(1.0))
         } else {
             bounds
         };
-        self.layers.push_clip_rounded(bounds, radius);
+        // Square corners on whole pixels cut nothing a plain clip does not, and every quad
+        // in a rounded clip reads its mask.
+        if whole && <[f32; 4]>::from(radius).iter().all(|radius| *radius <= 0.0) {
+            self.layers.push_clip(bounds);
+        } else {
+            self.layers.push_clip_rounded(bounds, radius);
+        }
         self.label_layer();
     }
 
@@ -5076,7 +5281,6 @@ impl core::svg::Renderer for Renderer {
 
 impl graphics::mesh::Renderer for Renderer {
     fn draw_mesh(&mut self, mesh: graphics::Mesh) {
-        self.groups.fill_picture();
         debug_assert!(
             !mesh.indices().is_empty(),
             "Mesh must not have empty indices"
@@ -5092,7 +5296,6 @@ impl graphics::mesh::Renderer for Renderer {
     }
 
     fn draw_mesh_cache(&mut self, cache: mesh::Cache) {
-        self.groups.fill_picture();
         let (layer, transformation) = self.layers.current_mut();
         layer.draw_mesh_cache(cache, transformation);
     }
@@ -5108,7 +5311,6 @@ impl graphics::geometry::Renderer for Renderer {
     }
 
     fn draw_geometry(&mut self, geometry: Self::Geometry) {
-        self.groups.fill_picture();
         let (layer, transformation) = self.layers.current_mut();
 
         match geometry {

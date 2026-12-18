@@ -354,6 +354,7 @@ impl Pass {
                 pool,
                 compositor,
                 encoder,
+                parts: None,
                 repeats: true,
             }
             .run(target, size, &picture.filters, None);
@@ -601,6 +602,7 @@ impl Pass {
                         pool,
                         compositor,
                         encoder,
+                        parts: None,
                         repeats: false,
                     }
                     .run(
@@ -668,6 +670,7 @@ impl Pass {
                 pool,
                 compositor,
                 encoder,
+                parts: None,
                 repeats: false,
             }
             .copy(&view, size)

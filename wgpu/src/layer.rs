@@ -31,6 +31,9 @@ pub struct Layer {
     pub overlay_quads: quad::Batch,
     /// Captured content, in a layer of its own.
     pub cached: Option<Cached>,
+    /// Whether it holds shapes of a drawing. Nothing merges into those: shapes that meet on an
+    /// edge each soften it, as in a browser, which one antialiased pass for both does not.
+    holds_drawing: bool,
     pending_meshes: Vec<Mesh>,
     pending_text: Vec<Text>,
     /// What started this layer, for the frame profiler.
@@ -403,8 +406,14 @@ impl Layer {
     pub fn draw_mesh_group(&mut self, meshes: Vec<Mesh>, transformation: Transformation) {
         self.flush_meshes();
 
+        // A drawing of text alone.
+        if meshes.is_empty() {
+            return;
+        }
+
+        self.holds_drawing = true;
         self.triangles.push(triangle::Item::Group {
-            meshes,
+            meshes: meshes.into(),
             transformation,
         });
     }
@@ -420,6 +429,11 @@ impl Layer {
 
     pub fn draw_text_group(&mut self, text: Vec<Text>, transformation: Transformation) {
         self.flush_text();
+
+        // A drawing of shapes alone.
+        if text.is_empty() {
+            return;
+        }
 
         self.text.push(text::Item::Group {
             text,
@@ -448,11 +462,54 @@ impl Layer {
             .push(primitive::Instance::new(bounds, primitive));
     }
 
+    /// Whether it holds meshes or nothing.
+    pub fn holds_meshes_alone(&self) -> bool {
+        use graphics::Layer as _;
+
+        let (first, last) = (self.start(), self.last());
+        first > last || (first, last) == (2, 2)
+    }
+
+    /// The highest level it holds anything on, or 0.
+    fn last(&self) -> usize {
+        if self.cached.is_some() {
+            return usize::MAX;
+        }
+
+        if !self.overlay_quads.is_empty() {
+            return 7;
+        }
+
+        if !self.text.is_empty() {
+            return 6;
+        }
+
+        if !self.images.is_empty() {
+            return 5;
+        }
+
+        // A layer draws the primitives that need their own pass after its other ones,
+        // so two layers with primitives never merge: the lower could end up on top.
+        if !self.primitives.is_empty() {
+            return 4;
+        }
+
+        if !self.triangles.is_empty() {
+            return 2;
+        }
+
+        if !self.quads.is_empty() {
+            return 1;
+        }
+
+        0
+    }
+
     fn flush_meshes(&mut self) {
         if !self.pending_meshes.is_empty() {
             self.triangles.push(triangle::Item::Group {
                 transformation: Transformation::IDENTITY,
-                meshes: std::mem::take(&mut self.pending_meshes),
+                meshes: std::mem::take(&mut self.pending_meshes).into(),
             });
         }
     }
@@ -500,6 +557,7 @@ impl graphics::Layer for Layer {
         self.images.clear();
         self.overlay_quads.clear();
         self.cached = None;
+        self.holds_drawing = false;
         self.pending_meshes.clear();
         self.pending_text.clear();
         #[cfg(feature = "profile")]
@@ -550,37 +608,10 @@ impl graphics::Layer for Layer {
     }
 
     fn end(&self) -> usize {
-        if self.cached.is_some() {
-            return usize::MAX;
-        }
+        // As if text followed the shapes: only text and what goes over it merges in.
+        let least = if self.holds_drawing { 6 } else { 0 };
 
-        if !self.overlay_quads.is_empty() {
-            return 7;
-        }
-
-        if !self.text.is_empty() {
-            return 6;
-        }
-
-        if !self.images.is_empty() {
-            return 5;
-        }
-
-        // A layer draws the primitives that need their own pass after its other ones,
-        // so two layers with primitives never merge: the lower could end up on top.
-        if !self.primitives.is_empty() {
-            return 4;
-        }
-
-        if !self.triangles.is_empty() {
-            return 2;
-        }
-
-        if !self.quads.is_empty() {
-            return 1;
-        }
-
-        0
+        self.last().max(least)
     }
 
     fn merge(&mut self, layer: &mut Self) {
@@ -590,6 +621,7 @@ impl graphics::Layer for Layer {
         self.images.append(&mut layer.images);
         self.text.append(&mut layer.text);
         self.overlay_quads.append(&mut layer.overlay_quads);
+        self.holds_drawing |= layer.holds_drawing;
     }
 }
 
@@ -606,6 +638,7 @@ impl Default for Layer {
             images: image::Batch::default(),
             overlay_quads: quad::Batch::default(),
             cached: None,
+            holds_drawing: false,
             pending_meshes: Vec::new(),
             pending_text: Vec::new(),
             #[cfg(feature = "profile")]
@@ -667,6 +700,35 @@ mod tests {
         let split = stack.as_slice().last().expect("a layer");
         assert_eq!(split.bounds, card());
         assert_eq!(split.bounds_radius, Some(12.0.into()));
+    }
+
+    /// Blurred shapes share a picture only in layers that hold nothing else.
+    #[test]
+    fn drawings_stay_apart_and_hold_meshes_alone() {
+        let mesh = || Mesh::Solid {
+            buffers: graphics::mesh::Indexed {
+                vertices: Vec::new(),
+                indices: Vec::new(),
+            },
+            transformation: Transformation::IDENTITY,
+            clip_bounds: card(),
+        };
+        let mut stack = Stack::new();
+        for _ in 0..2 {
+            stack.push_clip(card());
+            let (layer, transformation) = stack.current_mut();
+            layer.draw_mesh_group(vec![mesh()], transformation);
+            layer.draw_text_group(Vec::new(), transformation);
+            stack.pop_clip();
+        }
+        stack.merge();
+
+        let drawings: Vec<_> = stack
+            .iter()
+            .filter(|layer| !layer.triangles.is_empty())
+            .collect();
+        assert_eq!(drawings.len(), 2);
+        assert!(drawings.iter().all(|layer| layer.holds_meshes_alone()));
     }
 
     #[derive(Debug)]

@@ -20,6 +20,8 @@ pub struct Engine {
     saved: Saved,
     gradients: gradient::Cache,
 
+    covers: crate::cover::Covers,
+
     #[cfg(feature = "image")]
     pub(crate) raster_pipeline: crate::raster::Pipeline,
     #[cfg(feature = "svg")]
@@ -37,6 +39,7 @@ impl Engine {
             text_pipeline: text::Pipeline::new(),
             css_axes: None,
             css_exact_widths: false,
+            covers: crate::cover::Covers::default(),
             saved: Saved::default(),
             gradients: gradient::Cache::default(),
             #[cfg(feature = "image")]
@@ -696,9 +699,17 @@ impl Engine {
         // What a whole frame draws without a mask is cut by the part alone, and only if it leaves
         // it: at an edge between two pixels, the layer's mask would also drop the half that the
         // shape covers outside, and any mask rounds a hairline's shades apart.
-        let clip_mask = if !primitive.is_drawn_within(&whole_bounds, transformation) {
+        let frame = Rectangle::with_size(Size::new(pixels.width() as f32, pixels.height() as f32));
+        let stays_in = |bounds: &Rectangle| match primitive {
+            // What leaves the picture needs no mask to stay out of it.
+            Primitive::Fill { .. } => ink
+                .intersection(&frame)
+                .is_none_or(|ink| ink.is_within(bounds)),
+            Primitive::Stroke { .. } => primitive.is_drawn_within(bounds, transformation),
+        };
+        let clip_mask = if !stays_in(&whole_bounds) {
             Some(clip.rectangle(clip_bounds))
-        } else if clip_bounds == whole_bounds || primitive.is_drawn_within(&part, transformation) {
+        } else if clip_bounds == whole_bounds || stays_in(&part) {
             None
         } else {
             Some(clip.rectangle(part))
@@ -706,12 +717,23 @@ impl Engine {
 
         match primitive {
             Primitive::Fill { path, paint, rule } => {
+                let Some(clip_mask) = clip_mask else {
+                    self.covers.fill(pixels, path, paint, *rule, transformation);
+                    return;
+                };
+                if self
+                    .covers
+                    .fill_part(pixels, path, paint, *rule, transformation, clip_bounds)
+                {
+                    return;
+                }
+
                 pixels.fill_path(
                     &crate::curve::fine(path, into_transform(transformation)),
                     paint,
                     *rule,
                     into_transform(transformation),
-                    clip_mask,
+                    Some(clip_mask),
                 );
             }
             Primitive::Stroke {
@@ -843,6 +865,7 @@ impl Engine {
 
     pub fn trim(&mut self) {
         self.text_pipeline.trim_cache();
+        self.covers.trim();
         self.saved.trim();
         self.gradients.trim();
 
@@ -2239,6 +2262,89 @@ mod tests {
             row[20] > 0 && row[20] < 255,
             "an unsnapped edge is anti-aliased: {row:?}"
         );
+    }
+
+    /// The picture a fill reaches out of cuts it as a mask of all the picture does.
+    #[test]
+    fn a_fill_out_of_the_picture_needs_no_mask() {
+        let stops = || {
+            [
+                (0.0, [250, 220, 90, 255]),
+                (0.4, [40, 160, 250, 120]),
+                (1.0, [9, 80, 20, 0]),
+            ]
+            .map(|(at, [r, g, b, a])| {
+                tiny_skia::GradientStop::new(at, tiny_skia::Color::from_rgba8(r, g, b, a))
+            })
+            .to_vec()
+        };
+        let pad = tiny_skia::SpreadMode::Pad;
+        let identity = tiny_skia::Transform::identity();
+        let point = |x: f32, y: f32| tiny_skia::Point { x, y };
+        let shaders = [
+            tiny_skia::Shader::SolidColor(tiny_skia::Color::from_rgba8(200, 90, 30, 140)),
+            tiny_skia::LinearGradient::new(
+                point(-20.0, 4.0),
+                point(90.0, 70.0),
+                stops(),
+                pad,
+                identity,
+            )
+            .expect("a gradient"),
+            tiny_skia::RadialGradient::new(
+                point(60.0, 10.0),
+                0.0,
+                point(60.0, 10.0),
+                55.0,
+                stops(),
+                pad,
+                identity,
+            )
+            .expect("a gradient"),
+        ];
+        for shader in shaders {
+            let mut path = tiny_skia::PathBuilder::new();
+            path.push_circle(66.3, 8.6, 41.7);
+            let path = path.finish().expect("a circle");
+            let paint = tiny_skia::Paint {
+                shader,
+                anti_alias: true,
+                ..tiny_skia::Paint::default()
+            };
+            let ground = || {
+                let mut pixmap = tiny_skia::Pixmap::new(80, 60).expect("a picture");
+                pixmap.fill(tiny_skia::Color::from_rgba8(20, 50, 90, 255));
+                pixmap
+            };
+            let frame = Rectangle::with_size(Size::new(80.0, 60.0));
+            let mut mask = tiny_skia::Mask::new(80, 60).expect("a mask");
+            adjust_clip_mask(&mut mask, frame);
+
+            let mut expected = ground();
+            expected.fill_path(
+                &crate::curve::fine(&path, identity),
+                &paint,
+                tiny_skia::FillRule::Winding,
+                identity,
+                Some(&mask),
+            );
+
+            let mut drawn = ground();
+            Engine::new().draw_primitive(
+                &Primitive::Fill {
+                    path,
+                    paint,
+                    rule: tiny_skia::FillRule::Winding,
+                },
+                Transformation::IDENTITY,
+                &mut drawn.as_mut(),
+                &mut Clip::new(&mut mask, &mut crate::clip::Held::default()),
+                frame,
+                frame,
+                frame,
+            );
+            assert!(drawn.data() == expected.data());
+        }
     }
 
     /// The damaged area is cleared first, so a strip of shadow the quad does not

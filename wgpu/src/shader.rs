@@ -51,6 +51,7 @@ mod tests {
             FILTER,
             GLASS,
             GROUP,
+            SHEET,
             IMAGE,
             QUAD_SOLID,
             QUAD_GRADIENT,

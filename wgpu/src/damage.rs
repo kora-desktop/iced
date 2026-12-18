@@ -1,12 +1,14 @@
 //! What changed on the frame since the last one, so that only it is drawn again.
 use crate::cached_draw::Cached;
 use crate::core::{Point, Rectangle, Size, Transformation, border};
-use crate::graphics::mesh;
 use crate::graphics::opacity::Region;
+use crate::graphics::{Mesh, mesh};
 use crate::layer::Layer;
 use crate::{image, quad, text, triangle};
 
 use std::sync::Arc;
+
+mod meshes;
 
 /// How far past what a group draws its composited edge can reach, in physical pixels.
 const GROUP_EDGE: f32 = 2.0;
@@ -49,18 +51,15 @@ struct TextShot {
     areas: Vec<Option<Rectangle>>,
 }
 
-/// The most vertices of meshes recorded anew each frame that are kept to compare; past it,
-/// copying them costs more than drawing them again saves.
-const MAX_VERTICES: usize = 1 << 14;
-
 /// Meshes as the last frame drew them.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum MeshShot {
     /// Meshes recorded anew each frame, as a canvas without a cache does.
     Fresh {
+        meshes: Arc<[Mesh]>,
         transformation: Transformation,
-        /// `None` when there are too many to compare.
-        meshes: Option<Arc<[mesh::Mesh]>>,
+        scale_factor: f32,
+        /// Around all of them.
         area: Option<Rectangle>,
     },
     Cached {
@@ -72,26 +71,17 @@ enum MeshShot {
 }
 
 impl MeshShot {
-    /// What `item` draws, sharing the meshes of `previous` where they are the same.
-    fn of(item: &triangle::Item, previous: Option<&Self>) -> Self {
+    fn of(item: &triangle::Item, scale_factor: f32) -> Self {
         match item {
             triangle::Item::Group {
                 transformation,
                 meshes,
             } => Self::Fresh {
+                meshes: meshes.clone(),
                 transformation: *transformation,
-                meshes: match previous {
-                    Some(Self::Fresh {
-                        meshes: Some(before),
-                        ..
-                    }) if before[..] == meshes[..] => Some(before.clone()),
-                    _ => {
-                        let count = mesh::attribute_count_of(meshes);
-                        let vertices = count.solid_vertices + count.gradient_vertices;
-                        (vertices <= MAX_VERTICES).then(|| meshes.as_slice().into())
-                    }
-                },
-                area: mesh_area(item),
+                scale_factor,
+                area: meshes::areas(meshes, *transformation, scale_factor)
+                    .reduce(|a, b| a.union(&b)),
             },
             triangle::Item::Cached {
                 transformation,
@@ -111,20 +101,32 @@ impl MeshShot {
         }
     }
 
-    fn same(&self, other: &Self) -> bool {
-        match (self, other) {
+    /// Adds where this and the `current` ones draw differently to `damage`.
+    fn damage(&self, current: &Self, damage: &mut Vec<Rectangle>) {
+        match (self, current) {
             (
                 Self::Fresh {
-                    transformation,
-                    meshes: Some(meshes),
+                    meshes: before,
+                    transformation: transformation_before,
+                    scale_factor: scale_before,
                     ..
                 },
                 Self::Fresh {
-                    transformation: other_transformation,
-                    meshes: Some(other_meshes),
+                    meshes,
+                    transformation,
+                    scale_factor,
                     ..
                 },
-            ) => transformation == other_transformation && Arc::ptr_eq(meshes, other_meshes),
+            ) if scale_before == scale_factor => {
+                if !(transformation_before == transformation && Arc::ptr_eq(before, meshes)) {
+                    meshes::damage(
+                        (before, *transformation_before),
+                        (meshes, *transformation),
+                        *scale_factor,
+                        damage,
+                    );
+                }
+            }
             (
                 Self::Cached {
                     id,
@@ -138,10 +140,10 @@ impl MeshShot {
                     transformation: other_transformation,
                     ..
                 },
-            ) => {
-                id == other_id && version == other_version && transformation == other_transformation
-            }
-            _ => false,
+            ) if id == other_id
+                && version == other_version
+                && transformation == other_transformation => {}
+            _ => damage.extend([self, current].into_iter().filter_map(Self::area)),
         }
     }
 }
@@ -187,10 +189,7 @@ impl Shot {
             meshes: layer
                 .triangles
                 .iter()
-                .enumerate()
-                .map(|(index, item)| {
-                    MeshShot::of(item, previous.and_then(|last| last.meshes.get(index)))
-                })
+                .map(|item| MeshShot::of(item, scale_factor))
                 .collect(),
             cached: layer.cached.clone(),
         };
@@ -364,12 +363,9 @@ pub fn layer(previous: &Shot, current: &Shot, damage: &mut Vec<Rectangle>) {
     }
 
     for index in 0..previous.meshes.len().max(current.meshes.len()) {
-        let (before, mesh) = (previous.meshes.get(index), current.meshes.get(index));
-        if !before
-            .zip(mesh)
-            .is_some_and(|(before, mesh)| before.same(mesh))
-        {
-            changed.extend(before.into_iter().chain(mesh).filter_map(MeshShot::area));
+        match (previous.meshes.get(index), current.meshes.get(index)) {
+            (Some(before), Some(mesh)) => before.damage(mesh, &mut changed),
+            (before, mesh) => changed.extend(before.or(mesh).and_then(MeshShot::area)),
         }
     }
 
