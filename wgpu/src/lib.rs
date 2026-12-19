@@ -5446,4 +5446,3 @@ mod stacked_blur_tests {
         assert_eq!(rendered, [false, false, true, true, true, true]);
     }
 }
-
