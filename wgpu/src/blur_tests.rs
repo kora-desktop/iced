@@ -394,3 +394,29 @@ fn glass_drawn_in_place_matches_the_window_copied_for_each() {
     }
     assert!(within, "passes now and before: {counts:?}");
 }
+
+/// A blur pipeline the driver refuses leaves the panel plain. Drawing with it anyway voided
+/// every command of the frame, so nothing else drew either.
+#[test]
+#[ignore = "draws on a GPU"]
+fn a_refused_blur_pipeline_draws_the_rest_of_the_frame() {
+    let viewport = Viewport::with_physical_size(Size::new(WIDTH, HEIGHT), 1.0);
+
+    crate::engine::refuse::set(Some("blur pipeline"));
+    let mut refused = renderer();
+    draw(&mut refused);
+    let pixels =
+        refused.screenshot_from(&viewport, Color::TRANSPARENT, wgpu::TextureUsages::COPY_SRC);
+    crate::engine::refuse::set(None);
+
+    let mut plain = renderer();
+    stripes(&mut plain);
+    let stripes =
+        plain.screenshot_from(&viewport, Color::TRANSPARENT, wgpu::TextureUsages::COPY_SRC);
+
+    assert!(refused.engine.blur_pipeline().is_none());
+    assert_eq!(refused.engine.health().error_count(), 0);
+    assert_eq!(pixels, stripes);
+    // Inside the panel the stripes stay black and white.
+    assert_eq!((red(&pixels, 32, 16), red(&pixels, 28, 16)), (0, 255));
+}
