@@ -31,7 +31,7 @@
 //!
 //! Every key is optional. `max` caps the app's settings ([`Config`]) and what
 //! a request may ask for; `ops` lists the kinds of request taken (`read` is
-//! `info`, `tree` and `idle`; `pointer` is `click`, `hover`, `scroll`, `drag`
+//! `info`, `tree`, `idle` and `watch`; `pointer` is `click`, `hover`, `scroll`, `drag`
 //! and `leave`; `keyboard` is `type` and `key`); `apps` lists the app ids that
 //! open a door at all.
 //!
@@ -44,9 +44,10 @@
 //!
 //! | request | reply |
 //! |---|---|
-//! | `{"op":"info"}` | the app id, pid and its windows and popups |
+//! | `{"op":"info"}` | the app id, pid and its surfaces: what each is and where it hangs |
 //! | `{"op":"tree"}` | every named widget, text, input and focusable, with bounds |
 //! | `{"op":"idle"}` | whether the app has nothing left to process or draw |
+//! | `{"op":"watch","id":"…"}`, `{"op":"watch","text":"…"}` | a line now, and one after every frame that moves, shows or hides the match |
 //! | `{"op":"click","id":"…"}`, `{"op":"click","text":"…"}` | clicks the match |
 //! | `{"op":"hover", …}` | moves the pointer onto the match |
 //! | `{"op":"scroll", …, "dy":-3}` | scrolls the wheel over the match, in lines (negative is down) |
@@ -63,6 +64,20 @@
 //! only a person may do. Positions are surface-relative logical pixels. Pointer
 //! requests also take `"x"` and `"y"`, and any request can name a `"window"`
 //! from `info`.
+//!
+//! `info` gives each surface's `kind`: `toplevel`, `popup` or `layer` (a
+//! layer-shell surface, with the output edges it is anchored to and its
+//! margins). A popup names its `parent` and its `offset` from the parent's
+//! origin, and `root` is where a surface's origin is on the toplevel or layer
+//! surface its tree hangs off, when every offset on the way is known. Each
+//! node of `tree` says which kind of surface it is on.
+//!
+//! A `watch` keeps its connection: the door answers with the match's place
+//! at once, then with a new line after each frame that changes it, until the
+//! client hangs up or sends anything. A line is `{"found":true,"window",
+//! "surface","bounds","visible","root"}` (`root` is `visible` on the root
+//! surface), or `{"found":false,"why"}` while nothing matches. It takes `id`
+//! or `text`, `window` and `nth` like a click, and looks at most once per 16 ms.
 //!
 //! Any request may also give `"timeout_ms"` (how long it may take in all),
 //! `"settle_ms"` (how long to wait for the app to settle after each step; `0`
@@ -102,7 +117,8 @@
 //! for as long as it runs, and calls [`serve`] once per pass, before it hands
 //! out its pending events. [`serve`] gives it each request as an [`Ask`]; it
 //! answers with an [`Answer`], reading its widget trees with a [`Collector`].
-//! [`Ask`], [`Answer`] and [`Surface`] may grow: match with a wildcard and
+//! It calls [`presented`] after presenting frames and when a surface goes, so
+//! watches look again. [`Ask`], [`Answer`] and [`Surface`] may grow: match with a wildcard and
 //! answer what you don't know with [`Answer::Unsupported`].
 #![cfg(target_os = "linux")]
 
@@ -297,6 +313,49 @@ static INBOX: Mutex<Option<mpsc::Receiver<Job>>> = Mutex::new(None);
 /// Whether the door is open in this process.
 static OPEN: AtomicBool = AtomicBool::new(false);
 
+/// What wakes a watch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tick {
+    /// A frame was presented, or a surface went: look again.
+    Frame,
+    /// The client is done, or the door shut.
+    Stop,
+}
+
+/// The watches running, each woken through its channel. A channel holds one
+/// tick, so frames drawn while a watch looks are one more look, not a queue.
+static WATCHERS: Mutex<Vec<mpsc::SyncSender<Tick>>> = Mutex::new(Vec::new());
+
+/// How many watches there are, so [`presented`] costs nothing without any.
+static WATCHING: AtomicUsize = AtomicUsize::new(0);
+
+/// Tells the door's watches that a frame was presented, or that a surface
+/// went, so each looks again whether what it watches moved. An event loop
+/// calls it after presenting, and when a surface closes. One atomic load
+/// while nothing is watched.
+pub fn presented() {
+    if WATCHING.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+
+    if let Ok(mut watchers) = WATCHERS.lock() {
+        watchers.retain(|watcher| {
+            !matches!(
+                watcher.try_send(Tick::Frame),
+                Err(mpsc::TrySendError::Disconnected(_))
+            )
+        });
+        WATCHING.store(watchers.len(), Ordering::Relaxed);
+    }
+}
+
+fn add_watcher(watcher: mpsc::SyncSender<Tick>) {
+    if let Ok(mut watchers) = WATCHERS.lock() {
+        watchers.push(watcher);
+        WATCHING.store(watchers.len(), Ordering::Relaxed);
+    }
+}
+
 /// The app id the door's lines go to the journal under.
 static IDENTIFIER: OnceLock<String> = OnceLock::new();
 
@@ -371,6 +430,15 @@ impl Drop for Open {
         // ("the app has stopped"), instead of each waiting out its timeout.
         if let Ok(mut inbox) = INBOX.lock() {
             *inbox = None;
+        }
+
+        // A watch that finds a frame waiting instead looks, and learns the
+        // app has stopped from the inbox.
+        if let Ok(mut watchers) = WATCHERS.lock() {
+            for watcher in watchers.drain(..) {
+                let _ = watcher.try_send(Tick::Stop);
+            }
+            WATCHING.store(0, Ordering::Relaxed);
         }
 
         remove_socket(&self.path);
@@ -1335,10 +1403,18 @@ pub struct Surface {
     pub scale_factor: f32,
     /// Whether it has keyboard focus.
     pub focused: bool,
+    /// What kind of surface it is.
+    pub kind: Kind,
+    /// The surface it hangs off, for a popup.
+    pub parent: Option<window::Id>,
+    /// Where its origin is from its parent's, in logical pixels, when known.
+    pub offset: Option<Vector>,
+    /// Where a layer-shell surface sits on its output.
+    pub layer: Option<Layer>,
 }
 
 impl Surface {
-    /// A surface, as [`Answer::Info`] lists it.
+    /// A surface, as [`Answer::Info`] lists it: a popup, or else a toplevel.
     pub fn new(
         window: window::Id,
         popup: bool,
@@ -1352,8 +1428,172 @@ impl Surface {
             size,
             scale_factor,
             focused,
+            kind: if popup { Kind::Popup } else { Kind::Toplevel },
+            parent: None,
+            offset: None,
+            layer: None,
         }
     }
+
+    /// Hangs it off `parent`, with its origin `offset` from the parent's when
+    /// the compositor said where it put it.
+    pub fn parent(self, parent: window::Id, offset: Option<Vector>) -> Self {
+        Self {
+            parent: Some(parent),
+            offset,
+            ..self
+        }
+    }
+
+    /// Makes it a layer-shell surface placed by `layer`.
+    pub fn layer(self, layer: Layer) -> Self {
+        Self {
+            popup: false,
+            kind: Kind::Layer,
+            layer: Some(layer),
+            ..self
+        }
+    }
+}
+
+/// What kind of surface a [`Surface`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Kind {
+    /// A window of its own.
+    Toplevel,
+    /// A popup or menu, placed against its parent.
+    Popup,
+    /// A layer-shell surface (a panel, a launcher, an overlay), placed against
+    /// its output's edges.
+    Layer,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Toplevel => "toplevel",
+            Self::Popup => "popup",
+            Self::Layer => "layer",
+        }
+    }
+}
+
+/// The output edges a layer-shell surface is anchored to, each with its
+/// margin in logical pixels; `None` for an edge it isn't anchored to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Layer {
+    /// The top edge.
+    pub top: Option<i32>,
+    /// The right edge.
+    pub right: Option<i32>,
+    /// The bottom edge.
+    pub bottom: Option<i32>,
+    /// The left edge.
+    pub left: Option<i32>,
+}
+
+impl Layer {
+    /// Anchored to no edge: centred on its output.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Anchors it to the top edge, `margin` away.
+    pub fn top(self, margin: i32) -> Self {
+        Self {
+            top: Some(margin),
+            ..self
+        }
+    }
+
+    /// Anchors it to the right edge, `margin` away.
+    pub fn right(self, margin: i32) -> Self {
+        Self {
+            right: Some(margin),
+            ..self
+        }
+    }
+
+    /// Anchors it to the bottom edge, `margin` away.
+    pub fn bottom(self, margin: i32) -> Self {
+        Self {
+            bottom: Some(margin),
+            ..self
+        }
+    }
+
+    /// Anchors it to the left edge, `margin` away.
+    pub fn left(self, margin: i32) -> Self {
+        Self {
+            left: Some(margin),
+            ..self
+        }
+    }
+
+    fn json(self) -> Value {
+        let edges = [
+            ("top", self.top),
+            ("bottom", self.bottom),
+            ("left", self.left),
+            ("right", self.right),
+        ];
+
+        json!({
+            "anchor": edges
+                .iter()
+                .filter(|(_, margin)| margin.is_some())
+                .map(|(edge, _)| *edge)
+                .collect::<Vec<_>>(),
+            "margin": {
+                "top": self.top.unwrap_or(0),
+                "right": self.right.unwrap_or(0),
+                "bottom": self.bottom.unwrap_or(0),
+                "left": self.left.unwrap_or(0),
+            },
+        })
+    }
+}
+
+/// The surface at the root of `surface`'s tree (a toplevel or a layer
+/// surface), and where `surface`'s origin is on it: `None` when an offset on
+/// the way is unknown.
+fn root_of(surface: &Surface, surfaces: &[Surface]) -> Option<(window::Id, Vector)> {
+    let mut at = surface;
+    let mut offset = Vector::ZERO;
+
+    // A parent chain is never longer than the surfaces there are.
+    for _ in 0..=surfaces.len() {
+        let Some(parent) = at.parent else {
+            return Some((at.window, offset));
+        };
+
+        offset += at.offset?;
+        at = surfaces.iter().find(|surface| surface.window == parent)?;
+    }
+
+    None
+}
+
+fn surface_json(surface: &Surface, surfaces: &[Surface]) -> Value {
+    json!({
+        "window": surface.window.to_string(),
+        "kind": surface.kind.name(),
+        "popup": surface.popup,
+        "width": surface.size.width,
+        "height": surface.size.height,
+        "scale_factor": surface.scale_factor,
+        "focused": surface.focused,
+        "parent": surface.parent.map(|parent| parent.to_string()),
+        "offset": surface.offset.map(|offset| json!({ "x": offset.x, "y": offset.y })),
+        "layer": surface.layer.map(Layer::json),
+        "root": root_of(surface, surfaces).map(|(root, origin)| json!({
+            "window": root.to_string(),
+            "x": origin.x,
+            "y": origin.y,
+        })),
+    })
 }
 
 /// Something a [`Collector`] found in a widget tree.
@@ -1472,6 +1712,15 @@ impl Door {
             }
 
             let reply = match serde_json::from_str::<Value>(&line) {
+                // A watch keeps the connection until the client is done.
+                Ok(request) if request["op"] == "watch" => {
+                    if let Err(error) = self.watch(&request, reader.get_ref(), &mut writer) {
+                        let _ = writeln!(writer, "{}", json!({ "error": error }));
+                    }
+
+                    let _ = reader.get_ref().shutdown(std::net::Shutdown::Both);
+                    return;
+                }
                 Ok(request) => self
                     .handle(&request)
                     .unwrap_or_else(|error| json!({ "error": error })),
@@ -1507,21 +1756,28 @@ impl Door {
         Ok(clamp(wanted, default, min, admin, max))
     }
 
-    fn handle(&self, request: &Value) -> Result<Value, String> {
-        let op = request["op"].as_str().ok_or("missing \"op\"")?;
-
+    /// Whether this client may make requests of kind `op`.
+    fn check(&self, op: &str) -> Result<(), String> {
         let allowed = match op {
-            "info" | "tree" | "idle" => self.ops.read,
+            "info" | "tree" | "idle" | "watch" => self.ops.read,
             "click" | "hover" | "scroll" | "drag" | "leave" => self.ops.pointer,
             "type" | "key" => self.ops.keyboard,
             _ => return Err(format!("unknown op {op:?}")),
         };
 
-        if !allowed {
-            return Err(format!(
+        if allowed {
+            Ok(())
+        } else {
+            Err(format!(
                 "\"{op}\" isn't allowed for this app on this device"
-            ));
+            ))
         }
+    }
+
+    fn handle(&self, request: &Value) -> Result<Value, String> {
+        let op = request["op"].as_str().ok_or("missing \"op\"")?;
+
+        self.check(op)?;
 
         let millis = Duration::from_millis;
         let request_timeout = Self::requested(
@@ -1556,9 +1812,18 @@ impl Door {
 
         match op {
             "info" => self.info(),
-            "tree" => self
-                .tree()
-                .map(|nodes| Value::Array(nodes.iter().map(node_json).collect())),
+            "tree" => {
+                let surfaces = self.surfaces()?;
+                let nodes = self.tree()?;
+
+                Ok(Value::Array(
+                    nodes
+                        .iter()
+                        .map(|node| node_json(node, &surfaces))
+                        .collect(),
+                ))
+            }
+            "watch" => Err("\"watch\" takes a connection of its own".into()),
             "idle" => self.idle().map(|idle| json!({ "idle": idle })),
             "click" | "hover" => {
                 let (window, point) = self.locate(request)?;
@@ -1807,26 +2072,135 @@ impl Door {
         poll(&mut fds, 0).is_ok() && fds[0].revents().intersects(PollFlags::HUP | PollFlags::ERR)
     }
 
+    fn surfaces(&self) -> Result<Vec<Surface>, String> {
+        match self.ask(Ask::Info)? {
+            Answer::Info(surfaces) => Ok(surfaces),
+            _ => Err("unexpected answer".into()),
+        }
+    }
+
     fn info(&self) -> Result<Value, String> {
-        let Answer::Info(surfaces) = self.ask(Ask::Info)? else {
-            return Err("unexpected answer".into());
-        };
+        let surfaces = self.surfaces()?;
 
         Ok(json!({
             "app_id": self.app_id,
             "pid": std::process::id(),
             "windows": surfaces
                 .iter()
-                .map(|surface| json!({
-                    "window": surface.window.to_string(),
-                    "popup": surface.popup,
-                    "width": surface.size.width,
-                    "height": surface.size.height,
-                    "scale_factor": surface.scale_factor,
-                    "focused": surface.focused,
-                }))
+                .map(|surface| surface_json(surface, &surfaces))
                 .collect::<Vec<_>>(),
         }))
+    }
+
+    /// Follows what `request` names, writing a line to `writer` now and after
+    /// every frame that changes it, until the client hangs up or sends
+    /// anything on `stream`, or the app stops.
+    fn watch(
+        &self,
+        request: &Value,
+        stream: &UnixStream,
+        writer: &mut impl Write,
+    ) -> Result<(), String> {
+        self.check("watch")?;
+
+        if request.get("id").is_none() && request.get("text").is_none() {
+            return Err("\"watch\" needs \"id\" or \"text\"".into());
+        }
+
+        let (ticks, frames) = mpsc::sync_channel(1);
+        let listening = stream
+            .try_clone()
+            .map_err(|error| format!("can't watch: {error}"))?;
+        let stop = ticks.clone();
+
+        // A watching client sends nothing while it is happy, so it is never
+        // let go for being quiet.
+        let _ = listening.set_read_timeout(None);
+
+        let _ = thread::Builder::new()
+            .name("iced-automation-watch".into())
+            .spawn(move || {
+                // A client that only shut its writing side (a one-shot
+                // `socat`) still reads: the watch goes on until it hangs up.
+                // The whole line is read, so the socket doesn't close with it
+                // unread, which the client would see as a reset.
+                let mut line = Vec::new();
+                let read = BufReader::new(&listening)
+                    .take(MAX_REQUEST)
+                    .read_until(b'\n', &mut line);
+
+                if matches!(read, Ok(0)) {
+                    use rustix::event::{PollFd, PollFlags, poll};
+
+                    let mut fds = [PollFd::new(&listening, PollFlags::empty())];
+                    let _ = poll(&mut fds, -1);
+                }
+
+                let _ = stop.send(Tick::Stop);
+            })
+            .map_err(|error| format!("can't watch: {error}"))?;
+
+        add_watcher(ticks);
+
+        let mut last = Value::Null;
+
+        loop {
+            let looked = Instant::now();
+            self.deadline.set(Some(looked + self.limits.answer));
+
+            let now = self.watched(request)?;
+
+            if now != last {
+                writeln!(writer, "{now}").map_err(|_| "the client stopped reading")?;
+                last = now;
+            }
+
+            if frames.recv() != Ok(Tick::Frame) {
+                return Ok(());
+            }
+
+            // At most one look per `POLL`, however fast the app draws. A
+            // frame drawn meanwhile is in the look that follows.
+            thread::sleep(POLL.saturating_sub(looked.elapsed()));
+
+            if frames.try_recv() == Ok(Tick::Stop) {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Where what `request` names is now, as a watch line.
+    fn watched(&self, request: &Value) -> Result<Value, String> {
+        let surfaces = self.surfaces()?;
+        let nodes = self.tree()?;
+        let rectangle = |r: Rectangle| json!({ "x": r.x, "y": r.y, "w": r.width, "h": r.height });
+
+        Ok(match find(&nodes, request) {
+            Ok((node, visible)) => {
+                let surface = surfaces
+                    .iter()
+                    .find(|surface| surface.window == node.window);
+                let root = surface.and_then(|surface| root_of(surface, &surfaces)).map(
+                    |(root, origin)| {
+                        let mut on_root = rectangle(visible + origin);
+                        on_root["window"] = Value::String(root.to_string());
+                        on_root
+                    },
+                );
+
+                json!({
+                    "found": true,
+                    "window": node.window.to_string(),
+                    "surface": surface.map(|surface| surface.kind.name()),
+                    "id": node.id,
+                    "text": node.text,
+                    "bounds": rectangle(node.bounds),
+                    "visible": rectangle(visible),
+                    "root": root,
+                })
+            }
+            Err(why) => json!({ "found": false, "why": why }),
+        })
     }
 
     fn tree(&self) -> Result<Vec<Node>, String> {
@@ -2130,73 +2504,81 @@ impl Door {
             return Ok((window, Point::new(x as f32, y as f32)));
         }
 
-        let window = window_name(&request["window"]);
         let nodes = self.tree()?;
-        let (wanted, matches): (String, Vec<&Node>) = if let Some(id) = request["id"].as_str() {
-            (
-                format!("id {id:?}"),
-                nodes
-                    .iter()
-                    .filter(|node| node.id.as_deref() == Some(id))
-                    .collect(),
-            )
-        } else if let Some(text) = request["text"].as_str() {
-            (
-                format!("text {text:?}"),
-                nodes
-                    .iter()
-                    .filter(|node| node.text.as_deref().map(str::trim) == Some(text.trim()))
-                    .collect(),
-            )
-        } else {
-            return Err("give \"id\", \"text\", or \"x\" and \"y\"".into());
-        };
-
-        let mut visible: Vec<(&Node, Rectangle)> = matches
-            .iter()
-            .filter(|node| {
-                window
-                    .as_deref()
-                    .is_none_or(|window| node.window.to_string() == window)
-            })
-            .filter_map(|node| {
-                node.visible
-                    .filter(|visible| visible.width >= 1.0 && visible.height >= 1.0)
-                    .map(|visible| (*node, visible))
-            })
-            .collect();
-
-        // One widget can report itself more than once (a text input is also a
-        // focusable; a `test_id` wraps a widget with the same bounds). Matches in
-        // the same place on the same surface are the same thing.
-        let mut seen = Vec::new();
-        visible.retain(|(node, _)| {
-            let place = (node.window, node.popup, node.bounds);
-            let new = !seen.contains(&place);
-            seen.push(place);
-            new
-        });
-
-        let nth = request["nth"].as_u64();
-
-        let (node, visible) = match (visible.as_slice(), nth) {
-            ([], _) if matches.is_empty() => return Err(format!("nothing has {wanted}")),
-            ([], _) => return Err(format!("{wanted} is not visible")),
-            ([one], None) => *one,
-            (many, None) => {
-                return Err(format!(
-                    "{} visible widgets have {wanted}; add \"nth\" (0-based) or \"window\"",
-                    many.len()
-                ));
-            }
-            (many, Some(n)) => *usize::try_from(n)
-                .ok()
-                .and_then(|n| many.get(n))
-                .ok_or_else(|| format!("only {} visible widgets have {wanted}", many.len()))?,
-        };
+        let (node, visible) = find(&nodes, request)?;
 
         Ok((node.window, visible.center()))
     }
+}
+
+/// The one visible widget among `nodes` that `request` names by `id` or
+/// `text` (and `window`, `nth`), with the part of it that is visible.
+fn find<'a>(nodes: &'a [Node], request: &Value) -> Result<(&'a Node, Rectangle), String> {
+    let window = window_name(&request["window"]);
+    let (wanted, matches): (String, Vec<&Node>) = if let Some(id) = request["id"].as_str() {
+        (
+            format!("id {id:?}"),
+            nodes
+                .iter()
+                .filter(|node| node.id.as_deref() == Some(id))
+                .collect(),
+        )
+    } else if let Some(text) = request["text"].as_str() {
+        (
+            format!("text {text:?}"),
+            nodes
+                .iter()
+                .filter(|node| node.text.as_deref().map(str::trim) == Some(text.trim()))
+                .collect(),
+        )
+    } else {
+        return Err("give \"id\", \"text\", or \"x\" and \"y\"".into());
+    };
+
+    let mut visible: Vec<(&Node, Rectangle)> = matches
+        .iter()
+        .filter(|node| {
+            window
+                .as_deref()
+                .is_none_or(|window| node.window.to_string() == window)
+        })
+        .filter_map(|node| {
+            node.visible
+                .filter(|visible| visible.width >= 1.0 && visible.height >= 1.0)
+                .map(|visible| (*node, visible))
+        })
+        .collect();
+
+    // One widget can report itself more than once (a text input is also a
+    // focusable; a `test_id` wraps a widget with the same bounds). Matches in
+    // the same place on the same surface are the same thing.
+    let mut seen = Vec::new();
+    visible.retain(|(node, _)| {
+        let place = (node.window, node.popup, node.bounds);
+        let new = !seen.contains(&place);
+        seen.push(place);
+        new
+    });
+
+    let nth = request["nth"].as_u64();
+
+    let (node, visible) = match (visible.as_slice(), nth) {
+        ([], _) if matches.is_empty() => return Err(format!("nothing has {wanted}")),
+        ([], _) => return Err(format!("{wanted} is not visible")),
+        ([one], None) => *one,
+        (many, None) => {
+            return Err(format!(
+                "{} visible widgets have {wanted}; add \"nth\" (0-based) or \"window\"",
+                many.len()
+            ));
+        }
+        (many, Some(n)) => *usize::try_from(n)
+            .ok()
+            .and_then(|n| many.get(n))
+            .ok_or_else(|| format!("only {} visible widgets have {wanted}", many.len()))?,
+    };
+
+    Ok((node, visible))
 }
 
 fn window_name(value: &Value) -> Option<String> {
@@ -2277,12 +2659,16 @@ fn parse_key(name: &str) -> Result<keyboard::Key, String> {
     Ok(keyboard::Key::Named(named))
 }
 
-fn node_json(node: &Node) -> Value {
+fn node_json(node: &Node, surfaces: &[Surface]) -> Value {
     let rectangle = |r: Rectangle| json!({ "x": r.x, "y": r.y, "w": r.width, "h": r.height });
 
     json!({
         "window": node.window.to_string(),
         "popup": node.popup,
+        "surface": surfaces
+            .iter()
+            .find(|surface| surface.window == node.window)
+            .map(|surface| surface.kind.name()),
         "kind": node.kind,
         "id": node.id,
         "text": node.text,
@@ -3961,5 +4347,410 @@ mod tests {
         let mut line = String::new();
         let _ = BufReader::new(waiting).read_line(&mut line).expect("read");
         assert!(line.contains("the app has stopped"), "{line}");
+    }
+
+    fn rect(x: f32, y: f32, width: f32, height: f32) -> Rectangle {
+        Rectangle::new(Point::new(x, y), Size::new(width, height))
+    }
+
+    fn window_surface(window: window::Id) -> Surface {
+        Surface::new(window, false, Size::new(800.0, 600.0), 1.0, true)
+    }
+
+    fn popup_node(window: window::Id, text: &str, bounds: Rectangle) -> Node {
+        Node {
+            popup: true,
+            ..node(window, "text", None, Some(text), bounds)
+        }
+    }
+
+    /// What a stand-in event loop shows, changed by a test as it goes.
+    #[derive(Clone)]
+    struct Scene {
+        surfaces: Arc<Mutex<Vec<Surface>>>,
+        nodes: Arc<Mutex<Vec<Node>>>,
+    }
+
+    impl Scene {
+        fn new(surfaces: Vec<Surface>, nodes: Vec<Node>) -> Self {
+            Self {
+                surfaces: Arc::new(Mutex::new(surfaces)),
+                nodes: Arc::new(Mutex::new(nodes)),
+            }
+        }
+
+        /// Shows `surfaces` and `nodes` from now on, then draws a frame.
+        fn show(&self, surfaces: Vec<Surface>, nodes: Vec<Node>) {
+            *self.surfaces.lock().expect("surfaces") = surfaces;
+            *self.nodes.lock().expect("nodes") = nodes;
+            presented();
+        }
+
+        fn answer(&self, ask: Ask) -> Answer {
+            match ask {
+                Ask::Info => Answer::Info(self.surfaces.lock().expect("surfaces").clone()),
+                Ask::Tree => Answer::Tree(self.nodes.lock().expect("nodes").clone()),
+                Ask::Idle => Answer::Idle(true),
+                Ask::Focused => Answer::Focused(
+                    self.surfaces
+                        .lock()
+                        .expect("surfaces")
+                        .first()
+                        .map(|surface| surface.window),
+                ),
+                Ask::Inject { .. } => Answer::Injected(true),
+            }
+        }
+
+        /// A door answered from the scene by a loop of its own, taking `ops`.
+        fn door(&self, ops: Ops) -> Door {
+            let (jobs, inbox) = mpsc::channel::<Job>();
+            let scene = self.clone();
+
+            let _ = thread::spawn(move || {
+                while let Ok(job) = inbox.recv() {
+                    let _ = job.answer.send(scene.answer(job.ask));
+                }
+            });
+
+            Door::new(
+                jobs,
+                noop(),
+                "test".into(),
+                None,
+                DEFAULTS,
+                Max::default(),
+                ops,
+                Arc::new(Mutex::new(None)),
+            )
+        }
+
+        /// Starts `request` on a door over the scene and returns the client's
+        /// end of the connection.
+        fn watch(&self, ops: Ops, request: Value) -> BufReader<UnixStream> {
+            let door = self.door(ops);
+            let (ours, theirs) = UnixStream::pair().expect("socket pair");
+            let _ = theirs.set_read_timeout(Some(Duration::from_secs(5)));
+
+            let _ = thread::spawn(move || {
+                let mut writer = ours.try_clone().expect("clone");
+
+                if let Err(error) = door.watch(&request, &ours, &mut writer) {
+                    let _ = writeln!(writer, "{}", json!({ "error": error }));
+                }
+            });
+
+            BufReader::new(theirs)
+        }
+    }
+
+    fn next_line(client: &mut BufReader<UnixStream>) -> Value {
+        let mut line = String::new();
+        let _ = client.read_line(&mut line).expect("a line from the door");
+
+        serde_json::from_str(&line).expect("JSON")
+    }
+
+    #[test]
+    fn a_watch_is_told_after_each_frame_that_moves_its_widget() {
+        // Watches are per process, and a real door shutting stops them.
+        let _turn = real_door();
+        let window = window::Id::unique();
+        let send = |x| {
+            vec![node(
+                window,
+                "named",
+                Some("send"),
+                None,
+                rect(x, 10.0, 50.0, 20.0),
+            )]
+        };
+        let scene = Scene::new(vec![window_surface(window)], send(10.0));
+
+        let mut client = scene.watch(Ops::READ, json!({ "op": "watch", "id": "send" }));
+
+        let first = next_line(&mut client);
+        assert_eq!(first["found"], true, "{first}");
+        assert_eq!(first["surface"], "toplevel");
+        assert_eq!(first["window"], window.to_string());
+        assert_eq!(
+            first["visible"],
+            json!({ "x": 10.0, "y": 10.0, "w": 50.0, "h": 20.0 })
+        );
+
+        scene.show(vec![window_surface(window)], send(30.0));
+        assert_eq!(next_line(&mut client)["visible"]["x"], 30.0);
+
+        // A frame that moves nothing says nothing: the next line is the next move.
+        scene.show(vec![window_surface(window)], send(30.0));
+        scene.show(vec![window_surface(window)], send(40.0));
+        assert_eq!(next_line(&mut client)["visible"]["x"], 40.0);
+
+        // It goes, and the watch is told.
+        scene.show(vec![window_surface(window)], Vec::new());
+        let gone = next_line(&mut client);
+        assert_eq!(gone["found"], false, "{gone}");
+        assert!(
+            gone["why"]
+                .as_str()
+                .is_some_and(|why| why.contains("nothing has"))
+        );
+    }
+
+    #[test]
+    fn a_watch_sees_a_popup_open_and_places_it_on_its_window() {
+        // Watches are per process, and a real door shutting stops them.
+        let _turn = real_door();
+        let window = window::Id::unique();
+        let popup = window::Id::unique();
+        let scene = Scene::new(vec![window_surface(window)], Vec::new());
+
+        let mut client = scene.watch(Ops::READ, json!({ "op": "watch", "text": "Rename" }));
+        assert_eq!(next_line(&mut client)["found"], false);
+
+        scene.show(
+            vec![
+                window_surface(window),
+                Surface::new(popup, true, Size::new(200.0, 100.0), 1.0, false)
+                    .parent(window, Some(Vector::new(100.0, 40.0))),
+            ],
+            vec![popup_node(popup, "Rename", rect(8.0, 8.0, 80.0, 20.0))],
+        );
+
+        let opened = next_line(&mut client);
+        assert_eq!(opened["found"], true, "{opened}");
+        assert_eq!(opened["surface"], "popup");
+        assert_eq!(opened["window"], popup.to_string());
+        assert_eq!(opened["visible"]["x"], 8.0);
+        assert_eq!(
+            opened["root"],
+            json!({ "window": window.to_string(), "x": 108.0, "y": 48.0, "w": 80.0, "h": 20.0 })
+        );
+
+        scene.show(vec![window_surface(window)], Vec::new());
+        assert_eq!(next_line(&mut client)["found"], false);
+    }
+
+    #[test]
+    fn a_watch_follows_a_widget_scrolled_into_view() {
+        // Watches are per process, and a real door shutting stops them.
+        let _turn = real_door();
+        let window = window::Id::unique();
+        let row = |y: f32, visible: Option<Rectangle>| Node {
+            visible,
+            ..node(
+                window,
+                "text",
+                None,
+                Some("Row 9"),
+                rect(0.0, y, 100.0, 20.0),
+            )
+        };
+        let scene = Scene::new(vec![window_surface(window)], vec![row(620.0, None)]);
+
+        let mut client = scene.watch(Ops::READ, json!({ "op": "watch", "text": "Row 9" }));
+        let hidden = next_line(&mut client);
+        assert_eq!(hidden["found"], false);
+        assert!(
+            hidden["why"]
+                .as_str()
+                .is_some_and(|why| why.contains("not visible"))
+        );
+
+        scene.show(
+            vec![window_surface(window)],
+            vec![row(420.0, Some(rect(0.0, 420.0, 100.0, 20.0)))],
+        );
+        let scrolled = next_line(&mut client);
+        assert_eq!(scrolled["found"], true, "{scrolled}");
+        assert_eq!(scrolled["visible"]["y"], 420.0);
+    }
+
+    #[test]
+    fn a_watch_is_refused_when_the_device_leaves_reading_out() {
+        // Watches are per process, and a real door shutting stops them.
+        let _turn = real_door();
+        let window = window::Id::unique();
+        let scene = Scene::new(
+            vec![window_surface(window)],
+            vec![node(
+                window,
+                "named",
+                Some("send"),
+                None,
+                rect(0.0, 0.0, 9.0, 9.0),
+            )],
+        );
+        let mut ops = Ops::ALL;
+        ops.read = false;
+
+        let mut client = scene.watch(ops, json!({ "op": "watch", "id": "send" }));
+        let refused = next_line(&mut client);
+
+        assert!(
+            refused["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("isn't allowed")),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_watch_ends_when_its_client_hangs_up() {
+        // Watches are per process, and a real door shutting stops them.
+        let _turn = real_door();
+        let window = window::Id::unique();
+        let scene = Scene::new(
+            vec![window_surface(window)],
+            vec![node(
+                window,
+                "named",
+                Some("send"),
+                None,
+                rect(0.0, 0.0, 9.0, 9.0),
+            )],
+        );
+        let mut client = scene.watch(Ops::READ, json!({ "op": "watch", "id": "send" }));
+        assert_eq!(next_line(&mut client)["found"], true);
+        assert!(WATCHING.load(Ordering::SeqCst) >= 1);
+
+        // Sending anything ends it, and the door closes the connection.
+        writeln!(client.get_mut(), "{{}}").expect("send");
+        let mut rest = String::new();
+        let _ = client.read_line(&mut rest).expect("read");
+        assert_eq!(rest, "");
+    }
+
+    #[test]
+    fn info_says_what_each_surface_is_and_where_it_hangs() {
+        let window = window::Id::unique();
+        let menu = window::Id::unique();
+        let submenu = window::Id::unique();
+        let panel = window::Id::unique();
+        let scene = Scene::new(
+            vec![
+                window_surface(window),
+                Surface::new(menu, true, Size::new(200.0, 300.0), 1.0, false)
+                    .parent(window, Some(Vector::new(100.0, 40.0))),
+                Surface::new(submenu, true, Size::new(200.0, 300.0), 1.0, false)
+                    .parent(menu, Some(Vector::new(190.0, 24.0))),
+                Surface::new(panel, false, Size::new(1920.0, 48.0), 1.0, false)
+                    .layer(Layer::new().bottom(0).left(8).right(8)),
+            ],
+            vec![popup_node(submenu, "Copy", rect(4.0, 4.0, 60.0, 20.0))],
+        );
+        let door = scene.door(Ops::READ);
+
+        let info = door.handle(&json!({ "op": "info" })).expect("info");
+        let windows = info["windows"].as_array().expect("windows");
+
+        assert_eq!(windows[0]["kind"], "toplevel");
+        assert_eq!(windows[0]["parent"], Value::Null);
+        assert_eq!(
+            windows[0]["root"],
+            json!({ "window": window.to_string(), "x": 0.0, "y": 0.0 })
+        );
+        assert_eq!(windows[1]["kind"], "popup");
+        assert_eq!(windows[1]["parent"], window.to_string());
+        assert_eq!(windows[1]["offset"], json!({ "x": 100.0, "y": 40.0 }));
+        assert_eq!(
+            windows[2]["root"],
+            json!({ "window": window.to_string(), "x": 290.0, "y": 64.0 })
+        );
+        assert_eq!(windows[3]["kind"], "layer");
+        assert_eq!(
+            windows[3]["layer"]["anchor"],
+            json!(["bottom", "left", "right"])
+        );
+        assert_eq!(
+            windows[3]["layer"]["margin"],
+            json!({ "top": 0, "right": 8, "bottom": 0, "left": 8 })
+        );
+
+        let tree = door.handle(&json!({ "op": "tree" })).expect("tree");
+        assert_eq!(tree[0]["surface"], "popup");
+    }
+
+    /// Answers the door from `scene` on a thread until `stop`, as a loop would.
+    fn serve_scene_until(scene: Scene, stop: Arc<AtomicBool>) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                serve(|ask| scene.answer(ask));
+                thread::sleep(Duration::from_millis(5));
+            }
+        })
+    }
+
+    #[test]
+    fn input_and_watching_take_what_the_switch_lists() {
+        let _turn = real_door();
+        let dir = scratch("switch-ops");
+        let runtime = runtime(&dir);
+        let switch = dir.join("automation-enabled");
+        let allow = |ops: &str| {
+            fs::write(&switch, format!(r#"{{"ops":{ops}}}"#)).expect("write switch");
+            fs::set_permissions(&switch, fs::Permissions::from_mode(0o644)).expect("chmod");
+        };
+        allow(r#"["read"]"#);
+
+        let open = open_door(
+            Config::new().switch(&switch),
+            &trusted(),
+            Some(runtime),
+            Some("org.example.app"),
+            noop(),
+        )
+        .expect("the door opens");
+        let window = window::Id::unique();
+        let scene = Scene::new(
+            vec![window_surface(window)],
+            vec![node(
+                window,
+                "named",
+                Some("save"),
+                Some("Save"),
+                rect(0.0, 0.0, 40.0, 20.0),
+            )],
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let looping = serve_scene_until(scene, stop.clone());
+        let refused = |reply: Value| {
+            reply["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("isn't allowed"))
+        };
+
+        // Reading only: clicks and typing are turned away, watching is not.
+        assert!(refused(ask_door(
+            open.path(),
+            r#"{"op":"click","id":"save"}"#
+        )));
+        assert!(refused(ask_door(
+            open.path(),
+            r#"{"op":"type","text":"hi"}"#
+        )));
+        assert_eq!(
+            ask_door(open.path(), r#"{"op":"watch","id":"save"}"#)["found"],
+            true
+        );
+
+        // An administrator lets input in, for a demo: both go through.
+        allow(r#"["read","pointer","keyboard"]"#);
+        let click = r#"{"op":"click","id":"save","settle_ms":0}"#;
+        assert_eq!(ask_door(open.path(), click)["ok"], true);
+        let typed = r#"{"op":"type","text":"hi","window":"WINDOW","settle_ms":0}"#;
+        let typed = typed.replace("WINDOW", &window.to_string());
+        assert_eq!(ask_door(open.path(), &typed)["ok"], true);
+
+        // Input without reading: no watching.
+        allow(r#"["pointer"]"#);
+        assert!(refused(ask_door(
+            open.path(),
+            r#"{"op":"watch","id":"save"}"#
+        )));
+
+        stop.store(true, Ordering::SeqCst);
+        looping.join().expect("loop");
+        drop(open);
     }
 }
