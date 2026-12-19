@@ -810,7 +810,8 @@ where
         layout::Node::new(size)
     }
 
-    /// Reports each option as text, over the whole row a press selects it in.
+    /// Reports each option as text, over the whole row a press selects it in, and each group
+    /// header as a heading.
     fn operate(
         &mut self,
         _tree: &mut Tree,
