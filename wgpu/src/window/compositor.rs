@@ -915,6 +915,7 @@ mod early {
 
                 let config = super::surface_configuration(
                     &adapter,
+                    &ready.engine.device,
                     &surface,
                     format,
                     alpha_mode,
@@ -1308,6 +1309,7 @@ impl graphics::Compositor for Compositor {
 
         let config = surface_configuration(
             &self.adapter,
+            &self.engine.device,
             surface,
             self.format,
             self.alpha_mode,
@@ -1406,6 +1408,7 @@ impl graphics::Compositor for Compositor {
 /// How a window surface is configured at `size`.
 fn surface_configuration(
     adapter: &wgpu::Adapter,
+    device: &wgpu::Device,
     surface: &wgpu::Surface<'static>,
     format: wgpu::TextureFormat,
     alpha_mode: wgpu::CompositeAlphaMode,
@@ -1443,7 +1446,10 @@ fn surface_configuration(
         height,
         alpha_mode,
         view_formats: vec![],
-        desired_maximum_frame_latency: MAX_FRAME_LATENCY,
+        desired_maximum_frame_latency: crate::present_time::frame_latency(
+            device,
+            MAX_FRAME_LATENCY,
+        ),
         color_space: wgpu::SurfaceColorSpace::Auto,
     }
 }

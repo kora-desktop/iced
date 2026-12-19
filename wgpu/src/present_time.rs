@@ -25,6 +25,14 @@
 //! after it along and makes frames go deeper, and frames go a refresh shallower only once their
 //! GPU work, not only their queueing, finished a refresh before the compositor took them.
 //!
+//! The swapchain gets an image more than it would without this, so that frames can wait a refresh
+//! longer without the next frame waiting for an image. They do only for a while after a frame
+//! was shown late: the late frame already left a refresh without a new frame, so the frames
+//! behind it keep the refresh it pushed them to instead of skipping back, and a frame late again
+//! in that while is caught by the refresh it has to spare. When a vsync draws no frame while
+//! they wait deeper, the next frame takes the refresh left free rather than leave it without a
+//! new frame, and frames are back at their own depth.
+//!
 //! Without a recent vsync to go by (the first frame after a rest, or no frame timeline before
 //! Android 13), a frame is left to the compositor as without this.
 //!
@@ -33,7 +41,10 @@
 //! must be queued to count on it (1000 by default), `debug.iced.present_window` how many of the
 //! last frames decide how deep frames go (30 by default), `debug.iced.present_hysteresis` how
 //! much sooner, in microseconds, all of them must have been ready for frames to go shallower
-//! (2000 by default), and `debug.iced.present_feedback 0` stops reading when frames were shown.
+//! (2000 by default), `debug.iced.present_feedback 0` stops reading when frames were shown,
+//! `debug.iced.present_hold` how long, in milliseconds, frames wait a refresh deeper after one was
+//! shown late (1000 by default; 0 never), and `debug.iced.present_extra 0` asks for no extra
+//! swapchain image.
 // Only Android stamps frames; elsewhere the pacing is built for its tests alone.
 #![cfg_attr(not(target_os = "android"), allow(dead_code))]
 use crate::graphics::compositor::{FrameQueued, FrameTimelines, SkipVsync, TimelineSource};
@@ -74,6 +85,10 @@ const FURTHEST: i64 = 2;
 /// How many frames are kept until the display reports when it showed them; it does a few
 /// refreshes after.
 const SENT: usize = 16;
+
+/// How long frames wait a refresh deeper after one was shown late. Late frames come about once
+/// a second while scrolling on a Galaxy S24, rarely two in a quarter of a second.
+const HOLD: i64 = 1_000_000_000;
 
 /// Names the refresh of each frame of one surface.
 #[derive(Default)]
@@ -234,6 +249,7 @@ impl Stamper {
         pacing.images = vulkan.images;
         pacing.window = window();
         pacing.hysteresis = hysteresis();
+        pacing.hold = hold();
 
         let stamp = pacing.next(at, offered.as_ref(), margin());
         let deepest = pacing.depth.unwrap_or(-1);
@@ -293,6 +309,31 @@ impl Stamper {
     pub fn stamp(&self, _surface: &wgpu::Surface<'_>, _device: &wgpu::Device) {}
 }
 
+/// How many frames a window on `device` may queue ahead of the display, `latency` without
+/// stamping: one more where frames name their refresh, for the image a frame waiting a refresh
+/// deeper holds.
+#[cfg(target_os = "android")]
+#[allow(unsafe_code)]
+pub(crate) fn frame_latency(device: &wgpu::Device, latency: u32) -> u32 {
+    if !enabled() || !extra() {
+        return latency;
+    }
+
+    // SAFETY: the device is only read.
+    let timing = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }.is_some_and(|device| {
+        device
+            .enabled_device_extensions()
+            .contains(&ash::google::display_timing::NAME)
+    });
+
+    if timing { latency + 1 } else { latency }
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn frame_latency(_device: &wgpu::Device, latency: u32) -> u32 {
+    latency
+}
+
 /// `NATIVE_WINDOW_TIMESTAMP_AUTO`: the compositor times the frame itself. Android keeps the last
 /// time a window was told for every frame after it, so a frame that names none says this.
 const AUTO: u64 = 1 << 63;
@@ -313,6 +354,9 @@ struct Plan {
     pending: usize,
     /// They hold every image the next frame could take.
     full: bool,
+    /// It takes a refresh a vsync without a frame left free, at this depth, and frames stop
+    /// waiting deeper.
+    caught: Option<i64>,
 }
 
 /// What a stamped frame does.
@@ -387,6 +431,10 @@ struct Pacing {
     /// How many refreshes after the one it counted on the frame reported last was shown, and how
     /// long before the compositor took it its GPU work finished.
     late: Option<(i64, i64)>,
+    /// How long frames wait deeper after one was shown late.
+    hold: i64,
+    /// How deep frames go, and until when, since a frame was shown late.
+    held: Option<(i64, i64)>,
 }
 
 impl Default for Pacing {
@@ -404,6 +452,8 @@ impl Default for Pacing {
             reported: false,
             period: None,
             late: None,
+            hold: HOLD,
+            held: None,
         }
     }
 }
@@ -443,6 +493,15 @@ impl Pacing {
         if let Some(plan) = plan {
             self.depth = Some(plan.depth);
             self.period = Some(plan.period);
+
+            if let Some(caught) = plan.caught {
+                self.depth = Some(caught);
+                self.held = None;
+
+                for need in &mut self.needs {
+                    *need = (need.0.min(caught), need.1.min(caught));
+                }
+            }
         }
 
         let skip = plan.is_some_and(|plan| plan.pushed || plan.full);
@@ -524,6 +583,7 @@ impl Pacing {
         // needed that much more; one whose GPU work finished late had no time to spare.
         let reaches = self.reaches(now, margin, None);
         let mut needs = Vec::new();
+        let mut held = None;
 
         for (sent, (expected, _)) in self.sent.iter_mut().zip(reaches) {
             if sent.judged || !sent.noted {
@@ -548,6 +608,10 @@ impl Pacing {
 
             sent.judged = true;
 
+            if late {
+                held = held.max(Some(shown_at));
+            }
+
             // Weighed by its queueing before the display reported any frame: only lateness adds.
             if !sent.weighed {
                 sent.weighed = true;
@@ -559,6 +623,14 @@ impl Pacing {
 
         for need in needs {
             self.weigh(need);
+        }
+
+        if let Some(depth) = held
+            && self.hold > 0
+        {
+            let deeper = self.held.filter(|(_, until)| *until > now).map(|(d, _)| d);
+
+            self.held = Some((depth.max(deeper.unwrap_or(0)), now + self.hold));
         }
     }
 
@@ -649,6 +721,16 @@ impl Pacing {
             }
         };
 
+        // A while after a frame was shown late, frames keep the refresh it pushed them to.
+        let held = self
+            .held
+            .filter(|(_, until)| *until > now)
+            .map(|(held, _)| held);
+
+        if let Some(held) = held {
+            deep = deep.max(held);
+        }
+
         // The next frame takes its image at the next vsync at the soonest, once this one is
         // queued. Each frame still waiting for its refresh then holds one, and the frame on
         // screen another; one must be left free. A frame waits until half a period before its
@@ -663,15 +745,28 @@ impl Pacing {
         }
 
         // Never a refresh whose deadline has passed.
-        let floor = made(offered, period, now + margin)?.max(soonest + deep * period);
+        let earliest = made(offered, period, now + margin)?;
+        let floor = earliest.max(soonest + deep * period);
 
         // The refresh the last frame reaches.
         let reaches = self.reaches(now, margin, Some((offered, period)));
         let reached = reaches.last().and_then(|(_, reached)| *reached);
 
         // Refreshes of offers from different vsyncs differ by a few microseconds.
+        let mut caught = None;
         let refresh = match reached {
             Some(reached) if reached + period > floor + period / 2 => reached + period,
+            // A vsync drew no frame while frames wait deeper: this one takes the refresh it left,
+            // a refresh shallower than its own but no shallower than before the late frame.
+            Some(reached)
+                if held.is_some()
+                    && reached + period < floor - period / 2
+                    && reached + period > earliest - period / 2
+                    && reached + period > soonest + (deep - 1) * period - period / 2 =>
+            {
+                caught = Some(depth(offered, period, reached + period));
+                reached + period
+            }
             _ => floor,
         };
 
@@ -692,6 +787,7 @@ impl Pacing {
             pushed: refresh > floor + period / 2,
             pending,
             full: room.is_some_and(|room| pending as i64 > room),
+            caught,
         })
     }
 
@@ -856,6 +952,29 @@ fn hysteresis() -> i64 {
             .filter(|hysteresis| (0..100_000).contains(hysteresis))
             .map_or(HYSTERESIS, |hysteresis| hysteresis * 1000)
     })
+}
+
+#[cfg(target_os = "android")]
+fn extra() -> bool {
+    static EXTRA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+    *EXTRA
+        .get_or_init(|| enabled_by(crate::raster::property(c"debug.iced.present_extra").as_deref()))
+}
+
+#[cfg(target_os = "android")]
+fn hold() -> i64 {
+    static HOLD: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+
+    *HOLD.get_or_init(|| hold_of(crate::raster::property(c"debug.iced.present_hold").as_deref()))
+}
+
+/// How long `setting`, in milliseconds, asks frames to wait deeper after a late one.
+fn hold_of(setting: Option<&str>) -> i64 {
+    setting
+        .and_then(|setting| setting.trim().parse::<i64>().ok())
+        .filter(|hold| (0..=60_000).contains(hold))
+        .map_or(HOLD, |hold| hold * 1_000_000)
 }
 
 #[cfg(target_os = "android")]
@@ -1135,8 +1254,9 @@ mod tests {
     ) -> Replayed {
         const TAKEN: i64 = 300_000;
         const GPU: i64 = 6 * MS;
-        const IMAGES: usize = 4;
 
+        // A swapchain the pacing does not know of has four images.
+        let all = images.unwrap_or(4);
         pacing.images = images;
 
         let mut sent: Vec<(u32, i64, i64)> = Vec::new();
@@ -1190,7 +1310,7 @@ mod tests {
             let mut stamped = stamped;
             let mut queued = queued;
 
-            if waiting + 1 >= IMAGES {
+            if waiting + 1 >= all {
                 replayed.blocked += 1;
 
                 let freed = held.iter().filter(|held| **held > acquired).min().unwrap();
@@ -1446,6 +1566,130 @@ mod tests {
         assert_eq!(shallower(11 * MS), Some(0));
     }
 
+    /// Frames stamped 1 ms after each vsync from `vsync` and queued 2 ms after, `frames` of them,
+    /// with `skipped` vsyncs drawing none; the refreshes named, in periods after `at`, the vsync
+    /// after the last, and the frames that skipped the next vsync.
+    fn run(
+        pacing: &mut Pacing,
+        at: i64,
+        mut vsync: i64,
+        frames: usize,
+        skipped: &[usize],
+    ) -> (Vec<i64>, i64, Vec<usize>) {
+        let mut refreshes = Vec::new();
+        let mut skips = Vec::new();
+
+        for n in 0..frames {
+            if skipped.contains(&n) {
+                vsync += PERIOD;
+            }
+
+            let stamp = pacing.next(vsync + MS, Some(&offer(vsync)), MARGIN);
+            pacing.queued(vsync + 3 * MS);
+            refreshes.push(refresh_of(stamp.time, at));
+            vsync += if stamp.skip { 2 } else { 1 } * PERIOD;
+
+            if stamp.skip {
+                skips.push(n);
+            }
+        }
+
+        (refreshes, vsync, skips)
+    }
+
+    /// Refreshes between those named that have no new frame.
+    fn missed(refreshes: &[i64]) -> i64 {
+        refreshes.windows(2).map(|pair| pair[1] - pair[0] - 1).sum()
+    }
+
+    /// Reports the second to fourth of the frames `pacing` sent as shown a refresh late.
+    fn second_shown_late(pacing: &mut Pacing) {
+        for n in 1..4 {
+            let sent = &pacing.sent[n];
+            let shown = sent.counted.unwrap() + PERIOD;
+            pacing.presented(sent.id, shown, shown, 0);
+        }
+    }
+
+    #[test]
+    fn after_a_late_frame_frames_wait_deeper_for_the_hold_then_skip_back() {
+        let at = 1_000 * MS;
+        let after = |hold: i64| {
+            let mut pacing = Pacing {
+                images: Some(5),
+                hold,
+                ..Pacing::default()
+            };
+            let (before, vsync, _) = run(&mut pacing, at, at, 4, &[]);
+            assert_eq!(before, vec![2, 3, 4, 5]);
+            second_shown_late(&mut pacing);
+
+            // The fourth frame is on the refresh after the one it named, so the frames after go
+            // a refresh deeper with no refresh left without a frame, until one skips a vsync and
+            // they are back at their own.
+            let (refreshes, _, skips) = run(&mut pacing, at, vsync, 200, &[]);
+            assert_eq!(missed(&refreshes), 0, "{refreshes:?}");
+            assert_eq!(refreshes[0], 7);
+            assert_eq!(skips.len(), 1, "{skips:?}");
+            assert_eq!(pacing.depth, Some(0));
+
+            skips[0]
+        };
+
+        // Without the hold, the window of 30 frames, weighed once 16 newer were sent; with it, a
+        // second of frames.
+        let unheld = after(0);
+        let held = after(HOLD);
+        assert!((44..=48).contains(&unheld), "{unheld}");
+        assert!((116..=124).contains(&held), "{held}");
+    }
+
+    #[test]
+    fn a_vsync_without_a_frame_while_frames_wait_deeper_leaves_no_refresh_free() {
+        let at = 1_000 * MS;
+        let mut pacing = Pacing {
+            images: Some(5),
+            ..Pacing::default()
+        };
+        let (_, vsync, _) = run(&mut pacing, at, at, 4, &[]);
+        second_shown_late(&mut pacing);
+
+        // The sixth vsync draws nothing: the frame of the seventh takes the refresh the sixth's
+        // would have, a refresh less deep, and frames stay there.
+        let (refreshes, _, _) = run(&mut pacing, at, vsync, 12, &[5]);
+        assert_eq!(missed(&refreshes), 0, "{refreshes:?}");
+        assert_eq!(pacing.held, None);
+        assert_eq!(pacing.depth, Some(0));
+
+        // Waiting at their own depth, a vsync without a frame leaves a refresh without one.
+        let mut unheld = Pacing::default();
+        let (refreshes, _, _) = run(&mut unheld, at, at, 12, &[5]);
+        assert_eq!(missed(&refreshes), 1, "{refreshes:?}");
+    }
+
+    #[test]
+    fn frames_with_an_image_more_and_a_late_burst_miss_fewer_refreshes() {
+        // A frame now and then, and for two seconds one in 30, is shown a refresh late however
+        // early it was queued, and the frames behind it too.
+        let slow = |n: usize| n % 250 == 100 || (500..740).contains(&n) && n % 30 == 0;
+        let paced = |hold: i64| Pacing {
+            hold,
+            ..paced(WINDOW, HYSTERESIS)
+        };
+
+        let four = replay(paced(0), 0, Some(4), true, slow);
+        let unheld = replay(paced(0), 0, Some(5), true, slow);
+        let held = replay(paced(HOLD), 0, Some(5), true, slow);
+        println!(
+            "REPLAY burst four {four:?}\nREPLAY burst unheld {unheld:?}\nREPLAY burst held {held:?}"
+        );
+
+        assert_eq!(four.drops + unheld.drops + held.drops, 0);
+        assert!(held.blocked <= four.blocked, "{held:?} {four:?}");
+        assert!(held.missed < four.missed, "{held:?} {four:?}");
+        assert!(held.missed <= unheld.missed, "{held:?} {unheld:?}");
+    }
+
     #[test]
     fn median() {
         assert_eq!(super::median(&[]), None);
@@ -1511,6 +1755,15 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn hold_setting() {
+        assert_eq!(hold_of(None), HOLD);
+        assert_eq!(hold_of(Some("250")), 250 * MS);
+        assert_eq!(hold_of(Some("0")), 0);
+        assert_eq!(hold_of(Some("-1")), HOLD);
+        assert_eq!(hold_of(Some("x")), HOLD);
     }
 
     #[test]
