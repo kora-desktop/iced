@@ -9,6 +9,7 @@
 //! drawn offscreen, because the blur reads the finished frame. Its contents
 //! are scaled one by one instead, and a stretch is dropped. Both renderers
 //! decide this here, so they draw the same picture.
+use crate::core::border::Radius;
 use crate::core::css;
 use crate::core::renderer::{Filter, Group};
 use crate::core::{Matrix, Rectangle, Transformation};
@@ -545,7 +546,13 @@ impl Groups {
             .map(|region| {
                 region.picture().is_some_and(|picture| {
                     let picture = &pictures[picture];
-                    picture.plain() || (picture.fades_only() && folds(region.start..region.end))
+                    let one = || folds(region.start..region.end);
+                    // Drawn directly, each thing in it is cut at the rounded corners on its
+                    // own, so what is under one shows at the edge of the next.
+                    let rounded = picture
+                        .clip_radius
+                        .is_some_and(|radius| radius != Radius::default());
+                    (picture.plain() && (!rounded || one())) || (picture.fades_only() && one())
                 })
             })
             .collect();
@@ -907,19 +914,27 @@ mod tests {
     /// The least a stack of layers needs to place groups.
     #[cfg(feature = "css")]
     #[derive(Debug)]
-    struct Plain(Rectangle);
+    struct Plain(Rectangle, Option<Radius>);
 
     #[cfg(feature = "css")]
     impl Default for Plain {
         fn default() -> Self {
-            Self(Rectangle::INFINITE)
+            Self(Rectangle::INFINITE, None)
         }
     }
 
     #[cfg(feature = "css")]
     impl layer::Layer for Plain {
         fn with_bounds(bounds: Rectangle) -> Self {
-            Self(bounds)
+            Self(bounds, None)
+        }
+
+        fn set_clip_radius(&mut self, radius: Radius) {
+            self.1 = Some(radius);
+        }
+
+        fn clip_radius(&self) -> Option<Radius> {
+            self.1
         }
 
         fn bounds(&self) -> Rectangle {
@@ -980,6 +995,39 @@ mod tests {
         let mut opacities: Vec<f32> = direct.iter().flatten().map(|d| d.opacity).collect();
         opacities.sort_by(f32::total_cmp);
         assert_eq!(opacities, [0.2, 0.5]);
+    }
+
+    /// An isolated group in a box with rounded corners.
+    #[cfg(feature = "css")]
+    fn isolated_in_rounded_corners() -> Groups {
+        use crate::core::Size;
+
+        let frame = Rectangle::with_size(Size::new(200.0, 200.0));
+        let bounds = Rectangle::new([40.0, 40.0].into(), Size::new(80.0, 40.0));
+        let mut layers = layer::Stack::<Plain>::new();
+        layers.reset(frame);
+        layers.push_clip_rounded(bounds, Radius::from(16.0));
+        let mut groups = Groups::new();
+        let group = Group {
+            isolated: true,
+            ..Group::default()
+        };
+        groups.start_group(&mut layers, &group, bounds, 1.0);
+        let _ = groups.end_group(&mut layers);
+        layers.pop_clip();
+        groups
+    }
+
+    #[cfg(feature = "css")]
+    #[test]
+    fn a_group_of_more_draws_in_rounded_corners_is_cut_once_as_a_picture() {
+        let groups = isolated_in_rounded_corners();
+        assert_eq!(groups.pictures().len(), 1);
+        let direct = groups.direct(|_, _| true, |_| false, true);
+        assert!(direct.iter().all(Option::is_none));
+
+        let direct = groups.direct(|_, _| true, |_| true, true);
+        assert!(direct.iter().all(Option::is_some));
     }
 
     #[cfg(feature = "css")]
