@@ -75,9 +75,14 @@
 //! A `watch` keeps its connection: the door answers with the match's place
 //! at once, then with a new line after each frame that changes it, until the
 //! client hangs up or sends anything. A line is `{"found":true,"window",
-//! "surface","bounds","visible","root"}` (`root` is `visible` on the root
-//! surface), or `{"found":false,"why"}` while nothing matches. It takes `id`
-//! or `text`, `window` and `nth` like a click, and looks at most once per 16 ms.
+//! "surface","bounds","visible","root","place"}` (`root` is `visible` on the
+//! root surface; `place` lists the match's surface and each one it hangs from,
+//! with its size, offset and layer anchor and margins, so a line also comes
+//! when a surface moves on screen), or `{"found":false,"why"}` while nothing
+//! matches. It takes `id` or `text`, `window` and `nth` like a click, and looks
+//! at most once per 16 ms while the match moves. The switch is read again as
+//! it goes: once it stops allowing `read`, or when nothing changed for the
+//! client idle limit (`idle_client_ms`), the door sends `{"error"}` and hangs up.
 //!
 //! Any request may also give `"timeout_ms"` (how long it may take in all),
 //! `"settle_ms"` (how long to wait for the app to settle after each step; `0`
@@ -170,6 +175,13 @@ const ANSWER_MARGIN: Duration = Duration::from_millis(250);
 
 /// How often the door asks a busy app whether it has settled, at most.
 const POLL: Duration = Duration::from_millis(16);
+
+/// How often a watch reads the switch again while the app draws nothing.
+const RECHECK: Duration = Duration::from_secs(1);
+
+/// Reads the switch again: the kinds of request it allows now, or `None` once
+/// it is off or no longer lists the app.
+type Recheck = Arc<dyn Fn() -> Option<Ops> + Send + Sync>;
 
 /// The door's numbers: its defaults, the bounds nothing can set it outside of,
 /// and the limits in force for a client.
@@ -1243,7 +1255,17 @@ fn accept(listener: &UnixListener, shared: &Arc<Shared>) {
             policy.max,
             shared.config.ops.unwrap_or_default().and(policy.ops),
             shared.pointed.clone(),
-        );
+        )
+        .rechecked({
+            let shared = shared.clone();
+
+            Arc::new(move || {
+                read_policy(&shared.switch, &shared.trusted)
+                    .ok()
+                    .filter(|policy| policy.allows(&shared.app_id))
+                    .map(|policy| shared.config.ops.unwrap_or_default().and(policy.ops))
+            })
+        });
         let leaving = clients.clone();
 
         report(Priority::Warning, format_args!("{peer} connected"));
@@ -1576,6 +1598,34 @@ fn root_of(surface: &Surface, surfaces: &[Surface]) -> Option<(window::Id, Vecto
     None
 }
 
+/// Where `surface` and each surface it hangs from sit, from it up to its root:
+/// what moves the match on screen without moving it inside its surface.
+fn place_json(surface: &Surface, surfaces: &[Surface]) -> Value {
+    let mut place = Vec::new();
+    let mut at = Some(surface);
+
+    while let Some(surface) = at.take() {
+        place.push(json!({
+            "window": surface.window.to_string(),
+            "kind": surface.kind.name(),
+            "width": surface.size.width,
+            "height": surface.size.height,
+            "scale_factor": surface.scale_factor,
+            "offset": surface.offset.map(|offset| json!({ "x": offset.x, "y": offset.y })),
+            "layer": surface.layer.map(Layer::json),
+        }));
+
+        // A parent chain is never longer than the surfaces there are.
+        if place.len() <= surfaces.len() {
+            at = surface
+                .parent
+                .and_then(|parent| surfaces.iter().find(|surface| surface.window == parent));
+        }
+    }
+
+    Value::Array(place)
+}
+
 fn surface_json(surface: &Surface, surfaces: &[Surface]) -> Value {
     json!({
         "window": surface.window.to_string(),
@@ -1622,6 +1672,9 @@ struct Door {
     max: Max,
     /// The kinds of request this client may make.
     ops: Ops,
+    /// Reads the switch again: the kinds of request it allows now, or `None`
+    /// once it is off or no longer lists this app. A watch asks it as it goes.
+    recheck: Option<Recheck>,
     /// When the request being handled must be done by.
     deadline: Cell<Option<Instant>>,
     /// How long the request being handled waits for the app to settle.
@@ -1659,11 +1712,27 @@ impl Door {
             limits,
             max,
             ops,
+            recheck: None,
             deadline: Cell::new(None),
             settle: Cell::new(limits.settle),
             steps: Cell::new(limits.drag_steps),
             last_press: Cell::new(None),
             pointed,
+        }
+    }
+
+    /// Has a watch read the switch again as it goes, with `recheck`.
+    fn rechecked(mut self, recheck: Recheck) -> Self {
+        self.recheck = Some(recheck);
+        self
+    }
+
+    /// Whether the switch still lets this client read, as it is now.
+    fn still_reads(&self) -> Result<(), String> {
+        match self.recheck.as_ref().map(|recheck| recheck()) {
+            None => Ok(()),
+            Some(Some(ops)) if ops.and(self.ops).read => Ok(()),
+            Some(_) => Err("the switch no longer lets this client read".into()),
         }
     }
 
@@ -2143,8 +2212,11 @@ impl Door {
         add_watcher(ticks);
 
         let mut last = Value::Null;
+        let mut changed = Instant::now();
 
         loop {
+            self.still_reads()?;
+
             let looked = Instant::now();
             self.deadline.set(Some(looked + self.limits.answer));
 
@@ -2155,10 +2227,26 @@ impl Door {
             if moved {
                 writeln!(writer, "{now}").map_err(|_| "the client stopped reading")?;
                 last = now;
+                changed = Instant::now();
             }
 
-            if frames.recv() != Ok(Tick::Frame) {
-                return Ok(());
+            // Between frames, the switch is read again every `RECHECK`, and a
+            // watch that saw nothing change for the client idle limit ends.
+            loop {
+                let idle = self.limits.idle_client.saturating_sub(changed.elapsed());
+
+                if idle.is_zero() {
+                    return Err(format!(
+                        "nothing changed in {} ms; open the watch again",
+                        self.limits.idle_client.as_millis()
+                    ));
+                }
+
+                match frames.recv_timeout(idle.min(RECHECK)) {
+                    Ok(Tick::Frame) => break,
+                    Ok(Tick::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                    Err(mpsc::RecvTimeoutError::Timeout) => self.still_reads()?,
+                }
             }
 
             // While the match moves, at most one look per `POLL`, however fast
@@ -2202,6 +2290,7 @@ impl Door {
                     "bounds": rectangle(node.bounds),
                     "visible": rectangle(visible),
                     "root": root,
+                    "place": surface.map(|surface| place_json(surface, &surfaces)),
                 })
             }
             Err(why) => json!({ "found": false, "why": why }),
@@ -4433,7 +4522,11 @@ mod tests {
         /// Starts `request` on a door over the scene and returns the client's
         /// end of the connection.
         fn watch(&self, ops: Ops, request: Value) -> BufReader<UnixStream> {
-            let door = self.door(ops);
+            Self::watch_on(self.door(ops), request)
+        }
+
+        /// Starts `request` on `door` and returns the client's end.
+        fn watch_on(door: Door, request: Value) -> BufReader<UnixStream> {
             let (ours, theirs) = UnixStream::pair().expect("socket pair");
             let _ = theirs.set_read_timeout(Some(Duration::from_secs(5)));
 
@@ -4500,6 +4593,111 @@ mod tests {
                 .as_str()
                 .is_some_and(|why| why.contains("nothing has"))
         );
+    }
+
+    #[test]
+    fn a_watch_follows_its_layer_surface_along_the_screen_edge() {
+        let _turn = real_door();
+        let bar = window::Id::unique();
+        let at = |layer: Layer| {
+            vec![Surface::new(bar, false, Size::new(1280.0, 30.0), 1.0, true).layer(layer)]
+        };
+        let nodes = vec![node(
+            bar,
+            "text",
+            None,
+            Some("Increment"),
+            rect(600.0, 5.0, 80.0, 20.0),
+        )];
+        let scene = Scene::new(at(Layer::new().bottom(0).left(0).right(0)), nodes.clone());
+
+        let mut client = scene.watch(Ops::READ, json!({ "op": "watch", "text": "Increment" }));
+        let first = next_line(&mut client);
+        assert_eq!(
+            first["place"][0]["layer"]["anchor"],
+            json!(["bottom", "left", "right"]),
+            "{first}"
+        );
+
+        // The bar moves to the top edge: nothing moves inside it.
+        scene.show(at(Layer::new().top(0).left(0).right(0)), nodes);
+
+        let moved = next_line(&mut client);
+        assert_eq!(
+            moved["place"][0]["layer"]["anchor"],
+            json!(["top", "left", "right"]),
+            "{moved}"
+        );
+        assert_eq!(moved["bounds"], first["bounds"]);
+    }
+
+    #[test]
+    fn a_watch_ends_when_the_switch_stops_letting_it_read() {
+        let _turn = real_door();
+        let window = window::Id::unique();
+        let scene = Scene::new(
+            vec![window_surface(window)],
+            vec![node(
+                window,
+                "named",
+                Some("send"),
+                None,
+                rect(0.0, 0.0, 9.0, 9.0),
+            )],
+        );
+        let reads = Arc::new(AtomicBool::new(true));
+        let switch = reads.clone();
+        let door = scene.door(Ops::READ).rechecked(Arc::new(move || {
+            switch.load(Ordering::SeqCst).then_some(Ops::READ)
+        }));
+
+        let mut client = Scene::watch_on(door, json!({ "op": "watch", "id": "send" }));
+        assert_eq!(next_line(&mut client)["found"], true);
+
+        reads.store(false, Ordering::SeqCst);
+        presented();
+
+        let last = next_line(&mut client);
+        assert!(
+            last["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("no longer")),
+            "{last}"
+        );
+    }
+
+    #[test]
+    fn a_watch_that_sees_nothing_change_ends() {
+        let _turn = real_door();
+        let window = window::Id::unique();
+        let scene = Scene::new(
+            vec![window_surface(window)],
+            vec![node(
+                window,
+                "named",
+                Some("send"),
+                None,
+                rect(0.0, 0.0, 9.0, 9.0),
+            )],
+        );
+        let mut door = scene.door(Ops::READ);
+        door.limits.idle_client = Duration::from_millis(300);
+
+        let mut client = Scene::watch_on(door, json!({ "op": "watch", "id": "send" }));
+        assert_eq!(next_line(&mut client)["found"], true);
+
+        // A frame that changes nothing doesn't keep it open.
+        presented();
+
+        let started = Instant::now();
+        let last = next_line(&mut client);
+        assert!(
+            last["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("nothing changed")),
+            "{last}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
