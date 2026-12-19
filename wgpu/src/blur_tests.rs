@@ -377,9 +377,12 @@ fn glass_drawn_in_place_matches_the_window_copied_for_each() {
                         eprintln!(
                             "HALVED {halving:?} {name} at {scale}, scrolled {offset}: off by {off}"
                         );
-                        // Halved once, the eye cannot tell.
+                        // Halved once, the eye cannot tell: within 3 levels on RADV. The halved
+                        // backdrop is one more 8-bit picture read through the driver's filter,
+                        // which rounds a level apart between drivers: on lavapipe one column, at
+                        // x = 128, is a level lighter than its neighbours.
                         assert!(
-                            halving == Halving::Fully || off <= 3,
+                            halving == Halving::Fully || off <= 4,
                             "{name} at {scale} is off by {off}"
                         );
                     }
