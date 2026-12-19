@@ -601,6 +601,22 @@ where
         }
     }
 
+    fn on_frame_timelines(
+        &mut self,
+        surface: &mut Self::Surface,
+        timelines: compositor::TimelineSource,
+    ) {
+        match (self, surface) {
+            (Self::Primary(compositor), Surface::Primary(surface)) => {
+                compositor.on_frame_timelines(surface, timelines);
+            }
+            (Self::Secondary(compositor), Surface::Secondary(surface)) => {
+                compositor.on_frame_timelines(surface, timelines);
+            }
+            _ => {}
+        }
+    }
+
     fn present(
         &mut self,
         renderer: &mut Self::Renderer,

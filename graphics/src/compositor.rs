@@ -111,6 +111,13 @@ pub trait Compositor: Sized {
     /// [`Surface`]: Self::Surface
     fn on_frame_queued(&mut self, _surface: &mut Self::Surface, _queued: FrameQueued) {}
 
+    /// Calls `timelines` before each frame of the [`Surface`] is queued, for the display refreshes
+    /// the frame can be shown at, so that it can name the one it is for. Does nothing by
+    /// default.
+    ///
+    /// [`Surface`]: Self::Surface
+    fn on_frame_timelines(&mut self, _surface: &mut Self::Surface, _timelines: TimelineSource) {}
+
     /// Screenshots the current [`Renderer`] primitives to an offscreen texture, and returns the bytes of
     /// the texture ordered as `RGBA` in the `sRGB` color space.
     ///
@@ -125,6 +132,31 @@ pub trait Compositor: Sized {
 
 /// What [`Compositor::on_frame_queued`] calls.
 pub type FrameQueued = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+/// What [`Compositor::on_frame_timelines`] calls: the refreshes the display offered at its latest
+/// vsync, or `None` when the platform tells none.
+pub type TimelineSource = std::sync::Arc<dyn Fn() -> Option<FrameTimelines> + Send + Sync>;
+
+/// The display refreshes a frame can be shown at, as offered at one vsync, earliest first.
+/// Times are nanoseconds of the clock the platform presents by (`CLOCK_MONOTONIC` on Android).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FrameTimelines {
+    /// When the vsync that offered them happened.
+    pub vsync: i64,
+    /// The refreshes, earliest first.
+    pub timelines: Vec<FrameTimeline>,
+}
+
+/// One display refresh that a frame can be shown at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameTimeline {
+    /// The platform's id of the vsync it belongs to.
+    pub vsync_id: i64,
+    /// When a frame for it is expected to be on the display.
+    pub presentation: i64,
+    /// When a frame must reach the compositor to be shown at it.
+    pub deadline: i64,
+}
 
 /// A window that can be used in a [`Compositor`].
 ///

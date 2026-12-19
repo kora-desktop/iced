@@ -48,8 +48,8 @@ pub struct Surface {
     raster: std::sync::Arc<crate::raster::Raster>,
     /// The size it was last configured at, until a failed present asks for it again.
     configured: Option<(u32, u32)>,
-    /// Called once each frame is queued for the display.
-    queued: Option<compositor::FrameQueued>,
+    /// Names the refresh each frame is for, and calls the app once each is queued.
+    stamper: crate::present_time::Stamper,
 }
 
 /// Whether a surface must be configured to be `wanted` when it was last set up as `configured`.
@@ -993,6 +993,7 @@ pub fn present(
         background_color,
         on_pre_present,
         None,
+        None,
     )
 }
 
@@ -1004,6 +1005,7 @@ fn present_and_tell(
     background_color: Color,
     on_pre_present: impl FnOnce(),
     queued: Option<compositor::FrameQueued>,
+    stamper: Option<&crate::present_time::Stamper>,
 ) -> Result<(), compositor::SurfaceError> {
     let health = std::sync::Arc::clone(renderer.health());
     lost(&health)?;
@@ -1061,6 +1063,10 @@ fn present_and_tell(
 
                     on_pre_present();
 
+                    if let Some(stamper) = stamper {
+                        stamper.stamp(surface, &renderer.engine.device);
+                    }
+
                     let frame = crate::raster::Frame {
                         queue: renderer.engine.queue.clone(),
                         commands,
@@ -1107,6 +1113,11 @@ fn present_and_tell(
 
                 // Present the frame
                 on_pre_present();
+
+                if let Some(stamper) = stamper {
+                    stamper.stamp(surface, &renderer.engine.device);
+                }
+
                 let swap_start = crate::core::time::Instant::now();
                 crate::raster::queue_then_tell(
                     || {
@@ -1276,7 +1287,7 @@ impl graphics::Compositor for Compositor {
             surface,
             raster: std::sync::Arc::clone(&self.engine.raster),
             configured,
-            queued: None,
+            stamper: crate::present_time::Stamper::default(),
         };
 
         if width > 0 && height > 0 {
@@ -1341,7 +1352,15 @@ impl graphics::Compositor for Compositor {
     }
 
     fn on_frame_queued(&mut self, surface: &mut Self::Surface, queued: compositor::FrameQueued) {
-        surface.queued = Some(queued);
+        surface.stamper.set_queued(queued);
+    }
+
+    fn on_frame_timelines(
+        &mut self,
+        surface: &mut Self::Surface,
+        timelines: compositor::TimelineSource,
+    ) {
+        surface.stamper.set_timelines(timelines);
     }
 
     fn present(
@@ -1352,14 +1371,15 @@ impl graphics::Compositor for Compositor {
         background_color: Color,
         on_pre_present: impl FnOnce(),
     ) -> Result<(), compositor::SurfaceError> {
-        let queued = surface.queued.clone();
+        let queued = surface.stamper.queued();
         let result = present_and_tell(
             renderer,
-            surface,
+            &mut surface.surface,
             viewport,
             background_color,
             on_pre_present,
             queued,
+            Some(&surface.stamper),
         );
 
         // An outdated or lost surface is configured again at the size it has.

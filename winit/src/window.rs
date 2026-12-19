@@ -44,13 +44,35 @@ pub(crate) fn create_surface<C: Compositor>(
     {
         use winit::platform::android::WindowExtAndroid;
 
-        let window = Arc::downgrade(window);
+        let queued = Arc::downgrade(window);
         compositor.on_frame_queued(
             &mut surface,
             Arc::new(move || {
-                if let Some(window) = window.upgrade() {
+                if let Some(window) = queued.upgrade() {
                     window.frame_queued();
                 }
+            }),
+        );
+
+        // The refreshes each frame can be shown at, so that it names its own.
+        let offered = Arc::downgrade(window);
+        compositor.on_frame_timelines(
+            &mut surface,
+            Arc::new(move || {
+                let offered = offered.upgrade()?.frame_timelines()?;
+
+                Some(crate::graphics::compositor::FrameTimelines {
+                    vsync: offered.frame_time(),
+                    timelines: offered
+                        .timelines()
+                        .iter()
+                        .map(|timeline| crate::graphics::compositor::FrameTimeline {
+                            vsync_id: timeline.vsync_id,
+                            presentation: timeline.expected_presentation_time,
+                            deadline: timeline.deadline,
+                        })
+                        .collect(),
+                })
             }),
         );
     }
