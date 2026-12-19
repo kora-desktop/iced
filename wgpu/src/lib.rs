@@ -1100,6 +1100,11 @@ impl Renderer {
                 self.backdrops = None;
             }
         }
+        // A ground drawn, in part or under an effect, takes the color a clear to it leaves, so a
+        // frame that draws it matches one that clears to it.
+        if let Some(first) = self.layers.as_mut_slice().first_mut() {
+            first.quads.store_ground(scale_factor, physical_bounds);
+        }
         let physical_bounds = self.region.unwrap_or(physical_bounds);
 
         for (index, layer) in self.layers.iter().enumerate() {
@@ -1451,12 +1456,6 @@ impl Renderer {
             glass,
             held,
         });
-        if parts.is_some()
-            && let Some(first) = self.layers.as_mut_slice().first_mut()
-        {
-            let frame = Rectangle::from(Rectangle::with_size(viewport.physical_size()));
-            first.quads.store_ground(scale_factor, frame);
-        }
         if let Some(color) = underlay.filter(|_| parts.is_some())
             && let Some(first) = self.layers.as_mut_slice().first_mut()
         {
