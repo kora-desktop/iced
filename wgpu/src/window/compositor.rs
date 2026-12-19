@@ -1359,8 +1359,9 @@ impl graphics::Compositor for Compositor {
         &mut self,
         surface: &mut Self::Surface,
         timelines: compositor::TimelineSource,
+        skip: compositor::SkipVsync,
     ) {
-        surface.stamper.set_timelines(timelines);
+        surface.stamper.set_timelines(timelines, skip);
     }
 
     fn present(

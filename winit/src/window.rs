@@ -56,6 +56,7 @@ pub(crate) fn create_surface<C: Compositor>(
 
         // The refreshes each frame can be shown at, so that it names its own.
         let offered = Arc::downgrade(window);
+        let skipped = Arc::downgrade(window);
         compositor.on_frame_timelines(
             &mut surface,
             Arc::new(move || {
@@ -73,6 +74,11 @@ pub(crate) fn create_surface<C: Compositor>(
                         })
                         .collect(),
                 })
+            }),
+            Arc::new(move || {
+                if let Some(window) = skipped.upgrade() {
+                    window.skip_next_vsync();
+                }
             }),
         );
     }

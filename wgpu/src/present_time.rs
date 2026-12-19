@@ -6,24 +6,29 @@
 //! time waits for no other buffer: the compositor shows it at the first refresh at or after
 //! that time, and drops it if a newer buffer is due by then.
 //!
-//! So each frame names a refresh of its own: the earliest one offered at the latest vsync whose
-//! deadline the frame can still meet, and never one sooner than a refresh after the one the
-//! frame before it reaches, judged by when that frame was really queued. No two frames then name
-//! the same refresh and the compositor never drops one, while a late frame moves the next one
-//! along instead of holding every later frame back. The time named is half a refresh before the
-//! refresh's expected presentation, so the compositor takes the frame there and not a refresh
-//! sooner.
+//! So each frame names a refresh of its own, from those its vsync offered: as many periods past
+//! the soonest as the deepest of the last frames needed (judged by when each was really queued),
+//! so that a frame that is quicker than the one before waits in the queue rather than leave a
+//! refresh without a new frame. It never names one sooner than a refresh after the one the frame
+//! before it reaches, so no two frames name the same refresh and the compositor never drops one.
+//! A frame that is pushed past its own refresh that way (the frame before was late, or frames
+//! have needed less for a while) asks the window to skip the next vsync, so the frame after it is
+//! back at its own refresh: a late frame costs one refresh, not a refresh of latency for every
+//! frame after it. The time named is half a refresh before the refresh's expected presentation,
+//! so the compositor takes the frame there and not a refresh sooner.
 //!
 //! Without a recent vsync to go by (the first frame after a rest, or no frame timeline before
 //! Android 13), a frame is left to the compositor as without this.
 //!
 //! `ICED_PRESENT_TIME=0` (or `setprop debug.iced.present_time 0`) turns it off;
 //! `debug.iced.present_margin` sets how long before a refresh's deadline, in microseconds, a frame
-//! must be queued to count on it (1000 by default).
+//! must be queued to count on it (1000 by default), and `debug.iced.present_window` how many of
+//! the last frames decide how deep frames go (60 by default).
 // Only Android stamps frames; elsewhere the pacing is built for its tests alone.
 #![cfg_attr(not(target_os = "android"), allow(dead_code))]
-use crate::graphics::compositor::{FrameQueued, FrameTimelines, TimelineSource};
+use crate::graphics::compositor::{FrameQueued, FrameTimelines, SkipVsync, TimelineSource};
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// How long before a deadline a frame must be queued to count on it. SurfaceFlinger took all
@@ -38,26 +43,34 @@ const FIRST_LEAD: i64 = 2_000_000;
 /// refresh late: a frame it makes late moves the next one along instead.
 const LEADS: usize = 8;
 
+/// How many of the last frames decide how many periods past its vsync's soonest refresh a frame
+/// goes: half a second at 120 Hz. Fewer go back sooner after a slow frame, and leave more
+/// refreshes without a new frame when slow frames come again.
+const WINDOW: usize = 60;
+
 /// How many refreshes old a vsync's timelines may be: the refresh rate may have changed since.
 const FRESH: i64 = 4;
 
-/// How many refreshes past the earliest it can make a frame may be pushed before it is left to
-/// the compositor instead.
+/// How many refreshes past the one it goes to a frame may be pushed before it is left to the
+/// compositor instead.
 const FURTHEST: i64 = 2;
 
 /// Names the refresh of each frame of one surface.
 #[derive(Default)]
 pub(crate) struct Stamper {
     timelines: Option<TimelineSource>,
+    skip: Option<SkipVsync>,
     queued: Option<FrameQueued>,
     told: Option<FrameQueued>,
     pacing: Arc<Mutex<Pacing>>,
 }
 
 impl Stamper {
-    /// Reads the display's refreshes from `timelines` from now on.
-    pub fn set_timelines(&mut self, timelines: TimelineSource) {
+    /// Reads the display's refreshes from `timelines` from now on, and calls `skip` when the
+    /// next vsync should draw nothing.
+    pub fn set_timelines(&mut self, timelines: TimelineSource, skip: SkipVsync) {
         self.timelines = Some(timelines);
+        self.skip = Some(skip);
         self.wrap();
     }
 
@@ -123,7 +136,19 @@ impl Stamper {
         let offered = timelines();
         let at = now();
         let mut pacing = self.pacing.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(time) = pacing.next(at, offered.as_ref(), margin()) else {
+        pacing.window = window();
+
+        let stamp = pacing.next(at, offered.as_ref(), margin());
+        let deepest = pacing.needs.iter().copied().max().unwrap_or(0);
+        drop(pacing);
+
+        if stamp.skip
+            && let Some(skip) = &self.skip
+        {
+            skip();
+        }
+
+        let Some(time) = stamp.time else {
             return;
         };
 
@@ -143,6 +168,8 @@ impl Stamper {
                 crate::debug::trace::counter("present soonest", ahead(soonest.presentation));
                 crate::debug::trace::counter("present deadline", ahead(soonest.deadline));
             }
+            crate::debug::trace::counter("present deepest", deepest);
+            crate::debug::trace::counter("present skip", i64::from(stamp.skip));
         }
 
         // SAFETY: the surface is only told the time of its next present; its swapchain exists,
@@ -171,10 +198,24 @@ struct Plan {
     /// The expected presentation of the refresh it reaches at the soonest.
     reached: i64,
     period: i64,
+    /// How many periods past the soonest refresh offered it is expected to need.
+    expected: i64,
+    /// It goes later than it needs: the frame before reaches the refresh it would take.
+    pushed: bool,
+}
+
+/// What a stamped frame does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    /// The present time it names, or `None` to leave the window as it is.
+    time: Option<u64>,
+    /// The next vsync draws nothing: this frame is shown a refresh later than its vsync gives it,
+    /// and the next one would be too.
+    skip: bool,
 }
 
 /// The frame last stamped.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Stamped {
     /// The expected presentation of the refresh it reaches at the soonest: the one it names, or
     /// for a frame left to the compositor, the one after the refresh of the frame before.
@@ -183,42 +224,73 @@ struct Stamped {
     at: i64,
     /// When it was queued.
     queued: Option<i64>,
+    /// The refreshes its vsync offered, and how many periods past the soonest of them it was
+    /// expected to need.
+    offered: Option<(FrameTimelines, i64)>,
 }
 
 /// Where the frames of a surface go.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Pacing {
     last: Option<Stamped>,
     /// How long the last frames took from their stamp to being queued, newest last.
     leads: Vec<i64>,
+    /// How many periods past the soonest refresh of its vsync each of the last frames needed,
+    /// newest last.
+    needs: VecDeque<i64>,
+    /// How many frames `needs` keeps.
+    window: usize,
     /// Whether a frame ever named a time, after which every frame must name one.
     named: bool,
 }
 
+impl Default for Pacing {
+    fn default() -> Self {
+        Self {
+            last: None,
+            leads: Vec::new(),
+            needs: VecDeque::new(),
+            window: WINDOW,
+            named: false,
+        }
+    }
+}
+
 impl Pacing {
-    /// The present time to give the frame stamped `now`, or `None` to leave the window as it is.
-    fn next(&mut self, now: i64, offered: Option<&FrameTimelines>, margin: i64) -> Option<u64> {
+    /// What to do with the frame stamped `now`, drawn for the vsync that offered `offered`.
+    fn next(&mut self, now: i64, offered: Option<&FrameTimelines>, margin: i64) -> Stamp {
         let last = self.last.take();
 
-        if let Some(Stamped {
-            at,
-            queued: Some(queued),
-            ..
-        }) = last
-        {
-            if self.leads.len() == LEADS {
-                let _ = self.leads.remove(0);
+        if let Some(last) = &last {
+            if let Some(queued) = last.queued {
+                if self.leads.len() == LEADS {
+                    let _ = self.leads.remove(0);
+                }
+
+                self.leads.push((queued - last.at).max(0));
             }
 
-            self.leads.push((queued - at).max(0));
+            // A frame not queued yet is queued later than now.
+            if let Some((offered, expected)) = &last.offered
+                && let Some(period) = period(offered)
+                && let Some(made) = made(offered, period, last.queued.unwrap_or(now) + margin)
+            {
+                if self.needs.len() >= self.window {
+                    let _ = self.needs.pop_front();
+                }
+
+                self.needs
+                    .push_back((*expected).max(depth(offered, period, made)));
+            }
         }
 
-        let plan = offered.and_then(|offered| self.plan(now, offered, margin, last));
+        let plan = offered.and_then(|offered| self.plan(now, offered, margin, last.as_ref()));
 
         self.last = Some(Stamped {
             reached: plan.map(|plan| plan.reached),
             at: now,
             queued: None,
+            offered: offered.cloned().zip(plan.map(|plan| plan.expected)),
         });
 
         match plan {
@@ -226,12 +298,20 @@ impl Pacing {
                 named: true,
                 reached,
                 period,
+                pushed,
+                ..
             }) => {
                 self.named = true;
 
-                Some((reached - period / 2).max(1) as u64)
+                Stamp {
+                    time: Some((reached - period / 2).max(1) as u64),
+                    skip: pushed,
+                }
             }
-            _ => self.named.then_some(AUTO),
+            plan => Stamp {
+                time: self.named.then_some(AUTO),
+                skip: plan.is_some_and(|plan| plan.pushed),
+            },
         }
     }
 
@@ -241,7 +321,7 @@ impl Pacing {
         now: i64,
         offered: &FrameTimelines,
         margin: i64,
-        last: Option<Stamped>,
+        last: Option<&Stamped>,
     ) -> Option<Plan> {
         let period = period(offered)?;
 
@@ -251,13 +331,17 @@ impl Pacing {
 
         let lead = median(&self.leads).unwrap_or(FIRST_LEAD);
         let earliest = made(offered, period, now + lead + margin)?;
+        let expected = depth(offered, period, earliest);
+
+        // As deep as the deepest of the last frames needed: a frame that needs less waits in
+        // the queue rather than leave the refresh after it without a frame.
+        let deepest = self.needs.iter().copied().max().unwrap_or(0).max(expected);
+        let floor = earliest.max(offered.timelines.first()?.presentation + deepest * period);
 
         // The refresh the last frame reaches: the one it counted on, or a later one when it was
-        // queued too late for that.
+        // queued too late for that. One not queued yet is queued later than now.
         let reached = last.and_then(|last| {
-            let queued = last
-                .queued
-                .and_then(|queued| made(offered, period, queued + margin));
+            let queued = made(offered, period, last.queued.unwrap_or(now) + margin);
 
             match (last.reached, queued) {
                 (Some(counted), Some(queued)) => Some(counted.max(queued)),
@@ -265,12 +349,18 @@ impl Pacing {
             }
         });
 
-        let refresh = reached.map_or(earliest, |reached| earliest.max(reached + period));
+        // Refreshes of offers from different vsyncs differ by a few microseconds.
+        let refresh = match reached {
+            Some(reached) if reached + period > floor + period / 2 => reached + period,
+            _ => floor,
+        };
 
         Some(Plan {
-            named: refresh - earliest <= FURTHEST * period,
+            named: refresh - floor <= FURTHEST * period,
             reached: refresh,
             period,
+            expected,
+            pushed: refresh > floor + period / 2,
         })
     }
 
@@ -280,6 +370,13 @@ impl Pacing {
             let _ = last.queued.get_or_insert(at);
         }
     }
+}
+
+/// How many periods past the soonest refresh of `offered` the refresh shown at `presentation` is.
+fn depth(offered: &FrameTimelines, period: i64, presentation: i64) -> i64 {
+    offered.timelines.first().map_or(0, |soonest| {
+        (presentation - soonest.presentation + period / 2).div_euclid(period)
+    })
 }
 
 /// The middle of `values`, the higher one of the two middle ones for an even count.
@@ -323,6 +420,14 @@ fn made(offered: &FrameTimelines, period: i64, at: i64) -> Option<i64> {
     Some(last.presentation + periods * period)
 }
 
+/// The window `setting` asks for, in frames.
+fn window_of(setting: Option<&str>) -> usize {
+    setting
+        .and_then(|setting| setting.trim().parse::<usize>().ok())
+        .filter(|window| (1..=1000).contains(window))
+        .unwrap_or(WINDOW)
+}
+
 /// Whether `setting` leaves frames their present time: anything but an explicit off.
 fn enabled_by(setting: Option<&str>) -> bool {
     !matches!(setting.map(str::trim), Some("0" | "false" | "off"))
@@ -355,6 +460,14 @@ fn margin() -> i64 {
 
     *MARGIN
         .get_or_init(|| margin_of(crate::raster::property(c"debug.iced.present_margin").as_deref()))
+}
+
+#[cfg(target_os = "android")]
+fn window() -> usize {
+    static WINDOW: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+    *WINDOW
+        .get_or_init(|| window_of(crate::raster::property(c"debug.iced.present_window").as_deref()))
 }
 
 /// `CLOCK_MONOTONIC` in nanoseconds, the clock Android presents by.
@@ -404,6 +517,16 @@ mod tests {
         }
     }
 
+    /// The time `pacing` names for the frame stamped `now`.
+    fn next(
+        pacing: &mut Pacing,
+        now: i64,
+        offered: Option<&FrameTimelines>,
+        margin: i64,
+    ) -> Option<u64> {
+        pacing.next(now, offered, margin).time
+    }
+
     /// The refresh named by `time`, as periods after `at`.
     fn refresh_of(time: Option<u64>, at: i64) -> i64 {
         let time = time.expect("a time") as i64;
@@ -418,14 +541,14 @@ mod tests {
 
         // Queued 2 ms after the stamp, 3 ms after the vsync: 13 ms before the deadline of the
         // refresh two periods on, the earliest offered.
-        let time = pacing.next(at + MS, Some(&offer(at)), MARGIN);
+        let time = next(&mut pacing, at + MS, Some(&offer(at)), MARGIN);
         assert_eq!(refresh_of(time, at), 2);
         assert_eq!(time, Some((at + 2 * PERIOD - PERIOD / 2) as u64));
         pacing.queued(at + 3 * MS);
 
         for n in 1..20 {
             let vsync = at + n * PERIOD;
-            let time = pacing.next(vsync + MS, Some(&offer(vsync)), MARGIN);
+            let time = next(&mut pacing, vsync + MS, Some(&offer(vsync)), MARGIN);
 
             assert_eq!(refresh_of(time, vsync), 2, "frame {n}");
             pacing.queued(vsync + 3 * MS);
@@ -438,7 +561,7 @@ mod tests {
         let at = 1_000 * MS;
 
         // Stamped 7 ms after the vsync: queued by 10 ms, it misses the deadline 6.7 ms after.
-        let time = pacing.next(at + 7 * MS, Some(&offer(at)), MARGIN);
+        let time = next(&mut pacing, at + 7 * MS, Some(&offer(at)), MARGIN);
         assert_eq!(refresh_of(time, at), 3);
     }
 
@@ -447,14 +570,20 @@ mod tests {
         let mut pacing = Pacing::default();
         let at = 1_000 * MS;
 
-        let first = pacing.next(at + MS, Some(&offer(at)), MARGIN);
+        let first = next(&mut pacing, at + MS, Some(&offer(at)), MARGIN);
         pacing.queued(at + 2 * MS);
 
         // A second frame within the same period could meet the same deadline.
-        let second = pacing.next(at + 3 * MS, Some(&offer(at)), MARGIN);
+        let second = next(&mut pacing, at + 3 * MS, Some(&offer(at)), MARGIN);
 
         assert_eq!(refresh_of(first, at), 2);
         assert_eq!(refresh_of(second, at), 3);
+
+        // The second goes later than it needs, so the next vsync draws nothing.
+        let mut pacing = Pacing::default();
+        let _ = pacing.next(at + MS, Some(&offer(at)), MARGIN);
+        pacing.queued(at + 2 * MS);
+        assert!(pacing.next(at + 3 * MS, Some(&offer(at)), MARGIN).skip);
     }
 
     #[test]
@@ -462,7 +591,7 @@ mod tests {
         let mut pacing = Pacing::default();
         let at = 1_000 * MS;
 
-        let first = pacing.next(at + MS, Some(&offer(at)), MARGIN);
+        let first = next(&mut pacing, at + MS, Some(&offer(at)), MARGIN);
         assert_eq!(refresh_of(first, at), 2);
 
         // Queued 6 ms after the vsync, less than the margin before the deadline it counted on:
@@ -471,7 +600,7 @@ mod tests {
 
         // The next frame could make that same refresh, so it names the one after.
         let vsync = at + PERIOD;
-        let second = pacing.next(vsync, Some(&offer(vsync)), MARGIN);
+        let second = next(&mut pacing, vsync, Some(&offer(vsync)), MARGIN);
         assert_eq!(refresh_of(second, vsync), 3);
     }
 
@@ -482,7 +611,7 @@ mod tests {
         let mut refreshes = Vec::new();
 
         for n in 0..5 {
-            let time = pacing.next(at + MS + n * 100_000, Some(&offer(at)), MARGIN);
+            let time = next(&mut pacing, at + MS + n * 100_000, Some(&offer(at)), MARGIN);
             pacing.queued(at + 2 * MS + n * 100_000);
             refreshes.push(time);
         }
@@ -495,40 +624,170 @@ mod tests {
         // Once frames come once a refresh again, they name refreshes again, after the one the
         // fifth reaches (refresh 6 from the first vsync).
         let vsync = at + 4 * PERIOD;
-        let time = pacing.next(vsync + MS, Some(&offer(vsync)), MARGIN);
+        let time = next(&mut pacing, vsync + MS, Some(&offer(vsync)), MARGIN);
         assert_eq!(refresh_of(time, vsync), 3);
     }
 
     #[test]
     fn the_lead_follows_most_recent_frames() {
-        let mut pacing = Pacing::default();
         let at = 1_000 * MS;
 
-        // Frames that take 5 ms from stamp to queue, and one that takes 9.
+        // Frames that take 3 ms from stamp to queue, and one that takes 9; the window holds the
+        // last frame only, so the lead alone decides.
+        let mut pacing = Pacing {
+            window: 1,
+            ..Pacing::default()
+        };
+
         for n in 0..8 {
             let vsync = at + n * PERIOD;
-            let _ = pacing.next(vsync + MS, Some(&offer(vsync)), MARGIN);
-            pacing.queued(vsync + if n == 3 { 10 } else { 6 } * MS);
+            let _ = next(&mut pacing, vsync + MS, Some(&offer(vsync)), MARGIN);
+            pacing.queued(vsync + if n == 3 { 10 } else { 4 } * MS);
         }
 
-        // Stamped 5 ms after the vsync, it would be queued by 10 ms, too late for the deadline
+        // Stamped 5 ms after the vsync, it would be queued by 8 ms, too late for the deadline
         // at 6.7 ms.
         let vsync = at + 8 * PERIOD;
-        let time = pacing.next(vsync + 5 * MS, Some(&offer(vsync)), MARGIN);
+        let time = next(&mut pacing, vsync + 5 * MS, Some(&offer(vsync)), MARGIN);
         assert_eq!(refresh_of(time, vsync), 3);
 
-        // Stamped 0.5 ms after it, by 6.5 ms: in time, whatever the one slow frame took.
-        let mut pacing = Pacing::default();
+        // Stamped 0.5 ms after it, by 1.5 ms: in time, whatever the one slow frame took.
+        let mut pacing = Pacing {
+            window: 1,
+            ..Pacing::default()
+        };
 
         for n in 0..8 {
             let vsync = at + n * PERIOD;
-            let _ = pacing.next(vsync, Some(&offer(vsync)), MARGIN);
+            let _ = next(&mut pacing, vsync, Some(&offer(vsync)), MARGIN);
             pacing.queued(vsync + if n == 3 { 9 } else { 1 } * MS);
         }
 
         let vsync = at + 9 * PERIOD;
-        let time = pacing.next(vsync + MS / 2, Some(&offer(vsync)), MARGIN);
+        let time = next(&mut pacing, vsync + MS / 2, Some(&offer(vsync)), MARGIN);
         assert_eq!(refresh_of(time, vsync), 2);
+    }
+
+    #[test]
+    fn after_a_late_frame_frames_go_deeper_for_the_window_then_skip_back() {
+        let at = 1_000 * MS;
+        let mut pacing = Pacing {
+            window: 4,
+            ..Pacing::default()
+        };
+        let mut refreshes = Vec::new();
+        let mut vsync = at;
+        let mut skip = false;
+
+        // Each frame is stamped 1 ms after its vsync and queued 2 ms later, but the third: 7 ms,
+        // past the deadline 6.7 ms after its vsync.
+        for n in 0..12 {
+            if skip {
+                vsync += PERIOD;
+            }
+
+            let stamp = pacing.next(vsync + MS, Some(&offer(vsync)), MARGIN);
+            pacing.queued(vsync + if n == 2 { 7 } else { 3 } * MS);
+            refreshes.push((n, refresh_of(stamp.time, at), stamp.skip));
+            skip = stamp.skip;
+            vsync += PERIOD;
+        }
+
+        let shown: Vec<i64> = refreshes.iter().map(|(_, refresh, _)| *refresh).collect();
+        let skips: Vec<i64> = refreshes
+            .iter()
+            .filter(|(_, _, skip)| *skip)
+            .map(|(n, _, _)| *n)
+            .collect();
+
+        // The third frame reaches refresh 5, not 4: refresh 4 has no new frame. The four after
+        // it go a refresh later than they need, which keeps a new frame in every refresh; then
+        // one skips a vsync and frames are back at their own refresh, with none missing.
+        assert_eq!(shown, vec![2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+        assert_eq!(skips, vec![7]);
+    }
+
+    /// What a phone shows of 1,339 recorded frames when paced so (see the recording's header),
+    /// with each skip dropping the next recorded frame: how many refreshes go without a new
+    /// frame, how many frames the compositor drops, and how many periods past their vsync's
+    /// soonest refresh frames are shown, on average.
+    fn replay(window: usize) -> (usize, usize, f64) {
+        const TAKEN: i64 = 300_000;
+
+        let mut pacing = Pacing {
+            window,
+            ..Pacing::default()
+        };
+        let mut shown: Vec<i64> = Vec::new();
+        let mut depths = 0;
+        let mut skip = false;
+
+        for line in include_str!("present_time_recorded.csv")
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+        {
+            let [stamped, soonest, queued] =
+                [0, 1, 2].map(|n| line.split(',').nth(n).unwrap().parse::<i64>().unwrap() * 1_000);
+
+            if std::mem::take(&mut skip) {
+                continue;
+            }
+
+            let soonest = stamped + soonest;
+            let offered = FrameTimelines {
+                vsync: soonest - 2 * PERIOD,
+                timelines: (0..6)
+                    .map(|n| FrameTimeline {
+                        vsync_id: n,
+                        presentation: soonest + n * PERIOD,
+                        deadline: soonest + (n - 1) * PERIOD,
+                    })
+                    .collect(),
+            };
+
+            let stamp = pacing.next(stamped, Some(&offered), MARGIN);
+            pacing.queued(stamped + queued);
+            skip = stamp.skip;
+
+            let ready = made(&offered, PERIOD, stamped + queued + TAKEN).unwrap();
+            let refresh = match stamp.time {
+                Some(AUTO) | None => shown.last().map_or(ready, |last| ready.max(last + PERIOD)),
+                Some(time) => ready.max(time as i64 + PERIOD / 2),
+            };
+
+            depths += (refresh - soonest + PERIOD / 2) / PERIOD;
+            shown.push(refresh);
+        }
+
+        let mut drops = 0;
+        let mut missed = 0;
+
+        for pair in shown.windows(2) {
+            let periods = (pair[1] - pair[0] + PERIOD / 2).div_euclid(PERIOD);
+
+            if periods <= 0 {
+                drops += 1;
+            } else if periods <= 4 {
+                missed += periods as usize - 1;
+            }
+        }
+
+        (missed, drops, depths as f64 / shown.len() as f64)
+    }
+
+    #[test]
+    fn recorded_frames_are_never_dropped_and_rarely_miss_a_refresh() {
+        // Paced by the frame before alone, these frames went 2.64 periods deep and missed 9
+        // refreshes (0.8 a second) in the same replay; the phone missed 0.74 a second.
+        let (missed, drops, depth) = replay(WINDOW);
+        assert_eq!(drops, 0);
+        assert!(missed <= 20, "{missed} refreshes missed");
+        assert!(depth < 2.4, "{depth:.2} periods deep");
+
+        // A shorter window goes shallower and misses more.
+        let (more, drops, shallower) = replay(8);
+        assert_eq!(drops, 0);
+        assert!(shallower < depth && more > missed);
     }
 
     #[test]
@@ -544,16 +803,19 @@ mod tests {
         let at = 1_000 * MS;
 
         // Never named a time: the window is left alone.
-        assert_eq!(pacing.next(at, None, MARGIN), None);
+        assert_eq!(next(&mut pacing, at, None, MARGIN), None);
 
-        let _ = pacing.next(at + MS, Some(&offer(at)), MARGIN);
+        let _ = next(&mut pacing, at + MS, Some(&offer(at)), MARGIN);
         pacing.queued(at + 2 * MS);
 
         // Once a time was named, a frame without one says so.
-        assert_eq!(pacing.next(at + PERIOD, None, MARGIN), Some(AUTO));
+        assert_eq!(next(&mut pacing, at + PERIOD, None, MARGIN), Some(AUTO));
 
         let stale = at + 2 * PERIOD + FRESH * PERIOD + MS;
-        assert_eq!(pacing.next(stale, Some(&offer(at)), MARGIN), Some(AUTO));
+        assert_eq!(
+            next(&mut pacing, stale, Some(&offer(at)), MARGIN),
+            Some(AUTO)
+        );
     }
 
     #[test]
@@ -564,7 +826,7 @@ mod tests {
 
         // Five frames within one period each name a later refresh, up to two past the earliest.
         for n in 0..5 {
-            let time = pacing.next(at + MS + n * 100_000, Some(&offer(at)), MARGIN);
+            let time = next(&mut pacing, at + MS + n * 100_000, Some(&offer(at)), MARGIN);
             pacing.queued(at + 2 * MS + n * 100_000);
             refreshes.push(time);
         }
@@ -604,6 +866,10 @@ mod tests {
             assert!(!enabled_by(Some(off)), "{off:?} turns it off");
         }
 
+        assert_eq!(window_of(None), WINDOW);
+        assert_eq!(window_of(Some("8")), 8);
+        assert_eq!(window_of(Some("0")), WINDOW);
+
         assert_eq!(margin_of(None), MARGIN);
         assert_eq!(margin_of(Some("500")), 500_000);
         assert_eq!(margin_of(Some("x")), MARGIN);
@@ -620,7 +886,7 @@ mod tests {
         stamper.set_queued(Arc::new(move || {
             let _ = counted.fetch_add(1, Ordering::Relaxed);
         }));
-        stamper.set_timelines(Arc::new(|| None));
+        stamper.set_timelines(Arc::new(|| None), Arc::new(|| {}));
 
         let _ = stamper
             .pacing
@@ -636,6 +902,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .last
+                .as_ref()
                 .unwrap()
                 .queued
                 .is_some()

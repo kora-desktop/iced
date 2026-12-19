@@ -112,11 +112,18 @@ pub trait Compositor: Sized {
     fn on_frame_queued(&mut self, _surface: &mut Self::Surface, _queued: FrameQueued) {}
 
     /// Calls `timelines` before each frame of the [`Surface`] is queued, for the display refreshes
-    /// the frame can be shown at, so that it can name the one it is for. Does nothing by
-    /// default.
+    /// the frame can be shown at, so that it can name the one it is for, and `skip` when the
+    /// window's next vsync should draw nothing, as a frame goes a refresh later than its own.
+    /// Does nothing by default.
     ///
     /// [`Surface`]: Self::Surface
-    fn on_frame_timelines(&mut self, _surface: &mut Self::Surface, _timelines: TimelineSource) {}
+    fn on_frame_timelines(
+        &mut self,
+        _surface: &mut Self::Surface,
+        _timelines: TimelineSource,
+        _skip: SkipVsync,
+    ) {
+    }
 
     /// Screenshots the current [`Renderer`] primitives to an offscreen texture, and returns the bytes of
     /// the texture ordered as `RGBA` in the `sRGB` color space.
@@ -133,9 +140,12 @@ pub trait Compositor: Sized {
 /// What [`Compositor::on_frame_queued`] calls.
 pub type FrameQueued = std::sync::Arc<dyn Fn() + Send + Sync>;
 
-/// What [`Compositor::on_frame_timelines`] calls: the refreshes the display offered at its latest
-/// vsync, or `None` when the platform tells none.
+/// What [`Compositor::on_frame_timelines`] calls: the refreshes the display offered at the vsync
+/// behind the frame being drawn, or `None` when the platform tells none.
 pub type TimelineSource = std::sync::Arc<dyn Fn() -> Option<FrameTimelines> + Send + Sync>;
+
+/// What [`Compositor::on_frame_timelines`] calls for the window's next vsync to draw nothing.
+pub type SkipVsync = std::sync::Arc<dyn Fn() + Send + Sync>;
 
 /// The display refreshes a frame can be shown at, as offered at one vsync, earliest first.
 /// Times are nanoseconds of the clock the platform presents by (`CLOCK_MONOTONIC` on Android).

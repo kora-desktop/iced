@@ -605,13 +605,14 @@ where
         &mut self,
         surface: &mut Self::Surface,
         timelines: compositor::TimelineSource,
+        skip: compositor::SkipVsync,
     ) {
         match (self, surface) {
             (Self::Primary(compositor), Surface::Primary(surface)) => {
-                compositor.on_frame_timelines(surface, timelines);
+                compositor.on_frame_timelines(surface, timelines, skip);
             }
             (Self::Secondary(compositor), Surface::Secondary(surface)) => {
-                compositor.on_frame_timelines(surface, timelines);
+                compositor.on_frame_timelines(surface, timelines, skip);
             }
             _ => {}
         }
