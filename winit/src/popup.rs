@@ -132,6 +132,9 @@ where
     pub configured: bool,
     /// Whether a frame has been presented, which maps the popup.
     pub presented: bool,
+    /// Where the compositor put the popup's surface, from its parent's
+    /// surface origin, in logical pixels; `None` until configured.
+    pub offset: Option<(i32, i32)>,
     /// Modifiers held while the popup has keyboard focus, if it takes keyboard input.
     pub modifiers: ModifiersState,
 }
@@ -394,6 +397,7 @@ where
                 renderer: None,
                 configured: false,
                 presented: false,
+                offset: None,
                 modifiers: ModifiersState::empty(),
             },
         );
@@ -403,17 +407,22 @@ where
     ///
     /// Only the first configure does: a later one (the popup placed again
     /// after a resize, or as its parent moved) is acked already and lands with
-    /// the next frame, so it returns `false` and keeps the surfaces.
+    /// the next frame, so it returns `false` and keeps the surfaces. Every
+    /// configure keeps where the popup was put, `offset`.
+    #[allow(clippy::too_many_arguments)]
     pub fn configure(
         &mut self,
         id: PopupId,
         winit_popup_id: u64,
         width: u32,
         height: u32,
+        offset: (i32, i32),
         popup_surface: PopupSurface,
         compositor: &mut C,
     ) -> bool {
         if let Some(popup) = self.entries.get_mut(&id) {
+            popup.offset = Some(offset);
+
             if popup.configured {
                 return false;
             }
