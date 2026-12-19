@@ -2150,7 +2150,9 @@ impl Door {
 
             let now = self.watched(request)?;
 
-            if now != last {
+            let moved = now != last;
+
+            if moved {
                 writeln!(writer, "{now}").map_err(|_| "the client stopped reading")?;
                 last = now;
             }
@@ -2159,9 +2161,12 @@ impl Door {
                 return Ok(());
             }
 
-            // At most one look per `POLL`, however fast the app draws. A
-            // frame drawn meanwhile is in the look that follows.
-            thread::sleep(POLL.saturating_sub(looked.elapsed()));
+            // While the match moves, at most one look per `POLL`, however fast
+            // the app draws; a frame drawn meanwhile is in the look that
+            // follows. A frame after a still one is looked at at once.
+            if moved {
+                thread::sleep(POLL.saturating_sub(looked.elapsed()));
+            }
 
             if frames.try_recv() == Ok(Tick::Stop) {
                 return Ok(());
