@@ -121,10 +121,29 @@ impl Stamper {
         }
 
         let offered = timelines();
+        let at = now();
         let mut pacing = self.pacing.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(time) = pacing.next(now(), offered.as_ref(), margin()) else {
+        let Some(time) = pacing.next(at, offered.as_ref(), margin()) else {
             return;
         };
+
+        // In a Perfetto trace, how far ahead each frame names its refresh, against the soonest
+        // the vsync offered, in microseconds.
+        if crate::debug::trace::enabled() {
+            let ahead = |time: i64| (time - at) / 1_000;
+            let soonest = offered
+                .as_ref()
+                .and_then(|offered| offered.timelines.first());
+
+            crate::debug::trace::counter(
+                "present named",
+                if time == AUTO { -1 } else { ahead(time as i64) },
+            );
+            if let Some(soonest) = soonest {
+                crate::debug::trace::counter("present soonest", ahead(soonest.presentation));
+                crate::debug::trace::counter("present deadline", ahead(soonest.deadline));
+            }
+        }
 
         // SAFETY: the surface is only told the time of its next present; its swapchain exists,
         // since the caller holds a texture acquired from it.
