@@ -22,8 +22,10 @@
 //!
 //! `ICED_PRESENT_TIME=0` (or `setprop debug.iced.present_time 0`) turns it off;
 //! `debug.iced.present_margin` sets how long before a refresh's deadline, in microseconds, a frame
-//! must be queued to count on it (1000 by default), and `debug.iced.present_window` how many of
-//! the last frames decide how deep frames go (60 by default).
+//! must be queued to count on it (1000 by default), `debug.iced.present_window` how many of the
+//! last frames decide how deep frames go (30 by default), and `debug.iced.present_hysteresis` how
+//! much sooner, in microseconds, all of them must have been queued for frames to go shallower
+//! (2000 by default).
 // Only Android stamps frames; elsewhere the pacing is built for its tests alone.
 #![cfg_attr(not(target_os = "android"), allow(dead_code))]
 use crate::graphics::compositor::{FrameQueued, FrameTimelines, SkipVsync, TimelineSource};
@@ -44,9 +46,14 @@ const FIRST_LEAD: i64 = 2_000_000;
 const LEADS: usize = 8;
 
 /// How many of the last frames decide how many periods past its vsync's soonest refresh a frame
-/// goes: half a second at 120 Hz. Fewer go back sooner after a slow frame, and leave more
+/// goes: a quarter of a second at 120 Hz. Fewer go back sooner after a slow frame, and leave more
 /// refreshes without a new frame when slow frames come again.
-const WINDOW: usize = 60;
+const WINDOW: usize = 30;
+
+/// How much sooner than the margin all frames of the window must have been queued for frames to
+/// go a refresh shallower. Without it, frames queued near a deadline move frames deeper and
+/// shallower again and again, and each move deeper leaves a refresh without a new frame.
+const HYSTERESIS: i64 = 2_000_000;
 
 /// How many refreshes old a vsync's timelines may be: the refresh rate may have changed since.
 const FRESH: i64 = 4;
@@ -137,9 +144,10 @@ impl Stamper {
         let at = now();
         let mut pacing = self.pacing.lock().unwrap_or_else(PoisonError::into_inner);
         pacing.window = window();
+        pacing.hysteresis = hysteresis();
 
         let stamp = pacing.next(at, offered.as_ref(), margin());
-        let deepest = pacing.needs.iter().copied().max().unwrap_or(0);
+        let deepest = pacing.depth.unwrap_or(-1);
         drop(pacing);
 
         if stamp.skip
@@ -198,8 +206,8 @@ struct Plan {
     /// The expected presentation of the refresh it reaches at the soonest.
     reached: i64,
     period: i64,
-    /// How many periods past the soonest refresh offered it is expected to need.
-    expected: i64,
+    /// How many periods past the soonest refresh offered frames go now.
+    depth: i64,
     /// It goes later than it needs: the frame before reaches the refresh it would take.
     pushed: bool,
 }
@@ -224,9 +232,8 @@ struct Stamped {
     at: i64,
     /// When it was queued.
     queued: Option<i64>,
-    /// The refreshes its vsync offered, and how many periods past the soonest of them it was
-    /// expected to need.
-    offered: Option<(FrameTimelines, i64)>,
+    /// The refreshes its vsync offered.
+    offered: Option<FrameTimelines>,
 }
 
 /// Where the frames of a surface go.
@@ -236,10 +243,15 @@ struct Pacing {
     /// How long the last frames took from their stamp to being queued, newest last.
     leads: Vec<i64>,
     /// How many periods past the soonest refresh of its vsync each of the last frames needed,
-    /// newest last.
-    needs: VecDeque<i64>,
+    /// newest last: queued `margin` before the deadline, and `margin + hysteresis` before it.
+    needs: VecDeque<(i64, i64)>,
     /// How many frames `needs` keeps.
     window: usize,
+    /// How much sooner than `margin` all frames of the window must have been queued for frames
+    /// to go a refresh shallower.
+    hysteresis: i64,
+    /// How many periods past the soonest refresh of their vsync frames go, once one named a time.
+    depth: Option<i64>,
     /// Whether a frame ever named a time, after which every frame must name one.
     named: bool,
 }
@@ -251,6 +263,8 @@ impl Default for Pacing {
             leads: Vec::new(),
             needs: VecDeque::new(),
             window: WINDOW,
+            hysteresis: HYSTERESIS,
+            depth: None,
             named: false,
         }
     }
@@ -271,16 +285,21 @@ impl Pacing {
             }
 
             // A frame not queued yet is queued later than now.
-            if let Some((offered, expected)) = &last.offered
+            let queued = last.queued.unwrap_or(now);
+
+            if let Some(offered) = &last.offered
                 && let Some(period) = period(offered)
-                && let Some(made) = made(offered, period, last.queued.unwrap_or(now) + margin)
+                && let Some(reached) = made(offered, period, queued + margin)
+                && let Some(easily) = made(offered, period, queued + margin + self.hysteresis)
             {
-                if self.needs.len() >= self.window {
+                while self.needs.len() >= self.window {
                     let _ = self.needs.pop_front();
                 }
 
-                self.needs
-                    .push_back((*expected).max(depth(offered, period, made)));
+                self.needs.push_back((
+                    depth(offered, period, reached),
+                    depth(offered, period, easily),
+                ));
             }
         }
 
@@ -290,8 +309,12 @@ impl Pacing {
             reached: plan.map(|plan| plan.reached),
             at: now,
             queued: None,
-            offered: offered.cloned().zip(plan.map(|plan| plan.expected)),
+            offered: offered.cloned().filter(|_| plan.is_some()),
         });
+
+        if let Some(plan) = plan {
+            self.depth = Some(plan.depth);
+        }
 
         match plan {
             Some(Plan {
@@ -329,14 +352,30 @@ impl Pacing {
             return None;
         }
 
-        let lead = median(&self.leads).unwrap_or(FIRST_LEAD);
-        let earliest = made(offered, period, now + lead + margin)?;
-        let expected = depth(offered, period, earliest);
-
         // As deep as the deepest of the last frames needed: a frame that needs less waits in
-        // the queue rather than leave the refresh after it without a frame.
-        let deepest = self.needs.iter().copied().max().unwrap_or(0).max(expected);
-        let floor = earliest.max(offered.timelines.first()?.presentation + deepest * period);
+        // the queue rather than leave the refresh after it without a frame. Frames go deeper as
+        // soon as one needed it, and shallower once all of the window had time to spare.
+        let depth = match self.depth {
+            None => {
+                let lead = median(&self.leads).unwrap_or(FIRST_LEAD);
+
+                depth(offered, period, made(offered, period, now + lead + margin)?)
+            }
+            Some(depth) => {
+                let needed = self.needs.iter().map(|need| need.0).max().unwrap_or(depth);
+                let easily = self.needs.iter().map(|need| need.1).max().unwrap_or(depth);
+
+                if needed > depth {
+                    needed
+                } else {
+                    depth.min(easily)
+                }
+            }
+        };
+
+        // Never a refresh whose deadline has passed.
+        let floor = made(offered, period, now + margin)?
+            .max(offered.timelines.first()?.presentation + depth * period);
 
         // The refresh the last frame reaches: the one it counted on, or a later one when it was
         // queued too late for that. One not queued yet is queued later than now.
@@ -359,7 +398,7 @@ impl Pacing {
             named: refresh - floor <= FURTHEST * period,
             reached: refresh,
             period,
-            expected,
+            depth,
             pushed: refresh > floor + period / 2,
         })
     }
@@ -460,6 +499,18 @@ fn margin() -> i64 {
 
     *MARGIN
         .get_or_init(|| margin_of(crate::raster::property(c"debug.iced.present_margin").as_deref()))
+}
+
+#[cfg(target_os = "android")]
+fn hysteresis() -> i64 {
+    static SETTING: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+
+    *SETTING.get_or_init(|| {
+        crate::raster::property(c"debug.iced.present_hysteresis")
+            .and_then(|setting| setting.trim().parse::<i64>().ok())
+            .filter(|hysteresis| (0..100_000).contains(hysteresis))
+            .map_or(HYSTERESIS, |hysteresis| hysteresis * 1000)
+    })
 }
 
 #[cfg(target_os = "android")]
@@ -632,8 +683,8 @@ mod tests {
     fn the_lead_follows_most_recent_frames() {
         let at = 1_000 * MS;
 
-        // Frames that take 3 ms from stamp to queue, and one that takes 9; the window holds the
-        // last frame only, so the lead alone decides.
+        // Frames that take 3 ms from stamp to queue, and one that takes 9. A frame with no depth
+        // yet, as the first, goes by the lead.
         let mut pacing = Pacing {
             window: 1,
             ..Pacing::default()
@@ -648,6 +699,7 @@ mod tests {
         // Stamped 5 ms after the vsync, it would be queued by 8 ms, too late for the deadline
         // at 6.7 ms.
         let vsync = at + 8 * PERIOD;
+        pacing.depth = None;
         let time = next(&mut pacing, vsync + 5 * MS, Some(&offer(vsync)), MARGIN);
         assert_eq!(refresh_of(time, vsync), 3);
 
@@ -664,6 +716,7 @@ mod tests {
         }
 
         let vsync = at + 9 * PERIOD;
+        pacing.depth = None;
         let time = next(&mut pacing, vsync + MS / 2, Some(&offer(vsync)), MARGIN);
         assert_eq!(refresh_of(time, vsync), 2);
     }
@@ -711,11 +764,12 @@ mod tests {
     /// with each skip dropping the next recorded frame: how many refreshes go without a new
     /// frame, how many frames the compositor drops, and how many periods past their vsync's
     /// soonest refresh frames are shown, on average.
-    fn replay(window: usize) -> (usize, usize, f64) {
+    fn replay(window: usize, hysteresis: i64) -> (usize, usize, f64) {
         const TAKEN: i64 = 300_000;
 
         let mut pacing = Pacing {
             window,
+            hysteresis,
             ..Pacing::default()
         };
         let mut shown: Vec<i64> = Vec::new();
@@ -778,14 +832,15 @@ mod tests {
     #[test]
     fn recorded_frames_are_never_dropped_and_rarely_miss_a_refresh() {
         // Paced by the frame before alone, these frames went 2.64 periods deep and missed 9
-        // refreshes (0.8 a second) in the same replay; the phone missed 0.74 a second.
-        let (missed, drops, depth) = replay(WINDOW);
+        // refreshes in the same replay. The recording comes from that pacing, whose deep queue
+        // made acquiring a buffer wait, so it overstates how late frames are here.
+        let (missed, drops, depth) = replay(WINDOW, HYSTERESIS);
         assert_eq!(drops, 0);
-        assert!(missed <= 20, "{missed} refreshes missed");
-        assert!(depth < 2.4, "{depth:.2} periods deep");
+        assert!(missed <= 18, "{missed} refreshes missed");
+        assert!(depth < 2.25, "{depth:.2} periods deep");
 
-        // A shorter window goes shallower and misses more.
-        let (more, drops, shallower) = replay(8);
+        // Without the hysteresis and with a short window, frames go shallower and miss more.
+        let (more, drops, shallower) = replay(8, 0);
         assert_eq!(drops, 0);
         assert!(shallower < depth && more > missed);
     }
