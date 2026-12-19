@@ -1448,6 +1448,7 @@ fn surface_configuration(
         view_formats: vec![],
         desired_maximum_frame_latency: crate::present_time::frame_latency(
             device,
+            surface,
             MAX_FRAME_LATENCY,
         ),
         color_space: wgpu::SurfaceColorSpace::Auto,

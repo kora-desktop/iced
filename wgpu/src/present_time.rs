@@ -309,29 +309,85 @@ impl Stamper {
     pub fn stamp(&self, _surface: &wgpu::Surface<'_>, _device: &wgpu::Device) {}
 }
 
-/// How many frames a window on `device` may queue ahead of the display, `latency` without
-/// stamping: one more where frames name their refresh, for the image a frame waiting a refresh
-/// deeper holds.
+/// How many frames `surface` on `device` may queue ahead of the display, `latency` without
+/// stamping. Where frames name their refresh, the swapchain gets an image more than the fewest
+/// it may have, for a frame waiting a refresh deeper. wgpu asks for one image more than the
+/// latency, and Android gives the fewest it may have for any fewer, so `latency + 1` alone
+/// often adds none.
 #[cfg(target_os = "android")]
 #[allow(unsafe_code)]
-pub(crate) fn frame_latency(device: &wgpu::Device, latency: u32) -> u32 {
+pub(crate) fn frame_latency(
+    device: &wgpu::Device,
+    surface: &wgpu::Surface<'_>,
+    latency: u32,
+) -> u32 {
     if !enabled() || !extra() {
         return latency;
     }
 
-    // SAFETY: the device is only read.
-    let timing = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }.is_some_and(|device| {
-        device
-            .enabled_device_extensions()
-            .contains(&ash::google::display_timing::NAME)
-    });
+    // SAFETY: the device and the surface are only read.
+    let Some(device) = (unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }) else {
+        return latency;
+    };
 
-    if timing { latency + 1 } else { latency }
+    if !device
+        .enabled_device_extensions()
+        .contains(&ash::google::display_timing::NAME)
+    {
+        return latency;
+    }
+
+    // SAFETY: as above; the handle is only used to read the surface's capabilities.
+    let Some(raw) = (unsafe { surface.as_hal::<wgpu::hal::api::Vulkan>() })
+        .and_then(|surface| unsafe { surface.raw_native_handle() })
+    else {
+        return latency;
+    };
+
+    let shared = device.shared_instance();
+    let surfaces = ash::khr::surface::Instance::new(shared.entry(), shared.raw_instance());
+
+    // SAFETY: the physical device and the surface are alive while `device` and `surface` are.
+    let Ok(capabilities) = (unsafe {
+        surfaces.get_physical_device_surface_capabilities(device.raw_physical_device(), raw)
+    }) else {
+        return latency;
+    };
+
+    let wanted = more_images(
+        latency,
+        capabilities.min_image_count,
+        capabilities.max_image_count,
+    );
+
+    log::info!(
+        "present time: frame latency {wanted} (images {}..{}, {latency} without stamping)",
+        capabilities.min_image_count,
+        capabilities.max_image_count
+    );
+
+    wanted
 }
 
 #[cfg(not(target_os = "android"))]
-pub(crate) fn frame_latency(_device: &wgpu::Device, latency: u32) -> u32 {
+pub(crate) fn frame_latency(
+    _device: &wgpu::Device,
+    _surface: &wgpu::Surface<'_>,
+    latency: u32,
+) -> u32 {
     latency
+}
+
+/// The latency that asks for an image more than the fewest of `min` a swapchain may have, and
+/// than `latency` asks for; `latency` when `max` (0 for no limit) allows no more.
+fn more_images(latency: u32, min: u32, max: u32) -> u32 {
+    let wanted = (latency + 1).max(min);
+
+    if max != 0 && wanted + 1 > max {
+        latency
+    } else {
+        wanted
+    }
 }
 
 /// `NATIVE_WINDOW_TIMESTAMP_AUTO`: the compositor times the frame itself. Android keeps the last
@@ -1755,6 +1811,16 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn an_image_more_than_the_fewest() {
+        // wgpu asks for latency + 1 images.
+        assert_eq!(more_images(2, 4, 64), 4);
+        assert_eq!(more_images(2, 3, 0), 3);
+        assert_eq!(more_images(2, 2, 0), 3);
+        assert_eq!(more_images(2, 2, 3), 2);
+        assert_eq!(more_images(2, 4, 4), 2);
     }
 
     #[test]
