@@ -9,6 +9,7 @@ use crate::core::renderer;
 use crate::core::text::{self, Text};
 use crate::core::touch;
 use crate::core::widget::Operation;
+use crate::core::widget::operation::accessible::{Accessible, Role};
 use crate::core::widget::tree::{self, Tree};
 use crate::core::window;
 use crate::core::{
@@ -97,9 +98,10 @@ where
     }
 
     /// Shows a header row before the option at each index, in order, as `<optgroup>`
-    /// labels a browser's list. A header cannot be hovered or chosen.
+    /// labels a browser's list. A header cannot be hovered or chosen. One that starts at
+    /// or past the last option has nothing to head and is left out.
     pub fn headers(mut self, headers: &'a [(usize, String)]) -> Self {
-        self.headers = headers;
+        self.headers = with_options(headers, self.options.len());
         self
     }
 
@@ -436,6 +438,33 @@ impl Row {
 enum Entry<'a> {
     Header(&'a str),
     Option(usize),
+}
+
+/// The headers that head an option of a list of `options`: the ones before the end.
+fn with_options(headers: &[(usize, String)], options: usize) -> &[(usize, String)] {
+    &headers[..headers.partition_point(|(at, _)| *at < options)]
+}
+
+/// Reports a row to an operation: an option as text, a header as a heading, so assistive
+/// technology can tell the two apart.
+fn report(
+    operation: &mut dyn Operation,
+    area: Rectangle,
+    entry: Entry<'_>,
+    option: impl FnOnce(usize) -> String,
+) {
+    match entry {
+        Entry::Option(index) => operation.text(None, area, &option(index)),
+        Entry::Header(label) => operation.accessible(
+            None,
+            area,
+            &Accessible {
+                role: Role::Heading,
+                label: Some(label),
+                ..Accessible::default()
+            },
+        ),
+    }
 }
 
 /// The row of the option at `index`, below the headers before it.
@@ -801,12 +830,10 @@ where
                 height: option_height,
             };
 
-            match entry(self.headers, self.options.len(), row) {
-                Some(Entry::Option(index)) => {
-                    operation.text(None, area, &(self.to_string)(&self.options[index]));
-                }
-                Some(Entry::Header(label)) => operation.text(None, area, label),
-                None => {}
+            if let Some(entry) = entry(self.headers, self.options.len(), row) {
+                report(operation, area, entry, |index| {
+                    (self.to_string)(&self.options[index])
+                });
             }
         }
     }
@@ -1166,7 +1193,41 @@ pub fn default(theme: &Theme) -> Style {
 
 #[cfg(test)]
 mod tests {
-    use super::{Entry, entry, row_of};
+    use super::{Entry, entry, report, row_of, with_options};
+    use crate::core::Rectangle;
+    use crate::core::widget::Id;
+    use crate::core::widget::Operation;
+    use crate::core::widget::operation::accessible::{Accessible, Role};
+
+    /// What an operation was told about a row.
+    #[derive(Debug, PartialEq)]
+    enum Told {
+        Text(String),
+        Accessible(Role, Option<String>),
+    }
+
+    #[derive(Default)]
+    struct Recorder(Vec<Told>);
+
+    impl Operation for Recorder {
+        fn traverse(&mut self, _operate: &mut dyn FnMut(&mut dyn Operation)) {}
+
+        fn text(&mut self, _id: Option<&Id>, _bounds: Rectangle, text: &str) {
+            self.0.push(Told::Text(text.to_owned()));
+        }
+
+        fn accessible(
+            &mut self,
+            _id: Option<&Id>,
+            _bounds: Rectangle,
+            accessible: &Accessible<'_>,
+        ) {
+            self.0.push(Told::Accessible(
+                accessible.role,
+                accessible.label.map(str::to_owned),
+            ));
+        }
+    }
 
     fn groups() -> Vec<(usize, String)> {
         vec![(0, "Fruit".to_owned()), (2, "Vegetables".to_owned())]
@@ -1196,5 +1257,43 @@ mod tests {
         let rows: Vec<_> = (0..4).map(|index| row_of(&headers, index)).collect();
         assert_eq!(rows, [1, 2, 4, 5]);
         assert_eq!(row_of(&[], 3), 3);
+    }
+
+    #[test]
+    fn a_header_is_reported_as_a_heading_and_an_option_as_text() {
+        let headers = groups();
+        let mut told = Recorder::default();
+        for row in 0..6 {
+            let entry = entry(&headers, 4, row).expect("a row");
+            report(&mut told, Rectangle::default(), entry, |i| {
+                format!("option {i}")
+            });
+        }
+        assert_eq!(
+            told.0,
+            [
+                Told::Accessible(Role::Heading, Some("Fruit".to_owned())),
+                Told::Text("option 0".to_owned()),
+                Told::Text("option 1".to_owned()),
+                Told::Accessible(Role::Heading, Some("Vegetables".to_owned())),
+                Told::Text("option 2".to_owned()),
+                Told::Text("option 3".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_header_at_the_end_heads_nothing() {
+        let headers = vec![
+            (0, "Fruit".to_owned()),
+            (4, "Empty".to_owned()),
+            (6, "Past".to_owned()),
+        ];
+        let shown = with_options(&headers, 4);
+        assert_eq!(shown, &headers[..1]);
+        let rows: Vec<_> = (0..6).map(|row| entry(shown, 4, row)).collect();
+        assert_eq!(rows[5], None);
+        assert_eq!(rows[0], Some(Entry::Header("Fruit")));
+        assert_eq!(with_options(&headers, 7), &headers[..]);
     }
 }
