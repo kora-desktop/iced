@@ -7,15 +7,23 @@
 //! that time, and drops it if a newer buffer is due by then.
 //!
 //! So each frame names a refresh of its own, from those its vsync offered: as many periods past
-//! the soonest as the deepest of the last frames needed (judged by when each was really queued),
-//! so that a frame that is quicker than the one before waits in the queue rather than leave a
-//! refresh without a new frame. It never names one sooner than a refresh after the one the frame
-//! before it reaches, so no two frames name the same refresh and the compositor never drops one.
-//! A frame that is pushed past its own refresh that way (the frame before was late, or frames
-//! have needed less for a while) asks the window to skip the next vsync, so the frame after it is
-//! back at its own refresh: a late frame costs one refresh, not a refresh of latency for every
-//! frame after it. The time named is half a refresh before the refresh's expected presentation,
-//! so the compositor takes the frame there and not a refresh sooner.
+//! the soonest as the deepest of the last frames needed, so that a frame that is quicker than the
+//! one before waits in the queue rather than leave a refresh without a new frame. It never names
+//! one sooner than a refresh after the one the frame before it reaches, so no two frames name the
+//! same refresh and the compositor never drops one. A frame that is pushed past its own refresh
+//! that way asks the window to skip the next vsync, so the frame after it is back at its own
+//! refresh: a late frame costs one refresh, not a refresh of latency for every frame after it.
+//! The time named is half a refresh before the refresh's expected presentation, so the
+//! compositor takes the frame there and not a refresh sooner.
+//!
+//! Each frame waiting for its refresh holds a swapchain image. Frames never go so deep that the
+//! next frame would find every image taken, since acquiring one would then block and the app
+//! would miss vsyncs; a frame that still leaves none free skips the next vsync instead.
+//!
+//! Whether a frame was ready in time is judged by the display too, from the extension's past
+//! presentation timing: a frame shown a refresh later than it named moves the frames queued
+//! after it along and makes frames go deeper, and frames go a refresh shallower only once their
+//! GPU work, not only their queueing, finished a refresh before the compositor took them.
 //!
 //! Without a recent vsync to go by (the first frame after a rest, or no frame timeline before
 //! Android 13), a frame is left to the compositor as without this.
@@ -23,9 +31,9 @@
 //! `ICED_PRESENT_TIME=0` (or `setprop debug.iced.present_time 0`) turns it off;
 //! `debug.iced.present_margin` sets how long before a refresh's deadline, in microseconds, a frame
 //! must be queued to count on it (1000 by default), `debug.iced.present_window` how many of the
-//! last frames decide how deep frames go (30 by default), and `debug.iced.present_hysteresis` how
-//! much sooner, in microseconds, all of them must have been queued for frames to go shallower
-//! (2000 by default).
+//! last frames decide how deep frames go (30 by default), `debug.iced.present_hysteresis` how
+//! much sooner, in microseconds, all of them must have been ready for frames to go shallower
+//! (2000 by default), and `debug.iced.present_feedback 0` stops reading when frames were shown.
 // Only Android stamps frames; elsewhere the pacing is built for its tests alone.
 #![cfg_attr(not(target_os = "android"), allow(dead_code))]
 use crate::graphics::compositor::{FrameQueued, FrameTimelines, SkipVsync, TimelineSource};
@@ -50,9 +58,10 @@ const LEADS: usize = 8;
 /// refreshes without a new frame when slow frames come again.
 const WINDOW: usize = 30;
 
-/// How much sooner than the margin all frames of the window must have been queued for frames to
-/// go a refresh shallower. Without it, frames queued near a deadline move frames deeper and
-/// shallower again and again, and each move deeper leaves a refresh without a new frame.
+/// How much sooner than the margin all frames of the window must have been queued, and their
+/// GPU work done, for frames to go a refresh shallower. Without it, frames ready near a deadline
+/// move frames deeper and shallower again and again, and each move deeper leaves a refresh
+/// without a new frame.
 const HYSTERESIS: i64 = 2_000_000;
 
 /// How many refreshes old a vsync's timelines may be: the refresh rate may have changed since.
@@ -62,6 +71,10 @@ const FRESH: i64 = 4;
 /// compositor instead.
 const FURTHEST: i64 = 2;
 
+/// How many frames are kept until the display reports when it showed them; it does a few
+/// refreshes after.
+const SENT: usize = 16;
+
 /// Names the refresh of each frame of one surface.
 #[derive(Default)]
 pub(crate) struct Stamper {
@@ -70,6 +83,18 @@ pub(crate) struct Stamper {
     queued: Option<FrameQueued>,
     told: Option<FrameQueued>,
     pacing: Arc<Mutex<Pacing>>,
+    #[cfg(target_os = "android")]
+    vulkan: Mutex<Option<Vulkan>>,
+}
+
+/// What the stamper reads from the device about its swapchain.
+#[cfg(target_os = "android")]
+struct Vulkan {
+    device: ash::vk::Device,
+    timing: ash::google::display_timing::Device,
+    swapchains: ash::khr::swapchain::Device,
+    swapchain: ash::vk::SwapchainKHR,
+    images: Option<usize>,
 }
 
 impl Stamper {
@@ -115,7 +140,7 @@ impl Stamper {
     }
 
     /// Names the refresh of the frame `surface` presents next. Call it right before the frame
-    /// is handed over to be presented.
+    /// is handed over to be presented, once the frame before it was presented.
     #[cfg(target_os = "android")]
     #[allow(unsafe_code)]
     pub fn stamp(&self, surface: &wgpu::Surface<'_>, device: &wgpu::Device) {
@@ -129,25 +154,90 @@ impl Stamper {
             return;
         }
 
-        // SAFETY: the device is only read.
-        let timed = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }.is_some_and(|device| {
-            device
+        // SAFETY: only the swapchain's handle is read.
+        let Some(swapchain) = (unsafe { surface.as_hal::<wgpu::hal::api::Vulkan>() })
+            .and_then(|surface| surface.raw_native_swapchain())
+        else {
+            return;
+        };
+
+        let mut vulkan = self.vulkan.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut pacing = self.pacing.lock().unwrap_or_else(PoisonError::into_inner);
+
+        {
+            // SAFETY: the device is only read.
+            let Some(device) = (unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }) else {
+                return;
+            };
+
+            if !device
                 .enabled_device_extensions()
                 .contains(&ash::google::display_timing::NAME)
-        });
+            {
+                return;
+            }
 
-        if !timed {
+            let raw = device.raw_device();
+
+            if vulkan
+                .as_ref()
+                .is_none_or(|vulkan| vulkan.device != raw.handle())
+            {
+                let instance = device.shared_instance().raw_instance();
+
+                *vulkan = Some(Vulkan {
+                    device: raw.handle(),
+                    timing: ash::google::display_timing::Device::new(instance, raw),
+                    swapchains: ash::khr::swapchain::Device::new(instance, raw),
+                    swapchain: vk::SwapchainKHR::null(),
+                    images: None,
+                });
+            }
+        }
+
+        let Some(vulkan) = vulkan.as_mut() else {
             return;
+        };
+
+        // SAFETY: the swapchain is alive, since the caller holds a texture acquired from it, and
+        // no other thread uses it now: the frame before was presented already and this one is
+        // presented after this returns.
+        unsafe {
+            if vulkan.swapchain != swapchain {
+                vulkan.swapchain = swapchain;
+                vulkan.images = vulkan
+                    .swapchains
+                    .get_swapchain_images(swapchain)
+                    .ok()
+                    .map(|images| images.len());
+                pacing.forget();
+            }
+
+            if feedback()
+                && let Ok(past) = vulkan.timing.get_past_presentation_timing(swapchain)
+            {
+                for timing in past {
+                    // Unsigned on the wire, the margin is negative when the GPU finished after
+                    // the compositor took the frame.
+                    pacing.presented(
+                        timing.present_id,
+                        timing.actual_present_time as i64,
+                        timing.earliest_present_time as i64,
+                        timing.present_margin as i64,
+                    );
+                }
+            }
         }
 
         let offered = timelines();
         let at = now();
-        let mut pacing = self.pacing.lock().unwrap_or_else(PoisonError::into_inner);
+        pacing.images = vulkan.images;
         pacing.window = window();
         pacing.hysteresis = hysteresis();
 
         let stamp = pacing.next(at, offered.as_ref(), margin());
         let deepest = pacing.depth.unwrap_or(-1);
+        let late = pacing.late;
         drop(pacing);
 
         if stamp.skip
@@ -178,13 +268,22 @@ impl Stamper {
             }
             crate::debug::trace::counter("present deepest", deepest);
             crate::debug::trace::counter("present skip", i64::from(stamp.skip));
+            crate::debug::trace::counter("present pending", stamp.pending as i64);
+            crate::debug::trace::counter(
+                "present images",
+                vulkan.images.map_or(-1, |images| images as i64),
+            );
+            if let Some((late, gpu)) = late {
+                crate::debug::trace::counter("present shown late", late);
+                crate::debug::trace::counter("present gpu margin", gpu / 1_000);
+            }
         }
 
         // SAFETY: the surface is only told the time of its next present; its swapchain exists,
         // since the caller holds a texture acquired from it.
         if let Some(surface) = unsafe { surface.as_hal::<wgpu::hal::api::Vulkan>() } {
             surface.set_next_present_time(vk::PresentTimeGOOGLE {
-                present_id: 0,
+                present_id: stamp.id,
                 desired_present_time: time,
             });
         }
@@ -210,6 +309,10 @@ struct Plan {
     depth: i64,
     /// It goes later than it needs: the frame before reaches the refresh it would take.
     pushed: bool,
+    /// How many frames, this one too, still wait for their refresh when the next vsync comes.
+    pending: usize,
+    /// They hold every image the next frame could take.
+    full: bool,
 }
 
 /// What a stamped frame does.
@@ -218,54 +321,89 @@ struct Stamp {
     /// The present time it names, or `None` to leave the window as it is.
     time: Option<u64>,
     /// The next vsync draws nothing: this frame is shown a refresh later than its vsync gives it,
-    /// and the next one would be too.
+    /// and the next one would be too, or the next frame would find no free image.
     skip: bool,
+    /// The id the display reports the frame by.
+    id: u32,
+    /// How many frames, this one too, still wait for their refresh when the next vsync comes.
+    pending: usize,
 }
 
-/// The frame last stamped.
+/// A frame sent to be presented.
 #[derive(Debug, Clone)]
-struct Stamped {
-    /// The expected presentation of the refresh it reaches at the soonest: the one it names, or
-    /// for a frame left to the compositor, the one after the refresh of the frame before.
-    reached: Option<i64>,
+struct Sent {
+    id: u32,
     /// When it was stamped.
     at: i64,
     /// When it was queued.
     queued: Option<i64>,
-    /// The refreshes its vsync offered.
+    /// The refreshes its vsync offered, when it went by them.
     offered: Option<FrameTimelines>,
+    /// The expected presentation of the refresh it counted on: the one it names, or for a frame
+    /// left to the compositor, the one after the refresh of the frame before.
+    counted: Option<i64>,
+    /// How many periods past its soonest refresh it needed by when it was queued, and with time
+    /// to spare; known at the next stamp.
+    need: Option<(i64, i64)>,
+    /// Its lead and need were taken into account.
+    noted: bool,
+    /// Its need went into the window.
+    weighed: bool,
+    /// What the display reported of it was taken into account.
+    judged: bool,
+    /// The refresh the display showed it at.
+    shown: Option<i64>,
+    /// How long before the compositor took it its GPU work finished.
+    gpu: Option<i64>,
 }
 
 /// Where the frames of a surface go.
 #[derive(Debug)]
 struct Pacing {
-    last: Option<Stamped>,
+    /// The last frames, newest last.
+    sent: VecDeque<Sent>,
+    /// The id of the last frame.
+    id: u32,
     /// How long the last frames took from their stamp to being queued, newest last.
     leads: Vec<i64>,
     /// How many periods past the soonest refresh of its vsync each of the last frames needed,
-    /// newest last: queued `margin` before the deadline, and `margin + hysteresis` before it.
+    /// newest last: ready `margin` before the deadline, and `margin + hysteresis` before it.
     needs: VecDeque<(i64, i64)>,
     /// How many frames `needs` keeps.
     window: usize,
-    /// How much sooner than `margin` all frames of the window must have been queued for frames
+    /// How much sooner than `margin` all frames of the window must have been ready for frames
     /// to go a refresh shallower.
     hysteresis: i64,
     /// How many periods past the soonest refresh of their vsync frames go, once one named a time.
     depth: Option<i64>,
     /// Whether a frame ever named a time, after which every frame must name one.
     named: bool,
+    /// How many images the swapchain has.
+    images: Option<usize>,
+    /// Whether the display reports when it showed frames, after which their needs wait for it.
+    reported: bool,
+    /// The period of the last offer.
+    period: Option<i64>,
+    /// How many refreshes after the one it counted on the frame reported last was shown, and how
+    /// long before the compositor took it its GPU work finished.
+    late: Option<(i64, i64)>,
 }
 
 impl Default for Pacing {
     fn default() -> Self {
         Self {
-            last: None,
+            sent: VecDeque::new(),
+            id: 0,
             leads: Vec::new(),
             needs: VecDeque::new(),
             window: WINDOW,
             hysteresis: HYSTERESIS,
             depth: None,
             named: false,
+            images: None,
+            reported: false,
+            period: None,
+            late: None,
         }
     }
 }
@@ -273,9 +411,79 @@ impl Default for Pacing {
 impl Pacing {
     /// What to do with the frame stamped `now`, drawn for the vsync that offered `offered`.
     fn next(&mut self, now: i64, offered: Option<&FrameTimelines>, margin: i64) -> Stamp {
-        let last = self.last.take();
+        self.note(now, margin);
 
-        if let Some(last) = &last {
+        let plan = offered.and_then(|offered| self.plan(now, offered, margin));
+
+        self.id = self.id.wrapping_add(1).max(1);
+        self.sent.push_back(Sent {
+            id: self.id,
+            at: now,
+            queued: None,
+            offered: offered.cloned().filter(|_| plan.is_some()),
+            counted: plan.map(|plan| plan.reached),
+            need: None,
+            noted: false,
+            weighed: false,
+            judged: false,
+            shown: None,
+            gpu: None,
+        });
+
+        while self.sent.len() > SENT {
+            // Never reported: what its queueing says is all there is.
+            if let Some(old) = self.sent.pop_front()
+                && !old.weighed
+                && let Some(need) = old.need
+            {
+                self.weigh(need);
+            }
+        }
+
+        if let Some(plan) = plan {
+            self.depth = Some(plan.depth);
+            self.period = Some(plan.period);
+        }
+
+        let skip = plan.is_some_and(|plan| plan.pushed || plan.full);
+        let pending = plan.map_or(0, |plan| plan.pending);
+
+        match plan {
+            Some(Plan {
+                named: true,
+                reached,
+                period,
+                ..
+            }) => {
+                self.named = true;
+
+                Stamp {
+                    time: Some((reached - period / 2).max(1) as u64),
+                    skip,
+                    id: self.id,
+                    pending,
+                }
+            }
+            _ => Stamp {
+                time: self.named.then_some(AUTO),
+                skip,
+                id: self.id,
+                pending,
+            },
+        }
+    }
+
+    /// Takes the frames sent so far into account: the lead and need of the last, now that it
+    /// was queued (or is queued later than `now`), and the needs of those the display reported.
+    fn note(&mut self, now: i64, margin: i64) {
+        let hysteresis = self.hysteresis;
+        let mut weigh = None;
+
+        if let Some(last) = self.sent.back_mut()
+            && !last.noted
+        {
+            last.noted = true;
+
             if let Some(queued) = last.queued {
                 if self.leads.len() == LEADS {
                     let _ = self.leads.remove(0);
@@ -287,106 +495,179 @@ impl Pacing {
             // A frame not queued yet is queued later than now.
             let queued = last.queued.unwrap_or(now);
 
-            if let Some(offered) = &last.offered
-                && let Some(period) = period(offered)
-                && let Some(reached) = made(offered, period, queued + margin)
-                && let Some(easily) = made(offered, period, queued + margin + self.hysteresis)
-            {
-                while self.needs.len() >= self.window {
-                    let _ = self.needs.pop_front();
-                }
+            last.need = last.offered.as_ref().and_then(|offered| {
+                let period = period(offered)?;
+                let reached = made(offered, period, queued + margin)?;
+                let easily = made(offered, period, queued + margin + hysteresis)?;
 
-                self.needs.push_back((
+                Some((
                     depth(offered, period, reached),
                     depth(offered, period, easily),
-                ));
+                ))
+            });
+
+            if !self.reported {
+                last.weighed = true;
+                weigh = last.need;
             }
         }
 
-        let plan = offered.and_then(|offered| self.plan(now, offered, margin, last.as_ref()));
-
-        self.last = Some(Stamped {
-            reached: plan.map(|plan| plan.reached),
-            at: now,
-            queued: None,
-            offered: offered.cloned().filter(|_| plan.is_some()),
-        });
-
-        if let Some(plan) = plan {
-            self.depth = Some(plan.depth);
+        if let Some(need) = weigh {
+            self.weigh(need);
         }
 
-        match plan {
-            Some(Plan {
-                named: true,
-                reached,
-                period,
-                pushed,
-                ..
-            }) => {
-                self.named = true;
+        if !self.reported {
+            return;
+        }
 
-                Stamp {
-                    time: Some((reached - period / 2).max(1) as u64),
-                    skip: pushed,
-                }
+        // A frame the display showed later than its queueing and the frame before it allow
+        // needed that much more; one whose GPU work finished late had no time to spare.
+        let reaches = self.reaches(now, margin, None);
+        let mut needs = Vec::new();
+
+        for (sent, (expected, _)) in self.sent.iter_mut().zip(reaches) {
+            if sent.judged || !sent.noted {
+                continue;
             }
-            plan => Stamp {
-                time: self.named.then_some(AUTO),
-                skip: plan.is_some_and(|plan| plan.pushed),
-            },
+
+            let (Some(shown), Some(offered)) = (sent.shown, &sent.offered) else {
+                continue;
+            };
+
+            let Some(period) = period(offered) else {
+                continue;
+            };
+
+            let (need, easily) = sent.need.unwrap_or((0, 0));
+            let shown_at = depth(offered, period, shown);
+            let late = expected.is_some_and(|expected| shown > expected + period / 2);
+            let need = if late { need.max(shown_at) } else { need };
+            let ready = sent.gpu.map_or(shown_at, |gpu| {
+                shown_at - (gpu - hysteresis).div_euclid(period).max(0)
+            });
+
+            sent.judged = true;
+
+            // Weighed by its queueing before the display reported any frame: only lateness adds.
+            if !sent.weighed {
+                sent.weighed = true;
+                needs.push((need, easily.max(need).max(ready)));
+            } else if late {
+                needs.push((need, need));
+            }
+        }
+
+        for need in needs {
+            self.weigh(need);
         }
     }
 
-    /// Where the frame stamped `now` goes; `None` without a recent offer.
-    fn plan(
+    /// Adds a frame's need to the window.
+    fn weigh(&mut self, need: (i64, i64)) {
+        while self.needs.len() >= self.window {
+            let _ = self.needs.pop_front();
+        }
+
+        self.needs.push_back(need);
+    }
+
+    /// For each frame sent, the refresh it should reach by when it was queued and the frame
+    /// before it, and the one it reaches: the display's word, once it reported the frame.
+    /// `offered`, the refreshes of the frame being stamped, places frames that had none.
+    fn reaches(
         &self,
         now: i64,
-        offered: &FrameTimelines,
         margin: i64,
-        last: Option<&Stamped>,
-    ) -> Option<Plan> {
+        offered: Option<(&FrameTimelines, i64)>,
+    ) -> Vec<(Option<i64>, Option<i64>)> {
+        let mut before: Option<i64> = None;
+
+        self.sent
+            .iter()
+            .map(|sent| {
+                let queued = sent.queued.unwrap_or(now) + margin;
+                let by_queue = sent
+                    .offered
+                    .as_ref()
+                    .and_then(|offered| made(offered, period(offered)?, queued))
+                    .or_else(|| {
+                        offered.and_then(|(offered, period)| made(offered, period, queued))
+                    });
+                let period = sent
+                    .offered
+                    .as_ref()
+                    .and_then(period)
+                    .or(self.period)
+                    .or(offered.map(|(_, period)| period));
+
+                let mut expected = match (sent.counted, by_queue) {
+                    (Some(counted), Some(queued)) => Some(counted.max(queued)),
+                    (counted, queued) => counted.or(queued),
+                };
+
+                // Shown in order, one a refresh.
+                if let (Some(before), Some(period)) = (before, period) {
+                    expected = Some(expected.map_or(before + period, |e| e.max(before + period)));
+                }
+
+                let reached = sent.shown.or(expected);
+                before = reached;
+
+                (expected, reached)
+            })
+            .collect()
+    }
+
+    /// Where the frame stamped `now` goes; `None` without a recent offer.
+    fn plan(&self, now: i64, offered: &FrameTimelines, margin: i64) -> Option<Plan> {
         let period = period(offered)?;
 
         if now - offered.vsync > FRESH * period {
             return None;
         }
 
+        let soonest = offered.timelines.first()?.presentation;
+
         // As deep as the deepest of the last frames needed: a frame that needs less waits in
         // the queue rather than leave the refresh after it without a frame. Frames go deeper as
         // soon as one needed it, and shallower once all of the window had time to spare.
-        let depth = match self.depth {
+        let mut deep = match self.depth {
             None => {
                 let lead = median(&self.leads).unwrap_or(FIRST_LEAD);
 
                 depth(offered, period, made(offered, period, now + lead + margin)?)
             }
-            Some(depth) => {
-                let needed = self.needs.iter().map(|need| need.0).max().unwrap_or(depth);
-                let easily = self.needs.iter().map(|need| need.1).max().unwrap_or(depth);
+            Some(deep) => {
+                let needed = self.needs.iter().map(|need| need.0).max().unwrap_or(deep);
+                let easily = self.needs.iter().map(|need| need.1).max().unwrap_or(deep);
 
-                if needed > depth {
+                if needed > deep {
                     needed
                 } else {
-                    depth.min(easily)
+                    deep.min(easily)
                 }
             }
         };
 
+        // The next frame takes its image at the next vsync at the soonest, once this one is
+        // queued. Each frame still waiting for its refresh then holds one, and the frame on
+        // screen another; one must be left free. A frame waits until half a period before its
+        // refresh.
+        let acquire = (offered.vsync + period).max(now);
+        let room = self.images.map(|images| images as i64 - 2);
+
+        if let Some(room) = room {
+            let latest = acquire + room * period + period / 2;
+
+            deep = deep.min((latest - soonest).div_euclid(period).max(0));
+        }
+
         // Never a refresh whose deadline has passed.
-        let floor = made(offered, period, now + margin)?
-            .max(offered.timelines.first()?.presentation + depth * period);
+        let floor = made(offered, period, now + margin)?.max(soonest + deep * period);
 
-        // The refresh the last frame reaches: the one it counted on, or a later one when it was
-        // queued too late for that. One not queued yet is queued later than now.
-        let reached = last.and_then(|last| {
-            let queued = made(offered, period, last.queued.unwrap_or(now) + margin);
-
-            match (last.reached, queued) {
-                (Some(counted), Some(queued)) => Some(counted.max(queued)),
-                (counted, queued) => counted.or(queued),
-            }
-        });
+        // The refresh the last frame reaches.
+        let reaches = self.reaches(now, margin, Some((offered, period)));
+        let reached = reaches.last().and_then(|(_, reached)| *reached);
 
         // Refreshes of offers from different vsyncs differ by a few microseconds.
         let refresh = match reached {
@@ -394,20 +675,75 @@ impl Pacing {
             _ => floor,
         };
 
+        let waiting = |refresh: i64| refresh - period / 2 > acquire;
+        let pending = self
+            .sent
+            .iter()
+            .zip(&reaches)
+            .filter(|(sent, (_, reached))| sent.shown.is_none() && reached.is_some_and(waiting))
+            .count()
+            + usize::from(waiting(refresh));
+
         Some(Plan {
             named: refresh - floor <= FURTHEST * period,
             reached: refresh,
             period,
-            depth,
+            depth: deep,
             pushed: refresh > floor + period / 2,
+            pending,
+            full: room.is_some_and(|room| pending as i64 > room),
         })
     }
 
     /// Notes that the frame last stamped was queued `at`.
     fn queued(&mut self, at: i64) {
-        if let Some(last) = &mut self.last {
+        if let Some(last) = self.sent.back_mut() {
             let _ = last.queued.get_or_insert(at);
         }
+    }
+
+    /// Notes that the display showed frame `id` at `actual`, and how long before the compositor
+    /// took it its GPU work finished: `margin`, after `actual - earliest` was taken off it.
+    fn presented(&mut self, id: u32, actual: i64, earliest: i64, margin: i64) {
+        // An invalid report has no times.
+        if actual <= 0 {
+            return;
+        }
+
+        let fallback = self.period;
+        let Some(sent) = self.sent.iter_mut().find(|sent| sent.id == id) else {
+            return;
+        };
+
+        let period = sent.offered.as_ref().and_then(period).or(fallback);
+        let base = sent.counted.or_else(|| {
+            sent.offered
+                .as_ref()
+                .and_then(|offered| offered.timelines.first())
+                .map(|soonest| soonest.presentation)
+        });
+
+        // On the grid of the refreshes offered, which the display's clock is a little off.
+        let shown = match (base, period) {
+            (Some(base), Some(period)) => {
+                base + (actual - base + period / 2).div_euclid(period) * period
+            }
+            _ => actual,
+        };
+        let gpu = margin + (actual - earliest).max(0);
+
+        sent.shown = Some(shown);
+        sent.gpu = Some(gpu);
+        self.reported = true;
+
+        if let (Some(counted), Some(period)) = (sent.counted, period) {
+            self.late = Some(((shown - counted + period / 2).div_euclid(period), gpu));
+        }
+    }
+
+    /// Forgets the frames sent: a new swapchain reports none of them.
+    fn forget(&mut self) {
+        self.sent.clear();
     }
 }
 
@@ -490,6 +826,15 @@ fn enabled() -> bool {
             .or_else(|| crate::raster::property(c"debug.iced.present_time"));
 
         enabled_by(setting.as_deref())
+    })
+}
+
+#[cfg(target_os = "android")]
+fn feedback() -> bool {
+    static FEEDBACK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+    *FEEDBACK.get_or_init(|| {
+        enabled_by(crate::raster::property(c"debug.iced.present_feedback").as_deref())
     })
 }
 
@@ -760,25 +1105,54 @@ mod tests {
         assert_eq!(skips, vec![7]);
     }
 
-    /// What a phone shows of 1,339 recorded frames when paced so (see the recording's header),
-    /// with each skip dropping the next recorded frame: how many refreshes go without a new
-    /// frame, how many frames the compositor drops, and how many periods past their vsync's
-    /// soonest refresh frames are shown, on average.
-    fn replay(window: usize, hysteresis: i64) -> (usize, usize, f64) {
-        const TAKEN: i64 = 300_000;
+    /// How a replay went.
+    #[derive(Debug, Default)]
+    struct Replayed {
+        /// Refreshes that went without a new frame.
+        missed: usize,
+        /// Frames the compositor dropped.
+        drops: usize,
+        /// How many periods past their vsync's soonest refresh frames were shown, on average.
+        depth: f64,
+        /// Frames that found no free image: every image held by the frame on screen or one
+        /// waiting for its refresh.
+        blocked: usize,
+        /// The most frames waiting for their refresh when a frame took its image.
+        waiting: usize,
+    }
 
-        let mut pacing = Pacing {
-            window,
-            hysteresis,
-            ..Pacing::default()
-        };
+    /// What a phone shows of the 1,339 recorded frames (see the recording's header), each queued
+    /// `later` after it was, when paced so with a swapchain of `images` images. Each skip drops
+    /// the next recorded frame. With `reported`, the display reports each frame a refresh after
+    /// it showed it, its GPU work done 6 ms after it was queued; `slow` frames are shown a
+    /// refresh after they could be, as when the compositor or the GPU is late.
+    fn replay(
+        mut pacing: Pacing,
+        later: i64,
+        images: Option<usize>,
+        reported: bool,
+        slow: impl Fn(usize) -> bool,
+    ) -> Replayed {
+        const TAKEN: i64 = 300_000;
+        const GPU: i64 = 6 * MS;
+        const IMAGES: usize = 4;
+
+        pacing.images = images;
+
+        let mut sent: Vec<(u32, i64, i64)> = Vec::new();
+        let mut queues: Vec<i64> = Vec::new();
+        let mut own: Vec<i64> = Vec::new();
         let mut shown: Vec<i64> = Vec::new();
+        let mut held: Vec<i64> = Vec::new();
+        let mut told = 0;
         let mut depths = 0;
         let mut skip = false;
+        let mut replayed = Replayed::default();
 
-        for line in include_str!("present_time_recorded.csv")
+        for (n, line) in include_str!("present_time_recorded.csv")
             .lines()
             .filter(|line| !line.starts_with('#'))
+            .enumerate()
         {
             let [stamped, soonest, queued] =
                 [0, 1, 2].map(|n| line.split(',').nth(n).unwrap().parse::<i64>().unwrap() * 1_000);
@@ -788,6 +1162,8 @@ mod tests {
             }
 
             let soonest = stamped + soonest;
+            let queued = stamped + queued + later;
+
             let offered = FrameTimelines {
                 vsync: soonest - 2 * PERIOD,
                 timelines: (0..6)
@@ -799,34 +1175,87 @@ mod tests {
                     .collect(),
             };
 
+            // The image this frame draws into: taken at its vsync, once the frame before is
+            // queued, and before it is stamped. One is on screen, the rest wait for their
+            // refresh.
+            let acquired = offered
+                .vsync
+                .max(queues.last().copied().unwrap_or(0))
+                .min(stamped);
+            let waiting = held.iter().filter(|held| **held > acquired).count();
+            replayed.waiting = replayed.waiting.max(waiting);
+
+            // Every image taken: it waits until the compositor takes the first frame waiting,
+            // and so does all of the frame after.
+            let mut stamped = stamped;
+            let mut queued = queued;
+
+            if waiting + 1 >= IMAGES {
+                replayed.blocked += 1;
+
+                let freed = held.iter().filter(|held| **held > acquired).min().unwrap();
+                stamped += freed - acquired;
+                queued += freed - acquired;
+            }
+
+            if reported {
+                while let Some((id, at, queued)) = sent.get(told).copied() {
+                    if at + PERIOD > stamped {
+                        break;
+                    }
+
+                    let latched = at - PERIOD;
+                    pacing.presented(id, at, at, latched - (queued + GPU));
+                    told += 1;
+                }
+            }
+
             let stamp = pacing.next(stamped, Some(&offered), MARGIN);
-            pacing.queued(stamped + queued);
+            pacing.queued(queued);
             skip = stamp.skip;
 
-            let ready = made(&offered, PERIOD, stamped + queued + TAKEN).unwrap();
+            let ready = made(&offered, PERIOD, queued + TAKEN).unwrap();
             let refresh = match stamp.time {
                 Some(AUTO) | None => shown.last().map_or(ready, |last| ready.max(last + PERIOD)),
                 Some(time) => ready.max(time as i64 + PERIOD / 2),
             };
 
+            // Two frames due at the same refresh: the compositor drops the older.
+            if own.last().is_some_and(|last| refresh <= *last) {
+                replayed.drops += 1;
+            }
+
+            own.push(refresh);
+
+            // A slow frame is shown a refresh late, and every frame behind it is shown in order.
+            let refresh = (refresh + if slow(n) { PERIOD } else { 0 })
+                .max(shown.last().map_or(0, |last| last + PERIOD));
+
             depths += (refresh - soonest + PERIOD / 2) / PERIOD;
             shown.push(refresh);
+            held.push(refresh - PERIOD / 2);
+            queues.push(queued);
+            sent.push((stamp.id, refresh, queued));
         }
-
-        let mut drops = 0;
-        let mut missed = 0;
 
         for pair in shown.windows(2) {
             let periods = (pair[1] - pair[0] + PERIOD / 2).div_euclid(PERIOD);
 
-            if periods <= 0 {
-                drops += 1;
-            } else if periods <= 4 {
-                missed += periods as usize - 1;
+            if periods <= 4 {
+                replayed.missed += periods as usize - 1;
             }
         }
 
-        (missed, drops, depths as f64 / shown.len() as f64)
+        replayed.depth = depths as f64 / shown.len() as f64;
+        replayed
+    }
+
+    fn paced(window: usize, hysteresis: i64) -> Pacing {
+        Pacing {
+            window,
+            hysteresis,
+            ..Pacing::default()
+        }
     }
 
     #[test]
@@ -834,15 +1263,187 @@ mod tests {
         // Paced by the frame before alone, these frames went 2.64 periods deep and missed 9
         // refreshes in the same replay. The recording comes from that pacing, whose deep queue
         // made acquiring a buffer wait, so it overstates how late frames are here.
-        let (missed, drops, depth) = replay(WINDOW, HYSTERESIS);
-        assert_eq!(drops, 0);
-        assert!(missed <= 18, "{missed} refreshes missed");
-        assert!(depth < 2.25, "{depth:.2} periods deep");
+        let replayed = replay(paced(WINDOW, HYSTERESIS), 0, None, false, |_| false);
+        assert_eq!(replayed.drops, 0);
+        assert!(replayed.missed <= 18, "{replayed:?}");
+        assert!(replayed.depth < 2.64, "{replayed:?}");
 
         // Without the hysteresis and with a short window, frames go shallower and miss more.
-        let (more, drops, shallower) = replay(8, 0);
-        assert_eq!(drops, 0);
-        assert!(shallower < depth && more > missed);
+        let shallower = replay(paced(8, 0), 0, None, false, |_| false);
+        assert_eq!(shallower.drops, 0);
+        assert!(shallower.depth < replayed.depth && shallower.missed > replayed.missed);
+    }
+
+    #[test]
+    fn recorded_frames_leave_an_image_free() {
+        // Paced by need alone, frames went so deep that a frame found every image of a
+        // four-image swapchain taken 455 times; with the cap, once. The recording was made with
+        // such waits, so it has frames stamped late in their vsync and needing more than they
+        // would; frames that cannot go that deep miss more refreshes in the replay than they
+        // would on a phone.
+        let uncapped = replay(paced(WINDOW, HYSTERESIS), 0, None, false, |_| false);
+        let capped = replay(paced(WINDOW, HYSTERESIS), 0, Some(4), false, |_| false);
+        println!("REPLAY uncapped {uncapped:?}\nREPLAY capped {capped:?}");
+
+        assert!(uncapped.blocked > 400, "{uncapped:?}");
+        assert!(capped.blocked <= 1, "{capped:?}");
+        assert!(capped.depth < uncapped.depth);
+        assert_eq!(uncapped.drops + capped.drops, 0);
+    }
+
+    #[test]
+    fn reported_frames_keep_an_image_free_when_frames_are_shown_late() {
+        // One frame in a hundred is shown a refresh late however early it was queued, and the
+        // frames behind it too. Only the display's report says so.
+        let slow = |n: usize| n % 100 == 50;
+
+        let unreported = replay(paced(WINDOW, HYSTERESIS), 0, Some(4), false, slow);
+        let reported = replay(paced(WINDOW, HYSTERESIS), 0, Some(4), true, slow);
+        println!("REPLAY slow unreported {unreported:?}\nREPLAY slow reported {reported:?}");
+
+        assert_eq!(unreported.drops + reported.drops, 0);
+        assert!(
+            reported.blocked * 10 < unreported.blocked,
+            "{reported:?} {unreported:?}"
+        );
+    }
+
+    /// Frames each stamped 1 ms after their vsync and queued 2 ms after that, one vsync after
+    /// another from `at`, with `pacing`; what each named, in periods past its own vsync.
+    fn steady(pacing: &mut Pacing, at: i64, frames: i64) -> Vec<(i64, Stamp)> {
+        (0..frames)
+            .map(|n| {
+                let vsync = at + n * PERIOD;
+                let stamp = pacing.next(vsync + MS, Some(&offer(vsync)), MARGIN);
+                pacing.queued(vsync + 3 * MS);
+
+                (refresh_of(stamp.time, vsync), stamp)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn frames_never_go_so_deep_that_they_hold_every_image() {
+        // Frames needed three periods past their soonest refresh: with four images, frames
+        // waiting would hold three, and the next frame would wait for an image.
+        let deep = || Pacing {
+            depth: Some(3),
+            needs: VecDeque::from([(3, 3)]),
+            ..Pacing::default()
+        };
+
+        let mut uncapped = deep();
+        let named = steady(&mut uncapped, 1_000 * MS, 10);
+        assert!(named.iter().all(|(refresh, _)| *refresh == 5), "{named:?}");
+        assert!(named.last().unwrap().1.pending >= 3);
+
+        // The next vsync is a period on, and a frame waits until half a period before its
+        // refresh: frames name at most 2.5 periods past it, which leaves two waiting.
+        let mut capped = Pacing {
+            images: Some(4),
+            ..deep()
+        };
+        let named = steady(&mut capped, 1_000 * MS, 10);
+        assert!(named.iter().all(|(refresh, _)| *refresh == 3), "{named:?}");
+        assert!(
+            named
+                .iter()
+                .all(|(_, stamp)| stamp.pending <= 2 && !stamp.skip)
+        );
+        assert_eq!(capped.depth, Some(1));
+    }
+
+    #[test]
+    fn a_frame_that_would_leave_no_image_free_skips_the_next_vsync() {
+        let at = 1_000 * MS;
+
+        // Frames two periods past their soonest refresh, before the swapchain was known.
+        let mut pacing = Pacing {
+            depth: Some(2),
+            needs: VecDeque::from([(2, 2)]),
+            ..Pacing::default()
+        };
+        let named = steady(&mut pacing, at, 3);
+        assert!(named.iter().all(|(refresh, _)| *refresh == 4), "{named:?}");
+
+        // With four images, the next frame goes a period less deep, but still after the third,
+        // and three would wait at the next vsync: it skips it.
+        pacing.images = Some(4);
+
+        let vsync = at + 3 * PERIOD;
+        let stamp = pacing.next(vsync + MS, Some(&offer(vsync)), MARGIN);
+        assert_eq!(refresh_of(stamp.time, vsync), 4);
+        assert_eq!(pacing.depth, Some(1));
+        assert!(stamp.pending == 3 && stamp.skip, "{stamp:?}");
+    }
+
+    #[test]
+    fn a_frame_shown_late_makes_frames_go_deeper_behind_it() {
+        let at = 1_000 * MS;
+        let mut pacing = Pacing::default();
+
+        let named = steady(&mut pacing, at, 4);
+        assert!(named.iter().all(|(refresh, _)| *refresh == 2));
+
+        // Queued in time, the second frame was shown a refresh late all the same, and the third
+        // and fourth behind it.
+        for n in 1..4 {
+            let sent = &pacing.sent[n];
+            let shown = sent.counted.unwrap() + PERIOD;
+            pacing.presented(sent.id, shown, shown, 0);
+        }
+
+        assert_eq!(pacing.late, Some((1, 0)));
+
+        // The second needed a refresh more, so frames go a period deeper: the next names the
+        // refresh after the fourth's, and none goes without a new frame.
+        let vsync = at + 4 * PERIOD;
+        let stamp = pacing.next(vsync + MS, Some(&offer(vsync)), MARGIN);
+        assert_eq!(refresh_of(stamp.time, vsync), 3);
+        assert!(!stamp.skip);
+        assert_eq!(pacing.depth, Some(1));
+
+        // Without the report, it would have named the fourth's refresh.
+        let mut unreported = Pacing::default();
+        let _ = steady(&mut unreported, at, 4);
+        let stamp = unreported.next(vsync + MS, Some(&offer(vsync)), MARGIN);
+        assert_eq!(refresh_of(stamp.time, vsync), 2);
+    }
+
+    #[test]
+    fn frames_go_shallower_only_once_their_gpu_work_was_done_in_time() {
+        let at = 1_000 * MS;
+
+        // Frames a period past their soonest refresh, queued with time to spare.
+        let shallower = |gpu: i64| {
+            let mut pacing = Pacing {
+                window: 4,
+                depth: Some(1),
+                ..Pacing::default()
+            };
+            let mut vsync = at;
+
+            for _ in 0..12 {
+                let stamp = pacing.next(vsync + MS, Some(&offer(vsync)), MARGIN);
+                pacing.queued(vsync + 3 * MS);
+
+                let sent = pacing.sent.back().unwrap();
+                let shown = sent.counted.unwrap();
+                let id = sent.id;
+                pacing.presented(id, shown, shown, gpu);
+
+                vsync += if stamp.skip { 2 } else { 1 } * PERIOD;
+            }
+
+            pacing.depth
+        };
+
+        // The GPU finished 4 ms before the compositor took each: a period sooner, it would not
+        // have.
+        assert_eq!(shallower(4 * MS), Some(1));
+
+        // 11 ms before: a period sooner, it would have, with 2.7 ms to spare.
+        assert_eq!(shallower(11 * MS), Some(0));
     }
 
     #[test]
@@ -956,8 +1557,8 @@ mod tests {
                 .pacing
                 .lock()
                 .unwrap()
-                .last
-                .as_ref()
+                .sent
+                .back()
                 .unwrap()
                 .queued
                 .is_some()
