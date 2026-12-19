@@ -20,6 +20,8 @@
 //! `ICED_PRESENT_TIME=0` (or `setprop debug.iced.present_time 0`) turns it off;
 //! `debug.iced.present_margin` sets how long before a refresh's deadline, in microseconds, a frame
 //! must be queued to count on it (1000 by default).
+// Only Android stamps frames; elsewhere the pacing is built for its tests alone.
+#![cfg_attr(not(target_os = "android"), allow(dead_code))]
 use crate::graphics::compositor::{FrameQueued, FrameTimelines, TimelineSource};
 
 use std::sync::{Arc, Mutex, PoisonError};
@@ -31,8 +33,10 @@ const MARGIN: i64 = 1_000_000;
 /// How long a frame takes from being stamped to being queued, until the first is measured.
 const FIRST_LEAD: i64 = 2_000_000;
 
-/// How many of the last frames' leads to take the longest of.
-const LEADS: usize = 4;
+/// How many of the last frames' leads to take the median of. A slow present now and then (up to
+/// 14 ms on a Galaxy S24 Ultra, about one frame in seven) must not hold every frame after it a
+/// refresh late: a frame it makes late moves the next one along instead.
+const LEADS: usize = 8;
 
 /// How many refreshes old a vsync's timelines may be: the refresh rate may have changed since.
 const FRESH: i64 = 4;
@@ -226,7 +230,7 @@ impl Pacing {
             return None;
         }
 
-        let lead = self.leads.iter().copied().max().unwrap_or(FIRST_LEAD);
+        let lead = median(&self.leads).unwrap_or(FIRST_LEAD);
         let earliest = made(offered, period, now + lead + margin)?;
 
         // The refresh the last frame reaches: the one it counted on, or a later one when it was
@@ -257,6 +261,14 @@ impl Pacing {
             let _ = last.queued.get_or_insert(at);
         }
     }
+}
+
+/// The middle of `values`, the higher one of the two middle ones for an even count.
+fn median(values: &[i64]) -> Option<i64> {
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+
+    sorted.get(sorted.len() / 2).copied()
 }
 
 /// The time between the refreshes offered.
@@ -293,13 +305,11 @@ fn made(offered: &FrameTimelines, period: i64, at: i64) -> Option<i64> {
 }
 
 /// Whether `setting` leaves frames their present time: anything but an explicit off.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn enabled_by(setting: Option<&str>) -> bool {
     !matches!(setting.map(str::trim), Some("0" | "false" | "off"))
 }
 
 /// The margin `setting` asks for, in microseconds.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn margin_of(setting: Option<&str>) -> i64 {
     setting
         .and_then(|setting| setting.trim().parse::<i64>().ok())
@@ -471,22 +481,42 @@ mod tests {
     }
 
     #[test]
-    fn the_lead_follows_the_slowest_recent_frame() {
+    fn the_lead_follows_most_recent_frames() {
         let mut pacing = Pacing::default();
         let at = 1_000 * MS;
 
-        // Frames that take 5 ms from stamp to queue.
-        for n in 0..4 {
+        // Frames that take 5 ms from stamp to queue, and one that takes 9.
+        for n in 0..8 {
             let vsync = at + n * PERIOD;
             let _ = pacing.next(vsync + MS, Some(&offer(vsync)), MARGIN);
-            pacing.queued(vsync + 6 * MS);
+            pacing.queued(vsync + if n == 3 { 10 } else { 6 } * MS);
         }
 
         // Stamped 5 ms after the vsync, it would be queued by 10 ms, too late for the deadline
         // at 6.7 ms.
-        let vsync = at + 4 * PERIOD;
+        let vsync = at + 8 * PERIOD;
         let time = pacing.next(vsync + 5 * MS, Some(&offer(vsync)), MARGIN);
         assert_eq!(refresh_of(time, vsync), 3);
+
+        // Stamped 0.5 ms after it, by 6.5 ms: in time, whatever the one slow frame took.
+        let mut pacing = Pacing::default();
+
+        for n in 0..8 {
+            let vsync = at + n * PERIOD;
+            let _ = pacing.next(vsync, Some(&offer(vsync)), MARGIN);
+            pacing.queued(vsync + if n == 3 { 9 } else { 1 } * MS);
+        }
+
+        let vsync = at + 9 * PERIOD;
+        let time = pacing.next(vsync + MS / 2, Some(&offer(vsync)), MARGIN);
+        assert_eq!(refresh_of(time, vsync), 2);
+    }
+
+    #[test]
+    fn median() {
+        assert_eq!(super::median(&[]), None);
+        assert_eq!(super::median(&[3, 1, 2]), Some(2));
+        assert_eq!(super::median(&[4, 1, 3, 2]), Some(3));
     }
 
     #[test]
