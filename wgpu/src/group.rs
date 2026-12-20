@@ -109,6 +109,39 @@ impl Pool {
         exact: bool,
         picture: bool,
     ) -> Target {
+        let mut target = match self.find(compositor, size, exact, picture) {
+            Ok(index) => self.free.swap_remove(index),
+            Err(wanted) => Target::new(compositor.device, compositor.format, wanted),
+        };
+
+        target.unused = 0;
+        self.in_use += target.area();
+        target
+    }
+
+    /// Whether `picture` can have a texture this frame. The driver may refuse a new one, as it
+    /// may a pipeline, and drawing on it would void the frame; one it makes waits in the pool.
+    #[cfg(feature = "css")]
+    pub fn reserve(&mut self, compositor: Compositor<'_>, picture: &Picture) -> bool {
+        let (size, exact) = wants(Some(picture), compositor);
+        match self.find(compositor, size, exact, true) {
+            Ok(_) => true,
+            Err(wanted) => crate::engine::refusable(compositor.device, "group texture", || {
+                Target::new(compositor.device, compositor.format, wanted)
+            })
+            .map(|target| self.free.push(target))
+            .is_some(),
+        }
+    }
+
+    /// The free texture that fits `size`, or the size of a new one, after making room for it.
+    fn find(
+        &mut self,
+        compositor: Compositor<'_>,
+        size: Size<u32>,
+        exact: bool,
+        picture: bool,
+    ) -> Result<usize, Size<u32>> {
         let frame = compositor.viewport.physical_size();
         let size = Size::new(size.width.max(1), size.height.max(1));
         let wanted = if exact {
@@ -138,30 +171,23 @@ impl Pool {
             .filter(|(_, target)| fits(target))
             .min_by_key(|(_, target)| target.area())
             .map(|(index, _)| index);
+        if let Some(index) = best {
+            return Ok(index);
+        }
 
-        let mut target = match best {
-            Some(index) => self.free.swap_remove(index),
-            None => {
-                let limit = MAX_HELD_FRAMES * area(frame).max(area(wanted));
-                let held = |pool: &Self| {
-                    pool.in_use + pool.free.iter().map(Target::area).sum::<u64>() + area(wanted)
-                };
-                // The textures of earlier frames make room for this one's.
-                if held(self) > limit {
-                    self.free.retain(|target| target.unused == 0);
-                }
-                let wanted = if picture && held(self) > limit {
-                    Size::new(1, 1)
-                } else {
-                    wanted
-                };
-                Target::new(compositor.device, compositor.format, wanted)
-            }
+        let limit = MAX_HELD_FRAMES * area(frame).max(area(wanted));
+        let held = |pool: &Self| {
+            pool.in_use + pool.free.iter().map(Target::area).sum::<u64>() + area(wanted)
         };
-
-        target.unused = 0;
-        self.in_use += target.area();
-        target
+        // The textures of earlier frames make room for this one's.
+        if held(self) > limit {
+            self.free.retain(|target| target.unused == 0);
+        }
+        Err(if picture && held(self) > limit {
+            Size::new(1, 1)
+        } else {
+            wanted
+        })
     }
 
     /// Gives back a texture nothing draws on anymore.
@@ -737,22 +763,9 @@ impl Pass {
             }
             let picture = region
                 .picture()
-                .map(|picture| &compositor.pictures[picture])
-                .filter(|picture| !picture.full);
-            let target = match picture {
-                Some(picture) => pool.acquire(
-                    compositor,
-                    physical_size(picture, compositor.viewport.scale_factor()),
-                    false,
-                    true,
-                ),
-                None => pool.acquire(
-                    compositor,
-                    compositor.viewport.physical_size(),
-                    true,
-                    region.picture().is_some(),
-                ),
-            };
+                .map(|picture| &compositor.pictures[picture]);
+            let (size, exact) = wants(picture, compositor);
+            let target = pool.acquire(compositor, size, exact, picture.is_some());
             self.open.push(Open {
                 region: *region,
                 target: Some(target),
@@ -814,6 +827,18 @@ pub(crate) fn begin_pass<'a>(
 }
 
 /// The size of a picture in whole pixels.
+/// The size of the texture a group draws on, and whether it must be exactly that: a picture
+/// draws in its corner, anything else on a texture the size of the frame.
+fn wants(picture: Option<&Picture>, compositor: Compositor<'_>) -> (Size<u32>, bool) {
+    match picture.filter(|picture| !picture.full) {
+        Some(picture) => (
+            physical_size(picture, compositor.viewport.scale_factor()),
+            false,
+        ),
+        None => (compositor.viewport.physical_size(), true),
+    }
+}
+
 pub fn physical_size(picture: &Picture, scale_factor: f32) -> Size<u32> {
     // The size is a whole number of pixels already, but for rounding.
     let pixels = |length: f32| (length * scale_factor - 1.0e-2).ceil().max(1.0) as u32;
