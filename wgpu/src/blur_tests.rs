@@ -377,10 +377,10 @@ fn glass_drawn_in_place_matches_the_window_copied_for_each() {
                         eprintln!(
                             "HALVED {halving:?} {name} at {scale}, scrolled {offset}: off by {off}"
                         );
-                        // Halved once, the eye cannot tell: within 3 levels on RADV. The halved
-                        // backdrop is one more 8-bit picture read through the driver's filter,
-                        // which rounds a level apart between drivers: on lavapipe one column, at
-                        // x = 128, is a level lighter than its neighbours.
+                        // Halved once, the eye cannot tell. Only at scale 2 does a radius of 12
+                        // halve once (sigma 24); there its box spans 23 halved texels, 46 full
+                        // ones, where the full blur's spans 45. That leaves 2 to 3 levels on
+                        // RADV, and 3 to 4 on lavapipe, whose filter rounds differently.
                         assert!(
                             halving == Halving::Fully || off <= 4,
                             "{name} at {scale} is off by {off}"
@@ -405,21 +405,29 @@ fn glass_drawn_in_place_matches_the_window_copied_for_each() {
 fn a_refused_blur_pipeline_draws_the_rest_of_the_frame() {
     let viewport = Viewport::with_physical_size(Size::new(WIDTH, HEIGHT), 1.0);
 
-    crate::engine::refuse::set(Some("blur pipeline"));
-    let mut refused = renderer();
-    draw(&mut refused);
-    let pixels =
-        refused.screenshot_from(&viewport, Color::TRANSPARENT, wgpu::TextureUsages::COPY_SRC);
-    crate::engine::refuse::set(None);
+    for usage in [wgpu::TextureUsages::COPY_SRC, wgpu::TextureUsages::empty()] {
+        crate::engine::refuse::set(Some("blur pipeline"));
+        let mut refused = renderer();
+        draw(&mut refused);
+        let pixels = refused.screenshot_from(&viewport, Color::TRANSPARENT, usage);
+        crate::engine::refuse::set(None);
 
-    let mut plain = renderer();
-    stripes(&mut plain);
-    let stripes =
-        plain.screenshot_from(&viewport, Color::TRANSPARENT, wgpu::TextureUsages::COPY_SRC);
+        assert!(refused.engine.blur_pipeline().is_none());
+        assert_eq!(refused.engine.health().error_count(), 0);
+        // A frame that cannot be copied from (a GL surface) is drawn into, not offscreen: only
+        // the blur pipeline could copy that back. A screenshot of it needs that pipeline too.
+        assert!(
+            refused.blur_cache.get_scene_copy_texture().is_none(),
+            "drawn offscreen with {usage:?}"
+        );
+        if usage.contains(wgpu::TextureUsages::COPY_SRC) {
+            let mut plain = renderer();
+            stripes(&mut plain);
+            let stripes = plain.screenshot_from(&viewport, Color::TRANSPARENT, usage);
 
-    assert!(refused.engine.blur_pipeline().is_none());
-    assert_eq!(refused.engine.health().error_count(), 0);
-    assert_eq!(pixels, stripes);
-    // Inside the panel the stripes stay black and white.
-    assert_eq!((red(&pixels, 32, 16), red(&pixels, 28, 16)), (0, 255));
+            assert_eq!(pixels, stripes);
+            // Inside the panel the stripes stay black and white.
+            assert_eq!((red(&pixels, 32, 16), red(&pixels, 28, 16)), (0, 255));
+        }
+    }
 }
