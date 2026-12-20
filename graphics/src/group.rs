@@ -714,6 +714,16 @@ fn raster_scale(matrix: Matrix, region: Rectangle, composited: bool) -> f32 {
 
 /// The closest to a group's transform that needs no picture: its center lands
 /// in the right place.
+/// Where a group is drawn when it cannot have a picture: in place, without what a picture
+/// does, and nowhere when it erases what is below or is too faded to see.
+pub fn without_picture(group: &Group, bounds: Rectangle) -> Placement {
+    if group.blend.erases() || group.opacity < 0.5 / 255.0 {
+        Placement::Direct(nowhere())
+    } else {
+        Placement::Held(approximate(group, bounds))
+    }
+}
+
 fn approximate(group: &Group, bounds: Rectangle) -> Transformation {
     let center = bounds.center();
 
