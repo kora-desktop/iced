@@ -343,10 +343,9 @@ impl Pass {
                     None if self.sampled => (&self.base, self.frame),
                     None => continue,
                 };
-                compositor
-                    .engine
-                    .glass_pipeline()
-                    .look(compositor, &mut pass, view, held, seen);
+                if let Some(pipeline) = compositor.engine.glass_pipeline() {
+                    pipeline.look(compositor, &mut pass, view, held, seen);
+                }
             }
             drop(pass);
 
@@ -392,8 +391,8 @@ impl Pass {
                 .filter(|scissor| scissor.width > 0 && scissor.height > 0);
             if due.layer == layer
                 && let (Some(source), Some(scissor)) = (source, scissor)
+                && let Some(pipeline) = compositor.engine.glass_pipeline()
             {
-                let pipeline = compositor.engine.glass_pipeline();
                 pipeline.put(compositor, pass, &source.view, picture, plan, scissor);
             }
             if let Filtered::Now(target) = due.filtered {
@@ -621,16 +620,18 @@ impl Pass {
                 {
                     drop(self.begin(encoder));
                 }
-                compositor.engine.cached_draw_pipeline().render_stretched(
-                    compositor.device,
-                    encoder,
-                    &target.view,
-                    self.target(),
-                    Rectangle::with_size(compositor.viewport.logical_size()),
-                    region.opacity,
-                    region.stretch,
-                    compositor.viewport,
-                );
+                if let Some(pipeline) = compositor.engine.cached_draw_pipeline() {
+                    pipeline.render_stretched(
+                        compositor.device,
+                        encoder,
+                        &target.view,
+                        self.target(),
+                        Rectangle::with_size(compositor.viewport.logical_size()),
+                        region.opacity,
+                        region.stretch,
+                        compositor.viewport,
+                    );
+                }
             }
             pool.release(target);
         }
@@ -660,6 +661,11 @@ impl Pass {
             return;
         };
 
+        // Without its pipeline the picture is left out.
+        let Some(pipeline) = compositor.engine.group_pipeline() else {
+            return;
+        };
+
         let sampled = self.sampled || self.texture().is_some();
         let below = (group::blends(picture.blend) && sampled).then(|| {
             let size = self.texture().map_or(self.frame, |target| target.size);
@@ -673,7 +679,6 @@ impl Pass {
             .copy(&view, size)
         });
 
-        let pipeline = compositor.engine.group_pipeline();
         let bindings = pipeline.bind(compositor, picture, outline, source, below.as_ref());
         let mut pass = self.begin(encoder);
 

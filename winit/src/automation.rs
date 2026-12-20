@@ -3,7 +3,7 @@
 //! The door, its switch and its protocol live there; this module only answers
 //! the door's requests from the windows, popups and pending events of this loop.
 use crate::core::window;
-use crate::core::{Event, Point, Size, mouse, theme};
+use crate::core::{Event, Point, Size, Vector, mouse, theme};
 use crate::graphics::{Compositor, Viewport};
 use crate::popup::PopupManager;
 use crate::program::{self, Program};
@@ -15,7 +15,7 @@ use rustc_hash::FxHashMap;
 
 use std::time::Instant;
 
-pub use iced_automation::start_with;
+pub use iced_automation::{presented, start_with};
 
 /// Answers the door's requests. Called by the loop before it hands out its
 /// pending events, so anything injected here is processed in the same pass,
@@ -80,6 +80,10 @@ pub fn serve<P, C>(
                                 .unwrap_or(Size::ZERO),
                             popup.scale_factor,
                             false,
+                        )
+                        .parent(
+                            popup.parent_id,
+                            popup.offset.map(|(x, y)| Vector::new(x as f32, y as f32)),
                         )
                     }),
             );

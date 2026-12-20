@@ -1,13 +1,15 @@
 use wgpu::util::DeviceExt;
 
+/// Converts `source` to `format`. Returns the texture and whether its red and blue are
+/// swapped: when the driver refuses the pipeline that converts, the source is read as it is.
 pub fn convert(
     device: &wgpu::Device,
     encoder: &mut wgpu::CommandEncoder,
     source: wgpu::Texture,
     format: wgpu::TextureFormat,
-) -> wgpu::Texture {
+) -> (wgpu::Texture, bool) {
     if source.format() == format {
-        return source;
+        return (source, false);
     }
 
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -92,40 +94,45 @@ pub fn convert(
         immediate_size: 0,
     });
 
-    let shader = crate::shader::BLIT.create(device, "iced_wgpu.offscreen.blit.shader");
+    let pipeline = crate::engine::refusable(device, "screenshot color pipeline", || {
+        let shader = crate::shader::BLIT.create(device, "iced_wgpu.offscreen.blit.shader");
 
-    let pipeline = crate::profile::render_pipeline(
-        device,
-        &wgpu::RenderPipelineDescriptor {
-            label: Some("iced_wgpu.offscreen.blit.pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
+        crate::profile::render_pipeline(
+            device,
+            &wgpu::RenderPipelineDescriptor {
+                label: Some("iced_wgpu.offscreen.blit.pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(crate::blend::STRAIGHT_OVER),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Cw,
+                    ..wgpu::PrimitiveState::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: crate::pipeline_cache::get(device).as_ref(),
             },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(crate::blend::STRAIGHT_OVER),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Cw,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: crate::pipeline_cache::get(device).as_ref(),
-        },
-    );
+        )
+    });
+    let Some(pipeline) = pipeline else {
+        return as_it_is(device, source, format);
+    };
 
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("iced_wgpu.offscreen.conversion.source_texture"),
@@ -177,5 +184,39 @@ pub fn convert(
     crate::profile::draw_call();
     pass.draw(0..6, 0..1);
 
-    texture
+    (texture, false)
+}
+
+/// The source read as it is, when it has four bytes a pixel as `format` does; otherwise
+/// nothing can be read from it, and an empty texture of `format` is.
+fn as_it_is(
+    device: &wgpu::Device,
+    source: wgpu::Texture,
+    format: wgpu::TextureFormat,
+) -> (wgpu::Texture, bool) {
+    use wgpu::TextureFormat::{Bgra8Unorm, Bgra8UnormSrgb, Rgba8Unorm, Rgba8UnormSrgb};
+
+    let bgra = |format| matches!(format, Bgra8Unorm | Bgra8UnormSrgb);
+    let readable = |format| bgra(format) || matches!(format, Rgba8Unorm | Rgba8UnormSrgb);
+    if readable(source.format()) && source.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+        let swapped = bgra(source.format()) != bgra(format);
+        return (source, swapped);
+    }
+
+    log::error!(
+        "a screenshot of {:?} cannot be read without its pipeline",
+        source.format()
+    );
+    let empty = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("iced_wgpu.offscreen.unreadable"),
+        size: source.size(),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    (empty, false)
 }
