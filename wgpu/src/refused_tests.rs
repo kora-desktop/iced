@@ -405,6 +405,50 @@ mod css {
         assert_ne!(pixel(&drawn, 20, 10), [0, 0, 255]);
     }
 
+    /// A group in rounded corners that cannot have its picture draws each thing in it cut at
+    /// the corners on its own, as it would without the group.
+    #[test]
+    #[ignore = "draws on a GPU"]
+    fn a_rounded_group_draws_plain_when_its_pipeline_or_texture_is_refused() {
+        let plate = |renderer: &mut Renderer| {
+            quad(
+                renderer,
+                CARD,
+                Color::from_rgb(1.0, 0.0, 0.0),
+                Shadow::default(),
+            );
+            blue_card(renderer);
+        };
+        let rounded = |grouped: bool| {
+            move |renderer: &mut Renderer| {
+                white(renderer);
+                renderer.with_layer_rounded(CARD, 5.0.into(), |renderer| {
+                    if grouped {
+                        let group = Group {
+                            isolated: true,
+                            ..Group::default()
+                        };
+                        renderer.with_group(CARD, &group, plate);
+                    } else {
+                        plate(renderer);
+                    }
+                });
+            }
+        };
+
+        let (plain, _) = draw_css(None, rounded(false));
+        let (drawn, _) = draw_css(None, rounded(true));
+        // Cut once as a picture, no red shows at the corners.
+        assert_ne!(drawn, plain);
+
+        for name in ["group pipeline", "group texture"] {
+            let (refused, errors) = draw_css(Some(name), rounded(true));
+
+            assert_eq!(errors, 0, "{name}");
+            assert_eq!(refused, plain, "{name}");
+        }
+    }
+
     /// A filtered group draws unfiltered.
     #[test]
     #[ignore = "draws on a GPU"]

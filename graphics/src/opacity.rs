@@ -547,11 +547,14 @@ impl Groups {
     /// blend, mask or tile), or one that only fades when `folds` says its
     /// layers draw one thing, whose opacity then multiplies that draw as a
     /// browser folds it; and only with every group inside it drawn directly
-    /// too.
+    /// too. A plain picture in rounded corners that draws more than one thing
+    /// composites, unless `composites` says the renderer cannot composite that
+    /// picture now.
     pub fn direct(
         &self,
         drawable: impl Fn(std::ops::Range<usize>, bool) -> bool,
         folds: impl Fn(std::ops::Range<usize>) -> bool,
+        mut composites: impl FnMut(usize) -> bool,
         cuts_glass: bool,
     ) -> Vec<Option<Direct>> {
         let pictures = self.pictures();
@@ -564,15 +567,16 @@ impl Groups {
         let eligible: Vec<bool> = regions
             .iter()
             .map(|region| {
-                region.picture().is_some_and(|picture| {
-                    let picture = &pictures[picture];
+                region.picture().is_some_and(|at| {
+                    let picture = &pictures[at];
                     let one = || folds(region.start..region.end);
                     // Drawn directly, each thing in it is cut at the rounded corners on its
                     // own, so what is under one shows at the edge of the next.
                     let rounded = picture
                         .clip_radius
                         .is_some_and(|radius| radius != Radius::default());
-                    (picture.plain() && (!rounded || one())) || (picture.fades_only() && one())
+                    (picture.plain() && (!rounded || one() || !composites(at)))
+                        || (picture.fades_only() && one())
                 })
             })
             .collect();
@@ -1006,12 +1010,12 @@ mod tests {
     #[test]
     fn a_faded_group_of_one_draw_is_drawn_through_its_matrix_faded() {
         let groups = turned_and_faded(1.0, 0.5);
-        let direct = groups.direct(|_, _| true, |_| true, true);
+        let direct = groups.direct(|_, _| true, |_| true, |_| true, true);
         let opacities: Vec<f32> = direct.iter().flatten().map(|d| d.opacity).collect();
         assert_eq!(opacities, [0.5, 1.0]);
 
         let groups = turned_and_faded(0.5, 0.4);
-        let direct = groups.direct(|_, _| true, |_| true, true);
+        let direct = groups.direct(|_, _| true, |_| true, |_| true, true);
         let mut opacities: Vec<f32> = direct.iter().flatten().map(|d| d.opacity).collect();
         opacities.sort_by(f32::total_cmp);
         assert_eq!(opacities, [0.2, 0.5]);
@@ -1043,10 +1047,28 @@ mod tests {
     fn a_group_of_more_draws_in_rounded_corners_is_cut_once_as_a_picture() {
         let groups = isolated_in_rounded_corners();
         assert_eq!(groups.pictures().len(), 1);
-        let direct = groups.direct(|_, _| true, |_| false, true);
+        let direct = groups.direct(|_, _| true, |_| false, |_| true, true);
         assert!(direct.iter().all(Option::is_none));
 
-        let direct = groups.direct(|_, _| true, |_| true, true);
+        let direct = groups.direct(|_, _| true, |_| true, |_| true, true);
+        assert!(direct.iter().all(Option::is_some));
+    }
+
+    #[cfg(feature = "css")]
+    #[test]
+    fn a_group_in_rounded_corners_is_drawn_directly_when_it_cannot_be_composited() {
+        let groups = isolated_in_rounded_corners();
+        let mut asked = Vec::new();
+        let direct = groups.direct(
+            |_, _| true,
+            |_| false,
+            |at| {
+                asked.push(at);
+                false
+            },
+            true,
+        );
+        assert_eq!(asked, [0]);
         assert!(direct.iter().all(Option::is_some));
     }
 
@@ -1054,7 +1076,7 @@ mod tests {
     #[test]
     fn a_faded_group_of_more_draws_is_composited() {
         let groups = turned_and_faded(1.0, 0.5);
-        let direct = groups.direct(|_, _| true, |_| false, true);
+        let direct = groups.direct(|_, _| true, |_| false, |_| true, true);
         assert!(direct.iter().all(Option::is_none));
     }
 
