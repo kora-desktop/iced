@@ -301,6 +301,19 @@ impl Groups {
         bounds: Rectangle,
         scale_factor: f32,
     ) {
+        self.start_group_with(layers, group, bounds, scale_factor, || true);
+    }
+
+    /// Starts a group as [`start_group`](Self::start_group) does. `composites` is asked only
+    /// when the group needs a picture; without one it draws in place, without its effects.
+    pub fn start_group_with<T: layer::Layer>(
+        &mut self,
+        layers: &mut layer::Stack<T>,
+        group: &Group,
+        bounds: Rectangle,
+        scale_factor: f32,
+        composites: impl FnOnce() -> bool,
+    ) {
         let at = Place {
             in_picture: self.in_picture(),
             ..layers.place(scale_factor)
@@ -310,7 +323,14 @@ impl Groups {
             return;
         };
 
-        match group::place(group, bounds, at, &mut pictures.budget) {
+        let placement = match group::place(group, bounds, at, &mut pictures.budget) {
+            Placement::Picture(picture, _) if !composites() => {
+                pictures.budget.close(&picture);
+                group::without_picture(group, bounds)
+            }
+            placement => placement,
+        };
+        match placement {
             Placement::Direct(transformation) => {
                 layers.push_transformation(transformation);
                 self.open.push(Open::Moved);

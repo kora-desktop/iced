@@ -84,7 +84,7 @@ pub struct Pipeline {
     fill_blended: wgpu::RenderPipeline,
     /// The edge cells of split quads.
     edges: wgpu::RenderPipeline,
-    full: Arc<OnceLock<wgpu::RenderPipeline>>,
+    full: Arc<OnceLock<Option<wgpu::RenderPipeline>>>,
     /// Whether a thread was started to build `full`.
     #[cfg(target_os = "android")]
     building: Arc<AtomicBool>,
@@ -156,7 +156,10 @@ impl Pipeline {
             fill,
             fill_blended,
             edges,
-            full: Arc::new(full.map(OnceLock::from).unwrap_or_default()),
+            full: Arc::new(
+                full.map(|full| OnceLock::from(Some(full)))
+                    .unwrap_or_default(),
+            ),
             #[cfg(target_os = "android")]
             building: Arc::default(),
             #[cfg(target_os = "android")]
@@ -168,21 +171,26 @@ impl Pipeline {
         }
     }
 
-    pub fn full(&self) -> &wgpu::RenderPipeline {
+    pub fn full(&self) -> Option<&wgpu::RenderPipeline> {
         crate::pipeline_cache::used(crate::pipeline_cache::QUAD_FULL);
-        self.full.get_or_init(|| {
-            let pipeline = crate::debug::trace::with("quad full pipeline", || {
-                build(
-                    &self.device,
-                    self.format,
-                    &self.layout,
-                    &self.shader,
-                    "solid_fs_main",
-                )
-            });
-            crate::pipeline_cache::built(&self.device);
-            pipeline
-        })
+        self.full
+            .get_or_init(|| {
+                let name = "quad full pipeline";
+                let pipeline = crate::debug::trace::with(name, || {
+                    crate::engine::refusable(&self.device, name, || {
+                        build(
+                            &self.device,
+                            self.format,
+                            &self.layout,
+                            &self.shader,
+                            "solid_fs_main",
+                        )
+                    })
+                });
+                crate::pipeline_cache::built(&self.device);
+                pipeline
+            })
+            .as_ref()
     }
 
     /// The pipeline that draws quads with a shadow or a dashed border.
@@ -194,7 +202,7 @@ impl Pipeline {
     pub fn effects(&self) -> &wgpu::RenderPipeline {
         crate::pipeline_cache::used(crate::pipeline_cache::QUAD_FULL);
         if let Some(full) = self.full.get() {
-            return full;
+            return full.as_ref().unwrap_or(&self.plain);
         }
         if !self.building.swap(true, Ordering::AcqRel) {
             let pipeline = self.clone();
@@ -208,10 +216,11 @@ impl Pipeline {
         &self.plain
     }
 
-    /// The pipeline for quads with a shadow or a dashed border.
+    /// The pipeline for quads with a shadow or a dashed border. Where the driver refused it,
+    /// they draw with the plain one, without their effect, as a phone does until it is built.
     #[cfg(not(target_os = "android"))]
     pub fn effects(&self) -> &wgpu::RenderPipeline {
-        self.full()
+        self.full().unwrap_or(&self.plain)
     }
 
     pub fn render<'a>(
@@ -227,7 +236,10 @@ impl Pipeline {
         let pipeline = if effects {
             self.effects()
         } else {
-            self.full.get().unwrap_or(&self.plain)
+            self.full
+                .get()
+                .and_then(Option::as_ref)
+                .unwrap_or(&self.plain)
         };
         render_pass.set_pipeline(pipeline);
         render_pass.set_bind_group(0, constants, &[offset]);
