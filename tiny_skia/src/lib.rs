@@ -279,6 +279,7 @@ fn draw_layers(
                     .all(|layer| warp::drawable(layer, flat))
             },
             |_| false,
+            |_| true,
             false,
         );
         let mut direct = vec![None; pictures.len()];
