@@ -7,7 +7,8 @@ struct GradientVertexInput {
     @location(4) @interpolate(flat) offsets: vec4<u32>,
     @location(5) direction: vec4<f32>,  // Linear: start/end, Radial: center/radius
     @location(6) gradient_type: u32,
-    @location(7) _padding: vec3<u32>,
+    // xy = where the picture it is laid out on starts, in physical pixels (see `Packed::shift`)
+    @location(7) origin: vec3<f32>,
     @location(8) position_and_scale: vec4<f32>,
     @location(9) border_color: vec4<f32>,
     @location(10) border_radius: vec4<f32>,
@@ -23,6 +24,7 @@ struct GradientVertexInput {
 /// What the vertex shader worked out for one instance.
 struct GradientVertexOutput {
     position: vec4<f32>,
+    origin: vec2<f32>,
     colors_1: vec4<u32>,
     colors_2: vec4<u32>,
     colors_3: vec4<u32>,
@@ -90,13 +92,14 @@ fn gradient_instance(input: GradientVertexInput) -> GradientVertexOutput {
         vec4<f32>(scale.x + 1.0, 0.0, 0.0, 0.0),
         vec4<f32>(0.0, scale.y + 1.0, 0.0, 0.0),
         vec4<f32>(0.0, 0.0, 1.0, 0.0),
-        vec4<f32>(pos - vec2<f32>(0.5, 0.5), 0.0, 1.0)
+        vec4<f32>(pos + input.origin.xy - vec2<f32>(0.5, 0.5), 0.0, 1.0)
     );
 
     out.position = to_clip(transform * vec4<f32>(vertex_position(input.vertex_index), 0.0, 1.0));
     // css:begin
-    out.position = to_clip(vec4<f32>(grown_corner(pos, scale, vertex_position(input.vertex_index)), 0.0, 1.0));
+    out.position = to_clip(vec4<f32>(grown_corner(pos, scale, vertex_position(input.vertex_index)) + input.origin.xy, 0.0, 1.0));
     // css:end
+    out.origin = input.origin.xy;
     out.colors_1 = input.colors_1;
     out.colors_2 = input.colors_2;
     out.colors_3 = input.colors_3;
@@ -147,6 +150,14 @@ fn random(coords: vec2<f32>) -> f32 {
     return fract(sin(dot(coords, vec2(12.9898,78.233))) * 43758.5453);
 }
 
+/// `color` with noise that hides its bands. An opaque one stays opaque, or a little of what is
+/// below it would show.
+fn dithered(color: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
+    let granularity = 0.3 / 255.0;
+    let noise = mix(-granularity, granularity, random(position));
+    return color + vec4<f32>(vec3<f32>(noise), select(noise, 0.0, color.a > 0.9999));
+}
+
 /// Returns the current interpolated color with a max 8-stop gradient (linear)
 fn gradient_linear(
     raw_position: vec2<f32>,
@@ -169,8 +180,6 @@ fn gradient_linear(
     var offsets_arr = offsets;
 
     var color: vec4<f32>;
-
-    let noise_granularity: f32 = 0.3/255.0;
 
     for (var i: i32 = 0; i < last_index; i++) {
         let curr_offset = offsets_arr[i];
@@ -196,7 +205,7 @@ fn gradient_linear(
         }
     }
 
-    return color + mix(-noise_granularity, noise_granularity, random(floor(raw_position - globals.dither)));
+    return dithered(color, raw_position);
 }
 
 /// Returns the current interpolated color with a max 8-stop radial gradient
@@ -216,8 +225,6 @@ fn gradient_radial(
     var offsets_arr = offsets;
 
     var color: vec4<f32>;
-
-    let noise_granularity: f32 = 0.3/255.0;
 
     for (var i: i32 = 0; i < last_index; i++) {
         let curr_offset = offsets_arr[i];
@@ -242,7 +249,7 @@ fn gradient_radial(
         }
     }
 
-    return color + mix(-noise_granularity, noise_granularity, random(floor(raw_position - globals.dither)));
+    return dithered(color, raw_position);
 }
 
 /// Returns the current interpolated color with a max 8-stop conic (angular) gradient
@@ -275,8 +282,6 @@ fn gradient_conic(
     var offsets_arr = offsets;
 
     var color: vec4<f32>;
-
-    let noise_granularity: f32 = 0.3/255.0;
 
     // Handle wrap-around: if past the last stop, interpolate back to first stop
     if (coord_offset >= offsets_arr[last_index]) {
@@ -311,15 +316,21 @@ fn gradient_conic(
         }
     }
 
-    return color + mix(-noise_granularity, noise_granularity, random(floor(raw_position - globals.dither)));
+    return dithered(color, raw_position);
+}
+
+/// Where a pixel is on the picture the gradient is laid out on.
+fn on_picture(input: GradientVertexOutput) -> vec2<f32> {
+    return to_local(input.position.xy) - input.origin;
 }
 
 fn gradient_fragment(input: GradientVertexOutput) -> vec4<f32> {
     // css:begin
     let exact_pos = to_local(input.position.xy);
-    let local_pos = inside_layer(exact_pos);
+    let local_pos = inside_layer(exact_pos) - input.origin;
     // css:end
-    // css:off     let local_pos = to_local(input.position.xy);
+    // css:off     let exact_pos = to_local(input.position.xy);
+    // css:off     let local_pos = exact_pos - input.origin;
     let colors = array<vec4<f32>, 8>(
         unpack_color(input.colors_1.xy),
         unpack_color(input.colors_1.zw),
@@ -382,10 +393,7 @@ fn gradient_fragment(input: GradientVertexOutput) -> vec4<f32> {
     ) / 2.0;
 
     // Trim every output path to the layer's rounded clip.
-    // css:begin
     let clip_a = layer_clip_alpha(exact_pos);
-    // css:end
-    // css:off     let clip_a = layer_clip_alpha(local_pos);
 
     // A dashed border shows the fill (or nothing, in border-only mode) in its gaps.
     let max_border_width = max(max(input.border_widths.x, input.border_widths.y), max(input.border_widths.z, input.border_widths.w));
@@ -518,6 +526,7 @@ fn gradient_fs_main(crossed: GradientVarying) -> @location(0) vec4<f32> {
     input.colors_3 = gradient_instances[at + 2u];
     input.colors_4 = gradient_instances[at + 3u];
     input.offsets = gradient_instances[at + 4u];
+    input.origin = bitcast<vec2<f32>>(gradient_instances[at + 6u].yz);
     input.direction = crossed.direction;
     input.gradient_type = crossed.ids.y;
     input.position_and_scale = crossed.position_and_scale;

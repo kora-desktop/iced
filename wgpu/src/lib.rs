@@ -1170,7 +1170,6 @@ impl Renderer {
                     scale_factor,
                     quad_clip,
                     warp,
-                    layer.dither,
                 );
 
                 prepare_span.finish();
@@ -1259,7 +1258,6 @@ impl Renderer {
                     scale_factor,
                     quad_clip,
                     None,
-                    layer.dither,
                 );
 
                 prepare_span.finish();

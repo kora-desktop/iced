@@ -25,10 +25,6 @@ struct Globals {
     clip_count: u32,
     clips: array<WarpClip, 4>,
     // css:end
-    // css:off _warp: array<vec4<f32>, 27>,
-    // How far a group drawn in place moved the layer from the picture it would be drawn on
-    // (physical px), so that gradients dither as they would there.
-    dither: vec2<f32>,
 }
 
 // css:begin

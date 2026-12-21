@@ -9,7 +9,7 @@ use solid::Solid;
 use crate::Buffer;
 use crate::core::css;
 use crate::core::renderer;
-use crate::core::{Background, Color, Rectangle, Transformation, Vector};
+use crate::core::{Background, Color, Rectangle, Transformation};
 use crate::graphics;
 #[cfg(feature = "css")]
 use crate::graphics::group;
@@ -211,7 +211,12 @@ impl Warp {
             .solids
             .iter()
             .map(|solid| bounds(solid.quad))
-            .chain(quads.gradients.iter().map(|gradient| bounds(gradient.quad)))
+            .chain(
+                quads
+                    .gradients
+                    .iter()
+                    .map(|gradient| bounds(gradient.settled().quad)),
+            )
             .reduce(|a, b| a.union(&b))
     }
 
@@ -331,7 +336,6 @@ impl State {
         scale: f32,
         clip: Clip,
         warp: Option<&Warp>,
-        dither: Vector,
     ) {
         for (kind, _) in &quads.order {
             match kind {
@@ -374,12 +378,10 @@ impl State {
                 .get_or_insert_with(|| gradient::Instances::new(device));
             gradient = gradients.len();
             match warp {
-                Some(warp) => gradients.extend(
-                    quads
-                        .gradients
-                        .iter()
-                        .map(|gradient| Gradient::new(gradient.gradient, warp.quad(gradient.quad))),
-                ),
+                Some(warp) => gradients.extend(quads.gradients.iter().map(|gradient| {
+                    let gradient = gradient.settled();
+                    Gradient::new(gradient.gradient, warp.quad(gradient.quad))
+                })),
                 None => gradients.extend(quads.gradients.iter().copied()),
             }
         }
@@ -395,13 +397,9 @@ impl State {
         }
 
         self.layers.push(Layer {
-            constants: shared.constants.push(&Uniforms::new(
-                transformation,
-                scale,
-                clip,
-                warp,
-                dither,
-            )),
+            constants: shared
+                .constants
+                .push(&Uniforms::new(transformation, scale, clip, warp)),
             scale,
             unclipped: warp.is_none()
                 && clip.bounds == Clip::NONE.bounds
@@ -859,7 +857,7 @@ impl Drawn<'_> {
     fn area(&self) -> Rectangle {
         match self {
             Self::Solid(solid) => area(&solid.quad),
-            Self::Gradient(_, gradient) => area(&gradient.quad),
+            Self::Gradient(_, gradient) => area(&gradient.settled().quad),
             Self::Panel((panel, _)) => panel.bounds.expand(1.0),
         }
     }
@@ -918,9 +916,10 @@ impl Batch {
         }
     }
 
-    /// Moves every quad.
+    /// Moves every quad by whole pixels, each `pixel` long.
     #[cfg(feature = "css")]
-    pub fn translate(&mut self, by: crate::core::Vector) {
+    pub fn shift(&mut self, pixels: crate::core::Vector, pixel: f32) {
+        let by = pixels * pixel;
         let moved = |quad: &mut Quad| {
             quad.position[0] += by.x;
             quad.position[1] += by.y;
@@ -928,13 +927,11 @@ impl Batch {
         for solid in &mut self.solids {
             moved(&mut solid.quad);
         }
-        for Gradient { gradient, quad, .. } in &mut self.gradients {
-            moved(quad);
-            gradient.translate([by.x, by.y]);
-            // A tile is where a shadow would be.
-            if quad.shadow_inset == 1 && quad.shadow_color.components()[3] <= 0.0 {
-                quad.shadow_offset[0] += by.x;
-                quad.shadow_offset[1] += by.y;
+        for gradient in &mut self.gradients {
+            gradient.gradient.shift([pixels.x, pixels.y], pixel);
+            // WebGL's shader has no room for where it starts.
+            if cfg!(target_arch = "wasm32") {
+                *gradient = gradient.settled();
             }
         }
         for (panel, _) in self.panels.get_mut().into_iter().flatten() {
@@ -993,10 +990,8 @@ impl Batch {
             .iter()
             .map(|solid| bounds(&solid.quad, solid.quad.shadow_color.components()[3] > 0.0))
             .chain(self.gradients.iter().map(|gradient| {
-                bounds(
-                    &gradient.quad,
-                    gradient.quad.shadow_color.components()[3] > 0.0,
-                )
+                let quad = gradient.settled().quad;
+                bounds(&quad, quad.shadow_color.components()[3] > 0.0)
             }))
             .chain(
                 self.panels
@@ -1083,7 +1078,11 @@ impl Batch {
         self.solids
             .iter()
             .map(|solid| area(&solid.quad))
-            .chain(self.gradients.iter().map(|gradient| area(&gradient.quad)))
+            .chain(
+                self.gradients
+                    .iter()
+                    .map(|gradient| area(&gradient.settled().quad)),
+            )
             .chain(
                 self.panels
                     .get()
@@ -1137,9 +1136,12 @@ impl Batch {
 
         self.solids
             .iter()
-            .map(|solid| &solid.quad)
-            .chain(self.gradients.iter().map(|gradient| &gradient.quad))
-            .map(boxed)
+            .map(|solid| boxed(&solid.quad))
+            .chain(
+                self.gradients
+                    .iter()
+                    .map(|gradient| boxed(&gradient.settled().quad)),
+            )
             .reduce(|all, quad| Some(all?.union(&quad?)))
             .flatten()
     }
@@ -1273,9 +1275,6 @@ struct Uniforms {
     clip_count: u32,
     _clip_padding: [u32; 3],
     clips: [[f32; 20]; WARP_CLIPS],
-    // How far a group drawn in place moved the layer from its picture (physical px).
-    dither: [f32; 2],
-    _dither_padding: [f32; 2],
 }
 
 /// A map as the columns of a `mat3x3`.
@@ -1292,7 +1291,6 @@ impl Uniforms {
         scale: f32,
         clip: Clip,
         warp: Option<&Warp>,
-        dither: Vector,
     ) -> Uniforms {
         let forward = warp.map_or(IDENTITY, Warp::forward);
         let back = warp.map_or(IDENTITY, |warp| {
@@ -1325,8 +1323,6 @@ impl Uniforms {
             clip_count,
             _clip_padding: [0; 3],
             clips,
-            dither: [dither.x, dither.y],
-            _dither_padding: [0.0; 2],
         }
     }
 }
@@ -1346,8 +1342,6 @@ impl Default for Uniforms {
             clip_count: 0,
             _clip_padding: [0; 3],
             clips: [[0.0; 20]; WARP_CLIPS],
-            dither: [0.0; 2],
-            _dither_padding: [0.0; 2],
         }
     }
 }

@@ -172,7 +172,7 @@ impl Renderer {
         }
 
         let back = 1.0 / scale_factor;
-        let by = Vector::new(x as f32 * back, y as f32 * back);
+        let pixels = Vector::new(x as f32, y as f32);
         for (layer, placed) in self.layers.as_mut_slice()[layers].iter_mut().zip(placed) {
             for (index, image) in placed.images {
                 layer.images[index] = image;
@@ -181,8 +181,7 @@ impl Renderer {
             layer.rounded = placed
                 .rounded
                 .map(|clip| (clip.bounds * back, radius(clip.radii, back)));
-            layer.translate(by);
-            layer.dither += Vector::new(x as f32, y as f32);
+            layer.shift(pixels, back);
         }
         true
     }

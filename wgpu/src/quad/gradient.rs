@@ -28,6 +28,22 @@ impl Gradient {
             padding: [0; 3],
         }
     }
+
+    /// It with its lengths where it draws, which a group drawn in place leaves on its picture.
+    pub fn settled(&self) -> Self {
+        let mut settled = *self;
+        let [x, y] = self.gradient.shifted();
+        let quad = &mut settled.quad;
+        quad.position[0] += x;
+        quad.position[1] += y;
+        // A tile is where a shadow would be.
+        if quad.shadow_inset == 1 && quad.shadow_color.components()[3] <= 0.0 {
+            quad.shadow_offset[0] += x;
+            quad.shadow_offset[1] += y;
+        }
+        settled.gradient.settle();
+        settled
+    }
 }
 
 #[allow(unsafe_code)]
@@ -320,9 +336,9 @@ impl Pipeline {
                                 offset: 96,
                                 shader_location: 6,
                             },
-                            // Padding (offset 100) - 3 u32s
+                            // Origin (offset 100)
                             wgpu::VertexAttribute {
-                                format: wgpu::VertexFormat::Uint32x3,
+                                format: wgpu::VertexFormat::Float32x3,
                                 offset: 100,
                                 shader_location: 7,
                             },

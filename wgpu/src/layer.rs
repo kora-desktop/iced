@@ -22,9 +22,6 @@ pub struct Layer {
     /// When `Some`, this layer's quads are clipped to this *rounded* rectangle
     /// (in the layer's own logical-pixel space) on top of the rectangular scissor.
     pub rounded: Option<(Rectangle, core::border::Radius)>,
-    /// How far groups drawn in place moved it from the pictures they would draw on, in
-    /// physical pixels.
-    pub dither: Vector,
     pub quads: quad::Batch,
     pub triangles: triangle::Batch,
     pub primitives: primitive::Batch,
@@ -111,12 +108,13 @@ impl Layer {
 
     /// Moves it, with all it holds but its primitives.
     #[cfg(feature = "css")]
-    pub(crate) fn translate(&mut self, by: Vector) {
+    pub(crate) fn shift(&mut self, pixels: Vector, pixel: f32) {
+        let by = pixels * pixel;
         let transformation = Transformation::translate(by.x, by.y);
         self.bounds = self.bounds + by;
         self.rounded = self.rounded.map(|(bounds, radius)| (bounds + by, radius));
-        self.quads.translate(by);
-        self.overlay_quads.translate(by);
+        self.quads.shift(pixels, pixel);
+        self.overlay_quads.shift(pixels, pixel);
         for item in &mut self.triangles {
             let (triangle::Item::Group {
                 transformation: at, ..
@@ -541,13 +539,11 @@ impl graphics::Layer for Layer {
     fn resize(&mut self, bounds: Rectangle) {
         self.bounds = bounds;
         self.rounded = None;
-        self.dither = Vector::ZERO;
     }
 
     fn reset(&mut self) {
         self.bounds = Rectangle::INFINITE;
         self.rounded = None;
-        self.dither = Vector::ZERO;
 
         self.quads.clear();
         self.triangles.clear();
@@ -659,7 +655,6 @@ impl Default for Layer {
         Self {
             bounds: Rectangle::INFINITE,
             rounded: None,
-            dither: Vector::ZERO,
             quads: quad::Batch::default(),
             triangles: triangle::Batch::default(),
             primitives: primitive::Batch::default(),
