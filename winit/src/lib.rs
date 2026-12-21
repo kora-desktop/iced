@@ -3354,24 +3354,15 @@ async fn run_instance<P>(
                                     && adapter.is_active()
                                 {
                                     let mut builder = a11y::TreeBuilder::new(window.state.title())
+                                        .with_size(window.state.logical_size())
                                         .with_scale_factor(
                                             adapter.tree_scale(window.state.scale_factor()),
                                         );
                                     ui.operate(&window.renderer, &mut builder);
                                     let mut tree = builder.build();
                                     log::debug!(
-                                        "a11y: tree sent, {} nodes, text fields {:?}",
-                                        tree.update.nodes.len(),
-                                        tree.update
-                                            .nodes
-                                            .iter()
-                                            .filter(|(_, node)| matches!(
-                                                node.role(),
-                                                a11y::accesskit::Role::TextInput
-                                                    | a11y::accesskit::Role::MultilineTextInput
-                                            ))
-                                            .map(|(_, node)| node.value().unwrap_or_default())
-                                            .collect::<Vec<_>>()
+                                        "a11y: tree sent, {} nodes",
+                                        tree.update.nodes.len()
                                     );
                                     a11y_spoken.attach(*id, &mut tree.update);
                                     window.a11y_node_map = tree.node_map;
