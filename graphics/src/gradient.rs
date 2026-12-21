@@ -355,6 +355,17 @@ impl Packed {
         self.gradient_type |= u32::from(copies > 16.0) << 9 | u32::from(copies > 64.0) << 10;
     }
 
+    /// Moves it, with what it fills.
+    pub fn translate(&mut self, [x, y]: [f32; 2]) {
+        self.direction[0] += x;
+        self.direction[1] += y;
+        // A line also ends somewhere.
+        if self.gradient_type & 3 == 0 {
+            self.direction[2] += x;
+            self.direction[3] += y;
+        }
+    }
+
     /// Scales the alpha of every color stop by `factor`.
     pub fn scale_alpha(&mut self, factor: f32) {
         for color in &mut self.colors {
