@@ -738,6 +738,20 @@ impl TreeBuilder {
         self
     }
 
+    /// Gives the window its size in logical pixels. Assistive technology compares it with the
+    /// window on screen to learn how much of that is the compositor's title bar.
+    pub fn with_size(mut self, size: Size) -> Self {
+        if let Some((_, root)) = self.nodes.iter_mut().find(|(id, _)| *id == ROOT_ID) {
+            root.set_bounds(accesskit::Rect {
+                x0: 0.0,
+                y0: 0.0,
+                x1: f64::from(size.width),
+                y1: f64::from(size.height),
+            });
+        }
+        self
+    }
+
     /// Adds pending announcements that will appear as assertive
     /// live-region nodes in the tree.
     pub fn with_announcements(mut self, announcements: &[String]) -> Self {
@@ -994,7 +1008,11 @@ impl Operation for TreeBuilder {
         }
 
         let node_id = self.alloc_id(id);
-        let mut node = Node::new(convert_role(accessible.role));
+        let role = match accessible.role {
+            IcedRole::TextInput if accessible.protected => Role::PasswordInput,
+            role => convert_role(role),
+        };
+        let mut node = Node::new(role);
 
         node.set_bounds(to_accesskit_rect(adjusted));
 
@@ -2314,6 +2332,37 @@ mod tests {
             node.supports_action(accesskit::Action::Decrement),
             "Slider with step should support Decrement"
         );
+    }
+
+    #[test]
+    fn the_window_says_its_size() {
+        let tree = TreeBuilder::new("Test Window")
+            .with_size(Size::new(960.0, 552.0))
+            .build();
+        let root = &tree.update.nodes.iter().find(|(id, _)| *id == ROOT_ID);
+        let bounds = root.and_then(|(_, node)| node.bounds()).expect("bounds");
+        assert_eq!((bounds.x1, bounds.y1), (960.0, 552.0));
+    }
+
+    #[test]
+    fn a_protected_text_input_is_a_password_field() {
+        let mut builder = TreeBuilder::new("Test Window");
+
+        for protected in [true, false] {
+            builder.accessible(
+                None,
+                UNIT,
+                &Accessible {
+                    role: IcedRole::TextInput,
+                    protected,
+                    ..Accessible::default()
+                },
+            );
+        }
+
+        let tree = builder.build();
+        assert_eq!(tree.update.nodes[1].1.role(), Role::PasswordInput);
+        assert_eq!(tree.update.nodes[2].1.role(), Role::TextInput);
     }
 
     #[test]
