@@ -701,10 +701,16 @@ impl Engine {
         // shape covers outside, and any mask rounds a hairline's shades apart.
         let frame = Rectangle::with_size(Size::new(pixels.width() as f32, pixels.height() as f32));
         let stays_in = |bounds: &Rectangle| match primitive {
-            // What leaves the picture needs no mask to stay out of it.
-            Primitive::Fill { .. } => ink
-                .intersection(&frame)
-                .is_none_or(|ink| ink.is_within(bounds)),
+            // What leaves the picture needs no mask to stay out of it. An opaque fill blends its
+            // edges a shade apart without one, so it goes without only when it has none.
+            Primitive::Fill { path, paint, .. } => {
+                ink.is_within(bounds)
+                    || (!paint.shader.is_opaque()
+                        || crate::cover::fills_whole_pixels(path, transformation, frame))
+                        && ink
+                            .intersection(&frame)
+                            .is_none_or(|ink| ink.is_within(bounds))
+            }
             Primitive::Stroke { .. } => primitive.is_drawn_within(bounds, transformation),
         };
         let clip_mask = if !stays_in(&whole_bounds) {
@@ -2309,11 +2315,38 @@ mod tests {
                 identity,
             )
             .expect("a gradient"),
+            tiny_skia::Shader::SolidColor(tiny_skia::Color::from_rgba8(200, 90, 30, 255)),
+            tiny_skia::LinearGradient::new(
+                point(-20.0, 4.0),
+                point(90.0, 70.0),
+                stops()[..1]
+                    .iter()
+                    .cloned()
+                    .chain([tiny_skia::GradientStop::new(
+                        1.0,
+                        tiny_skia::Color::from_rgba8(9, 80, 20, 255),
+                    )])
+                    .collect(),
+                pad,
+                identity,
+            )
+            .expect("a gradient"),
         ];
-        for shader in shaders {
-            let mut path = tiny_skia::PathBuilder::new();
-            path.push_circle(66.3, 8.6, 41.7);
-            let path = path.finish().expect("a circle");
+        let rectangle = |left, top, right, bottom| {
+            tiny_skia::PathBuilder::from_rect(
+                tiny_skia::Rect::from_ltrb(left, top, right, bottom).expect("a rectangle"),
+            )
+        };
+        let paths = [
+            tiny_skia::PathBuilder::from_circle(66.3, 8.6, 41.7).expect("a circle"),
+            rectangle(-4.5, 12.0, 90.5, 41.0),
+            rectangle(-4.5, 12.3, 60.7, 70.0),
+            rectangle(-1.0, -1.0, 81.0, 61.0),
+        ];
+        for (shader, path) in shaders
+            .iter()
+            .flat_map(|shader| paths.iter().map(move |path| (shader.clone(), path.clone())))
+        {
             let paint = tiny_skia::Paint {
                 shader,
                 anti_alias: true,

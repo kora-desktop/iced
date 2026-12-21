@@ -275,6 +275,28 @@ fn covers(
     (area >= LEAST).then_some((placed, within))
 }
 
+/// Whether `path` covers each pixel of `frame` wholly or not at all.
+pub fn fills_whole_pixels(
+    path: &tiny_skia::Path,
+    transformation: Transformation,
+    frame: Rectangle,
+) -> bool {
+    let bounds = path.bounds();
+    let placed = Rectangle {
+        x: bounds.x(),
+        y: bounds.y(),
+        width: bounds.width(),
+        height: bounds.height(),
+    } * transformation;
+    let whole = |edge: f32, most: f32| edge <= 0.0 || edge >= most || edge.fract() == 0.0;
+
+    whole(placed.x, frame.width)
+        && whole(placed.x + placed.width, frame.width)
+        && whole(placed.y, frame.height)
+        && whole(placed.y + placed.height, frame.height)
+        && is_rectangle(path)
+}
+
 /// Whether `path` is one rectangle with upright sides.
 fn is_rectangle(path: &tiny_skia::Path) -> bool {
     use tiny_skia::PathSegment::{Close, LineTo, MoveTo};
