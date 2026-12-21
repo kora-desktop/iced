@@ -59,6 +59,8 @@ mod engine;
 mod filter;
 mod glass;
 mod group;
+#[cfg(feature = "css")]
+mod in_place;
 mod metal;
 mod pipeline_cache;
 mod quad;
@@ -97,6 +99,8 @@ mod image_order_tests;
 mod image_rotation_tests;
 #[cfg(all(test, feature = "image"))]
 mod image_turn_tests;
+#[cfg(all(test, feature = "css", feature = "image"))]
+mod in_place_tests;
 #[cfg(test)]
 mod mesh_tests;
 #[cfg(test)]
@@ -172,6 +176,9 @@ pub struct Renderer {
     /// How many CSS scopes the quads drawn now are in.
     css: core::css::Only<usize>,
     groups: graphics::opacity::Groups,
+    /// How many effects were recorded when each open group started.
+    #[cfg(feature = "css")]
+    effects_before: Vec<usize>,
     group_pool: group::Pool,
     /// For each picture drawn straight onto the target below, where it can
     /// draw there.
@@ -352,6 +359,8 @@ impl Renderer {
             scale_factor: None,
             css: core::css::Only::default(),
             groups: graphics::opacity::Groups::new(),
+            #[cfg(feature = "css")]
+            effects_before: Vec::new(),
             group_pool: group::Pool::default(),
             direct: Vec::new(),
             outlines: Vec::new(),
@@ -1113,7 +1122,7 @@ impl Renderer {
             if index == 0 {
                 // Drawn again in part, the first layer's ground is drawn as it is.
                 self.ground = (self.region.is_none()
-                    && layer.bounds_radius.is_none()
+                    && layer.rounded.is_none()
                     && !self.keeps_ground()
                     && warps.first().is_none_or(Option::is_none)
                     // The scissor the layer is drawn with is the whole frame.
@@ -1232,6 +1241,7 @@ impl Renderer {
                     layer.bounds,
                     Transformation::scale(scale_factor),
                     self.region,
+                    rounded_text_clip(layer, scale_factor),
                 );
 
                 prepare_span.finish();
@@ -1374,7 +1384,7 @@ impl Renderer {
             // What is drawn again is cleared by the first layer's ground, drawn into it, or
             // by an opaque background drawn under it.
             let first = layers.first()?;
-            let covers = first.bounds_radius.is_none()
+            let covers = first.rounded.is_none()
                 && union
                     .intersection(&(first.bounds * scale_factor))
                     .and_then(Rectangle::snap)
@@ -1475,6 +1485,15 @@ impl Renderer {
         return self.keep_ground;
         #[cfg(not(test))]
         false
+    }
+
+    /// How many effects were recorded so far in this frame.
+    #[cfg(feature = "css")]
+    fn effects(&self) -> usize {
+        self.blur_state.recorded()
+            + self.gradient_fade.recorded()
+            + self.cached_scale_state.recorded()
+            + self.cached_draw_state.recorded()
     }
 
     fn keeps_groups(&self) -> bool {
@@ -4359,16 +4378,47 @@ fn shown_of(
 
 /// The rounded clip of a layer in physical pixels, or none for a rectangular one.
 fn rounded_clip(layer: &Layer, scale_factor: f32) -> quad::Clip {
-    let Some(radius) = layer.bounds_radius else {
+    let Some((bounds, radius)) = layer.rounded else {
         return quad::Clip::NONE;
     };
-    let bounds = layer.bounds * scale_factor;
+    let bounds = bounds * scale_factor;
 
     quad::Clip {
         bounds: [bounds.x, bounds.y, bounds.width, bounds.height],
         // As the tiny-skia mask does.
         radius: graphics::layer::fitted_radii((radius * scale_factor).into(), bounds.size()),
     }
+}
+
+/// `value`, in physical pixels, on the nearest 64th of a pixel, for where a text starts: what
+/// a picture's corner moves a hair off a 64th lands on it again.
+pub(crate) fn on_grid(value: f32) -> f32 {
+    (value * 64.0).round() / 64.0
+}
+
+/// `bounds` in physical pixels with each edge on a whole pixel, by the rule and in the order of
+/// `shader/quad/solid.wgsl`, so that an image and a quad of the same bounds share their edges.
+pub(crate) fn on_pixels(bounds: Rectangle) -> Rectangle {
+    let land = |value: f32| (value + 0.001).round_ties_even();
+    let (x, y) = (land(bounds.x), land(bounds.y));
+    Rectangle {
+        x,
+        y,
+        width: land(bounds.x + bounds.width) - x,
+        height: land(bounds.y + bounds.height) - y,
+    }
+}
+
+/// The rounded clip that cuts a layer's glyphs, as it cuts its quads.
+fn rounded_text_clip(layer: &Layer, scale_factor: f32) -> Option<cryoglyph::RoundedBounds> {
+    let clip = rounded_clip(layer, scale_factor);
+    clip.radius
+        .iter()
+        .any(|radius| *radius > 0.0)
+        .then_some(cryoglyph::RoundedBounds {
+            bounds: clip.bounds,
+            radii: clip.radius,
+        })
 }
 
 impl core::Renderer for Renderer {
@@ -4538,6 +4588,8 @@ impl core::Renderer for Renderer {
         #[cfg(feature = "profile")]
         self.labels.clear();
         self.groups.clear();
+        #[cfg(feature = "css")]
+        self.effects_before.clear();
         self.gradient_fade.clear();
         self.cached_scale_state.clear();
         #[cfg(feature = "image")]
@@ -4611,6 +4663,7 @@ impl core::Renderer for Renderer {
 
     #[cfg(feature = "css")]
     fn start_group(&mut self, bounds: Rectangle, group: &core::renderer::Group) {
+        self.effects_before.push(self.effects());
         let engine = &self.engine;
         self.groups.start_group_with(
             &mut self.layers,
@@ -4623,7 +4676,21 @@ impl core::Renderer for Renderer {
 
     #[cfg(feature = "css")]
     fn end_group(&mut self) {
-        let _ = self.groups.end_group(&mut self.layers);
+        let before = self.effects_before.pop();
+        let Some((region, picture)) = self.groups.end_group(&mut self.layers) else {
+            return;
+        };
+        // What a corner cuts is known only in the pixels the frame is drawn in.
+        let Some(scale_factor) = self.scale_factor else {
+            return;
+        };
+        let picture = picture.clone();
+        let alone = before == Some(self.effects())
+            && !self.groups.in_turned_picture()
+            && !self.groups.holds_others(&region);
+        if alone && self.draw_in_place(region.start..region.end, &picture, scale_factor) {
+            self.groups.forget_last();
+        }
     }
 
     fn start_stretch(&mut self, bounds: Rectangle, intensity: Vector) {
@@ -4794,7 +4861,7 @@ impl core::Renderer for Renderer {
         let transformation = self.layers.transformation();
         let frame = self.layers.as_slice()[0].bounds;
         let (layer, _) = self.layers.current_mut();
-        let cut = layer.bounds_radius.is_some()
+        let cut = layer.rounded.is_some()
             || !(bounds * transformation).is_within(&layer.bounds.expand(0.01));
         let apart = cached::apart(
             bounds,

@@ -277,6 +277,126 @@ impl Text {
             } => Some((raw.clip_bounds * *own * transformation).expand(1.0)),
         }
     }
+
+    /// Whether `cut` says yes to something the [`Text`] draws, in device pixels as in
+    /// [`Text::ink`]: asked of all of it first, then of each line, and of the glyphs of a line
+    /// it says yes to.
+    pub fn reaches(
+        &self,
+        cache: &mut Cache,
+        transformation: Transformation,
+        mut cut: impl FnMut(Rectangle) -> bool,
+    ) -> bool {
+        use crate::core::text::{Editor as _, Paragraph as _};
+
+        if !self.ink(cache, transformation).is_some_and(&mut cut) {
+            return false;
+        }
+
+        match self {
+            Text::Paragraph {
+                paragraph,
+                position,
+                clip_bounds,
+                transformation: own,
+                ..
+            } => {
+                let Some(paragraph) = paragraph.upgrade() else {
+                    return false;
+                };
+                let (position, scale) = placed(
+                    paragraph.buffer(),
+                    *position,
+                    paragraph.hint_factor(),
+                    paragraph.layout_scale().is_some(),
+                    *own,
+                    transformation,
+                );
+                let clip = *clip_bounds * *own * transformation;
+
+                font_system().write().expect("Write font system").reaches(
+                    paragraph.buffer(),
+                    |ink| ink::drawn(ink, position, scale, clip),
+                    cut,
+                )
+            }
+            Text::Editor {
+                editor,
+                position,
+                clip_bounds,
+                transformation: own,
+                ..
+            } => {
+                let Some(editor) = editor.upgrade() else {
+                    return false;
+                };
+                let (position, scale) = placed(
+                    editor.buffer(),
+                    *position,
+                    editor.hint_factor(),
+                    false,
+                    *own,
+                    transformation,
+                );
+                let clip = *clip_bounds * *own * transformation;
+
+                font_system().write().expect("Write font system").reaches(
+                    editor.buffer(),
+                    |ink| ink::drawn(ink, position, scale, clip),
+                    cut,
+                )
+            }
+            Text::Cached {
+                content,
+                bounds,
+                size,
+                line_height,
+                font,
+                align_x,
+                align_y,
+                shaping,
+                wrapping,
+                ellipsis,
+                letter_spacing,
+                clip_bounds,
+                ..
+            } => {
+                let mut font_system = font_system().write().expect("Write font system");
+                let (_, entry) = cache.allocate(
+                    font_system.raw(),
+                    cache::Key {
+                        content,
+                        size: f32::from(*size),
+                        line_height: f32::from(*line_height),
+                        font: *font,
+                        bounds: bounds.size(),
+                        shaping: *shaping,
+                        align_x: *align_x,
+                        wrapping: *wrapping,
+                        ellipsis: *ellipsis,
+                        letter_spacing: *letter_spacing,
+                    },
+                );
+                let (position, scale) = placed(
+                    &entry.buffer,
+                    anchored(bounds.position(), entry.min_bounds, *align_x, *align_y),
+                    None,
+                    false,
+                    Transformation::IDENTITY,
+                    transformation,
+                );
+                let clip = *clip_bounds * transformation;
+
+                font_system.reaches(
+                    &entry.buffer,
+                    |ink| ink::drawn(ink, position, scale, clip),
+                    cut,
+                )
+            }
+            // Its glyphs are not known here.
+            Text::Raw { .. } => true,
+        }
+    }
 }
 
 /// The regular variant of the [Fira Sans] font.
@@ -511,6 +631,16 @@ impl FontSystem {
     /// Around everything `buffer` draws, in its own units from its top left corner.
     fn ink(&mut self, buffer: &cosmic_text::Buffer) -> Option<ink::Ink> {
         self.inks.around(&mut self.raw, buffer)
+    }
+
+    /// Whether `cut` says yes to something `buffer` draws, where `place` puts it.
+    fn reaches(
+        &mut self,
+        buffer: &cosmic_text::Buffer,
+        place: impl Fn(ink::Ink) -> Option<Rectangle>,
+        cut: impl FnMut(Rectangle) -> bool,
+    ) -> bool {
+        self.inks.reaches(&mut self.raw, buffer, place, cut)
     }
 
     /// Loads a font from its bytes.
