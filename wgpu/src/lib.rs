@@ -110,6 +110,8 @@ mod profile_tests;
 #[cfg(test)]
 mod quad_buffer_tests;
 #[cfg(test)]
+mod refused_tests;
+#[cfg(test)]
 mod text_clip_tests;
 #[cfg(test)]
 mod warm_tests;
@@ -209,6 +211,8 @@ pub struct Renderer {
 
     /// Cached draw state for persistent offscreen texture caching
     cached_draw_state: cached_draw::State,
+    /// For each open group while groups cannot be composited, whether it is too faded to see.
+    unseen: Vec<bool>,
 
     /// Backdrop blur state
     blur_state: blur::State,
@@ -376,6 +380,7 @@ impl Renderer {
             cached_scale_state: cached_scale::State::new(),
 
             cached_draw_state: cached_draw::State::default(),
+            unseen: Vec::new(),
 
             blur_state: blur::State::new(),
             blur_cache: blur::TextureCache::new(),
@@ -572,9 +577,16 @@ impl Renderer {
         // Platform-specific blur handling:
         // - Native: render to swapchain, copy from swapchain, blur (COPY_SRC supported)
         // - WASM: render to offscreen texture, blur from that (no COPY_SRC on swapchain)
+        // Without its pipeline a backdrop blur draws plain, and nothing can be copied offscreen.
+        let needs_blur = self.blur_state.has_regions() || self.groups.reads_frame();
+        let blurs = needs_blur && self.engine.blur_pipeline().is_some();
+        if needs_blur && !blurs {
+            self.blur_state.clear();
+        }
+
         #[cfg(target_arch = "wasm32")]
         {
-            if self.blur_state.has_regions() || self.groups.reads_frame() {
+            if blurs {
                 // WASM path: render background to scene_copy, blur, then render to swapchain
                 self.draw_with_offscreen_blur(&mut encoder, target, clear_color, viewport);
             } else {
@@ -588,7 +600,7 @@ impl Renderer {
             // A frame that cannot be a copy source (any GL surface) is blurred
             // offscreen, as on WebGL; copying from it is a validation error.
             // So is one that a group blends with, which is sampled too.
-            let blends = self.groups.reads_frame();
+            let blends = blurs && self.groups.reads_frame();
             let copyable = target_texture
                 .is_some_and(|texture| texture.usage().contains(wgpu::TextureUsages::COPY_SRC));
             if (self.blur_state.has_regions() && !copyable) || blends {
@@ -920,17 +932,19 @@ impl Renderer {
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             });
-            self.engine.blur_pipeline().blit_full(
-                &self.engine.device,
-                &mut encoder,
-                &view,
-                &readable.create_view(&wgpu::TextureViewDescriptor::default()),
-                viewport.physical_size(),
-            );
+            if let Some(pipeline) = self.engine.blur_pipeline() {
+                pipeline.blit_full(
+                    &self.engine.device,
+                    &mut encoder,
+                    &view,
+                    &readable.create_view(&wgpu::TextureViewDescriptor::default()),
+                    viewport.physical_size(),
+                );
+            }
             readable
         };
 
-        let texture = crate::color::convert(
+        let (texture, swapped) = crate::color::convert(
             &self.engine.device,
             &mut encoder,
             texture,
@@ -977,12 +991,19 @@ impl Renderer {
             .get_mapped_range()
             .expect("the buffer is mapped for reading");
 
-        mapped_buffer
-            .chunks(dimensions.padded_bytes_per_row)
-            .fold(vec![], |mut acc, row| {
-                acc.extend(&row[..dimensions.unpadded_bytes_per_row]);
-                acc
-            })
+        let mut pixels =
+            mapped_buffer
+                .chunks(dimensions.padded_bytes_per_row)
+                .fold(vec![], |mut acc, row| {
+                    acc.extend(&row[..dimensions.unpadded_bytes_per_row]);
+                    acc
+                });
+        if swapped {
+            for pixel in pixels.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+        }
+        pixels
     }
 
     fn prepare(
@@ -1083,6 +1104,11 @@ impl Renderer {
                 self.history = None;
                 self.backdrops = None;
             }
+        }
+        // A ground drawn, in part or under an effect, takes the color a clear to it leaves, so a
+        // frame that draws it matches one that clears to it.
+        if let Some(first) = self.layers.as_mut_slice().first_mut() {
+            first.quads.store_ground(scale_factor, physical_bounds);
         }
         let physical_bounds = self.region.unwrap_or(physical_bounds);
 
@@ -1442,12 +1468,6 @@ impl Renderer {
             glass,
             held,
         });
-        if parts.is_some()
-            && let Some(first) = self.layers.as_mut_slice().first_mut()
-        {
-            let frame = Rectangle::from(Rectangle::with_size(viewport.physical_size()));
-            first.quads.store_ground(scale_factor, frame);
-        }
         if let Some(color) = underlay.filter(|_| parts.is_some())
             && let Some(first) = self.layers.as_mut_slice().first_mut()
         {
@@ -1839,7 +1859,8 @@ impl Renderer {
             .filter_map(|(_, region)| shares(region))
             .collect();
 
-        if found.is_empty() {
+        // Without the pipeline that composites them, the groups are drawn as on their own.
+        if found.is_empty() || self.engine.sheet_pipeline().is_none() {
             return (sheet::Plan::default(), None, Vec::new(), regions);
         }
 
@@ -1915,9 +1936,12 @@ impl Renderer {
             );
         }
 
+        let Some(pipeline) = self.engine.sheet_pipeline() else {
+            return (sheet::Plan::default(), None, Vec::new(), regions);
+        };
         let drawn = sheet::Drawn::new(
             &self.engine.device,
-            self.engine.sheet_pipeline(),
+            pipeline,
             &plan,
             &parts,
             &targets,
@@ -2195,15 +2219,17 @@ impl Renderer {
                     // Its texture may hold other groups elsewhere on the frame.
                     let extent = group.extent;
                     render_pass.set_scissor_rect(extent.x, extent.y, extent.width, extent.height);
-                    self.engine.cached_draw_pipeline().draw_stretched(
-                        &self.engine.device,
-                        &mut render_pass,
-                        lifted_targets[target].view(),
-                        Rectangle::with_size(viewport.logical_size()),
-                        group.region.opacity,
-                        group.region.stretch,
-                        viewport,
-                    );
+                    if let Some(pipeline) = self.engine.cached_draw_pipeline() {
+                        pipeline.draw_stretched(
+                            &self.engine.device,
+                            &mut render_pass,
+                            lifted_targets[target].view(),
+                            Rectangle::with_size(viewport.logical_size()),
+                            group.region.opacity,
+                            group.region.stretch,
+                            viewport,
+                        );
+                    }
                 }
 
                 // Its layers were prepared, and keep their place in the buffers.
@@ -2376,6 +2402,7 @@ impl Renderer {
             if let Some((index, entry)) = shared
                 && layer_index == entry.region.start
                 && let Some(drawn) = &drawn_sheets
+                && let Some(pipeline) = self.engine.sheet_pipeline()
             {
                 let scissor = groups.clip(Rectangle::with_size(viewport.physical_size()));
                 if scissor.width > 0 && scissor.height > 0 {
@@ -2386,7 +2413,7 @@ impl Renderer {
                         scissor.height,
                     );
                     drawn.draw(
-                        self.engine.sheet_pipeline(),
+                        pipeline,
                         &mut render_pass,
                         index,
                         entry.sheet,
@@ -2736,13 +2763,9 @@ impl Renderer {
             .unwrap()
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        self.engine.blur_pipeline().blit_full(
-            &self.engine.device,
-            encoder,
-            &source,
-            target,
-            physical_size,
-        );
+        if let Some(pipeline) = self.engine.blur_pipeline() {
+            pipeline.blit_full(&self.engine.device, encoder, &source, target, physical_size);
+        }
 
         let levels = self.blur_levels(&region.blur, viewport);
         let scratch = self.blur_cache.scratch(
@@ -2751,15 +2774,17 @@ impl Renderer {
             self.engine.format,
             levels,
         );
-        self.engine.blur_pipeline().render(
-            &self.engine.device,
-            encoder,
-            &source,
-            scratch,
-            target,
-            &region.blur,
-            viewport,
-        );
+        if let Some(pipeline) = self.engine.blur_pipeline() {
+            pipeline.render(
+                &self.engine.device,
+                encoder,
+                &source,
+                scratch,
+                target,
+                &region.blur,
+                viewport,
+            );
+        }
 
         if !post_blur_content.is_empty() {
             self.render_post_blur_layers(encoder, target, viewport, post_blur_content, &[], None);
@@ -2827,13 +2852,15 @@ impl Renderer {
                 }
             }
 
-            self.engine.blur_pipeline().blit_full(
-                &self.engine.device,
-                encoder,
-                &source,
-                &destination,
-                physical_size,
-            );
+            if let Some(pipeline) = self.engine.blur_pipeline() {
+                pipeline.blit_full(
+                    &self.engine.device,
+                    encoder,
+                    &source,
+                    &destination,
+                    physical_size,
+                );
+            }
             {
                 let levels = self.blur_levels(&region.blur, viewport);
                 let scratch = self.blur_cache.scratch(
@@ -2842,15 +2869,17 @@ impl Renderer {
                     self.engine.format,
                     levels,
                 );
-                self.engine.blur_pipeline().render(
-                    &self.engine.device,
-                    encoder,
-                    &source,
-                    scratch,
-                    &destination,
-                    &region.blur,
-                    viewport,
-                );
+                if let Some(pipeline) = self.engine.blur_pipeline() {
+                    pipeline.render(
+                        &self.engine.device,
+                        encoder,
+                        &source,
+                        scratch,
+                        &destination,
+                        &region.blur,
+                        viewport,
+                    );
+                }
             }
 
             if let Some(content) = content_for_blur_region(region, post_blur_content, layer_count) {
@@ -2882,13 +2911,15 @@ impl Renderer {
                 .get_scene_copy_texture()
                 .unwrap()
                 .create_view(&wgpu::TextureViewDescriptor::default());
-            self.engine.blur_pipeline().blit_full(
-                &self.engine.device,
-                encoder,
-                &composite,
-                &scene_copy,
-                physical_size,
-            );
+            if let Some(pipeline) = self.engine.blur_pipeline() {
+                pipeline.blit_full(
+                    &self.engine.device,
+                    encoder,
+                    &composite,
+                    &scene_copy,
+                    physical_size,
+                );
+            }
         }
 
         let final_scene = self
@@ -2907,13 +2938,15 @@ impl Renderer {
                 None,
             );
         }
-        self.engine.blur_pipeline().blit_full(
-            &self.engine.device,
-            encoder,
-            &final_scene,
-            target,
-            physical_size,
-        );
+        if let Some(pipeline) = self.engine.blur_pipeline() {
+            pipeline.blit_full(
+                &self.engine.device,
+                encoder,
+                &final_scene,
+                target,
+                physical_size,
+            );
+        }
     }
 
     /// Draw with offscreen blur support, for a frame that cannot be copied from.
@@ -2961,13 +2994,15 @@ impl Renderer {
 
         match regions.as_slice() {
             [] => {
-                self.engine.blur_pipeline().blit_full(
-                    &self.engine.device,
-                    encoder,
-                    &scene_view,
-                    target,
-                    physical_size,
-                );
+                if let Some(pipeline) = self.engine.blur_pipeline() {
+                    pipeline.blit_full(
+                        &self.engine.device,
+                        encoder,
+                        &scene_view,
+                        target,
+                        physical_size,
+                    );
+                }
             }
             // What is drawn over the blur can look at the frame again.
             [region] if !self.groups.reads_frame() => self.render_single_backdrop_blur(
@@ -3151,25 +3186,32 @@ impl Renderer {
             let blurred = match scratch {
                 blur::Scratch::Levels(levels) => {
                     let blurs: Vec<_> = batch.iter().map(|region| &region.blur).collect();
-                    self.engine.blur_pipeline().blur_levels(
-                        &self.engine.device,
-                        encoder,
-                        &source,
-                        &levels,
-                        &blurs,
-                        viewport,
-                    )
+                    self.engine
+                        .blur_pipeline()
+                        .map(|pipeline| {
+                            pipeline.blur_levels(
+                                &self.engine.device,
+                                encoder,
+                                &source,
+                                &levels,
+                                &blurs,
+                                viewport,
+                            )
+                        })
+                        .unwrap_or_default()
                 }
                 full @ blur::Scratch::Full(_) => {
-                    self.engine.blur_pipeline().render(
-                        &self.engine.device,
-                        encoder,
-                        &source,
-                        full,
-                        target,
-                        &batch[0].blur,
-                        viewport,
-                    );
+                    if let Some(pipeline) = self.engine.blur_pipeline() {
+                        pipeline.render(
+                            &self.engine.device,
+                            encoder,
+                            &source,
+                            full,
+                            target,
+                            &batch[0].blur,
+                            viewport,
+                        );
+                    }
                     Vec::new()
                 }
             };
@@ -3266,10 +3308,10 @@ impl Renderer {
             }),
         );
 
-        if let Some(blurred) = blurred {
-            self.engine
-                .blur_pipeline()
-                .composite(&mut render_pass, blurred);
+        if let Some(blurred) = blurred
+            && let Some(pipeline) = self.engine.blur_pipeline()
+        {
+            pipeline.composite(&mut render_pass, blurred);
         }
 
         // Then every target these layers are drawn on is one of ours, which can be sampled.
@@ -3896,14 +3938,16 @@ impl Renderer {
         // Composite the offscreen texture back to the main target with gradient fade
         {
             let offscreen_view = self.gradient_fade.texture_view().unwrap();
-            self.engine.gradient_fade_pipeline().render(
-                &self.engine.device,
-                encoder,
-                offscreen_view,
-                target,
-                &region.fade,
-                viewport,
-            );
+            if let Some(pipeline) = self.engine.gradient_fade_pipeline() {
+                pipeline.render(
+                    &self.engine.device,
+                    encoder,
+                    offscreen_view,
+                    target,
+                    &region.fade,
+                    viewport,
+                );
+            }
         }
     }
 
@@ -4178,15 +4222,17 @@ impl Renderer {
 
             let offscreen_view = self.cached_scale_state.texture_view().unwrap();
             let intermediate = self.cached_scale_state.blur_intermediate_view();
-            self.engine.cached_scale_pipeline().render(
-                &self.engine.device,
-                encoder,
-                offscreen_view,
-                intermediate,
-                target,
-                region,
-                viewport,
-            );
+            if let Some(pipeline) = self.engine.cached_scale_pipeline() {
+                pipeline.render(
+                    &self.engine.device,
+                    encoder,
+                    offscreen_view,
+                    intermediate,
+                    target,
+                    region,
+                    viewport,
+                );
+            }
         }
     }
 
@@ -4201,7 +4247,9 @@ impl Renderer {
         let Some(cached) = &layer.cached else {
             return;
         };
-        let pipeline = self.engine.cached_draw_pipeline();
+        let Some(pipeline) = self.engine.cached_draw_pipeline() else {
+            return;
+        };
         let clip = rounded_clip(layer, viewport.scale_factor());
         let Some(placed) = pipeline.place(&self.engine.device, cached, &clip, viewport) else {
             return;
@@ -4586,7 +4634,20 @@ impl core::Renderer for Renderer {
     }
 
     fn fill_quad(&mut self, mut quad: core::renderer::Quad, background: impl Into<Background>) {
-        let background = background.into();
+        let mut background = background.into();
+        let css = self.css.get().is_some_and(|depth| *depth > 0);
+        // Without its pipeline, a gradient is drawn in the average of its colors.
+        if let Background::Gradient(gradient) = &background {
+            let pipeline = &self.engine.quad_pipeline;
+            let refused = if css {
+                pipeline.css_gradient().is_none()
+            } else {
+                pipeline.gradient().is_none()
+            };
+            if refused {
+                background = Background::Color(average(gradient));
+            }
+        }
         if !matches!(background, Background::Color(color) if color.a == 0.0) {
             self.layers.paint_over_input(quad.bounds);
         }
@@ -4606,7 +4667,6 @@ impl core::Renderer for Renderer {
         } else {
             quad
         };
-        let css = self.css.get().is_some_and(|depth| *depth > 0);
         layer.draw_quad(quad, background, transformation, core::css::Only::new(css));
     }
 
@@ -4626,6 +4686,24 @@ impl core::Renderer for Renderer {
 
     #[cfg(feature = "css")]
     fn fill_panel(&mut self, panel: core::renderer::Panel) {
+        // Without its pipeline, a panel is drawn as a quad with the border of its top side.
+        if self.engine.quad_pipeline.panel().is_none() {
+            let side = panel.sides[0];
+            self.fill_quad(
+                core::renderer::Quad {
+                    bounds: panel.bounds,
+                    border: core::Border {
+                        color: side.color,
+                        width: side.width,
+                        radius: panel.radii[0].width.into(),
+                        ..core::Border::default()
+                    },
+                    ..core::renderer::Quad::default()
+                },
+                panel.color,
+            );
+            return;
+        }
         self.layers.paint_over_input(panel.bounds);
         let scale_factor = self.scale_factor.unwrap_or(1.0);
         // A picture that may be drawn through its matrix lands its boxes then.
@@ -4683,6 +4761,24 @@ impl core::Renderer for Renderer {
     }
 
     fn start_opacity(&mut self, _bounds: Rectangle, opacity: f32) {
+        // Without the pipeline that composites a group, it draws at full opacity: a missing
+        // fade is better than missing content. One too faded to see is cut to nothing.
+        if opacity < 1.0 {
+            let _ = self.engine.cached_draw_pipeline();
+        }
+        let opacity = if self.engine.cached_draw_refused() {
+            let unseen = opacity < 0.5 / 255.0;
+            self.unseen.push(unseen);
+            if unseen {
+                // Every clip inside is cut to this empty one.
+                self.layers
+                    .push_clip(Rectangle::new(Point::ORIGIN, Size::ZERO));
+                self.layers.hold_clip();
+            }
+            1.0
+        } else {
+            opacity
+        };
         match self.groups.start(opacity) {
             graphics::opacity::Start::Pass => {}
             graphics::opacity::Start::Split => self.layers.split_in_place(),
@@ -4695,6 +4791,10 @@ impl core::Renderer for Renderer {
     }
 
     fn end_opacity(&mut self) {
+        if self.engine.cached_draw_refused() && self.unseen.pop() == Some(true) {
+            self.layers.release_clip();
+            self.layers.pop_clip();
+        }
         match self.groups.end() {
             graphics::opacity::End::Pass => {}
             graphics::opacity::End::Split => self.layers.split_in_place(),
@@ -4721,11 +4821,13 @@ impl core::Renderer for Renderer {
 
     #[cfg(feature = "css")]
     fn start_group(&mut self, bounds: Rectangle, group: &core::renderer::Group) {
-        self.groups.start_group(
+        let engine = &self.engine;
+        self.groups.start_group_with(
             &mut self.layers,
             group,
             bounds,
             self.scale_factor.unwrap_or(1.0),
+            || engine.group_pipeline().is_some(),
         );
     }
 
@@ -4739,7 +4841,13 @@ impl core::Renderer for Renderer {
             bounds: bounds * self.layers.transformation(),
             intensity,
         };
-        match self.groups.start_stretch(stretch) {
+        let start = if self.engine.cached_draw_pipeline().is_some() {
+            self.groups.start_stretch(stretch)
+        } else {
+            self.unseen.push(false);
+            self.groups.start(1.0)
+        };
+        match start {
             graphics::opacity::Start::Pass => {}
             graphics::opacity::Start::Split => self.layers.split_in_place(),
             graphics::opacity::Start::Composite => {
@@ -4762,6 +4870,10 @@ impl core::Renderer for Renderer {
         fade_end: f32,
         overflow_margin: f32,
     ) {
+        // Without its pipeline, what fades is drawn plain where it is.
+        if self.engine.gradient_fade_pipeline().is_none() {
+            return;
+        }
         self.groups.fill_picture();
         // A texture has lengths of its own.
         let bounds = if self.cached_draw_state.is_apart() {
@@ -4793,6 +4905,9 @@ impl core::Renderer for Renderer {
     }
 
     fn end_gradient_fade(&mut self) {
+        if self.engine.gradient_fade_pipeline().is_none() {
+            return;
+        }
         // Flush current layer to ensure all gradient fade content is committed
         self.layers.flush();
         let layer_count = self.layers.active_count();
@@ -4807,6 +4922,10 @@ impl core::Renderer for Renderer {
         display_scale: f32,
         blur_radius: f32,
     ) {
+        // Without its pipeline, what scales is drawn plain where it is, at its own size.
+        if self.engine.cached_scale_pipeline().is_none() {
+            return;
+        }
         self.groups.fill_picture();
         // Get the current transformation (e.g. scroll offset) BEFORE flushing
         // so we can transform bounds from content-space to screen-space.
@@ -4859,6 +4978,9 @@ impl core::Renderer for Renderer {
     }
 
     fn end_cached_scale(&mut self) {
+        if self.engine.cached_scale_pipeline().is_none() {
+            return;
+        }
         // Pop the render_scale transformation if one was pushed.
         // Check if the active region has a render_scale != 1.0.
         if self
@@ -4894,6 +5016,10 @@ impl core::Renderer for Renderer {
 
         let target = bounds * transformation;
         let mut take = self.cached_draw_state.take(key, target, apart);
+        // Without its pipeline nothing drawn ahead can be placed: it is drawn live.
+        if self.engine.cached_draw_pipeline().is_none() {
+            take = Take::Live;
+        }
         let area = match take {
             Take::Apart(apart) => bounds * apart,
             Take::Placed | Take::Live => target,
@@ -5460,6 +5586,30 @@ impl renderer::Headless for Renderer {
     fn finish(&mut self) {
         self.finish_offscreen();
     }
+}
+
+/// The average of the colors of a gradient's stops.
+fn average(gradient: &core::Gradient) -> Color {
+    let stops = match gradient {
+        core::Gradient::Linear(linear) => &linear.stops,
+        core::Gradient::Radial(radial) => &radial.stops,
+        core::Gradient::Conic(conic) => &conic.stops,
+    };
+    let (sum, count) = stops
+        .iter()
+        .flatten()
+        .fold(([0.0; 4], 0.0), |(sum, count), stop| {
+            let [r, g, b, a] = stop.color.into_linear();
+            (
+                [sum[0] + r, sum[1] + g, sum[2] + b, sum[3] + a],
+                count + 1.0,
+            )
+        });
+    if count == 0.0 {
+        return Color::TRANSPARENT;
+    }
+    let [r, g, b, a] = sum.map(|part| part / count);
+    Color::from_linear_rgba(r, g, b, a)
 }
 
 #[cfg(test)]

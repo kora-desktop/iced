@@ -499,7 +499,13 @@ where
 
                 for popup_event in event_loop.take_popup_events() {
                     match popup_event {
-                        winit::platform::wayland::PopupEvent::Configure { id, width, height } => {
+                        winit::platform::wayland::PopupEvent::Configure {
+                            id,
+                            width,
+                            height,
+                            x,
+                            y,
+                        } => {
                             // Get raw handles for the popup surface
                             if let Some((surface_ptr, display_ptr)) =
                                 event_loop.popup_raw_handles(id)
@@ -508,6 +514,7 @@ where
                                     winit_popup_id: id.0,
                                     width,
                                     height,
+                                    offset: (x, y),
                                     surface_ptr,
                                     display_ptr,
                                 });
@@ -962,6 +969,7 @@ enum Event<Message: 'static> {
         winit_popup_id: u64,
         width: u32,
         height: u32,
+        offset: (i32, i32),
         surface_ptr: std::ptr::NonNull<std::ffi::c_void>,
         display_ptr: std::ptr::NonNull<std::ffi::c_void>,
     },
@@ -1517,6 +1525,7 @@ async fn run_instance<P>(
                 winit_popup_id,
                 width,
                 height,
+                offset,
                 surface_ptr,
                 display_ptr,
             } => {
@@ -1532,6 +1541,7 @@ async fn run_instance<P>(
                         winit_popup_id,
                         width,
                         height,
+                        offset,
                         popup_surface,
                         comp,
                     );
@@ -1566,6 +1576,9 @@ async fn run_instance<P>(
                     let _ = popup_cursor_position.remove(&iced_id);
                     events.push((iced_id, core::Event::Window(core::window::Event::Closed)));
                 }
+                // A watch on the door looks again: what it follows may have gone.
+                #[cfg(all(feature = "automation", target_os = "linux"))]
+                automation::presented();
             }
             #[cfg(all(
                 unix,
@@ -2414,6 +2427,11 @@ async fn run_instance<P>(
                                         }
                                     }
                                 }
+
+                                // The frame is on screen, with its popups: a
+                                // watch on the door looks whether it moved.
+                                #[cfg(all(feature = "automation", target_os = "linux"))]
+                                automation::presented();
                             }
                             Err(error) => match error {
                                 // The next redraw replaces the compositor.
@@ -3502,6 +3520,9 @@ fn destroy_popups<'a, P, C>(
         let _ = interfaces.remove(&iced_id);
         let _ = popup_manager.remove(popup_id);
         events.push((iced_id, core::Event::Window(core::window::Event::Closed)));
+        // A watch on the door looks again: what it follows may have gone.
+        #[cfg(all(feature = "automation", target_os = "linux"))]
+        automation::presented();
         let _ = control_sender.start_send(Control::DestroyPopup {
             winit_popup_id: popup_id.0,
         });
@@ -3652,6 +3673,9 @@ fn run_action<'a, P, C>(
 
                 if window_manager.remove(id).is_some() {
                     events.push((id, core::Event::Window(core::window::Event::Closed)));
+                    // A watch on the door looks again: what it follows may have gone.
+                    #[cfg(all(feature = "automation", target_os = "linux"))]
+                    automation::presented();
                 }
 
                 if window_manager.is_empty() {
