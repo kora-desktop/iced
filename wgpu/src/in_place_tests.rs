@@ -243,6 +243,8 @@ enum Clip {
     Not,
     Rounded,
     RoundedGroup,
+    /// A group with square corners, which draws directly.
+    Group,
 }
 
 /// Forty boxes a fortieth of a pixel apart, and two whose bottom edges are just under a half
@@ -294,10 +296,10 @@ fn draw_boxes(scale: f32, clip: Clip, photos: bool, keep_groups: bool) -> Vec<u8
         );
         for bounds in boxes() {
             let around = bounds.expand(3.0);
-            if !matches!(clip, Clip::Not) {
+            if matches!(clip, Clip::Rounded | Clip::RoundedGroup) {
                 renderer.start_layer_rounded(around, 2.0.into());
             }
-            if matches!(clip, Clip::RoundedGroup) {
+            if matches!(clip, Clip::RoundedGroup | Clip::Group) {
                 renderer.start_group(
                     around,
                     &Group {
@@ -318,10 +320,10 @@ fn draw_boxes(scale: f32, clip: Clip, photos: bool, keep_groups: bool) -> Vec<u8
                     Color::from_rgb8(INK[0], INK[1], INK[2]),
                 );
             }
-            if matches!(clip, Clip::RoundedGroup) {
+            if matches!(clip, Clip::RoundedGroup | Clip::Group) {
                 renderer.end_group();
             }
-            if !matches!(clip, Clip::Not) {
+            if matches!(clip, Clip::Rounded | Clip::RoundedGroup) {
                 renderer.end_layer();
             }
         }
@@ -349,6 +351,8 @@ fn a_photo_and_a_quad_of_the_same_bounds_share_their_edges() {
             (Clip::Rounded, false),
             (Clip::RoundedGroup, false),
             (Clip::RoundedGroup, true),
+            (Clip::Group, false),
+            (Clip::Group, true),
         ] {
             let quads = draw_boxes(scale, clip, false, keep_groups);
             let photos = draw_boxes(scale, clip, true, keep_groups);
