@@ -409,6 +409,15 @@ pub struct FocusGroup {
     /// Defaults to `false`: Up/Down prefer what is straight above or below, as
     /// in a grid. A conversation, whose messages alternate sides, wants `true`.
     pub vertical_visits_rows: bool,
+
+    /// Whether a move ranks what lies ahead by centres alone: the distance
+    /// ahead plus three times the distance across, and a penalty for anything
+    /// further across than the focused widget is wide (tall, for Left/Right).
+    /// This is the ranking of a web page's spatial navigation, as consoles use.
+    ///
+    /// Defaults to `false`: edges, beam overlap and focus order rank, as in a
+    /// grid. The other fields still filter which widgets are candidates.
+    pub ranks_by_centre: bool,
 }
 
 /// A focusable widget seen during a scan, in tree order.
@@ -801,6 +810,8 @@ fn nearest(
     // Best candidate: (index, in_beam, primary_edge_dist, beam_overlap,
     //                  cross_edge_dist, history_dist, focus_order).
     let mut best: Option<(usize, bool, f32, f32, f32, f32, u32)> = None;
+    // With `ranks_by_centre`: (index, score), lower wins and the first of equals stays.
+    let mut by_centre: Option<(usize, f32)> = None;
 
     for spot in &scan.widgets {
         if spot.index == here.index || !scan.is_reachable(here, spot) || !is_candidate(spot) {
@@ -838,6 +849,15 @@ fn nearest(
 
         // What is beside it is neither above nor below it.
         if visits_rows && shares_band(focused_bounds, bounds) {
+            continue;
+        }
+
+        if group.ranks_by_centre {
+            if let Some(score) = centre_score(focused_bounds, bounds, direction)
+                && by_centre.is_none_or(|(_, best)| score < best)
+            {
+                by_centre = Some((idx, score));
+            }
             continue;
         }
 
@@ -942,7 +962,28 @@ fn nearest(
         }
     }
 
+    if group.ranks_by_centre {
+        return by_centre.map(|(idx, _)| idx);
+    }
+
     best.map(|(idx, ..)| idx)
+}
+
+/// How far `to` is from `from` for a move `direction`, by
+/// [`FocusGroup::ranks_by_centre`]; `None` when its centre is not at least
+/// 8 pixels ahead.
+fn centre_score(from: Rectangle, to: Rectangle, direction: FocusDirection) -> Option<f32> {
+    let (here, there) = (from.center(), to.center());
+    let (dx, dy) = (there.x - here.x, there.y - here.y);
+    let (ahead, across, side) = match direction {
+        FocusDirection::Up => (-dy, dx.abs(), from.width),
+        FocusDirection::Down => (dy, dx.abs(), from.width),
+        FocusDirection::Left => (-dx, dy.abs(), from.height),
+        FocusDirection::Right => (dx, dy.abs(), from.height),
+    };
+    let off_line = if across > side { 1000.0 } else { 0.0 };
+
+    (ahead > 8.0).then_some(ahead + across * 3.0 + off_line)
 }
 
 /// Whether two rectangles sit on the same row: one's vertical centre line
@@ -1075,12 +1116,14 @@ mod tests {
     const ROW_LOCKED: FocusGroup = FocusGroup {
         horizontal_leaves_row: false,
         vertical_visits_rows: false,
+        ranks_by_centre: false,
     };
 
     /// A panel that places its controls at differing heights on purpose.
     const FREE: FocusGroup = FocusGroup {
         horizontal_leaves_row: true,
         vertical_visits_rows: false,
+        ranks_by_centre: false,
     };
 
     fn rect(x: f32, y: f32, width: f32, height: f32) -> Rectangle {
@@ -1222,6 +1265,101 @@ mod tests {
 
         // The same geometry stays put under the default.
         assert_eq!(go(&panel, 0, FocusDirection::Right), None);
+    }
+
+    /// A reply's Copy at the right end of its row, above a composer whose
+    /// text box spans the first row and whose Send sits under Copy.
+    const CHAT: [Rectangle; 3] = [
+        Rectangle {
+            x: 840.0,
+            y: 500.0,
+            width: 40.0,
+            height: 40.0,
+        }, // Copy
+        Rectangle {
+            x: 20.0,
+            y: 600.0,
+            width: 880.0,
+            height: 40.0,
+        }, // text box
+        Rectangle {
+            x: 850.0,
+            y: 660.0,
+            width: 40.0,
+            height: 40.0,
+        }, // Send
+    ];
+
+    const BY_CENTRE: FocusGroup = FocusGroup {
+        ranks_by_centre: true,
+        ..ROW_LOCKED
+    };
+
+    /// The text box is nearer by edges, but Send is in line with Copy: by
+    /// centres it scores 190 against the text box's 2300.
+    #[test]
+    fn a_group_ranking_by_centre_prefers_what_is_in_line() {
+        let down =
+            |group| find_directional_target(&scan(&CHAT, 0, group), FocusDirection::Down, false);
+        assert_eq!(down(ROW_LOCKED), Some(1), "edges rank the text box first");
+        assert_eq!(down(BY_CENTRE), Some(2), "centres rank Send first");
+        // Without Send, the only thing below is the text box, however far across.
+        assert_eq!(
+            find_directional_target(&scan(&CHAT[..2], 0, BY_CENTRE), FocusDirection::Down, false),
+            Some(1)
+        );
+        // Up from either comes back to Copy.
+        let up = |from| {
+            find_directional_target(&scan(&CHAT, from, BY_CENTRE), FocusDirection::Up, false)
+        };
+        assert_eq!(up(2), Some(0), "Send is in line with Copy");
+        assert_eq!(up(1), Some(0));
+    }
+
+    /// What is less than 8 pixels ahead is beside, not ahead.
+    #[test]
+    fn a_group_ranking_by_centre_skips_what_is_barely_ahead() {
+        let row = [
+            rect(0.0, 0.0, 100.0, 40.0),
+            rect(0.0, 46.0, 100.0, 40.0),  // 46 below, ahead
+            rect(120.0, 6.0, 100.0, 40.0), // 6 below, beside
+        ];
+        let down = find_directional_target(&scan(&row, 0, BY_CENTRE), FocusDirection::Down, false);
+        assert_eq!(down, Some(1));
+        let beside = [row[0], row[2]];
+        let short =
+            find_directional_target(&scan(&beside, 0, BY_CENTRE), FocusDirection::Down, false);
+        assert_eq!(short, None);
+    }
+
+    /// Across counts three times: a step 100 ahead and 60 across (280) loses to one 200 ahead
+    /// and 10 across (230), though it wins at any weight under 2.
+    #[test]
+    fn a_group_ranking_by_centre_weighs_across_three_times() {
+        let page = [
+            rect(0.0, 0.0, 200.0, 40.0),
+            rect(140.0, 100.0, 40.0, 40.0), // 100 ahead, 60 across
+            rect(90.0, 200.0, 40.0, 40.0),  // 200 ahead, 10 across
+        ];
+        assert_eq!(
+            find_directional_target(&scan(&page, 0, BY_CENTRE), FocusDirection::Down, false),
+            Some(2)
+        );
+    }
+
+    /// Past the focused widget's width across, a candidate pays 1000: a long
+    /// step straight down beats a short one far to the side.
+    #[test]
+    fn a_group_ranking_by_centre_penalises_what_is_far_across() {
+        let page = [
+            rect(0.0, 0.0, 40.0, 40.0),
+            rect(60.0, 60.0, 40.0, 40.0), // 60 ahead, 60 across: 240 + 1000
+            rect(0.0, 900.0, 40.0, 40.0), // 900 ahead, in line: 900
+        ];
+        assert_eq!(
+            find_directional_target(&scan(&page, 0, BY_CENTRE), FocusDirection::Down, false),
+            Some(2)
+        );
     }
 
     /// The nesting Flutter relies on: a shelf keeps its own rules inside a
