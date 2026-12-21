@@ -1278,6 +1278,7 @@ where
                 label: Some(&self.placeholder),
                 value: value.as_deref().map(AccessibleValue::Text),
                 disabled: self.on_input.is_none(),
+                protected: self.is_secure,
                 ..Accessible::default()
             },
         );
