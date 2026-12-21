@@ -219,7 +219,7 @@ bytemuck = { version = "1.0", features = ["derive"] }
 bytes = "1.6"
 cargo-hot = { version = "0.1", package = "cargo-hot-protocol" }
 cosmic-text = { git = "https://github.com/playtron-os/cosmic-text.git", rev = "de9c0110b04a4ddf605c8d6185797f849469d393", features = ["shape-run-cache", "kern-fast-path"] }
-cryoglyph = { git = "https://github.com/playtron-os/cryoglyph.git", rev = "b906c9aa8b6b85c167ed8229eb4169d29de0c453" }
+cryoglyph = { git = "https://github.com/playtron-os/cryoglyph.git", rev = "710ca2857f90c929831019a027a349ed2da7968c" }
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 glam = "0.25"
 guillotiere = "0.6"
@@ -230,7 +230,7 @@ kamadak-exif = "0.6"
 kurbo = "0.10"
 lilt = "0.8"
 log = "0.4"
-naga = { git = "https://github.com/playtron-os/wgpu.git", rev = "ea00735bb0a8a79cb9ea030a9a306ee8483c2c1e", features = ["serialize", "deserialize"] }
+naga = { git = "https://github.com/playtron-os/wgpu.git", rev = "82968e51ddd2688192d2ee68c9211cfd05119488", features = ["serialize", "deserialize"] }
 lyon = "1.0"
 lyon_path = "1.0"
 mundy = { version = "0.2", default-features = false }
@@ -267,9 +267,9 @@ wasm-bindgen-futures = "0.4"
 wasmtimer = "0.4.2"
 web-sys = "0.3.69"
 web-time = "1.1"
-wgpu = { git = "https://github.com/playtron-os/wgpu.git", rev = "ea00735bb0a8a79cb9ea030a9a306ee8483c2c1e", default-features = false, features = ["std", "wgsl"] }
+wgpu = { git = "https://github.com/playtron-os/wgpu.git", rev = "82968e51ddd2688192d2ee68c9211cfd05119488", default-features = false, features = ["std", "wgsl"] }
 #winit = { path = "../winit", default-features = false, features = ["rwh_06"] }
-winit = { git = "https://github.com/playtron-os/winit.git", rev = "2aaa6a1323754d0a70fd77f76e7f21e589ed4706", default-features = false, features = ["rwh_06"] }
+winit = { git = "https://github.com/playtron-os/winit.git", rev = "3346be6e5b9e5906e581c605b1d364c9472d50c9", default-features = false, features = ["rwh_06"] }
 wl-clipboard-rs = "0.9"
 
 [workspace.lints.rust]
