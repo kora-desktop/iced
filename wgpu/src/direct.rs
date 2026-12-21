@@ -7,6 +7,7 @@ use crate::core::{Point, Rectangle, Size, Transformation, css};
 use crate::graphics::group::{Homography, Picture};
 use crate::graphics::opacity::Region;
 use crate::graphics::{self, Viewport};
+use crate::group;
 use crate::layer::Layer;
 use crate::quad::{Lone, Warp, WarpClip};
 
@@ -135,6 +136,18 @@ impl Renderer {
 
         // Tests that compare composite every group.
         let keeps = self.keeps_groups();
+        let engine = &self.engine;
+        let pool = &mut self.group_pool;
+        let compositor = group::Compositor {
+            device: &engine.device,
+            format: engine.format,
+            engine,
+            pictures,
+            direct: &self.direct,
+            outlines: &self.outlines,
+            glass: &self.glass,
+            viewport,
+        };
         let found = self.groups.direct(
             |range, flat| {
                 layers
@@ -142,6 +155,9 @@ impl Renderer {
                     .is_some_and(|layers| layers.iter().all(|layer| drawable(layer, flat)))
             },
             |range| !keeps && layers.get(range).is_some_and(folds),
+            // Without its pipeline or a texture, a picture is drawn directly: its corners may
+            // show what is under each thing in it, but all of it draws.
+            |at| engine.group_pipeline().is_some() && pool.reserve(compositor, &pictures[at]),
             !keeps,
         );
 
