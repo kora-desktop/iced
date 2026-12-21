@@ -1332,6 +1332,21 @@ mod tests {
         assert_eq!(short, None);
     }
 
+    /// Across counts three times: a step 100 ahead and 60 across (280) loses to one 200 ahead
+    /// and 10 across (230), though it wins at any weight under 2.
+    #[test]
+    fn a_group_ranking_by_centre_weighs_across_three_times() {
+        let page = [
+            rect(0.0, 0.0, 200.0, 40.0),
+            rect(140.0, 100.0, 40.0, 40.0), // 100 ahead, 60 across
+            rect(90.0, 200.0, 40.0, 40.0),  // 200 ahead, 10 across
+        ];
+        assert_eq!(
+            find_directional_target(&scan(&page, 0, BY_CENTRE), FocusDirection::Down, false),
+            Some(2)
+        );
+    }
+
     /// Past the focused widget's width across, a candidate pays 1000: a long
     /// step straight down beats a short one far to the side.
     #[test]
