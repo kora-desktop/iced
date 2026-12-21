@@ -93,9 +93,6 @@ impl Shelves {
 
 pub type Batch = Vec<Item>;
 
-/// The steps a pixel has where the rasterizer puts corners.
-const SUBPIXELS: f32 = 256.0;
-
 #[derive(Debug)]
 pub enum Item {
     Group {
@@ -144,7 +141,6 @@ impl Storage {
         staged: &mut Staged,
         cache: &mesh::Cache,
         new_transformation: Transformation,
-        grid: [f32; 2],
     ) {
         match self.uploads.entry(cache.id()) {
             hash_map::Entry::Occupied(entry) => {
@@ -155,12 +151,7 @@ impl Storage {
                         || upload.transformation != new_transformation)
                 {
                     upload.layer.draws.clear();
-                    staged.stage(
-                        &mut upload.layer.draws,
-                        cache.batch(),
-                        new_transformation,
-                        grid,
-                    );
+                    staged.stage(&mut upload.layer.draws, cache.batch(), new_transformation);
                     upload
                         .layer
                         .upload(device, encoder, belt, solid, gradient, staged);
@@ -173,7 +164,7 @@ impl Storage {
             hash_map::Entry::Vacant(entry) => {
                 let mut layer = Layer::new(device, solid, gradient);
 
-                staged.stage(&mut layer.draws, cache.batch(), new_transformation, grid);
+                staged.stage(&mut layer.draws, cache.batch(), new_transformation);
                 layer.upload(device, encoder, belt, solid, gradient, staged);
 
                 let _ = entry.insert(Upload {
@@ -276,17 +267,12 @@ impl State {
         target_size: Size<u32>,
     ) {
         self.frame = target_size;
-        let (projection, page) = if let Some((state, pipeline)) =
-            self.msaa.as_mut().zip(pipeline.msaa.as_ref())
-        {
-            let projection = state.prepare(device, encoder, belt, pipeline, target_size);
-            (projection, pipeline.size())
-        } else {
-            let projection = Transformation::orthographic(target_size.width, target_size.height);
-            (projection, target_size)
-        };
-        let projection = projection * scale;
-        let grid = [page.width, page.height].map(|pixels| pixels as f32 / 2.0 * SUBPIXELS);
+        let projection =
+            if let Some((state, pipeline)) = self.msaa.as_mut().zip(pipeline.msaa.as_ref()) {
+                state.prepare(device, encoder, belt, pipeline, target_size) * scale
+            } else {
+                Transformation::orthographic(target_size.width, target_size.height) * scale
+            };
 
         let _ = self
             .starts
@@ -304,7 +290,7 @@ impl State {
 
                     self.groups.push(fresh.draws.len());
                     self.staged
-                        .stage(&mut fresh.draws, meshes, projection * *transformation, grid);
+                        .stage(&mut fresh.draws, meshes, projection * *transformation);
                 }
                 Item::Cached {
                     transformation,
@@ -319,7 +305,6 @@ impl State {
                         &mut self.cached,
                         cache,
                         projection * *transformation,
-                        grid,
                     );
                 }
             }
@@ -434,8 +419,9 @@ impl State {
 
     /// Draws, in one MSAA pass ahead of the frame, every batch that overlaps no
     /// batch before it, and the others on a few more pages of that size: side by
-    /// side if the frame `moves` them, else each in its place. Edges may round
-    /// differently once moved, so a frame that may be drawn in part moves nothing.
+    /// side if the frame `moves` them, else each in its place. A batch moves only
+    /// within its band (see [`band`]), where its edges round as in place; a frame
+    /// that may be drawn in part moves nothing.
     /// `render_in_pass` then composites each one inside the frame's pass, where
     /// `render` would end that pass for a full-target MSAA pass and blit per batch.
     ///
@@ -514,30 +500,47 @@ impl State {
         if moves {
             covered.sort_by_key(|(.., extent)| std::cmp::Reverse(extent.height));
         }
-        let mut shelves = Shelves::new(frame, 0, MAX_EXTRA);
-        let mut in_place: [Vec<Rectangle<u32>>; MAX_EXTRA] = Default::default();
+        // Each band keeps its own shelves, on every page.
+        let mut bands: FxHashMap<(u32, u32), Shelves> = FxHashMap::default();
+        let mut pages: [Vec<Rectangle<u32>>; MAX_EXTRA] = Default::default();
         let mut plans = vec![plan];
         for (start, batch, bounds, extent) in covered {
-            let place = if moves {
-                shelves.place(Size::new(extent.width, extent.height))
-            } else {
-                in_place
-                    .iter_mut()
-                    .enumerate()
-                    .find(|(_, taken)| !taken.iter().any(|other| overlaps(other, &extent)))
-                    .map(|(page, taken)| {
-                        taken.push(extent);
-                        (page, Point::new(extent.x, extent.y))
-                    })
-            };
+            let moved = moves
+                .then(|| self.hull(start, batch, screen_transformation, size))
+                .flatten()
+                .and_then(|hull| Some((hull, band(&hull, frame)?)))
+                .and_then(|(hull, band)| {
+                    let shelves = bands.entry((band.x, band.y)).or_insert_with(|| {
+                        Shelves::new(Size::new(band.width, band.height), 0, MAX_EXTRA)
+                    });
+
+                    std::iter::from_fn(|| shelves.place(Size::new(hull.width, hull.height)))
+                        .find_map(|(page, at)| {
+                            let to = Rectangle {
+                                x: extent.x + band.x + at.x - hull.x,
+                                y: extent.y + band.y + at.y - hull.y,
+                                ..extent
+                            };
+
+                            (!pages[page].iter().any(|other| overlaps(other, &to)))
+                                .then_some((page, to))
+                        })
+                });
+            let place = moved.or_else(|| {
+                pages
+                    .iter()
+                    .position(|taken| !taken.iter().any(|other| overlaps(other, &extent)))
+                    .map(|page| (page, extent))
+            });
             // What finds no room is drawn where it comes.
-            let Some((page, at)) = place else {
+            let Some((page, to)) = place else {
                 continue;
             };
+            pages[page].push(to);
             let drawn = Drawn {
                 page: msaa::Page::Extra(page),
                 extent,
-                by: (at.x as i32 - extent.x as i32, at.y as i32 - extent.y as i32),
+                by: (to.x as i32 - extent.x as i32, to.y as i32 - extent.y as i32),
             };
             let _ = self.drawn.insert(batch.as_ptr() as usize, Some(drawn));
             #[cfg(test)]
@@ -772,6 +775,46 @@ impl State {
             .reduce(|a, b| union(&a, &b))
     }
 
+    /// The pixels around every corner of a batch, wherever they land, or `None` when some
+    /// land left of or above the page.
+    fn hull(
+        &self,
+        start: usize,
+        batch: &Batch,
+        screen_transformation: Transformation,
+        size: Size<u32>,
+    ) -> Option<Rectangle<u32>> {
+        let [left, top, right, bottom] = self
+            .items(start, batch, screen_transformation)
+            .flat_map(|(prepared, ..)| prepared.draws.iter().filter_map(|draw| draw.reach))
+            .reduce(|a, b| {
+                [
+                    a[0].min(b[0]),
+                    a[1].min(b[1]),
+                    a[2].max(b[2]),
+                    a[3].max(b[3]),
+                ]
+            })?;
+        // As `on_pixels` counts them, unclamped.
+        let along = |from: f32, to: f32, length: u32| {
+            let pixels = |at: f32| (at + 1.0) / 2.0 * length as f32;
+            let first = pixels(from).floor() - 1.0;
+            let last = pixels(to).ceil() + 1.0;
+
+            (first >= 0.0 && last <= u32::MAX as f32 && last > first)
+                .then(|| (first as u32, (last - first) as u32))
+        };
+        let (x, width) = along(left, right, size.width)?;
+        let (y, height) = along(-bottom, -top, size.height)?;
+
+        Some(Rectangle {
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+
     pub fn trim(&mut self) {
         self.storage.trim();
 
@@ -844,6 +887,28 @@ fn on_pixels([left, top, right, bottom]: [f32; 4], size: Size<u32>) -> Option<Re
     };
     let (x, width) = along(left, right, size.width)?;
     let (y, height) = along(-bottom, -top, size.height)?;
+
+    Some(Rectangle {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
+/// The band of `frame` that `hull` can move in, if any: the pixels from a power of two to the
+/// next one on each axis. The device places a corner at `scale * x + offset` in floating point,
+/// and a move only changes the offset by whole pixels; inside a band the sum keeps its exponent,
+/// so it moves exactly and every edge rounds to the same samples as in place.
+fn band(hull: &Rectangle<u32>, frame: Size<u32>) -> Option<Rectangle<u32>> {
+    let along = |from: u32, length: u32, end: u32| {
+        let first = 1_u32 << from.checked_ilog2()?;
+        let last = first.saturating_mul(2).min(end);
+
+        (from + length <= last).then_some((first, last - first))
+    };
+    let (x, width) = along(hull.x, hull.width, frame.width)?;
+    let (y, height) = along(hull.y, hull.height, frame.height)?;
 
     Some(Rectangle {
         x,
@@ -969,13 +1034,7 @@ impl Staged {
     }
 
     /// Adds `meshes`, and where each one goes to `draws`.
-    fn stage(
-        &mut self,
-        draws: &mut Vec<Draw>,
-        meshes: &[Mesh],
-        transformation: Transformation,
-        grid: [f32; 2],
-    ) {
+    fn stage(&mut self, draws: &mut Vec<Draw>, meshes: &[Mesh], transformation: Transformation) {
         for mesh in meshes {
             let clip_bounds = mesh.clip_bounds() * transformation;
             let snap_distance = clip_bounds
@@ -1016,7 +1075,7 @@ impl Staged {
             };
 
             // Most meshes of a canvas are placed alike.
-            let transform = Uniforms::new(transform, grid);
+            let transform = Uniforms::new(transform);
             if uniforms
                 .last()
                 .is_none_or(|last| last.transform != transform.transform)
@@ -1250,19 +1309,16 @@ fn multisample_state(antialiasing: Option<Antialiasing>) -> wgpu::MultisampleSta
 #[repr(C)]
 pub struct Uniforms {
     transform: [f32; 16],
-    /// How many steps of the rasterizer's grid half of the page has.
-    grid: [f32; 2],
     /// Uniform values must be 256-aligned;
     /// see: [`wgpu::Limits`] `min_uniform_buffer_offset_alignment`.
-    _padding: [f32; 46],
+    _padding: [f32; 48],
 }
 
 impl Uniforms {
-    pub fn new(transform: Transformation, grid: [f32; 2]) -> Self {
+    pub fn new(transform: Transformation) -> Self {
         Self {
             transform: transform.into(),
-            grid,
-            _padding: [0.0; 46],
+            _padding: [0.0; 48],
         }
     }
 
@@ -1582,6 +1638,32 @@ mod gradient {
 #[cfg(test)]
 mod shelf_tests {
     use super::*;
+
+    #[test]
+    fn a_band_runs_from_a_power_of_two_to_the_next() {
+        let frame = Size::new(2560, 1600);
+        let hull = |x, y, width, height| Rectangle {
+            x,
+            y,
+            width,
+            height,
+        };
+
+        assert_eq!(
+            band(&hull(1100, 300, 200, 100), frame),
+            Some(hull(1024, 256, 1024, 256))
+        );
+        // The last band ends with the frame.
+        assert_eq!(
+            band(&hull(2100, 1100, 100, 100), frame),
+            Some(hull(2048, 1024, 512, 576))
+        );
+        // Across a power of two, or from the edge, nothing may move.
+        assert_eq!(band(&hull(1000, 300, 100, 100), frame), None);
+        assert_eq!(band(&hull(1100, 200, 100, 100), frame), None);
+        assert_eq!(band(&hull(0, 300, 100, 100), frame), None);
+        assert_eq!(band(&hull(2500, 1100, 100, 100), frame), None);
+    }
 
     #[test]
     fn nothing_on_a_page_overlaps() {

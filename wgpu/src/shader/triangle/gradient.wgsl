@@ -25,7 +25,7 @@ struct GradientVertexOutput {
 fn gradient_vs_main(input: GradientVertexInput) -> GradientVertexOutput {
     var output: GradientVertexOutput;
 
-    output.position = place(input.v_pos);
+    output.position = globals.transform * vec4<f32>(input.v_pos, 0.0, 1.0);
     output.raw_position = input.v_pos;
     output.colors_1 = input.colors_1;
     output.colors_2 = input.colors_2;
