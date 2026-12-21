@@ -573,4 +573,58 @@ mod css {
         assert_eq!(pixel(&refused, 20, 10), [0, 0, 255]);
         assert_eq!(pixel(&refused, 10, 10), [255, 0, 0]);
     }
+
+    /// Blurred shapes that cannot share a texture are blurred one by one, and look the same.
+    #[test]
+    #[ignore = "draws on a GPU"]
+    fn blurred_shapes_draw_apart_when_the_sheet_pipeline_is_refused() {
+        use crate::graphics::color;
+        use crate::graphics::mesh::SolidVertex2D;
+
+        let wedges = |renderer: &mut Renderer| {
+            quad(
+                renderer,
+                screen(),
+                Color::from_rgb(0.1, 0.1, 0.12),
+                Shadow::default(),
+            );
+            for index in 0..4 {
+                let bounds = Rectangle::new(
+                    Point::new(2.0 + index as f32 * 9.0, 4.0),
+                    Size::new(12.0, 12.0),
+                );
+                let group = Group {
+                    filters: vec![Filter::Blur(1.0)],
+                    ..Group::default()
+                };
+                renderer.with_group(bounds, &group, |renderer| {
+                    let vertex = |x: f32, y: f32| SolidVertex2D {
+                        position: [bounds.x + x * bounds.width, bounds.y + y * bounds.height],
+                        color: color::pack(Color::from_rgb(0.9, 0.3, 0.2)),
+                    };
+                    renderer.draw_mesh(Mesh::Solid {
+                        buffers: Indexed {
+                            vertices: vec![vertex(0.1, 0.9), vertex(0.5, 0.05), vertex(0.95, 0.7)],
+                            indices: vec![0, 1, 2],
+                        },
+                        transformation: Transformation::IDENTITY,
+                        clip_bounds: Rectangle::INFINITE,
+                    });
+                });
+            }
+        };
+
+        let (refused, errors) = draw_css(Some("sheet pipeline"), wedges);
+        let (drawn, _) = draw_css(None, wedges);
+
+        assert_eq!(errors, 0);
+        let apart = refused
+            .iter()
+            .zip(&drawn)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(apart <= 1, "{apart} apart");
+        assert_ne!(pixel(&refused, 8, 12), [26, 26, 31]);
+    }
 }

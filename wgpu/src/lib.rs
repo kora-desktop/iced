@@ -2412,12 +2412,7 @@ impl Renderer {
                         scissor.width,
                         scissor.height,
                     );
-                    drawn.draw(
-                        pipeline,
-                        &mut render_pass,
-                        index,
-                        entry.sheet,
-                    );
+                    drawn.draw(pipeline, &mut render_pass, index, entry.sheet);
                 }
             }
 
