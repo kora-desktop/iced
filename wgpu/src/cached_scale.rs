@@ -496,6 +496,12 @@ impl State {
         }
     }
 
+    /// How many effects it recorded this frame.
+    #[cfg(feature = "css")]
+    pub(crate) fn recorded(&self) -> usize {
+        self.completed_regions.len()
+    }
+
     /// Whether this state is holding on to any layer indices.
     ///
     /// Layer merging renumbers layers, so anything recorded as an index range
