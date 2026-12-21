@@ -1334,14 +1334,16 @@ where
             state::<Renderer>(tree).touch.hide();
         }
 
-        // Called after each edit.
+        // Called after each edit. What is laid out may be logged, so a password's dots are.
+        let is_secure = self.is_secure;
         let update_cache = |state: &mut State<Renderer::Paragraph>, value: &Value| {
             state.edited = Some((value.clone(), true));
+            let secure_value = is_secure.then(|| value.secure());
             replace_paragraph(
                 renderer,
                 state,
                 layout,
-                value,
+                secure_value.as_ref().unwrap_or(value),
                 self.font,
                 self.size,
                 self.letter_spacing,
