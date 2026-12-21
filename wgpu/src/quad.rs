@@ -929,10 +929,6 @@ impl Batch {
         }
         for gradient in &mut self.gradients {
             gradient.gradient.shift([pixels.x, pixels.y], pixel);
-            // WebGL's shader has no room for where it starts.
-            if cfg!(target_arch = "wasm32") {
-                *gradient = gradient.settled();
-            }
         }
         for (panel, _) in self.panels.get_mut().into_iter().flatten() {
             *panel = *panel * Transformation::translate(by.x, by.y);
@@ -1090,6 +1086,12 @@ impl Batch {
                     .flatten()
                     .map(|(panel, _)| panel.bounds.expand(1.0)),
             )
+    }
+
+    /// Its gradients.
+    #[cfg(feature = "css")]
+    pub fn gradients(&self) -> &[Gradient] {
+        &self.gradients
     }
 
     pub fn is_empty(&self) -> bool {

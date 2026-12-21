@@ -349,6 +349,18 @@ impl Packed {
         core::css::ENABLED && self.gradient_type > 3
     }
 
+    /// Whether it hides all of what is below it.
+    pub fn is_opaque(&self) -> bool {
+        let tiled = self.gradient_type & (1 << 7) != 0;
+        let offsets = self.offsets.iter().flat_map(|pair| [pair >> 16, *pair]);
+
+        !tiled
+            && self.colors.iter().zip(offsets).all(|(color, offset)| {
+                let used = f16::from_bits(offset as u16).to_f32() <= 1.0;
+                !used || f16::from_bits(color[1] as u16).to_f32() >= 1.0
+            })
+    }
+
     /// Notes how many times its tile repeats (see [`copies`]), for the shader
     /// to decide whether browsers would stretch one picture of it.
     pub fn repeats(&mut self, copies: f32) {

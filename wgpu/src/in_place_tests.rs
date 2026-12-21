@@ -24,8 +24,12 @@ enum Card {
     Tight,
     /// A photo across its top, and text over it in its top left corner.
     Crowded,
-    /// A gradient band clear of its corners.
+    /// A gradient band clear of its corners, on whole pixels.
     Shaded,
+    /// The same band, with edges between two pixels.
+    ShadedSoft,
+    /// The same band, across the top, where the corners cut it.
+    ShadedTop,
 }
 
 impl Card {
@@ -36,7 +40,7 @@ impl Card {
         match self {
             Card::Tight => 2,
             Card::Padded => 1,
-            Card::Crowded | Card::Shaded => 0,
+            Card::Crowded | Card::Shaded | Card::ShadedSoft | Card::ShadedTop => 0,
         }
     }
 }
@@ -136,10 +140,16 @@ fn cards(
                 renderer.draw_image(image::Image::new(photo.clone()), strip, inner);
                 text(renderer, "Over", Point::new(at.x, at.y), inner);
             }
-            Card::Shaded => {
+            Card::Shaded | Card::ShadedSoft | Card::ShadedTop => {
+                let down = if matches!(card, Card::ShadedTop) {
+                    0.0
+                } else {
+                    8.0
+                };
                 renderer.fill_quad(
                     Quad {
-                        bounds: strip + Vector::new(0.0, 8.0),
+                        bounds: strip + Vector::new(0.0, down),
+                        snap: !matches!(card, Card::ShadedSoft),
                         ..Quad::default()
                     },
                     Background::Gradient(
@@ -266,6 +276,18 @@ fn text_a_corner_cuts_is_cut_in_place_and_looks_the_same() {
 #[ignore = "draws on a GPU"]
 fn a_gradient_drawn_in_place_looks_the_same() {
     assert!(same_both_ways(Card::Shaded).iter().all(|left| *left == 0));
+}
+
+/// A gradient that covers some pixels in part stays on its picture.
+#[test]
+#[ignore = "draws on a GPU"]
+fn a_gradient_with_soft_edges_keeps_its_group() {
+    assert!(same_both_ways(Card::ShadedSoft).contains(&6));
+    assert!(
+        same_both_ways(Card::ShadedTop)
+            .iter()
+            .all(|left| *left == 6)
+    );
 }
 
 #[test]

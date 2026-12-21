@@ -240,6 +240,26 @@ fn place(
         return None;
     }
 
+    // A picture rounds a pixel that a gradient covers in part before it meets what is below, and
+    // the noise makes that show all along an edge.
+    let gradients = layer.quads.gradients().iter();
+    for gradient in gradients.chain(layer.overlay_quads.gradients()) {
+        let gradient = gradient.settled();
+        let area = Rectangle::new(
+            Point::from(gradient.quad.position),
+            crate::core::Size::from(gradient.quad.size),
+        ) * scale_factor;
+        let cut = |clip: &Clip| clip.cuts(area).contains(&true);
+        // WebGL's shader has no room for where the picture starts.
+        if cfg!(target_arch = "wasm32")
+            || !gradient.fills_whole_pixels(scale_factor)
+            || cut(clip)
+            || own.as_ref().is_some_and(cut)
+        {
+            return None;
+        }
+    }
+
     let mut images = Vec::new();
     for (index, image) in layer.images.iter().enumerate() {
         let Some(shown) = image.visible_bounds() else {
