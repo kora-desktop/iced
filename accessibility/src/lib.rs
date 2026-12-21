@@ -994,7 +994,11 @@ impl Operation for TreeBuilder {
         }
 
         let node_id = self.alloc_id(id);
-        let mut node = Node::new(convert_role(accessible.role));
+        let role = match accessible.role {
+            IcedRole::TextInput if accessible.protected => Role::PasswordInput,
+            role => convert_role(role),
+        };
+        let mut node = Node::new(role);
 
         node.set_bounds(to_accesskit_rect(adjusted));
 
@@ -2314,6 +2318,27 @@ mod tests {
             node.supports_action(accesskit::Action::Decrement),
             "Slider with step should support Decrement"
         );
+    }
+
+    #[test]
+    fn a_protected_text_input_is_a_password_field() {
+        let mut builder = TreeBuilder::new("Test Window");
+
+        for protected in [true, false] {
+            builder.accessible(
+                None,
+                UNIT,
+                &Accessible {
+                    role: IcedRole::TextInput,
+                    protected,
+                    ..Accessible::default()
+                },
+            );
+        }
+
+        let tree = builder.build();
+        assert_eq!(tree.update.nodes[1].1.role(), Role::PasswordInput);
+        assert_eq!(tree.update.nodes[2].1.role(), Role::TextInput);
     }
 
     #[test]
