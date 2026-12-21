@@ -9,6 +9,7 @@
 //! drawn offscreen, because the blur reads the finished frame. Its contents
 //! are scaled one by one instead, and a stretch is dropped. Both renderers
 //! decide this here, so they draw the same picture.
+use crate::core::border::Radius;
 use crate::core::css;
 use crate::core::renderer::{Filter, Group};
 use crate::core::{Matrix, Rectangle, Transformation};
@@ -301,6 +302,19 @@ impl Groups {
         bounds: Rectangle,
         scale_factor: f32,
     ) {
+        self.start_group_with(layers, group, bounds, scale_factor, || true);
+    }
+
+    /// Starts a group as [`start_group`](Self::start_group) does. `composites` is asked only
+    /// when the group needs a picture; without one it draws in place, without its effects.
+    pub fn start_group_with<T: layer::Layer>(
+        &mut self,
+        layers: &mut layer::Stack<T>,
+        group: &Group,
+        bounds: Rectangle,
+        scale_factor: f32,
+        composites: impl FnOnce() -> bool,
+    ) {
         let at = Place {
             in_picture: self.in_picture(),
             ..layers.place(scale_factor)
@@ -310,7 +324,14 @@ impl Groups {
             return;
         };
 
-        match group::place(group, bounds, at, &mut pictures.budget) {
+        let placement = match group::place(group, bounds, at, &mut pictures.budget) {
+            Placement::Picture(picture, _) if !composites() => {
+                pictures.budget.close(&picture);
+                group::without_picture(group, bounds)
+            }
+            placement => placement,
+        };
+        match placement {
             Placement::Direct(transformation) => {
                 layers.push_transformation(transformation);
                 self.open.push(Open::Moved);
@@ -526,11 +547,14 @@ impl Groups {
     /// blend, mask or tile), or one that only fades when `folds` says its
     /// layers draw one thing, whose opacity then multiplies that draw as a
     /// browser folds it; and only with every group inside it drawn directly
-    /// too.
+    /// too. A plain picture in rounded corners that draws more than one thing
+    /// composites, unless `composites` says the renderer cannot composite that
+    /// picture now.
     pub fn direct(
         &self,
         drawable: impl Fn(std::ops::Range<usize>, bool) -> bool,
         folds: impl Fn(std::ops::Range<usize>) -> bool,
+        mut composites: impl FnMut(usize) -> bool,
         cuts_glass: bool,
     ) -> Vec<Option<Direct>> {
         let pictures = self.pictures();
@@ -543,9 +567,16 @@ impl Groups {
         let eligible: Vec<bool> = regions
             .iter()
             .map(|region| {
-                region.picture().is_some_and(|picture| {
-                    let picture = &pictures[picture];
-                    picture.plain() || (picture.fades_only() && folds(region.start..region.end))
+                region.picture().is_some_and(|at| {
+                    let picture = &pictures[at];
+                    let one = || folds(region.start..region.end);
+                    // Drawn directly, each thing in it is cut at the rounded corners on its
+                    // own, so what is under one shows at the edge of the next.
+                    let rounded = picture
+                        .clip_radius
+                        .is_some_and(|radius| radius != Radius::default());
+                    (picture.plain() && (!rounded || one() || !composites(at)))
+                        || (picture.fades_only() && one())
                 })
             })
             .collect();
@@ -907,19 +938,27 @@ mod tests {
     /// The least a stack of layers needs to place groups.
     #[cfg(feature = "css")]
     #[derive(Debug)]
-    struct Plain(Rectangle);
+    struct Plain(Rectangle, Option<Radius>);
 
     #[cfg(feature = "css")]
     impl Default for Plain {
         fn default() -> Self {
-            Self(Rectangle::INFINITE)
+            Self(Rectangle::INFINITE, None)
         }
     }
 
     #[cfg(feature = "css")]
     impl layer::Layer for Plain {
         fn with_bounds(bounds: Rectangle) -> Self {
-            Self(bounds)
+            Self(bounds, None)
+        }
+
+        fn set_clip_radius(&mut self, radius: Radius) {
+            self.1 = Some(radius);
+        }
+
+        fn clip_radius(&self) -> Option<Radius> {
+            self.1
         }
 
         fn bounds(&self) -> Rectangle {
@@ -971,22 +1010,73 @@ mod tests {
     #[test]
     fn a_faded_group_of_one_draw_is_drawn_through_its_matrix_faded() {
         let groups = turned_and_faded(1.0, 0.5);
-        let direct = groups.direct(|_, _| true, |_| true, true);
+        let direct = groups.direct(|_, _| true, |_| true, |_| true, true);
         let opacities: Vec<f32> = direct.iter().flatten().map(|d| d.opacity).collect();
         assert_eq!(opacities, [0.5, 1.0]);
 
         let groups = turned_and_faded(0.5, 0.4);
-        let direct = groups.direct(|_, _| true, |_| true, true);
+        let direct = groups.direct(|_, _| true, |_| true, |_| true, true);
         let mut opacities: Vec<f32> = direct.iter().flatten().map(|d| d.opacity).collect();
         opacities.sort_by(f32::total_cmp);
         assert_eq!(opacities, [0.2, 0.5]);
+    }
+
+    /// An isolated group in a box with rounded corners.
+    #[cfg(feature = "css")]
+    fn isolated_in_rounded_corners() -> Groups {
+        use crate::core::Size;
+
+        let frame = Rectangle::with_size(Size::new(200.0, 200.0));
+        let bounds = Rectangle::new([40.0, 40.0].into(), Size::new(80.0, 40.0));
+        let mut layers = layer::Stack::<Plain>::new();
+        layers.reset(frame);
+        layers.push_clip_rounded(bounds, Radius::from(16.0));
+        let mut groups = Groups::new();
+        let group = Group {
+            isolated: true,
+            ..Group::default()
+        };
+        groups.start_group(&mut layers, &group, bounds, 1.0);
+        let _ = groups.end_group(&mut layers);
+        layers.pop_clip();
+        groups
+    }
+
+    #[cfg(feature = "css")]
+    #[test]
+    fn a_group_of_more_draws_in_rounded_corners_is_cut_once_as_a_picture() {
+        let groups = isolated_in_rounded_corners();
+        assert_eq!(groups.pictures().len(), 1);
+        let direct = groups.direct(|_, _| true, |_| false, |_| true, true);
+        assert!(direct.iter().all(Option::is_none));
+
+        let direct = groups.direct(|_, _| true, |_| true, |_| true, true);
+        assert!(direct.iter().all(Option::is_some));
+    }
+
+    #[cfg(feature = "css")]
+    #[test]
+    fn a_group_in_rounded_corners_is_drawn_directly_when_it_cannot_be_composited() {
+        let groups = isolated_in_rounded_corners();
+        let mut asked = Vec::new();
+        let direct = groups.direct(
+            |_, _| true,
+            |_| false,
+            |at| {
+                asked.push(at);
+                false
+            },
+            true,
+        );
+        assert_eq!(asked, [0]);
+        assert!(direct.iter().all(Option::is_some));
     }
 
     #[cfg(feature = "css")]
     #[test]
     fn a_faded_group_of_more_draws_is_composited() {
         let groups = turned_and_faded(1.0, 0.5);
-        let direct = groups.direct(|_, _| true, |_| false, true);
+        let direct = groups.direct(|_, _| true, |_| false, |_| true, true);
         assert!(direct.iter().all(Option::is_none));
     }
 

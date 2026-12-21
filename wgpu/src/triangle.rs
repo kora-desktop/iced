@@ -1164,9 +1164,12 @@ impl Prepared<'_> {
         let mut bound: Option<(bool, u32)> = None;
 
         for (mesh, draw) in meshes.iter().zip(self.draws) {
+            // Without its pipeline a gradient mesh is left out.
+            let refused = matches!(mesh, Mesh::Gradient { .. }) && gradient.pipeline().is_none();
             let Some(clip_bounds) = bounds
                 .intersection(&(mesh.clip_bounds() * transformation))
                 .and_then(Rectangle::snap)
+                .filter(|_| !refused)
                 .and_then(|clip| match moved {
                     Some((extent, by)) => {
                         let clip = intersection(&clip, &extent)?;
@@ -1198,8 +1201,8 @@ impl Prepared<'_> {
                 if is_solid {
                     render_pass.set_pipeline(&solid.pipeline);
                     render_pass.set_vertex_buffer(0, layer.solid.vertices.slice(..));
-                } else {
-                    render_pass.set_pipeline(gradient.pipeline());
+                } else if let Some(pipeline) = gradient.pipeline() {
+                    render_pass.set_pipeline(pipeline);
                     render_pass.set_vertex_buffer(0, layer.gradient.vertices.slice(..));
                 }
             }
@@ -1419,7 +1422,7 @@ mod gradient {
     #[derive(Debug, Clone)]
     pub struct Pipeline {
         /// Built when a gradient mesh is first drawn, since its shader is slow to compile.
-        pipeline: Arc<OnceLock<wgpu::RenderPipeline>>,
+        pipeline: Arc<OnceLock<Option<wgpu::RenderPipeline>>>,
         pub constants_layout: wgpu::BindGroupLayout,
         layout: wgpu::PipelineLayout,
         device: wgpu::Device,
@@ -1507,14 +1510,18 @@ mod gradient {
             }
         }
 
-        pub fn pipeline(&self) -> &wgpu::RenderPipeline {
+        pub fn pipeline(&self) -> Option<&wgpu::RenderPipeline> {
             crate::pipeline_cache::used(crate::pipeline_cache::TRIANGLE_GRADIENT);
-            self.pipeline.get_or_init(|| {
-                let pipeline =
-                    crate::debug::trace::with("triangle gradient pipeline", || self.build());
-                crate::pipeline_cache::built(&self.device);
-                pipeline
-            })
+            self.pipeline
+                .get_or_init(|| {
+                    let name = "triangle gradient pipeline";
+                    let pipeline = crate::debug::trace::with(name, || {
+                        crate::engine::refusable(&self.device, name, || self.build())
+                    });
+                    crate::pipeline_cache::built(&self.device);
+                    pipeline
+                })
+                .as_ref()
         }
 
         fn build(&self) -> wgpu::RenderPipeline {

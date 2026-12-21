@@ -188,6 +188,10 @@ impl Filters<'_, '_> {
         steps: &[Step],
         content: Option<Rectangle>,
     ) -> Target {
+        // Without its pipeline a filter leaves the picture as it is.
+        if self.compositor.engine.filter_pipeline().is_none() {
+            return source;
+        }
         let scale = self.compositor.viewport.scale_factor();
 
         for step in steps {
@@ -309,8 +313,10 @@ impl Filters<'_, '_> {
         mut uniforms: Uniforms,
     ) -> Target {
         let device = self.compositor.device;
-        let pipeline = self.compositor.engine.filter_pipeline();
         let target = self.pool.acquire(self.compositor, size, false, true);
+        let Some(pipeline) = self.compositor.engine.filter_pipeline() else {
+            return target;
+        };
 
         uniforms.edge[0] = f32::from(u8::from(self.repeats));
         uniforms.source[0] = source_size.width as f32;
