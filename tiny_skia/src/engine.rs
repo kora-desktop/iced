@@ -770,8 +770,8 @@ impl Engine {
             } => {
                 // Whole device pixels and a device-sized radius on the widget's
                 // bounds, as the wgpu image pipeline draws it.
-                let physical_bounds = (*local_clip_bounds * _transformation).round();
-                let drawn = (*bounds * _transformation).round();
+                let physical_bounds = on_pixels(*local_clip_bounds * _transformation);
+                let drawn = on_pixels(*bounds * _transformation);
 
                 let Some(clip_bounds) = _layer
                     .visible()
@@ -958,20 +958,28 @@ pub(crate) fn whole_pixels(bounds: Rectangle) -> Rectangle {
 /// `bounds` with each edge moved to the nearest device pixel, as the wgpu quad
 /// shader snaps a [`Quad`] that asks for it.
 fn snap(bounds: Rectangle, transformation: Transformation) -> Rectangle {
-    let physical = bounds * transformation;
-    let edge = |v: f32| (v + 0.001).round();
-    let (x, y) = (edge(physical.x), edge(physical.y));
-    let right = edge(physical.x + physical.width);
-    let bottom = edge(physical.y + physical.height);
-
+    let physical = on_pixels(bounds * transformation);
     let scale = transformation.scale_factor();
     let translation = transformation.translation();
 
     Rectangle {
-        x: (x - translation.x) / scale,
-        y: (y - translation.y) / scale,
-        width: (right - x) / scale,
-        height: (bottom - y) / scale,
+        x: (physical.x - translation.x) / scale,
+        y: (physical.y - translation.y) / scale,
+        width: physical.width / scale,
+        height: physical.height / scale,
+    }
+}
+
+/// `bounds` in physical pixels with each edge on a whole pixel, for quads and images alike.
+fn on_pixels(bounds: Rectangle) -> Rectangle {
+    let edge = |v: f32| (v + 0.001).round();
+    let (x, y) = (edge(bounds.x), edge(bounds.y));
+
+    Rectangle {
+        x,
+        y,
+        width: edge(bounds.x + bounds.width) - x,
+        height: edge(bounds.y + bounds.height) - y,
     }
 }
 
