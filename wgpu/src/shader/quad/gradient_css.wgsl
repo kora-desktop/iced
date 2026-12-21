@@ -314,5 +314,5 @@ fn gradient_flagged(
     }
 
     let noise_granularity: f32 = 0.3/255.0;
-    return color + mix(-noise_granularity, noise_granularity, random(raw_position));
+    return color + mix(-noise_granularity, noise_granularity, random(floor(raw_position - globals.dither)));
 }

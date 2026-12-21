@@ -196,7 +196,7 @@ fn gradient_linear(
         }
     }
 
-    return color + mix(-noise_granularity, noise_granularity, random(raw_position));
+    return color + mix(-noise_granularity, noise_granularity, random(floor(raw_position - globals.dither)));
 }
 
 /// Returns the current interpolated color with a max 8-stop radial gradient
@@ -242,7 +242,7 @@ fn gradient_radial(
         }
     }
 
-    return color + mix(-noise_granularity, noise_granularity, random(raw_position));
+    return color + mix(-noise_granularity, noise_granularity, random(floor(raw_position - globals.dither)));
 }
 
 /// Returns the current interpolated color with a max 8-stop conic (angular) gradient
@@ -311,7 +311,7 @@ fn gradient_conic(
         }
     }
 
-    return color + mix(-noise_granularity, noise_granularity, random(raw_position));
+    return color + mix(-noise_granularity, noise_granularity, random(floor(raw_position - globals.dither)));
 }
 
 fn gradient_fragment(input: GradientVertexOutput) -> vec4<f32> {

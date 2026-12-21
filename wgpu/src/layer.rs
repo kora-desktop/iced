@@ -22,6 +22,9 @@ pub struct Layer {
     /// When `Some`, this layer's quads are clipped to this *rounded* rectangle
     /// (in the layer's own logical-pixel space) on top of the rectangular scissor.
     pub rounded: Option<(Rectangle, core::border::Radius)>,
+    /// How far groups drawn in place moved it from the pictures they would draw on, in
+    /// physical pixels.
+    pub dither: Vector,
     pub quads: quad::Batch,
     pub triangles: triangle::Batch,
     pub primitives: primitive::Batch,
@@ -538,11 +541,13 @@ impl graphics::Layer for Layer {
     fn resize(&mut self, bounds: Rectangle) {
         self.bounds = bounds;
         self.rounded = None;
+        self.dither = Vector::ZERO;
     }
 
     fn reset(&mut self) {
         self.bounds = Rectangle::INFINITE;
         self.rounded = None;
+        self.dither = Vector::ZERO;
 
         self.quads.clear();
         self.triangles.clear();
@@ -654,6 +659,7 @@ impl Default for Layer {
         Self {
             bounds: Rectangle::INFINITE,
             rounded: None,
+            dither: Vector::ZERO,
             quads: quad::Batch::default(),
             triangles: triangle::Batch::default(),
             primitives: primitive::Batch::default(),

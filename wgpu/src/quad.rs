@@ -9,7 +9,7 @@ use solid::Solid;
 use crate::Buffer;
 use crate::core::css;
 use crate::core::renderer;
-use crate::core::{Background, Color, Rectangle, Transformation};
+use crate::core::{Background, Color, Rectangle, Transformation, Vector};
 use crate::graphics;
 #[cfg(feature = "css")]
 use crate::graphics::group;
@@ -331,6 +331,7 @@ impl State {
         scale: f32,
         clip: Clip,
         warp: Option<&Warp>,
+        dither: Vector,
     ) {
         for (kind, _) in &quads.order {
             match kind {
@@ -394,9 +395,13 @@ impl State {
         }
 
         self.layers.push(Layer {
-            constants: shared
-                .constants
-                .push(&Uniforms::new(transformation, scale, clip, warp)),
+            constants: shared.constants.push(&Uniforms::new(
+                transformation,
+                scale,
+                clip,
+                warp,
+                dither,
+            )),
             scale,
             unclipped: warp.is_none()
                 && clip.bounds == Clip::NONE.bounds
@@ -1268,6 +1273,9 @@ struct Uniforms {
     clip_count: u32,
     _clip_padding: [u32; 3],
     clips: [[f32; 20]; WARP_CLIPS],
+    // How far a group drawn in place moved the layer from its picture (physical px).
+    dither: [f32; 2],
+    _dither_padding: [f32; 2],
 }
 
 /// A map as the columns of a `mat3x3`.
@@ -1284,6 +1292,7 @@ impl Uniforms {
         scale: f32,
         clip: Clip,
         warp: Option<&Warp>,
+        dither: Vector,
     ) -> Uniforms {
         let forward = warp.map_or(IDENTITY, Warp::forward);
         let back = warp.map_or(IDENTITY, |warp| {
@@ -1316,6 +1325,8 @@ impl Uniforms {
             clip_count,
             _clip_padding: [0; 3],
             clips,
+            dither: [dither.x, dither.y],
+            _dither_padding: [0.0; 2],
         }
     }
 }
@@ -1335,6 +1346,8 @@ impl Default for Uniforms {
             clip_count: 0,
             _clip_padding: [0; 3],
             clips: [[0.0; 20]; WARP_CLIPS],
+            dither: [0.0; 2],
+            _dither_padding: [0.0; 2],
         }
     }
 }

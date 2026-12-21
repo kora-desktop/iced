@@ -182,6 +182,7 @@ impl Renderer {
                 .rounded
                 .map(|clip| (clip.bounds * back, radius(clip.radii, back)));
             layer.translate(by);
+            layer.dither += Vector::new(x as f32, y as f32);
         }
         true
     }
