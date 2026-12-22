@@ -204,6 +204,8 @@ where
         let mut needs_update_before_draw = false;
         let viewport = Rectangle::with_size(self.bounds);
 
+        events.iter().for_each(operation::focusable::note_event);
+
         let mut maybe_overlay = self
             .root
             .as_widget_mut()
@@ -1141,6 +1143,10 @@ mod tests {
                 *self.overlay_visible = false;
                 shell.invalidate_layout();
             }
+
+            if matches!(event, Event::Keyboard(_)) {
+                shell.capture_event();
+            }
         }
     }
 
@@ -1175,6 +1181,50 @@ mod tests {
 
         assert_eq!(statuses.len(), 2);
         assert_eq!(messages.len(), 1);
+    }
+
+    /// The widgets beneath never see it, and one of them may be focused next.
+    #[test]
+    fn a_key_an_overlay_captures_is_the_last_act() {
+        use crate::core::keyboard::{self, key};
+        use crate::core::widget::operation::focusable::{LastAct, last_act};
+
+        let mut user_interface = UserInterface::build(
+            Element::new(Root {
+                overlay_visible: true,
+            }),
+            window::Settings::default().size,
+            Cache::default(),
+            &mut (),
+        );
+
+        let press = |named| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(named),
+                modified_key: keyboard::Key::Named(named),
+                physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            })
+        };
+
+        for (key, act) in [
+            (key::Named::Tab, LastAct::Moved),
+            (key::Named::Shift, LastAct::Moved),
+            (key::Named::Enter, LastAct::Used),
+        ] {
+            let (_state, statuses) = user_interface.update(
+                &[press(key)],
+                core::mouse::Cursor::Unavailable,
+                &mut (),
+                &mut Vec::new(),
+            );
+
+            assert_eq!(statuses, [core::event::Status::Captured]);
+            assert_eq!(last_act(), act);
+        }
     }
 
     /// Publishes one message per redraw, after the draw or before it, and holds the keyboard.
