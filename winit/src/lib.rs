@@ -2904,6 +2904,7 @@ async fn run_instance<P>(
                                 && let Some(window) = window_manager.get_mut(win_id)
                             {
                                 let mut focus_op = operation::focusable::focus(widget_id);
+                                operation::focusable::note_reader();
                                 ui.operate(&window.renderer, &mut focus_op);
                                 a11y_tree_dirty = true;
                             }
