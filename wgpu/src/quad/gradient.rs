@@ -28,6 +28,41 @@ impl Gradient {
             padding: [0; 3],
         }
     }
+
+    /// Whether it covers each pixel it draws on whole, and hides what is below.
+    #[cfg(feature = "css")]
+    pub fn fills_whole_pixels(&self, scale_factor: f32) -> bool {
+        let quad = &self.quad;
+        let [x, y] = quad.position;
+        let [width, height] = quad.size;
+        let whole = |edge: f32| {
+            let edge = edge * scale_factor;
+            // As `whole` in the shader.
+            (edge - edge.round()).abs() < 0.001
+        };
+
+        self.gradient.is_opaque()
+            && quad.border_only == 0
+            && quad.border_radius.iter().all(|radius| *radius <= 0.0)
+            && (quad.shadow_inset == 1 || quad.shadow_color.components()[3] <= 0.0)
+            && (quad.snap & 1 == 1 || [x, y, x + width, y + height].into_iter().all(whole))
+    }
+
+    /// It with its lengths where it draws, which a group drawn in place leaves on its picture.
+    pub fn settled(&self) -> Self {
+        let mut settled = *self;
+        let [x, y] = self.gradient.shifted();
+        let quad = &mut settled.quad;
+        quad.position[0] += x;
+        quad.position[1] += y;
+        // A tile is where a shadow would be.
+        if quad.shadow_inset == 1 && quad.shadow_color.components()[3] <= 0.0 {
+            quad.shadow_offset[0] += x;
+            quad.shadow_offset[1] += y;
+        }
+        settled.gradient.settle();
+        settled
+    }
 }
 
 #[allow(unsafe_code)]
@@ -320,9 +355,9 @@ impl Pipeline {
                                 offset: 96,
                                 shader_location: 6,
                             },
-                            // Padding (offset 100) - 3 u32s
+                            // Origin (offset 100)
                             wgpu::VertexAttribute {
-                                format: wgpu::VertexFormat::Uint32x3,
+                                format: wgpu::VertexFormat::Float32x3,
                                 offset: 100,
                                 shader_location: 7,
                             },
