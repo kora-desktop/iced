@@ -159,6 +159,14 @@ fn random(coords: vec2<f32>) -> f32 {
     return fract(sin(dot(coords, vec2(12.9898,78.233))) * 43758.5453);
 }
 
+/// `color` with noise that hides its bands. An opaque one stays opaque, or a little of what is
+/// below it would show.
+fn dithered(color: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
+    let granularity = 0.3 / 255.0;
+    let noise = mix(-granularity, granularity, random(position));
+    return color + vec4<f32>(vec3<f32>(noise), select(noise, 0.0, color.a > 0.9999));
+}
+
 /// Returns the current interpolated color with a max 4-stop linear gradient (WebGL2 compatible)
 fn gradient_linear(
     raw_position: vec2<f32>,
@@ -179,8 +187,6 @@ fn gradient_linear(
     var offsets_arr = offsets;
 
     var color: vec4<f32>;
-
-    let noise_granularity: f32 = 0.3/255.0;
 
     for (var i: i32 = 0; i < last_index; i++) {
         let curr_offset = offsets_arr[i];
@@ -205,7 +211,7 @@ fn gradient_linear(
         }
     }
 
-    return color + mix(-noise_granularity, noise_granularity, random(raw_position));
+    return dithered(color, raw_position);
 }
 
 /// Returns the current interpolated color with a max 4-stop radial gradient (WebGL2 compatible)
@@ -224,8 +230,6 @@ fn gradient_radial(
     var offsets_arr = offsets;
 
     var color: vec4<f32>;
-
-    let noise_granularity: f32 = 0.3/255.0;
 
     for (var i: i32 = 0; i < last_index; i++) {
         let curr_offset = offsets_arr[i];
@@ -250,7 +254,7 @@ fn gradient_radial(
         }
     }
 
-    return color + mix(-noise_granularity, noise_granularity, random(raw_position));
+    return dithered(color, raw_position);
 }
 
 /// Returns the current interpolated color with a max 4-stop conic (angular) gradient (WebGL2 compatible)
@@ -283,8 +287,6 @@ fn gradient_conic(
     var offsets_arr = offsets;
 
     var color: vec4<f32>;
-
-    let noise_granularity: f32 = 0.3/255.0;
 
     // Handle wrap-around: if past the last stop, interpolate back to first stop
     if (coord_offset >= offsets_arr[last_index]) {
@@ -319,7 +321,12 @@ fn gradient_conic(
         }
     }
 
-    return color + mix(-noise_granularity, noise_granularity, random(raw_position));
+    return dithered(color, raw_position);
+}
+
+/// Where a pixel is on the picture the gradient is laid out on: always the target here.
+fn on_picture(input: GradientVertexOutput) -> vec2<f32> {
+    return to_local(input.position.xy);
 }
 
 @fragment

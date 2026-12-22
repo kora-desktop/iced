@@ -1,9 +1,12 @@
 //! Operate on widgets that can be focused.
 use std::cell::Cell;
 
+use crate::keyboard::{self, key::Named};
+use crate::mouse;
+use crate::touch;
 use crate::widget::Id;
 use crate::widget::operation::{self, Operation, Outcome, Scrollable};
-use crate::{Rectangle, Vector};
+use crate::{Event, Rectangle, Vector};
 
 thread_local! {
     /// Center of the widget that was focused before the last directional
@@ -28,6 +31,80 @@ thread_local! {
 
     /// Counts the times an operation gave a widget focus.
     static FOCUS_GENERATION: Cell<u64> = const { Cell::new(0) };
+
+    static LAST_ACT: Cell<LastAct> = const { Cell::new(LastAct::Other) };
+}
+
+/// How a person last acted, in any window of this thread.
+///
+/// A focus that moves says nothing about who moved it: a key, or an app that gives it back once
+/// a dialog closes. What the person did last tells them apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LastAct {
+    /// Nothing yet, a key not named below, or something that sends no event, such as a game
+    /// controller.
+    #[default]
+    Other,
+    /// Moved by key: Tab, an arrow, Home, End or a page key.
+    Moved,
+    /// Used or left something by key: Enter, Space, Escape or a phone's Back.
+    Used,
+    /// Pressed a mouse button or touched the screen.
+    Pointer,
+    /// Moved the focus with a screen reader.
+    Reader,
+}
+
+/// Returns how the person last acted.
+#[must_use]
+pub fn last_act() -> LastAct {
+    LAST_ACT.get()
+}
+
+/// Records `event` as the last act, if it is one.
+///
+/// The runtime calls it for every event, those that an overlay captures included.
+pub fn note_event(event: &Event) {
+    let act = match event {
+        Event::Mouse(mouse::Event::ButtonPressed(_))
+        | Event::Touch(touch::Event::FingerPressed { .. }) => LastAct::Pointer,
+        Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) => match key {
+            keyboard::Key::Named(
+                Named::Tab
+                | Named::ArrowUp
+                | Named::ArrowDown
+                | Named::ArrowLeft
+                | Named::ArrowRight
+                | Named::Home
+                | Named::End
+                | Named::PageUp
+                | Named::PageDown,
+            ) => LastAct::Moved,
+            keyboard::Key::Named(
+                Named::Enter | Named::Space | Named::Escape | Named::BrowserBack,
+            ) => LastAct::Used,
+            // On its way to a combination.
+            keyboard::Key::Named(
+                Named::Shift
+                | Named::Control
+                | Named::Alt
+                | Named::AltGraph
+                | Named::Super
+                | Named::Meta
+                | Named::Hyper
+                | Named::Fn,
+            ) => return,
+            _ => LastAct::Other,
+        },
+        _ => return,
+    };
+
+    LAST_ACT.set(act);
+}
+
+/// Records that a screen reader is about to move the focus.
+pub fn note_reader() {
+    LAST_ACT.set(LastAct::Reader);
 }
 
 /// Marks that a focus change occurred during an operation.
