@@ -2,7 +2,7 @@ use crate::core::{Rectangle, Size, Transformation};
 use crate::graphics;
 
 use std::num::NonZeroU64;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 
 #[derive(Debug, Clone)]
 pub struct Pipeline {
@@ -18,6 +18,39 @@ pub struct Pipeline {
     spare: Arc<RwLock<Option<Targets>>>,
     /// Where the pages after the main one resolve to.
     extra: Arc<RwLock<Vec<Resolved>>>,
+    /// What each window that draws on the targets needs of them.
+    needs: Arc<Mutex<Vec<Weak<Mutex<Need>>>>>,
+}
+
+/// What a window needs of the targets it shares with the others.
+#[derive(Debug, Clone, Copy, Default)]
+struct Need {
+    size: Size<u32>,
+    /// How many pages after the main one.
+    extra: usize,
+}
+
+impl Need {
+    fn or(self, other: Self) -> Self {
+        Self {
+            size: Size::new(
+                self.size.width.max(other.size.width),
+                self.size.height.max(other.size.height),
+            ),
+            extra: self.extra.max(other.extra),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many pages this thread made.
+#[cfg(all(test, feature = "css", feature = "geometry"))]
+pub(crate) fn made() -> usize {
+    MADE.with(std::cell::Cell::get)
 }
 
 /// Which pair of targets a pass draws into.
@@ -129,7 +162,20 @@ impl Pipeline {
             targets: Arc::new(RwLock::new(None)),
             spare: Arc::new(RwLock::new(None)),
             extra: Arc::new(RwLock::new(Vec::new())),
+            needs: Arc::default(),
         }
+    }
+
+    /// What the windows still there need together.
+    fn needed(&self) -> Need {
+        let mut needs = self.needs.lock().unwrap_or_else(PoisonError::into_inner);
+
+        needs.retain(|need| need.strong_count() > 0);
+        needs
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|need| *need.lock().unwrap_or_else(PoisonError::into_inner))
+            .fold(Need::default(), Need::or)
     }
 
     /// What a page draws its samples on, and resolves them to.
@@ -158,9 +204,10 @@ impl Pipeline {
             .map_or(Size::new(0, 0), |targets| targets.size)
     }
 
-    /// Keeps `count` pages after the main one, of its size.
-    pub fn extra(&self, device: &wgpu::Device, count: usize) {
+    /// Keeps the pages after the main one that the windows need, of its size.
+    fn extra(&self, device: &wgpu::Device) {
         let size = self.size();
+        let count = self.needed().extra;
         let mut extra = self.extra.write().expect("Write MSAA pages");
 
         extra.retain(|page| page.size == size);
@@ -173,6 +220,11 @@ impl Pipeline {
                 size,
             ));
         }
+    }
+
+    #[cfg(all(test, feature = "css", feature = "geometry"))]
+    pub(crate) fn extra_pages(&self) -> usize {
+        self.extra.read().expect("Read MSAA pages").len()
     }
 
     /// Makes the spare targets the size of the main ones.
@@ -200,6 +252,8 @@ impl Pipeline {
         }
     }
 
+    /// Targets that hold `region_size`. New ones hold every window, or two windows, each larger
+    /// than the other one way, would make them anew every frame.
     fn targets(&self, device: &wgpu::Device, region_size: Size<u32>) -> Targets {
         let mut targets = self.targets.write().expect("Write MSAA targets");
 
@@ -213,7 +267,7 @@ impl Pipeline {
                     self.format,
                     &self.texture_layout,
                     self.sample_count,
-                    region_size,
+                    self.needed().size,
                 ));
             }
         }
@@ -308,6 +362,8 @@ impl Resolved {
         texture_layout: &wgpu::BindGroupLayout,
         size: Size<u32>,
     ) -> Self {
+        #[cfg(test)]
+        MADE.with(|made| made.set(made.get() + 1));
         let resolve = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("iced_wgpu::triangle::msaa resolve target"),
             size: wgpu::Extent3d {
@@ -360,10 +416,18 @@ pub struct State {
     last_ratio: Option<Ratio>,
     /// The size of the frame.
     frame: Size<u32>,
+    need: Arc<Mutex<Need>>,
 }
 
 impl State {
     pub fn new(device: &wgpu::Device, pipeline: &Pipeline) -> Self {
+        let need = Arc::default();
+        pipeline
+            .needs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::downgrade(&need));
+
         let ratio = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("iced_wgpu::triangle::msaa ratio"),
             size: std::mem::size_of::<Ratio>() as u64,
@@ -392,7 +456,18 @@ impl State {
             constants,
             last_ratio: None,
             frame: Size::new(0, 0),
+            need,
         }
+    }
+
+    fn need(&self, change: impl FnOnce(&mut Need)) {
+        change(&mut self.need.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+
+    /// Has `extra` pages after the main one kept for this window.
+    pub fn keep(&self, pipeline: &Pipeline, device: &wgpu::Device, extra: usize) {
+        self.need(|need| need.extra = extra);
+        pipeline.extra(device);
     }
 
     pub fn prepare(
@@ -403,6 +478,7 @@ impl State {
         pipeline: &Pipeline,
         region_size: Size<u32>,
     ) -> Transformation {
+        self.need(|need| need.size = region_size);
         let targets = pipeline.targets(device, region_size);
         self.frame = region_size;
 

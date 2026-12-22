@@ -77,6 +77,38 @@ fn clear_of_corners(picture: &Picture) -> bool {
         || most <= 0.0
 }
 
+/// Whether a picture of `size` whose layers draw on `drawn` blurs to the same pixels on a shared
+/// texture. Its own texture cuts a blur made of several passes at its edges, or one made at a
+/// smaller size, which shows only where the shapes leave the group.
+pub fn blurs_alike(
+    filters: &[Step],
+    size: Size<u32>,
+    scale_factor: f32,
+    mut drawn: impl Iterator<Item = Rectangle<u32>>,
+) -> bool {
+    let sigmas = || {
+        filters.iter().filter_map(|step| match step {
+            Step::Blur(sigma) => Some(sigma * scale_factor),
+            _ => None,
+        })
+    };
+    if filters.len() == 1 && sigmas().all(|sigma| crate::filter::shrink(sigma).0 == 0) {
+        return true;
+    }
+    // What is drawn is known to a few pixels.
+    let room = sigmas()
+        .map(|sigma| (3.0 * sigma).ceil() as u32)
+        .sum::<u32>()
+        .saturating_sub(3);
+
+    drawn.all(|drawn| {
+        drawn.x >= room
+            && drawn.y >= room
+            && drawn.x + drawn.width + room <= size.width
+            && drawn.y + drawn.height + room <= size.height
+    })
+}
+
 /// How far blurs spread what they draw, and the grid that keeps each picture's corner on whole
 /// pixels while its sheet is halved, both in pixels.
 fn spread(filters: &[Step], scale_factor: f32) -> (u32, u32) {
@@ -282,9 +314,12 @@ impl Entry {
             Point::new(x, y),
             Size::new(self.size.width as f32, self.size.height as f32),
         );
+        let target = Rectangle::with_size(Size::new(frame.width as f32, frame.height as f32));
         let picture = self.region.picture().map(|index| &pictures[index]);
+        // `snap` moves a corner left of or above the target onto it, and the far edges along.
         let landing = picture
             .and_then(|picture| (picture.clip * scale_factor).intersection(&whole))
+            .and_then(|clip| clip.intersection(&target))
             .and_then(Rectangle::snap)
             .map(Rectangle::<f32>::from)
             .and_then(|clip| clip.intersection(&whole))

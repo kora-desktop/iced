@@ -351,11 +351,11 @@ impl State {
         pipeline: &Pipeline,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
-        start: usize,
         batch: &Batch,
         bounds: Rectangle,
         screen_transformation: Transformation,
-    ) -> usize {
+    ) {
+        let start = self.start_of(batch);
         // The main targets keep the meshes drawn ahead until the frame ends.
         let page = if self.ahead {
             msaa::Page::Spare
@@ -383,7 +383,10 @@ impl State {
             width: size.width,
             height: size.height,
         };
-        // As in `prerender`, the region clips what is composited alone.
+        // As in `prerender`, the region clips what is composited alone, and so does the layer.
+        let shown = bounds
+            .intersection(&Rectangle::<f32>::from(whole))
+            .and_then(Rectangle::snap);
         let bounds = match msaa {
             Some(_) => {
                 Rectangle::with_size(Size::new(self.frame.width as f32, self.frame.height as f32))
@@ -394,10 +397,11 @@ impl State {
             Some((_, pipeline)) => {
                 let Some(extent) = self
                     .extent(start, batch, bounds, screen_transformation, pipeline.size())
-                    .and_then(|extent| intersection(&extent, &whole))
+                    .zip(shown)
+                    .and_then(|(extent, shown)| intersection(&extent, &shown))
                     .and_then(|extent| self.within(extent))
                 else {
-                    return groups(batch);
+                    return;
                 };
                 extent
             }
@@ -415,17 +419,10 @@ impl State {
             bounds,
             self.items(start, batch, screen_transformation),
         );
-
-        groups(batch)
     }
 
-    /// How many prepared meshes `batch` takes, for a layer drawn elsewhere.
-    pub fn len_of(&self, batch: &Batch) -> usize {
-        groups(batch)
-    }
-
-    /// Where the prepared meshes of `batch` start, for [`render`](Self::render).
-    pub fn start_of(&self, batch: &Batch) -> usize {
+    /// Where the prepared meshes of `batch` start.
+    fn start_of(&self, batch: &Batch) -> usize {
         self.starts
             .get(&(batch.as_ptr() as usize))
             .copied()
@@ -506,11 +503,6 @@ impl State {
             }
         }
 
-        // Nothing on the main page: nothing overlaps it either.
-        if plan.is_empty() {
-            return;
-        }
-
         if moves {
             covered.sort_by_key(|(.., extent)| std::cmp::Reverse(extent.height));
         }
@@ -550,9 +542,17 @@ impl State {
             plans[page + 1].push((start, batch, bounds, drawn));
         }
 
+        // Also when no canvas is left, so that its pages go.
         self.extra.rotate_right(1);
         self.extra[0] = plans.len() - 1;
-        msaa.extra(device, self.extra.iter().copied().max().unwrap_or(0));
+        if let Some(state) = &self.msaa {
+            state.keep(msaa, device, self.extra.iter().copied().max().unwrap_or(0));
+        }
+
+        // Nothing on the main page: nothing overlaps it either.
+        if plans[0].is_empty() {
+            return;
+        }
 
         for plan in plans {
             let Some((.., Drawn { page, .. })) = plan.first() else {
@@ -602,6 +602,13 @@ impl State {
             .map_or(Some(extent), |region| intersection(&extent, &region))
     }
 
+    /// The pixels a batch drawn ahead draws on, if any.
+    pub fn extent_ahead(&self, batch: &Batch) -> Option<Rectangle<u32>> {
+        let drawn = (*self.drawn.get(&(batch.as_ptr() as usize))?)?;
+
+        Some(drawn.extent)
+    }
+
     /// Whether a batch was drawn ahead.
     pub fn is_ahead(&self, batch: &Batch) -> bool {
         self.drawn.contains_key(&(batch.as_ptr() as usize))
@@ -641,18 +648,16 @@ impl State {
     }
 
     /// Draws a batch inside `render_pass`, which draws on `target`, when it was
-    /// drawn ahead or needs no MSAA. Returns how many prepared groups it used, or
-    /// `None` when it needs `render`.
+    /// drawn ahead or needs no MSAA. Returns whether it did, or it needs `render`.
     pub fn render_in_pass(
         &self,
         pipeline: &Pipeline,
         render_pass: &mut wgpu::RenderPass<'_>,
         target: &wgpu::TextureView,
-        start: usize,
         batch: &Batch,
         bounds: Rectangle,
         screen_transformation: Transformation,
-    ) -> Option<usize> {
+    ) -> bool {
         let size = target.texture().size();
         let whole = Rectangle {
             x: 0,
@@ -663,7 +668,9 @@ impl State {
 
         match self.msaa.as_ref().zip(pipeline.msaa.as_ref()) {
             Some((state, msaa)) => {
-                let drawn = *self.drawn.get(&(batch.as_ptr() as usize))?;
+                let Some(&drawn) = self.drawn.get(&(batch.as_ptr() as usize)) else {
+                    return false;
+                };
 
                 if let Some(drawn) = drawn
                     && let Some(extent) =
@@ -681,7 +688,7 @@ impl State {
 
                 for (prepared, meshes, transformation) in bounds
                     .into_iter()
-                    .flat_map(|_| self.items(start, batch, screen_transformation))
+                    .flat_map(|_| self.items(self.start_of(batch), batch, screen_transformation))
                 {
                     prepared.render(
                         &pipeline.solid,
@@ -698,7 +705,7 @@ impl State {
 
         render_pass.set_scissor_rect(whole.x, whole.y, whole.width, whole.height);
 
-        Some(groups(batch))
+        true
     }
 
     /// The meshes of a batch, and where each item's are.
@@ -799,6 +806,12 @@ impl Pipeline {
         }
     }
 
+    /// How many MSAA pages are kept after the main one.
+    #[cfg(all(test, feature = "css", feature = "geometry"))]
+    pub(crate) fn extra_pages(&self) -> usize {
+        self.msaa.as_ref().map_or(0, msaa::Pipeline::extra_pages)
+    }
+
     /// Builds the gradient pipeline ahead of its first use.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn build_gradient(&self) {
@@ -806,13 +819,8 @@ impl Pipeline {
     }
 }
 
-/// How many prepared groups a batch uses.
-pub(crate) fn groups(batch: &Batch) -> usize {
-    batch
-        .iter()
-        .filter(|item| matches!(item, Item::Group { .. }))
-        .count()
-}
+#[cfg(all(test, feature = "css", feature = "geometry"))]
+pub(crate) use msaa::made as pages_made;
 
 fn overlaps(a: &Rectangle<u32>, b: &Rectangle<u32>) -> bool {
     intersection(a, b).is_some()
