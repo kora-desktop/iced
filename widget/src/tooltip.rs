@@ -1,9 +1,13 @@
 //! Tooltips display a hint of information over some element when hovered.
 //!
 //! By default, the tooltip is displayed immediately, however, this can be adjusted
-//! with [`Tooltip::delay`]. It also shows at once, whatever the delay, while a widget inside
-//! it holds the keyboard focus, and Escape hides it until the focus or the pointer moves on.
-//! Enter and Space hide it too: it stays away when a dialog they opened closes again.
+//! with [`Tooltip::delay`]. It also shows at once, whatever the delay, when a key or a screen
+//! reader moves the focus to a widget inside it.
+//!
+//! Only the pointer's own move opens it, never a widget that slides or appears under a pointer
+//! that stands still. A press, a touch, Escape or a window that loses the focus or is hidden
+//! puts it away until the pointer or the focus comes back. A focus an app gives back after a
+//! press, Enter, Space or Escape, as when a dialog closes, does not open it.
 //!
 //! # Example
 //! ```no_run
@@ -34,6 +38,8 @@ use crate::core::overlay;
 use crate::core::renderer;
 use crate::core::text;
 use crate::core::time::{Duration, Instant};
+use crate::core::touch;
+use crate::core::widget::operation::focusable::{LastAct, last_act};
 use crate::core::widget::{self, Widget};
 use crate::core::window;
 use crate::core::{Element, Event, Length, Padding, Pixels, Point, Rectangle, Shell, Size, Vector};
@@ -204,54 +210,15 @@ where
         viewport: &Rectangle,
     ) {
         let redraw = matches!(event, Event::Window(window::Event::RedrawRequested(_)));
+        let bounds = layout.bounds();
+        let state = tree.state.downcast_mut::<State>();
+        let shown = state.shown_at(bounds).is_some();
 
-        if matches!(event, Event::Mouse(_)) || redraw {
-            let state = tree.state.downcast_mut::<State>();
-            let now = Instant::now();
-            let cursor_position = cursor.position_over(layout.bounds());
-
-            match (state.hover, cursor_position) {
-                (Hover::Idle, Some(cursor_position)) => {
-                    // The pointer came back: an Escape before no longer holds.
-                    state.dismissed = false;
-
-                    if self.delay == Duration::ZERO {
-                        state.hover = Hover::Open { cursor_position };
-                        shell.invalidate_layout();
-                    } else {
-                        state.hover = Hover::Hovered { at: now };
-                    }
-
-                    shell.request_redraw_at(now + self.delay);
-                }
-                (Hover::Hovered { .. }, None) => {
-                    state.hover = Hover::Idle;
-                }
-                (Hover::Hovered { at, .. }, _) if at.elapsed() < self.delay => {
-                    shell.request_redraw_at(now + self.delay - at.elapsed());
-                }
-                (Hover::Hovered { .. }, Some(cursor_position)) => {
-                    state.hover = Hover::Open { cursor_position };
-                    shell.invalidate_layout();
-                }
-                (Hover::Open { .. }, None) => {
-                    state.hover = Hover::Idle;
-                    shell.invalidate_layout();
-
-                    if !redraw {
-                        shell.request_redraw();
-                    }
-                }
-                (Hover::Open { .. }, Some(_)) | (Hover::Idle, None) => (),
-            }
+        if let Some(wait) = state.point(event, cursor, bounds, self.delay) {
+            shell.request_redraw_at(Instant::now() + wait);
         }
 
-        let shown = tree
-            .state
-            .downcast_ref::<State>()
-            .shown_at(layout.bounds())
-            .is_some();
-
+        // Escape or a phone's Back goes on to the app.
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -261,39 +228,6 @@ where
             shell,
             viewport,
         );
-
-        // Escape or a phone's Back puts the tooltip away without moving the focus. The key goes
-        // on to the app.
-        if shown
-            && let Event::Keyboard(keyboard::Event::KeyPressed {
-                key:
-                    keyboard::Key::Named(
-                        keyboard::key::Named::Escape | keyboard::key::Named::BrowserBack,
-                    ),
-                ..
-            }) = event
-        {
-            tree.state.downcast_mut::<State>().dismissed = true;
-            shell.invalidate_layout();
-            shell.request_redraw();
-        }
-
-        if let Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) = event {
-            let state = tree.state.downcast_mut::<State>();
-
-            match key {
-                keyboard::Key::Named(keyboard::key::Named::Enter | keyboard::key::Named::Space) => {
-                    if state.held {
-                        state.used = true;
-                    }
-                }
-                // Closes what the press opened, so the focus may be on its way back.
-                keyboard::Key::Named(
-                    keyboard::key::Named::Escape | keyboard::key::Named::BrowserBack,
-                ) => {}
-                _ => state.used = false,
-            }
-        }
 
         // Focus moves by key, by press or by an operation, which redraws.
         if matches!(
@@ -310,28 +244,20 @@ where
                 renderer,
                 &mut focus,
             );
+            tree.state.downcast_mut::<State>().follow(focus);
+        }
 
-            let state = tree.state.downcast_mut::<State>();
-            let was_focused = state.focused;
+        if shown
+            != tree
+                .state
+                .downcast_ref::<State>()
+                .shown_at(bounds)
+                .is_some()
+        {
+            shell.invalidate_layout();
 
-            if focus.held && !state.held {
-                state.focused = focus.visible && !state.used;
-
-                if state.focused {
-                    state.dismissed = false;
-                }
-            } else if !focus.visible || state.used {
-                state.focused = false;
-            }
-
-            state.held = focus.held;
-
-            if state.focused != was_focused {
-                shell.invalidate_layout();
-
-                if !redraw {
-                    shell.request_redraw();
-                }
+            if !redraw {
+                shell.request_redraw();
             }
         }
     }
@@ -497,30 +423,143 @@ fn overflow(position: Position, bounds: Rectangle, viewport: Rectangle) -> f32 {
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct State {
     hover: Hover,
-    /// A widget inside the content holds the focus, shown or not.
-    held: bool,
-    /// The focus came by a move of the user's, and shows the tooltip.
+    /// Where the pointer last moved to, in the window.
+    pointer: Option<Point>,
+    /// The pointer entered the window, and has yet to say where.
+    entered: bool,
+    /// What the content's focus was last.
+    focus: FindFocus,
+    /// The content has been looked at for a focus.
+    met: bool,
+    /// The content was seen to hold a focus it does not show, so it tells one by a key from one
+    /// by a press.
+    tells: bool,
+    /// The focus shows the tooltip.
     focused: bool,
-    /// Enter or Space used the content, and no key has moved on since. A focus given back, as
-    /// when the dialog it opened closes, is no new one.
-    used: bool,
-    /// Escape put the tooltip away.
-    dismissed: bool,
 }
 
 impl State {
     /// Where the tooltip follows the cursor from, while it shows. A focus shows it from the
     /// middle of the content.
     fn shown_at(&self, bounds: Rectangle) -> Option<Point> {
-        if self.dismissed {
-            return None;
-        }
-
         match self.hover {
             Hover::Open { cursor_position } => Some(cursor_position),
             _ if self.focused => Some(bounds.center()),
             _ => None,
         }
+    }
+
+    /// Follows the pointer, and what puts the tooltip away. Returns how long until a hover that
+    /// waits shows it.
+    fn point(
+        &mut self,
+        event: &Event,
+        cursor: mouse::Cursor,
+        bounds: Rectangle,
+        delay: Duration,
+    ) -> Option<Duration> {
+        let over = cursor.position_over(bounds);
+        // A scrolled content's own place for the pointer, or the window's when it is out of reach.
+        let at = |window: Option<Point>| cursor.land().position().or(window);
+        let mut moved = false;
+
+        match event {
+            // The window may have come up under the pointer: the position that follows is no move.
+            Event::Mouse(mouse::Event::CursorEntered) => self.entered = true,
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                moved = !std::mem::take(&mut self.entered) && self.pointer != Some(*position);
+                self.pointer = Some(*position);
+            }
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Enter | keyboard::key::Named::Space),
+                ..
+            }) => self.focused = false,
+            Event::Mouse(mouse::Event::ButtonPressed(_))
+            | Event::Touch(touch::Event::FingerPressed { .. })
+            | Event::Window(window::Event::Unfocused | window::Event::Occluded(true))
+            | Event::Keyboard(keyboard::Event::KeyPressed {
+                key:
+                    keyboard::Key::Named(
+                        keyboard::key::Named::Escape | keyboard::key::Named::BrowserBack,
+                    ),
+                ..
+            }) => {
+                self.focused = false;
+
+                if over.is_some() || self.hover != Hover::Idle {
+                    self.hover = Hover::Away;
+                }
+
+                return None;
+            }
+            _ => {}
+        }
+
+        if !matches!(
+            event,
+            Event::Mouse(_) | Event::Window(window::Event::RedrawRequested(_))
+        ) {
+            return None;
+        }
+
+        match (self.hover, over) {
+            (Hover::Idle, Some(cursor_position)) if moved => {
+                self.hover = if delay == Duration::ZERO {
+                    Hover::Open { cursor_position }
+                } else {
+                    Hover::Waiting {
+                        since: Instant::now(),
+                    }
+                };
+
+                Some(delay)
+            }
+            (Hover::Waiting { since }, Some(cursor_position)) => {
+                let wait = delay.saturating_sub(since.elapsed());
+
+                if wait == Duration::ZERO {
+                    self.hover = Hover::Open { cursor_position };
+                    return None;
+                }
+
+                Some(wait)
+            }
+            (Hover::Waiting { .. } | Hover::Open { .. }, None) => {
+                self.hover = Hover::Idle;
+                None
+            }
+            // Only the pointer leaves: the content sliding off or getting covered is no leave.
+            (Hover::Away, None)
+                if matches!(event, Event::Mouse(mouse::Event::CursorLeft))
+                    || (moved && at(self.pointer).is_some_and(|at| !bounds.contains(at))) =>
+            {
+                self.hover = Hover::Idle;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Follows the focus. A new one opens the tooltip by what the person did last, whoever moved
+    /// it.
+    fn follow(&mut self, focus: FindFocus) {
+        let new = !std::mem::replace(&mut self.met, true);
+        self.tells |= focus.held && !focus.visible;
+
+        if focus.held && !self.focus.held {
+            self.focused = match last_act() {
+                LastAct::Moved => focus.visible,
+                LastAct::Reader => true,
+                LastAct::Used => false,
+                LastAct::Pointer => focus.visible && self.tells,
+                // Content that comes up focused was focused by the app.
+                LastAct::Other => focus.visible && !new,
+            };
+        } else if !focus.held || (self.focus.visible && !focus.visible) {
+            self.focused = false;
+        }
+
+        self.focus = focus;
     }
 }
 
@@ -528,16 +567,19 @@ impl State {
 enum Hover {
     #[default]
     Idle,
-    Hovered {
-        at: Instant,
+    /// The pointer moved onto the content, and the delay runs.
+    Waiting {
+        since: Instant,
     },
     Open {
         cursor_position: Point,
     },
+    /// Put away until the pointer leaves the content and comes back.
+    Away,
 }
 
 /// Finds whether any focusable it visits holds the focus, and whether that focus shows.
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct FindFocus {
     held: bool,
     visible: bool,
@@ -747,7 +789,7 @@ mod tests {
     use super::*;
 
     use crate::core::keyboard::key;
-    use crate::core::touch;
+    use crate::core::widget::operation::focusable::{note_event, note_reader};
     use crate::{Button, Space, Theme};
 
     type TestTooltip<'a> = Tooltip<'a, (), Theme, ()>;
@@ -780,14 +822,20 @@ mod tests {
                 &layout::Limits::new(Size::ZERO, Size::new(200.0, 100.0)),
             );
 
-            Self {
+            let mut setup = Self {
                 tooltip,
                 tree,
                 node,
-            }
+            };
+            // A window draws once before anyone acts on it.
+            setup.redraw();
+            setup
         }
 
-        fn send(&mut self, event: Event, cursor: mouse::Cursor) {
+        /// Sends `event` as the runtime does, and returns the redraw it asks for.
+        fn send(&mut self, event: Event, cursor: mouse::Cursor) -> window::RedrawRequest {
+            note_event(&event);
+
             let mut messages = Vec::new();
             let mut shell = Shell::new(&mut messages);
 
@@ -800,13 +848,33 @@ mod tests {
                 &mut shell,
                 &Rectangle::with_size(Size::new(200.0, 100.0)),
             );
+
+            shell.redraw_request()
         }
 
         fn redraw(&mut self) {
+            let _ = self.redraw_with(mouse::Cursor::Unavailable);
+        }
+
+        /// A frame with the pointer standing at `cursor`.
+        fn redraw_with(&mut self, cursor: mouse::Cursor) -> window::RedrawRequest {
             self.send(
                 Event::Window(window::Event::RedrawRequested(Instant::now())),
-                mouse::Cursor::Unavailable,
+                cursor,
+            )
+        }
+
+        fn move_to(&mut self, x: f32, y: f32) {
+            let position = Point::new(x, y);
+            let _ = self.send(
+                Event::Mouse(mouse::Event::CursorMoved { position }),
+                mouse::Cursor::Available(position),
             );
+        }
+
+        /// Puts the button at `x`, as a slide or a scroll does.
+        fn slide_to(&mut self, x: f32) {
+            self.node = std::mem::take(&mut self.node).move_to(Point::new(x, 0.0));
         }
 
         /// Focuses or unfocuses the button, as a keyboard's focus operation does, then redraws
@@ -847,7 +915,7 @@ mod tests {
         }
 
         fn key(&mut self, named: key::Named) {
-            self.send(
+            let _ = self.send(
                 Event::Keyboard(keyboard::Event::KeyPressed {
                     key: keyboard::Key::Named(named),
                     modified_key: keyboard::Key::Named(named),
@@ -899,6 +967,7 @@ mod tests {
         assert!(!setup.shown(), "and it stays away while the focus stays");
 
         setup.focus(false);
+        setup.key(key::Named::Tab);
         setup.focus(true);
         assert!(setup.shown(), "a new focus shows it again");
     }
@@ -906,18 +975,16 @@ mod tests {
     #[test]
     fn escape_hides_a_hover_tooltip_until_the_pointer_comes_back() {
         let mut setup = Setup::new(Duration::ZERO);
-        let over = mouse::Cursor::Available(Point::new(10.0, 10.0));
-        let moved = |position| Event::Mouse(mouse::Event::CursorMoved { position });
 
-        setup.send(moved(Point::new(10.0, 10.0)), over);
+        setup.move_to(10.0, 10.0);
         assert!(setup.shown());
 
         setup.escape();
-        setup.send(moved(Point::new(12.0, 10.0)), over);
+        setup.move_to(12.0, 10.0);
         assert!(!setup.shown(), "moving inside does not bring it back");
 
-        setup.send(moved(Point::new(150.0, 80.0)), mouse::Cursor::Unavailable);
-        setup.send(moved(Point::new(10.0, 10.0)), over);
+        setup.move_to(150.0, 80.0);
+        setup.move_to(10.0, 10.0);
         assert!(setup.shown(), "coming back does");
     }
 
@@ -1030,7 +1097,7 @@ mod tests {
                 Position::Bottom,
             ));
             // The pointer is not reported over it, so only the focus can show the tooltip.
-            setup.send(press, mouse::Cursor::Unavailable);
+            let _ = setup.send(press, mouse::Cursor::Unavailable);
             setup.redraw();
             assert!(!setup.shown(), "a press focused it");
 
@@ -1053,7 +1120,7 @@ mod tests {
 
         // Opened by a press; keys used inside the dialog make the focus beneath show.
         let mut setup = tells();
-        setup.send(
+        let _ = setup.send(
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
             mouse::Cursor::Unavailable,
         );
@@ -1064,6 +1131,7 @@ mod tests {
         // Opened by a key.
         for opens in [key::Named::Enter, key::Named::Space] {
             let mut setup = tells();
+            setup.key(key::Named::Tab);
             setup.focus(true);
             assert!(setup.shown());
             setup.key(opens);
@@ -1090,12 +1158,301 @@ mod tests {
         setup.focus(true);
         assert!(!setup.shown());
 
-        let over = Point::new(10.0, 10.0);
-        setup.send(
-            Event::Mouse(mouse::Event::CursorMoved { position: over }),
-            mouse::Cursor::Available(over),
-        );
+        setup.move_to(10.0, 10.0);
         assert!(setup.shown(), "hover still shows it");
+    }
+
+    const OVER: mouse::Cursor = mouse::Cursor::Available(Point::new(10.0, 10.0));
+
+    /// The button slides, or the window resizes, and the pointer has not moved.
+    #[test]
+    fn a_button_that_moves_under_a_still_pointer_shows_no_tooltip() {
+        for delay in [Duration::ZERO, Duration::from_millis(1)] {
+            let mut setup = Setup::new(delay);
+            setup.slide_to(100.0);
+            setup.move_to(10.0, 10.0);
+            setup.slide_to(0.0);
+
+            for _ in 0..3 {
+                let _ = setup.redraw_with(OVER);
+                std::thread::sleep(delay);
+            }
+            assert!(!setup.shown());
+
+            // A platform may report again where the pointer stands.
+            setup.move_to(10.0, 10.0);
+            let _ = setup.send(
+                Event::Mouse(mouse::Event::WheelScrolled {
+                    delta: mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 },
+                }),
+                OVER,
+            );
+            std::thread::sleep(delay);
+            let _ = setup.redraw_with(OVER);
+            assert!(!setup.shown(), "nor a report of the same place");
+
+            setup.move_to(12.0, 10.0);
+            std::thread::sleep(delay);
+            let _ = setup.redraw_with(OVER);
+            assert!(setup.shown(), "the pointer moving on it does show it");
+        }
+    }
+
+    #[test]
+    fn a_window_that_comes_up_under_the_pointer_shows_no_tooltip() {
+        let mut setup = Setup::new(Duration::ZERO);
+        let _ = setup.send(Event::Mouse(mouse::Event::CursorEntered), OVER);
+        setup.move_to(10.0, 10.0);
+        assert!(!setup.shown());
+
+        setup.move_to(11.0, 10.0);
+        assert!(setup.shown());
+    }
+
+    #[test]
+    fn a_tooltip_closes_as_its_button_moves_off_or_is_covered() {
+        for cursor in [
+            OVER,
+            mouse::Cursor::Unavailable,
+            mouse::Cursor::Levitating(Point::new(10.0, 10.0)),
+        ] {
+            let mut setup = Setup::new(Duration::ZERO);
+            setup.move_to(10.0, 10.0);
+            assert!(setup.shown());
+
+            if cursor == OVER {
+                setup.slide_to(100.0);
+            }
+            let _ = setup.redraw_with(cursor);
+            assert!(!setup.shown(), "with no pointer event");
+
+            setup.slide_to(0.0);
+            let _ = setup.redraw_with(OVER);
+            assert!(!setup.shown(), "nor does it open as the button comes back");
+        }
+    }
+
+    /// What Enter on another button does, as in a panel that closes, also where an overlay took
+    /// the key.
+    #[test]
+    fn a_focus_given_back_by_another_button_shows_no_tooltip() {
+        for captured in [false, true] {
+            let mut setup = Setup::new(Duration::ZERO);
+            setup.focus(true);
+            setup.key(key::Named::Enter);
+            setup.key(key::Named::Tab);
+            setup.focus(false);
+
+            if captured {
+                note_event(&Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(key::Named::Enter),
+                    modified_key: keyboard::Key::Named(key::Named::Enter),
+                    physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+                    location: keyboard::Location::Standard,
+                    modifiers: keyboard::Modifiers::empty(),
+                    text: None,
+                    repeat: false,
+                }));
+            } else {
+                setup.key(key::Named::Enter);
+            }
+
+            setup.focus(true);
+            assert!(!setup.shown());
+        }
+    }
+
+    #[test]
+    fn a_focus_given_back_after_a_press_shows_no_tooltip() {
+        for back in [None, Some(key::Named::Escape)] {
+            let mut setup = Setup::new(Duration::ZERO);
+            setup.key(key::Named::Tab);
+            let _ = setup.send(
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                mouse::Cursor::Unavailable,
+            );
+
+            if let Some(key) = back {
+                setup.key(key);
+            }
+
+            setup.focus(true);
+            assert!(!setup.shown());
+        }
+    }
+
+    #[test]
+    fn a_focus_moved_by_key_or_by_a_screen_reader_shows_the_tooltip() {
+        for key in [key::Named::Tab, key::Named::ArrowDown] {
+            let mut setup = Setup::new(Duration::ZERO);
+            setup.key(key::Named::Enter);
+            setup.key(key);
+            setup.focus(true);
+            assert!(setup.shown(), "{key:?}");
+        }
+
+        // A screen reader's own click is a press.
+        let mut setup = Setup::new(Duration::ZERO);
+        let _ = setup.send(
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            mouse::Cursor::Unavailable,
+        );
+        note_reader();
+        setup.focus(true);
+        setup.redraw();
+        assert!(setup.shown(), "a screen reader");
+    }
+
+    /// As an app focuses the first button of a page it opens.
+    #[test]
+    fn a_button_that_comes_up_focused_shows_no_tooltip() {
+        let mut setup = Setup::new(Duration::ZERO);
+        setup.tree = widget::Tree::new(&setup.tooltip as &dyn Widget<(), Theme, ()>);
+        setup.focus(true);
+        setup.redraw();
+        assert!(!setup.shown());
+    }
+
+    #[test]
+    fn a_press_puts_the_tooltip_away_until_the_pointer_comes_back() {
+        for button in [mouse::Button::Left, mouse::Button::Right] {
+            let mut setup = Setup::new(Duration::ZERO);
+            setup.move_to(10.0, 10.0);
+            assert!(setup.shown());
+
+            for event in [
+                mouse::Event::ButtonPressed(button),
+                mouse::Event::ButtonReleased(button),
+            ] {
+                let _ = setup.send(Event::Mouse(event), OVER);
+                assert!(!setup.shown());
+            }
+
+            setup.move_to(12.0, 10.0);
+            let _ = setup.redraw_with(OVER);
+            assert!(!setup.shown(), "nor while the pointer stays on it");
+
+            setup.move_to(150.0, 80.0);
+            setup.move_to(10.0, 10.0);
+            assert!(setup.shown(), "coming back shows it");
+        }
+
+        // In a scrolled view the window's position may fall in the bounds of a button elsewhere.
+        let mut setup = Setup::new(Duration::ZERO);
+        setup.move_to(10.0, 10.0);
+        let _ = setup.send(
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            OVER,
+        );
+        let _ = setup.send(
+            Event::Mouse(mouse::Event::CursorMoved {
+                position: Point::new(11.0, 10.0),
+            }),
+            mouse::Cursor::Available(Point::new(150.0, 80.0)),
+        );
+        setup.move_to(10.0, 10.0);
+        assert!(setup.shown(), "it left as the scrolled view sees it");
+
+        let mut setup = Setup::new(Duration::ZERO);
+        setup.key(key::Named::Tab);
+        setup.focus(true);
+        assert!(setup.shown());
+        let _ = setup.send(
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            OVER,
+        );
+        assert!(!setup.shown(), "one a focus opened goes too");
+    }
+
+    #[test]
+    fn a_window_that_loses_the_focus_or_is_hidden_shows_no_tooltip() {
+        for event in [window::Event::Unfocused, window::Event::Occluded(true)] {
+            let mut hovered = Setup::new(Duration::ZERO);
+            hovered.move_to(10.0, 10.0);
+            let mut focused = Setup::new(Duration::ZERO);
+            focused.focus(true);
+
+            for (mut setup, cursor) in [(hovered, OVER), (focused, mouse::Cursor::Unavailable)] {
+                assert!(setup.shown());
+                let redraw = setup.send(Event::Window(event.clone()), cursor);
+                assert!(!setup.shown(), "{event:?}");
+                assert_eq!(redraw, window::RedrawRequest::NextFrame);
+
+                let _ = setup.send(Event::Window(window::Event::Focused), cursor);
+                let _ = setup.redraw_with(cursor);
+                assert!(!setup.shown(), "nor as the window comes back");
+            }
+        }
+    }
+
+    #[test]
+    fn a_tap_leaves_no_tooltip() {
+        let position = Point::new(10.0, 10.0);
+        let id = touch::Finger(0);
+        let tap = [
+            Event::Touch(touch::Event::FingerPressed { id, position }),
+            Event::Touch(touch::Event::FingerLifted { id, position }),
+        ];
+
+        for hovered in [false, true] {
+            let mut setup = Setup::new(Duration::ZERO);
+
+            if hovered {
+                setup.move_to(10.0, 10.0);
+                assert!(setup.shown());
+            }
+
+            for event in tap.clone() {
+                let _ = setup.send(event, OVER);
+                assert!(!setup.shown());
+            }
+            // The finger's place stays the pointer's on some platforms.
+            setup.move_to(11.0, 10.0);
+            let _ = setup.redraw_with(OVER);
+            assert!(!setup.shown());
+        }
+    }
+
+    #[test]
+    fn a_view_rebuilt_under_an_open_tooltip_keeps_it() {
+        let mut hovered = Setup::new(Duration::ZERO);
+        hovered.move_to(10.0, 10.0);
+        let mut focused = Setup::new(Duration::ZERO);
+        focused.focus(true);
+
+        for (mut setup, cursor) in [(hovered, OVER), (focused, mouse::Cursor::Unavailable)] {
+            for _ in 0..3 {
+                setup.tooltip = tooltip(Duration::ZERO);
+                setup
+                    .tree
+                    .diff(&setup.tooltip as &dyn Widget<(), Theme, ()>);
+                assert!(setup.shown());
+                let _ = setup.redraw_with(cursor);
+                assert!(setup.shown());
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_at_rest_asks_for_no_frames() {
+        let still = |setup: &mut Setup| {
+            for _ in 0..3 {
+                assert_eq!(setup.redraw_with(OVER), window::RedrawRequest::Wait);
+            }
+        };
+
+        let mut setup = Setup::new(Duration::ZERO);
+        still(&mut setup);
+        setup.move_to(10.0, 10.0);
+        assert!(setup.shown());
+        still(&mut setup);
+
+        let _ = setup.send(
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            OVER,
+        );
+        assert!(!setup.shown());
+        still(&mut setup);
     }
 
     /// Where a 30 x 30 tooltip opens for a 40 x 20 widget at `anchor` in a 200 x 100 window.
