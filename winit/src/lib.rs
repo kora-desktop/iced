@@ -3685,15 +3685,20 @@ fn run_action<'a, P, C>(
                 let _ = channel.send(id);
             }
             window::Action::Drag(id) => {
-                if let Some(window) = window_manager.get_mut(id) {
-                    let _ = window.raw.drag_window();
+                if let Some(window) = window_manager.get_mut(id)
+                    && window.raw.drag_window().is_ok()
+                {
+                    operation::focusable::release_pointer();
                 }
             }
             window::Action::DragResize(id, direction) => {
-                if let Some(window) = window_manager.get_mut(id) {
-                    let _ = window
+                if let Some(window) = window_manager.get_mut(id)
+                    && window
                         .raw
-                        .drag_resize_window(conversion::resize_direction(direction));
+                        .drag_resize_window(conversion::resize_direction(direction))
+                        .is_ok()
+                {
+                    operation::focusable::release_pointer();
                 }
             }
             window::Action::Resize(id, size) => {
