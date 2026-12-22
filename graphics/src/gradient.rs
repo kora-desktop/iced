@@ -138,7 +138,7 @@ impl Linear {
             offsets,
             direction,
             gradient_type: 0, // Linear
-            _padding: [0; 3],
+            origin: [0.0; 3],
         }
     }
 }
@@ -236,7 +236,7 @@ impl Radial {
             // Pack radial params into direction: center.xy, radius.xy
             direction: [self.center.x, self.center.y, self.radius_x, self.radius_y],
             gradient_type: 1, // Radial
-            _padding: [0; 3],
+            origin: [0.0; 3],
         }
     }
 }
@@ -320,7 +320,7 @@ impl Conic {
             // Pack conic params into direction: center.xy, angle.z (w unused)
             direction: [self.center.x, self.center.y, self.angle, 0.0],
             gradient_type: 2, // Conic
-            _padding: [0; 3],
+            origin: [0.0; 3],
         }
     }
 }
@@ -339,8 +339,8 @@ pub struct Packed {
     direction: [f32; 4],
     // Gradient type: 0 = linear, 1 = radial, 2 = conic, and the `flags` over it
     gradient_type: u32,
-    // Padding to maintain 16-byte alignment (3 u32s)
-    _padding: [u32; 3],
+    // Where the picture it is laid out on starts, in physical pixels, and the length of one
+    origin: [f32; 3],
 }
 
 impl Packed {
@@ -349,14 +349,28 @@ impl Packed {
         core::css::ENABLED && self.gradient_type > 3
     }
 
+    /// Whether it hides all of what is below it.
+    pub fn is_opaque(&self) -> bool {
+        let tiled = self.gradient_type & (1 << 7) != 0;
+        let offsets = self.offsets.iter().flat_map(|pair| [pair >> 16, *pair]);
+
+        !tiled
+            && self.colors.iter().zip(offsets).all(|(color, offset)| {
+                let used = f16::from_bits(offset as u16).to_f32() <= 1.0;
+                !used || f16::from_bits(color[1] as u16).to_f32() >= 1.0
+            })
+    }
+
     /// Notes how many times its tile repeats (see [`copies`]), for the shader
     /// to decide whether browsers would stretch one picture of it.
     pub fn repeats(&mut self, copies: f32) {
         self.gradient_type |= u32::from(copies > 16.0) << 9 | u32::from(copies > 64.0) << 10;
     }
 
-    /// Moves it, with what it fills.
-    pub fn translate(&mut self, [x, y]: [f32; 2]) {
+    /// Moves it, with what it fills, to where [`Self::shift`] draws it.
+    pub fn settle(&mut self) {
+        let [x, y] = self.shifted();
+        self.origin = [0.0; 3];
         self.direction[0] += x;
         self.direction[1] += y;
         // A line also ends somewhere.
@@ -364,6 +378,19 @@ impl Packed {
             self.direction[2] += x;
             self.direction[3] += y;
         }
+    }
+
+    /// Draws it, with what it fills, where the picture it is laid out on starts `by` physical
+    /// pixels further, each `pixel` long. It keeps the shades it has on that picture, which
+    /// moving its lengths would round apart.
+    pub fn shift(&mut self, by: [f32; 2], pixel: f32) {
+        self.origin = [self.origin[0] + by[0], self.origin[1] + by[1], pixel];
+    }
+
+    /// How far [`Self::shift`] moved it.
+    pub fn shifted(&self) -> [f32; 2] {
+        let [x, y, pixel] = self.origin;
+        [x * pixel, y * pixel]
     }
 
     /// Scales the alpha of every color stop by `factor`.
@@ -474,7 +501,7 @@ pub fn pack(gradient: &core::Gradient, bounds: Rectangle) -> Packed {
                 offsets,
                 direction,
                 gradient_type: flags(gradient), // Linear
-                _padding: [0; 3],
+                origin: [0.0; 3],
             }
         }
         core::Gradient::Radial(radial) => {
@@ -518,7 +545,7 @@ pub fn pack(gradient: &core::Gradient, bounds: Rectangle) -> Packed {
                 // Pack radial params into direction: center.xy, radius.xy
                 direction: [center_x, center_y, radius_x, radius_y],
                 gradient_type: 1 | flags(gradient), // Radial
-                _padding: [0; 3],
+                origin: [0.0; 3],
             }
         }
         core::Gradient::Conic(conic) => {
@@ -557,7 +584,7 @@ pub fn pack(gradient: &core::Gradient, bounds: Rectangle) -> Packed {
                 // Pack conic params into direction: center.xy, angle.z (w unused)
                 direction: [center_x, center_y, conic.angle.0, 0.0],
                 gradient_type: 2 | flags(gradient), // Conic
-                _padding: [0; 3],
+                origin: [0.0; 3],
             }
         }
     }

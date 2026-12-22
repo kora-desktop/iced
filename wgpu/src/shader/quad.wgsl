@@ -148,7 +148,13 @@ fn rounded_box_sdf(p: vec2<f32>, size: vec2<f32>, corners: vec4<f32>) -> f32 {
 }
 
 fn edge_coverage(distance: f32) -> f32 {
-    return clamp(0.5 - distance, 0.0, 1.0);
+    return whole(clamp(0.5 - distance, 0.0, 1.0));
+}
+
+// `coverage`, or 1 where floats left it a hair below. Some GPUs round what they
+// write down, so a hair would let a little of what is below show.
+fn whole(coverage: f32) -> f32 {
+    return select(coverage, 1.0, coverage > 0.999);
 }
 
 // The inner and outer edges partition a pixel; their coverages are correlated.
@@ -571,7 +577,7 @@ fn layer_clip_alpha(frag_pos: vec2<f32>) -> f32 {
         }
     }
     // css:end
-    return alpha;
+    return whole(alpha);
 }
 
 // How far along a rounded rectangle's outline a fragment sits, clockwise from

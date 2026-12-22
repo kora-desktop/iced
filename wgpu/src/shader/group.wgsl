@@ -70,7 +70,9 @@ fn inside_clip(position: vec2<f32>) -> f32 {
     );
     let q = abs(from_center) - half_size + vec2<f32>(radius);
     let distance = min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0))) - radius;
-    return clamp(0.5 - distance, 0.0, 1.0);
+    let inside = clamp(0.5 - distance, 0.0, 1.0);
+    // As `whole` in quad.wgsl.
+    return select(inside, 1.0, inside > 0.999);
 }
 
 // Under perspective, a browser smooths only the outline of what the picture
