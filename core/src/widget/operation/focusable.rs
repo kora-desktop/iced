@@ -6,7 +6,6 @@ use crate::mouse;
 use crate::touch;
 use crate::widget::Id;
 use crate::widget::operation::{self, Operation, Outcome, Scrollable};
-use crate::window;
 use crate::{Event, Rectangle, Vector};
 
 thread_local! {
@@ -113,11 +112,9 @@ pub fn note_buttons(event: &Event) {
         Event::Mouse(mouse::Event::ButtonReleased(button)) => {
             HELD.with_borrow_mut(|held| held.retain(|other| other != button));
         }
-        // A system drag takes the release; the pointer enters again after it. One the window
-        // never hears of ends no later than when it loses the focus.
-        Event::Mouse(mouse::Event::CursorEntered) | Event::Window(window::Event::Unfocused) => {
-            release_pointer();
-        }
+        // A system drag, or a window that closes, takes the release; the pointer enters again
+        // after it. A window that loses the focus says nothing: a drag goes on in another.
+        Event::Mouse(mouse::Event::CursorEntered) => release_pointer(),
         _ => {}
     }
 }
@@ -190,13 +187,24 @@ pub fn take_focus_dirty() -> bool {
 /// Marks that an operation gave a widget focus: bumps [`focus_generation`]
 /// and marks focus dirty.
 ///
-/// Call it after [`Focusable::focus()`] in an operation that moves focus.
+/// Call it after [`Focusable::focus()`] in an operation that moves focus; or
+/// [`mark_focus_moved`], if the person moved it there.
 pub fn mark_focus_gained() {
     // A controller's Back sends nothing either: the app only gives the focus back.
     if STEERED.get() {
         note_act(LastAct::Used);
     }
 
+    count_focus_gained();
+}
+
+/// Like [`mark_focus_gained`], for a focus the person moved by keyboard or controller.
+///
+/// An app that moves the focus itself for them, by its own [`Operation`], calls it so that the
+/// move counts as [`LastAct::Moved`], and a tooltip opens there.
+pub fn mark_focus_moved() {
+    note_act(LastAct::Moved);
+    STEERED.set(true);
     count_focus_gained();
 }
 
@@ -778,7 +786,7 @@ where
                 // Focus the target widget.
                 if self.current == target {
                     state.focus();
-                    count_focus_gained();
+                    mark_focus_moved();
                 }
             }
             self.current += 1;
@@ -1783,6 +1791,25 @@ mod tests {
             assert_eq!(last_act(), LastAct::Used, "Back closed something");
         }
 
+        /// As an app that moves the focus itself for a controller does.
+        #[test]
+        fn a_focus_marked_as_moved_is_a_move() {
+            use super::super::{
+                LastAct, last_act, mark_focus_gained, mark_focus_moved, press_focused,
+            };
+
+            let mut fields = [Field(true), Field(false)];
+            run(&mut fields, press_focused());
+            assert_eq!(last_act(), LastAct::Used);
+
+            for step in ["the first", "the next"] {
+                mark_focus_moved();
+                assert_eq!(last_act(), LastAct::Moved, "{step}");
+            }
+            mark_focus_gained();
+            assert_eq!(last_act(), LastAct::Used, "the app's own, after it");
+        }
+
         #[test]
         fn a_button_is_held_until_its_own_release() {
             use super::super::{is_pointer_held, note_event, release_pointer};
@@ -1805,7 +1832,9 @@ mod tests {
 
             press(Button::Left);
             note_event(&Event::Window(window::Event::Unfocused));
-            assert!(!is_pointer_held(), "the release went to another window");
+            assert!(is_pointer_held(), "a drag outlives a window's focus");
+            note_event(&Event::Mouse(Mouse::CursorEntered));
+            assert!(!is_pointer_held(), "the release was lost");
         }
 
         #[test]
