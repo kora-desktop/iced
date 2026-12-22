@@ -159,6 +159,15 @@ fn cards(
                             .into(),
                     ),
                 );
+                // A group of one quad is not put on a picture (see `direct`).
+                renderer.fill_quad(
+                    Quad {
+                        bounds: Rectangle::new(at + Vector::new(12.0, 24.0), Size::new(30.0, 4.0)),
+                        snap: true,
+                        ..Quad::default()
+                    },
+                    Color::BLACK,
+                );
             }
         }
         renderer.end_group();
