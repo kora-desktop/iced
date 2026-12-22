@@ -115,6 +115,8 @@ mod profile_tests;
 mod quad_buffer_tests;
 #[cfg(test)]
 mod refused_tests;
+#[cfg(all(test, feature = "css", feature = "geometry"))]
+mod sheet_tests;
 #[cfg(test)]
 mod text_clip_tests;
 #[cfg(test)]
@@ -169,6 +171,9 @@ pub struct Renderer {
     /// Composites every group where its layers come, for tests that compare.
     #[cfg(test)]
     keep_groups: bool,
+    /// Whether every blurred shape is drawn on a texture of its own, to compare against.
+    #[cfg(test)]
+    keep_blurs: bool,
     /// How many solids the last frame left out for its ground.
     #[cfg(test)]
     ground_skipped: usize,
@@ -426,6 +431,8 @@ impl Renderer {
             keep_ground: false,
             #[cfg(test)]
             keep_groups: false,
+            #[cfg(test)]
+            keep_blurs: false,
             #[cfg(test)]
             ground_skipped: 0,
             #[cfg(test)]
@@ -1508,6 +1515,13 @@ impl Renderer {
             + self.cached_draw_state.recorded()
     }
 
+    fn keeps_blurs(&self) -> bool {
+        #[cfg(test)]
+        return self.keep_groups || self.keep_blurs;
+        #[cfg(not(test))]
+        false
+    }
+
     fn keeps_groups(&self) -> bool {
         #[cfg(test)]
         return self.keep_groups;
@@ -1859,10 +1873,13 @@ impl Renderer {
                 && !(region.start..region.end)
                     .any(|layer| self.blur_state.is_layer_in_post_blur(layer));
 
-            meshes.then(|| {
-                let size = group::physical_size(picture, scale_factor);
-                (*region, size, landing)
-            })
+            let size = group::physical_size(picture, scale_factor);
+            let extents = drawn
+                .iter()
+                .filter_map(|layer| self.triangle.extent_ahead(&layer.triangles));
+
+            (meshes && sheet::blurs_alike(&picture.filters, size, scale_factor, extents))
+                .then_some((*region, size, landing))
         };
         // The outer one first, so that a group that holds another comes right before one it holds.
         let mut sorted: Vec<_> = regions.iter().collect();
@@ -1987,7 +2004,6 @@ impl Renderer {
 
         let mut quad_layer = 0;
         let mut overlay_quad_layer = 0;
-        let mut mesh_layer = 0;
         let mut text_layer = 0;
 
         #[cfg(any(feature = "svg", feature = "image"))]
@@ -2073,7 +2089,7 @@ impl Renderer {
             self.lift(encoder, viewport)
         };
         // An effect draws its layers again, groups and all.
-        let (sheets, drawn_sheets, sheet_targets, regions) = if effects || self.keeps_groups() {
+        let (sheets, drawn_sheets, sheet_targets, regions) = if effects || self.keeps_blurs() {
             (sheet::Plan::default(), None, Vec::new(), regions)
         } else {
             self.sheets(encoder, viewport, regions)
@@ -2180,29 +2196,7 @@ impl Renderer {
                             scale_applied[i] = true;
                         }
                     }
-                    render_pass = ManuallyDrop::new(
-                        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: Some("iced_wgpu render pass"),
-                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: &current,
-                                depth_slice: None,
-                                resolve_target: None,
-                                ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Load,
-                                    store: wgpu::StoreOp::Store,
-                                },
-                            })],
-                            depth_stencil_attachment: None,
-                            timestamp_writes: crate::profile::pass(
-                                "iced_wgpu render pass",
-                                &current,
-                            )
-                            .as_ref()
-                            .map(crate::profile::Writes::get),
-                            occlusion_query_set: None,
-                            multiview_mask: None,
-                        }),
-                    );
+                    render_pass = ManuallyDrop::new(groups.resume(encoder));
                 }
             }
 
@@ -2318,7 +2312,6 @@ impl Renderer {
                     if !layer.overlay_quads.is_empty() {
                         overlay_quad_layer += 1;
                     }
-                    mesh_layer += self.triangle.len_of(&layer.triangles);
                     text_layer += layer
                         .text
                         .iter()
@@ -2445,7 +2438,6 @@ impl Renderer {
                 continue;
             };
             if shared.is_some() {
-                mesh_layer += triangle::groups(&layer.triangles);
                 continue;
             }
             let scissor_rect = groups.clip(scissor_rect);
@@ -2502,52 +2494,29 @@ impl Renderer {
                 profile::segment(&mut render_pass, layer.label(), profile::Kind::Meshes);
             }
             if !layer.triangles.is_empty()
-                && let Some(layers) = self.triangle.render_in_pass(
+                && !self.triangle.render_in_pass(
                     &self.engine.triangle_pipeline,
                     &mut render_pass,
                     &current,
-                    mesh_layer,
                     &layer.triangles,
                     physical_bounds,
                     scale,
                 )
             {
-                mesh_layer += layers;
-            } else if !layer.triangles.is_empty() {
                 let _ = ManuallyDrop::into_inner(render_pass);
 
                 let render_span = debug::render(debug::Primitive::Triangle);
-                mesh_layer += self.triangle.render(
+                self.triangle.render(
                     &self.engine.triangle_pipeline,
                     encoder,
                     &current,
-                    mesh_layer,
                     &layer.triangles,
                     physical_bounds,
                     scale,
                 );
                 render_span.finish();
 
-                render_pass = ManuallyDrop::new(
-                    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("iced_wgpu render pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &current,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: crate::profile::pass("iced_wgpu render pass", &current)
-                            .as_ref()
-                            .map(crate::profile::Writes::get),
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    }),
-                );
+                render_pass = ManuallyDrop::new(groups.resume(encoder));
             }
 
             if !layer.primitives.is_empty() {
@@ -2623,29 +2592,7 @@ impl Renderer {
                         );
                     }
 
-                    render_pass = ManuallyDrop::new(
-                        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: Some("iced_wgpu render pass"),
-                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: &current,
-                                depth_slice: None,
-                                resolve_target: None,
-                                ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Load,
-                                    store: wgpu::StoreOp::Store,
-                                },
-                            })],
-                            depth_stencil_attachment: None,
-                            timestamp_writes: crate::profile::pass(
-                                "iced_wgpu render pass",
-                                &current,
-                            )
-                            .as_ref()
-                            .map(crate::profile::Writes::get),
-                            occlusion_query_set: None,
-                            multiview_mask: None,
-                        }),
-                    );
+                    render_pass = ManuallyDrop::new(groups.resume(encoder));
                 }
 
                 render_span.finish();
@@ -3292,7 +3239,6 @@ impl Renderer {
         // Track layer offsets - we need to match them with the main render
         let mut quad_layer = 0;
         let mut overlay_quad_layer = 0;
-        let mut mesh_layer = 0;
         let mut text_layer = 0;
 
         #[cfg(any(feature = "svg", feature = "image"))]
@@ -3463,53 +3409,27 @@ impl Renderer {
             }
 
             if !layer.triangles.is_empty()
-                && let Some(layers) = self.triangle.render_in_pass(
+                && !self.triangle.render_in_pass(
                     &self.engine.triangle_pipeline,
                     &mut render_pass,
                     &target,
-                    mesh_layer,
                     &layer.triangles,
                     physical_bounds,
                     scale,
                 )
             {
-                mesh_layer += layers;
-            } else if !layer.triangles.is_empty() {
                 let _ = std::mem::ManuallyDrop::into_inner(render_pass);
 
-                mesh_layer += self.triangle.render(
+                self.triangle.render(
                     &self.engine.triangle_pipeline,
                     encoder,
                     &target,
-                    mesh_layer,
                     &layer.triangles,
                     physical_bounds,
                     scale,
                 );
 
-                render_pass = std::mem::ManuallyDrop::new(
-                    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("iced_wgpu post-blur render pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &target,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: crate::profile::pass(
-                            "iced_wgpu post-blur render pass",
-                            &target,
-                        )
-                        .as_ref()
-                        .map(crate::profile::Writes::get),
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    }),
-                );
+                render_pass = std::mem::ManuallyDrop::new(groups.resume(encoder));
             }
 
             // Custom shader primitives are prepared with the rest of the
@@ -3590,29 +3510,7 @@ impl Renderer {
                         );
                     }
 
-                    render_pass = std::mem::ManuallyDrop::new(
-                        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: Some("iced_wgpu post-blur render pass"),
-                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: &target,
-                                depth_slice: None,
-                                resolve_target: None,
-                                ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Load,
-                                    store: wgpu::StoreOp::Store,
-                                },
-                            })],
-                            depth_stencil_attachment: None,
-                            timestamp_writes: crate::profile::pass(
-                                "iced_wgpu post-blur render pass",
-                                &target,
-                            )
-                            .as_ref()
-                            .map(crate::profile::Writes::get),
-                            occlusion_query_set: None,
-                            multiview_mask: None,
-                        }),
-                    );
+                    render_pass = std::mem::ManuallyDrop::new(groups.resume(encoder));
                 }
 
                 render_span.finish();
@@ -4350,8 +4248,7 @@ impl Renderer {
                         self.apply_cached_scale_region(encoder, &current, region, viewport);
                     }
                 }
-                render_pass =
-                    ManuallyDrop::new(group::begin_pass(encoder, &current, wgpu::LoadOp::Load));
+                render_pass = ManuallyDrop::new(groups.resume(encoder));
             }
             if past {
                 break;
@@ -4443,17 +4340,15 @@ impl Renderer {
 
             if drawn && !layer.triangles.is_empty() {
                 let _ = ManuallyDrop::into_inner(render_pass);
-                let _ = self.triangle.render(
+                self.triangle.render(
                     &self.engine.triangle_pipeline,
                     encoder,
                     &current,
-                    self.triangle.start_of(&layer.triangles),
                     &layer.triangles,
                     Rectangle::<f32>::from(scissor),
                     scale,
                 );
-                render_pass =
-                    ManuallyDrop::new(group::begin_pass(encoder, &current, wgpu::LoadOp::Load));
+                render_pass = ManuallyDrop::new(groups.resume(encoder));
             }
 
             if drawn && !layer.primitives.is_empty() {
@@ -4491,8 +4386,7 @@ impl Renderer {
                             .primitive
                             .render(&storage, encoder, &current, &clip);
                     }
-                    render_pass =
-                        ManuallyDrop::new(group::begin_pass(encoder, &current, wgpu::LoadOp::Load));
+                    render_pass = ManuallyDrop::new(groups.resume(encoder));
                 }
             }
 
