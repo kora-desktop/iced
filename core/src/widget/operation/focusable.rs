@@ -33,6 +33,8 @@ thread_local! {
     static FOCUS_GENERATION: Cell<u64> = const { Cell::new(0) };
 
     static LAST_ACT: Cell<LastAct> = const { Cell::new(LastAct::Other) };
+
+    static POINTER_HELD: Cell<bool> = const { Cell::new(false) };
 }
 
 /// How a person last acted, in any window of this thread.
@@ -41,11 +43,11 @@ thread_local! {
 /// a dialog closes. What the person did last tells them apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LastAct {
-    /// Nothing yet, a key not named below, or something that sends no event, such as a game
-    /// controller.
+    /// Nothing yet, or a key not named below, a shortcut included.
     #[default]
     Other,
-    /// Moved by key: Tab, an arrow, Home, End or a page key.
+    /// Moved by Tab or an arrow, or in a direction by something that sends no event, such as a
+    /// game controller.
     Moved,
     /// Used or left something by key: Enter, Space, Escape or a phone's Back.
     Used,
@@ -61,25 +63,36 @@ pub fn last_act() -> LastAct {
     LAST_ACT.get()
 }
 
-/// Records `event` as the last act, if it is one.
+/// Returns whether a mouse button is held, as in a drag, in any window of this thread.
+#[must_use]
+pub fn is_pointer_held() -> bool {
+    POINTER_HELD.get()
+}
+
+/// Records `event` as the last act, if it is one, and whether a mouse button is held.
 ///
 /// The runtime calls it for every event, those that an overlay captures included.
 pub fn note_event(event: &Event) {
+    match event {
+        Event::Mouse(mouse::Event::ButtonPressed(_)) => POINTER_HELD.set(true),
+        // A system drag or a window move takes the release; the pointer enters again after it.
+        Event::Mouse(mouse::Event::ButtonReleased(_) | mouse::Event::CursorEntered) => {
+            POINTER_HELD.set(false);
+        }
+        _ => {}
+    }
+
     let act = match event {
         Event::Mouse(mouse::Event::ButtonPressed(_))
         | Event::Touch(touch::Event::FingerPressed { .. }) => LastAct::Pointer,
-        Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) => match key {
+        Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => match key {
             keyboard::Key::Named(
                 Named::Tab
                 | Named::ArrowUp
                 | Named::ArrowDown
                 | Named::ArrowLeft
-                | Named::ArrowRight
-                | Named::Home
-                | Named::End
-                | Named::PageUp
-                | Named::PageDown,
-            ) => LastAct::Moved,
+                | Named::ArrowRight,
+            ) if (*modifiers - keyboard::Modifiers::SHIFT).is_empty() => LastAct::Moved,
             keyboard::Key::Named(
                 Named::Enter | Named::Space | Named::Escape | Named::BrowserBack,
             ) => LastAct::Used,
@@ -715,6 +728,9 @@ where
     }
 
     fn apply_directional(scan: SpatialScan) -> FocusDirectional {
+        // A controller sends no event that says so.
+        LAST_ACT.set(LastAct::Moved);
+
         // If the focused widget consumed the direction (e.g. scrolled),
         // don't move focus at all.
         if scan.direction_consumed {
@@ -1662,6 +1678,26 @@ mod tests {
                 assert_ne!(focus_generation(), seen, "focus moved to {focused}");
                 seen = focus_generation();
             }
+        }
+
+        /// As a controller's stick does, after a click.
+        #[test]
+        fn a_move_in_a_direction_is_a_move() {
+            use super::super::{LastAct, focus_directional_no_wrap, last_act, note_event};
+            use crate::{Event, mouse};
+
+            let mut fields: Vec<Field> = (0..2).map(|_| Field::default()).collect();
+            note_event(&Event::Mouse(mouse::Event::ButtonPressed(
+                mouse::Button::Left,
+            )));
+            assert_eq!(last_act(), LastAct::Pointer);
+            run(&mut fields, focus(Id::new("last")));
+            assert_eq!(last_act(), LastAct::Pointer, "an app's own focus is no act");
+            run(
+                &mut fields,
+                focus_directional_no_wrap(super::FocusDirection::Down),
+            );
+            assert_eq!(last_act(), LastAct::Moved);
         }
 
         #[test]
