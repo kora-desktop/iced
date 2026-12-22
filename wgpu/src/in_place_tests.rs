@@ -7,7 +7,8 @@ use crate::core::image::{self, Renderer as _};
 use crate::core::renderer::{Group, Headless, Quad};
 use crate::core::text::{Alignment, Ellipsis, LineHeight, Renderer as _, Shaping, Text, Wrapping};
 use crate::core::{
-    Border, Color, Font, Pixels, Point, Rectangle, Renderer as _, Size, Vector, alignment,
+    Background, Border, Color, Font, Pixels, Point, Radians, Rectangle, Renderer as _, Size,
+    Vector, alignment, gradient,
 };
 use crate::graphics::Viewport;
 
@@ -23,6 +24,25 @@ enum Card {
     Tight,
     /// A photo across its top, and text over it in its top left corner.
     Crowded,
+    /// A gradient band clear of its corners, on whole pixels.
+    Shaded,
+    /// The same band, with edges between two pixels.
+    ShadedSoft,
+    /// The same band, across the top, where the corners cut it.
+    ShadedTop,
+}
+
+impl Card {
+    /// The levels a pixel may differ by in place. Where a corner cuts something, the group's
+    /// mask and its own rounded clip round the edge pixels apart: by up to two levels for text,
+    /// and by one for a photo on some devices (AMD; none on lavapipe).
+    fn levels(self) -> u8 {
+        match self {
+            Card::Tight => 2,
+            Card::Padded => 1,
+            Card::Crowded | Card::Shaded | Card::ShadedSoft | Card::ShadedTop => 0,
+        }
+    }
 }
 
 fn text(renderer: &mut Renderer, content: &str, at: Point, clip: Rectangle) {
@@ -120,6 +140,35 @@ fn cards(
                 renderer.draw_image(image::Image::new(photo.clone()), strip, inner);
                 text(renderer, "Over", Point::new(at.x, at.y), inner);
             }
+            Card::Shaded | Card::ShadedSoft | Card::ShadedTop => {
+                let down = if matches!(card, Card::ShadedTop) {
+                    0.0
+                } else {
+                    8.0
+                };
+                renderer.fill_quad(
+                    Quad {
+                        bounds: strip + Vector::new(0.0, down),
+                        snap: !matches!(card, Card::ShadedSoft),
+                        ..Quad::default()
+                    },
+                    Background::Gradient(
+                        gradient::Linear::new(Radians(0.3))
+                            .add_stop(0.0, Color::from_rgb8(40, 120, 220))
+                            .add_stop(1.0, Color::from_rgb8(230, 90, 60))
+                            .into(),
+                    ),
+                );
+                // A group of one quad is not put on a picture (see `direct`).
+                renderer.fill_quad(
+                    Quad {
+                        bounds: Rectangle::new(at + Vector::new(12.0, 24.0), Size::new(30.0, 4.0)),
+                        snap: true,
+                        ..Quad::default()
+                    },
+                    Color::BLACK,
+                );
+            }
         }
         renderer.end_group();
         renderer.end_layer();
@@ -158,7 +207,7 @@ fn draw(card: Card, scale: f32, by: Vector, keep_groups: bool) -> (Vec<u8>, usiz
         cards(&mut renderer, card, corners(), &photo);
         let pictures = renderer.groups.pictures().len();
         let pixels = renderer.screenshot(&Viewport::with_physical_size(size, scale), Color::WHITE);
-        let photos = !matches!(card, Card::Tight);
+        let photos = matches!(card, Card::Padded | Card::Crowded);
         let uploaded = corners().all(|at| {
             let (x, y) = ((at.x + 40.0) * scale, (at.y + 8.0) * scale);
             let at = (y as usize * size.width as usize + x as usize) * 4;
@@ -202,7 +251,7 @@ fn same_both_ways(card: Card) -> Vec<usize> {
                 .enumerate()
                 .filter_map(|(at, (a, b))| {
                     let most = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max()?;
-                    (most > 2).then_some((at % width, at / width, most))
+                    (most > card.levels()).then_some((at % width, at / width, most))
                 })
                 .collect();
             if !differ.is_empty() {
@@ -229,6 +278,25 @@ fn padded_cards_are_drawn_in_place_and_look_the_same() {
 #[ignore = "draws on a GPU"]
 fn text_a_corner_cuts_is_cut_in_place_and_looks_the_same() {
     assert!(same_both_ways(Card::Tight).iter().all(|left| *left == 0));
+}
+
+/// A gradient dithers as it would on the group's picture.
+#[test]
+#[ignore = "draws on a GPU"]
+fn a_gradient_drawn_in_place_looks_the_same() {
+    assert!(same_both_ways(Card::Shaded).iter().all(|left| *left == 0));
+}
+
+/// A gradient that covers some pixels in part stays on its picture.
+#[test]
+#[ignore = "draws on a GPU"]
+fn a_gradient_with_soft_edges_keeps_its_group() {
+    assert!(same_both_ways(Card::ShadedSoft).contains(&6));
+    assert!(
+        same_both_ways(Card::ShadedTop)
+            .iter()
+            .all(|left| *left == 6)
+    );
 }
 
 #[test]
