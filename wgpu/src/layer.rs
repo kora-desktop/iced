@@ -111,12 +111,13 @@ impl Layer {
 
     /// Moves it, with all it holds but its primitives.
     #[cfg(feature = "css")]
-    pub(crate) fn translate(&mut self, by: Vector) {
+    pub(crate) fn shift(&mut self, pixels: Vector, pixel: f32) {
+        let by = pixels * pixel;
         let transformation = Transformation::translate(by.x, by.y);
         self.bounds = self.bounds + by;
         self.rounded = self.rounded.map(|(bounds, radius)| (bounds + by, radius));
-        self.quads.translate(by);
-        self.overlay_quads.translate(by);
+        self.quads.shift(pixels, pixel);
+        self.overlay_quads.shift(pixels, pixel);
         for item in &mut self.triangles {
             let (triangle::Item::Group {
                 transformation: at, ..

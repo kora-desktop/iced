@@ -172,7 +172,7 @@ impl Renderer {
         }
 
         let back = 1.0 / scale_factor;
-        let by = Vector::new(x as f32 * back, y as f32 * back);
+        let pixels = Vector::new(x as f32, y as f32);
         for (layer, placed) in self.layers.as_mut_slice()[layers].iter_mut().zip(placed) {
             for (index, image) in placed.images {
                 layer.images[index] = image;
@@ -181,7 +181,7 @@ impl Renderer {
             layer.rounded = placed
                 .rounded
                 .map(|clip| (clip.bounds * back, radius(clip.radii, back)));
-            layer.translate(by);
+            layer.shift(pixels, back);
         }
         true
     }
@@ -238,6 +238,26 @@ fn place(
     // A layer rounds one clip.
     if rounds && kept {
         return None;
+    }
+
+    // A picture rounds a pixel that a gradient covers in part before it meets what is below, and
+    // the noise makes that show all along an edge.
+    let gradients = layer.quads.gradients().iter();
+    for gradient in gradients.chain(layer.overlay_quads.gradients()) {
+        let gradient = gradient.settled();
+        let area = Rectangle::new(
+            Point::from(gradient.quad.position),
+            crate::core::Size::from(gradient.quad.size),
+        ) * scale_factor;
+        let cut = |clip: &Clip| clip.cuts(area).contains(&true);
+        // WebGL's shader has no room for where the picture starts.
+        if cfg!(target_arch = "wasm32")
+            || !gradient.fills_whole_pixels(scale_factor)
+            || cut(clip)
+            || own.as_ref().is_some_and(cut)
+        {
+            return None;
+        }
     }
 
     let mut images = Vec::new();
