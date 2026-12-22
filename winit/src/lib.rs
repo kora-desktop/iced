@@ -935,6 +935,43 @@ enum PopupPointerEventKind {
     Button { button: u32, pressed: bool },
 }
 
+#[cfg(all(
+    unix,
+    not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+))]
+impl PopupPointerEventKind {
+    /// The events a window would get for it.
+    fn events(&self) -> impl Iterator<Item = core::mouse::Event> + use<> {
+        use core::mouse::{Button, Event};
+
+        let entered = matches!(self, Self::Enter { .. }).then_some(Event::CursorEntered);
+        let event = match *self {
+            Self::Enter { x, y } | Self::Motion { x, y } => Event::CursorMoved {
+                position: core::Point::new(x as f32, y as f32),
+            },
+            Self::Leave => Event::CursorLeft,
+            Self::Button { button, pressed } => {
+                // Convert Linux evdev button codes to iced mouse button
+                let button = match button {
+                    0x110 => Button::Left,
+                    0x111 => Button::Right,
+                    0x112 => Button::Middle,
+                    0x113 | 0x116 => Button::Back,
+                    0x114 | 0x115 => Button::Forward,
+                    other => Button::Other(other as u16),
+                };
+                if pressed {
+                    Event::ButtonPressed(button)
+                } else {
+                    Event::ButtonReleased(button)
+                }
+            }
+        };
+
+        entered.into_iter().chain([event])
+    }
+}
+
 #[derive(Debug)]
 enum Event<Message: 'static> {
     WindowCreated {
@@ -1592,41 +1629,18 @@ async fn run_instance<P>(
                     let iced_id = popup.iced_id;
                     let root_window = popup.root_window;
 
-                    match kind {
-                        PopupPointerEventKind::Enter { x, y }
-                        | PopupPointerEventKind::Motion { x, y } => {
-                            let position = core::Point::new(x as f32, y as f32);
+                    for event in kind.events() {
+                        match event {
                             // Store cursor position for the popup
-                            let _ = popup_cursor_position.insert(iced_id, position);
-                            events.push((
-                                iced_id,
-                                core::Event::Mouse(core::mouse::Event::CursorMoved { position }),
-                            ));
+                            core::mouse::Event::CursorMoved { position } => {
+                                let _ = popup_cursor_position.insert(iced_id, position);
+                            }
+                            core::mouse::Event::CursorLeft => {
+                                let _ = popup_cursor_position.remove(&iced_id);
+                            }
+                            _ => {}
                         }
-                        PopupPointerEventKind::Leave => {
-                            let _ = popup_cursor_position.remove(&iced_id);
-                            events.push((
-                                iced_id,
-                                core::Event::Mouse(core::mouse::Event::CursorLeft),
-                            ));
-                        }
-                        PopupPointerEventKind::Button { button, pressed } => {
-                            // Convert Linux evdev button codes to iced mouse button
-                            let mouse_button = match button {
-                                0x110 => core::mouse::Button::Left,
-                                0x111 => core::mouse::Button::Right,
-                                0x112 => core::mouse::Button::Middle,
-                                0x113 | 0x116 => core::mouse::Button::Back,
-                                0x114 | 0x115 => core::mouse::Button::Forward,
-                                other => core::mouse::Button::Other(other as u16),
-                            };
-                            let event = if pressed {
-                                core::mouse::Event::ButtonPressed(mouse_button)
-                            } else {
-                                core::mouse::Event::ButtonReleased(mouse_button)
-                            };
-                            events.push((iced_id, core::Event::Mouse(event)));
-                        }
+                        events.push((iced_id, core::Event::Mouse(event)));
                     }
 
                     // Request redraw on the root window to trigger popup rendering
@@ -5360,6 +5374,42 @@ fn input_name(event: &winit::event::WindowEvent) -> String {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+    ))]
+    #[test]
+    fn a_popup_is_told_when_the_pointer_enters_it() {
+        use crate::core::mouse::{Button, Event as Mouse};
+        use crate::core::widget::operation::focusable::{is_pointer_held, note_event};
+
+        let send = |kind: PopupPointerEventKind| {
+            kind.events()
+                .inspect(|event| note_event(&crate::core::Event::Mouse(*event)))
+                .collect::<Vec<_>>()
+        };
+        let position = crate::core::Point::new(4.0, 8.0);
+
+        // The popup closes on the press, so its release is lost.
+        let press = PopupPointerEventKind::Button {
+            button: 0x110,
+            pressed: true,
+        };
+        assert_eq!(send(press), [Mouse::ButtonPressed(Button::Left)]);
+        assert_eq!(send(PopupPointerEventKind::Leave), [Mouse::CursorLeft]);
+        assert!(is_pointer_held());
+
+        assert_eq!(
+            send(PopupPointerEventKind::Enter { x: 4.0, y: 8.0 }),
+            [Mouse::CursorEntered, Mouse::CursorMoved { position }]
+        );
+        assert!(!is_pointer_held());
+        assert_eq!(
+            send(PopupPointerEventKind::Motion { x: 4.0, y: 8.0 }),
+            [Mouse::CursorMoved { position }]
+        );
+    }
 
     fn key_press(key: &str, modifiers: crate::core::keyboard::Modifiers) -> crate::core::Event {
         use crate::core::keyboard::{Key, Location, key};
