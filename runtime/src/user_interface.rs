@@ -204,7 +204,9 @@ where
         let mut needs_update_before_draw = false;
         let viewport = Rectangle::with_size(self.bounds);
 
+        let held = operation::focusable::held_buttons();
         events.iter().for_each(operation::focusable::note_event);
+        held.restore();
 
         let mut maybe_overlay = self
             .root
@@ -228,6 +230,8 @@ where
             let mut event_statuses = Vec::new();
 
             for event in events {
+                operation::focusable::note_buttons(event);
+
                 let mut shell = Shell::new(messages);
 
                 overlay.update(
@@ -349,6 +353,7 @@ where
         };
 
         drop(maybe_overlay);
+        held.restore();
 
         // The latest drag to apply, kept apart from `self.selection.drag` so a
         // release in the same batch as the last move doesn't drop it.
@@ -361,6 +366,8 @@ where
             .zip(overlay_statuses)
             .zip(covered)
             .map(|((event, overlay_status), covered)| {
+                operation::focusable::note_buttons(event);
+
                 if matches!(overlay_status, event::Status::Captured) {
                     return overlay_status;
                 }
@@ -1225,6 +1232,85 @@ mod tests {
             assert_eq!(statuses, [core::event::Status::Captured]);
             assert_eq!(last_act(), act);
         }
+    }
+
+    /// Tells for each event whether a mouse button was held at it.
+    struct Holding;
+
+    impl widget::Widget<bool, core::Theme, ()> for Holding {
+        fn size(&self) -> Size<Length> {
+            Size::new(Length::Fill, Length::Fill)
+        }
+
+        fn layout(
+            &mut self,
+            _tree: &mut widget::Tree,
+            _renderer: &(),
+            limits: &layout::Limits,
+        ) -> layout::Node {
+            layout::Node::new(limits.max())
+        }
+
+        fn update(
+            &mut self,
+            _tree: &mut widget::Tree,
+            _event: &Event,
+            _layout: layout::Layout<'_>,
+            _cursor: core::mouse::Cursor,
+            _renderer: &(),
+            shell: &mut Shell<'_, bool>,
+            _viewport: &Rectangle,
+        ) {
+            shell.publish(widget::operation::focusable::is_pointer_held());
+        }
+
+        fn draw(
+            &self,
+            _tree: &widget::Tree,
+            _renderer: &mut (),
+            _theme: &core::Theme,
+            _style: &renderer::Style,
+            _layout: layout::Layout<'_>,
+            _cursor: core::mouse::Cursor,
+            _viewport: &Rectangle,
+        ) {
+        }
+    }
+
+    #[test]
+    fn a_button_released_later_in_a_batch_is_held_until_then() {
+        let mut user_interface = UserInterface::build(
+            Element::new(Holding),
+            window::Settings::default().size,
+            Cache::default(),
+            &mut (),
+        );
+        let moved = Event::Mouse(core::mouse::Event::CursorMoved {
+            position: core::Point::new(10.0, 10.0),
+        });
+        let mut held = Vec::new();
+
+        for events in [
+            vec![Event::Mouse(core::mouse::Event::ButtonPressed(
+                core::mouse::Button::Left,
+            ))],
+            vec![
+                moved.clone(),
+                Event::Mouse(core::mouse::Event::ButtonReleased(
+                    core::mouse::Button::Left,
+                )),
+                moved,
+            ],
+        ] {
+            let _ = user_interface.update(
+                &events,
+                core::mouse::Cursor::Unavailable,
+                &mut (),
+                &mut held,
+            );
+        }
+
+        assert_eq!(held, [true, true, false, false]);
     }
 
     /// Publishes one message per redraw, after the draw or before it, and holds the keyboard.

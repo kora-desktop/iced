@@ -1,11 +1,12 @@
 //! Operate on widgets that can be focused.
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use crate::keyboard::{self, key::Named};
 use crate::mouse;
 use crate::touch;
 use crate::widget::Id;
 use crate::widget::operation::{self, Operation, Outcome, Scrollable};
+use crate::window;
 use crate::{Event, Rectangle, Vector};
 
 thread_local! {
@@ -34,7 +35,11 @@ thread_local! {
 
     static LAST_ACT: Cell<LastAct> = const { Cell::new(LastAct::Other) };
 
-    static POINTER_HELD: Cell<bool> = const { Cell::new(false) };
+    /// Whether the last act was a move in a direction that no event told of. A focus given after
+    /// it is the app's.
+    static STEERED: Cell<bool> = const { Cell::new(false) };
+
+    static HELD: RefCell<Vec<mouse::Button>> = const { RefCell::new(Vec::new()) };
 }
 
 /// How a person last acted, in any window of this thread.
@@ -49,7 +54,8 @@ pub enum LastAct {
     /// Moved by Tab or an arrow, or in a direction by something that sends no event, such as a
     /// game controller.
     Moved,
-    /// Used or left something by key: Enter, Space, Escape or a phone's Back.
+    /// Used or left something by key: Enter, Space, Escape or a phone's Back; or pressed the
+    /// focused widget with something that sends no event, such as a game controller.
     Used,
     /// Pressed a mouse button or touched the screen.
     Pointer,
@@ -66,21 +72,61 @@ pub fn last_act() -> LastAct {
 /// Returns whether a mouse button is held, as in a drag, in any window of this thread.
 #[must_use]
 pub fn is_pointer_held() -> bool {
-    POINTER_HELD.get()
+    HELD.with_borrow(|held| !held.is_empty())
 }
 
-/// Records `event` as the last act, if it is one, and whether a mouse button is held.
+/// Forgets the mouse buttons that are held.
 ///
-/// The runtime calls it for every event, those that an overlay captures included.
-pub fn note_event(event: &Event) {
+/// The runtime calls it once the system takes the pointer for a drag: it may keep the release.
+pub fn release_pointer() {
+    HELD.with_borrow_mut(Vec::clear);
+}
+
+/// The mouse buttons held at one moment. See [`held_buttons`].
+#[derive(Debug, Clone, Default)]
+pub struct HeldButtons(Vec<mouse::Button>);
+
+impl HeldButtons {
+    /// Makes these the buttons that are held, before the events since are noted again.
+    pub fn restore(&self) {
+        HELD.with_borrow_mut(|held| held.clone_from(&self.0));
+    }
+}
+
+/// Returns the mouse buttons that are held.
+///
+/// The runtime goes back to them to give each widget the ones held at the event it handles,
+/// rather than at the last of those that came together.
+#[must_use]
+pub fn held_buttons() -> HeldButtons {
+    HeldButtons(HELD.with_borrow(Clone::clone))
+}
+
+/// Records the mouse button that `event` presses or releases.
+pub fn note_buttons(event: &Event) {
     match event {
-        Event::Mouse(mouse::Event::ButtonPressed(_)) => POINTER_HELD.set(true),
-        // A system drag or a window move takes the release; the pointer enters again after it.
-        Event::Mouse(mouse::Event::ButtonReleased(_) | mouse::Event::CursorEntered) => {
-            POINTER_HELD.set(false);
+        Event::Mouse(mouse::Event::ButtonPressed(button)) => HELD.with_borrow_mut(|held| {
+            if !held.contains(button) {
+                held.push(*button);
+            }
+        }),
+        Event::Mouse(mouse::Event::ButtonReleased(button)) => {
+            HELD.with_borrow_mut(|held| held.retain(|other| other != button));
+        }
+        // A system drag takes the release; the pointer enters again after it. One the window
+        // never hears of ends no later than when it loses the focus.
+        Event::Mouse(mouse::Event::CursorEntered) | Event::Window(window::Event::Unfocused) => {
+            release_pointer();
         }
         _ => {}
     }
+}
+
+/// Records `event` as the last act, if it is one, and the mouse button it presses or releases.
+///
+/// The runtime calls it for every event, those that an overlay captures included.
+pub fn note_event(event: &Event) {
+    note_buttons(event);
 
     let act = match event {
         Event::Mouse(mouse::Event::ButtonPressed(_))
@@ -112,12 +158,17 @@ pub fn note_event(event: &Event) {
         _ => return,
     };
 
+    note_act(act);
+}
+
+fn note_act(act: LastAct) {
     LAST_ACT.set(act);
+    STEERED.set(false);
 }
 
 /// Records that a screen reader is about to move the focus.
 pub fn note_reader() {
-    LAST_ACT.set(LastAct::Reader);
+    note_act(LastAct::Reader);
 }
 
 /// Marks that a focus change occurred during an operation.
@@ -141,6 +192,15 @@ pub fn take_focus_dirty() -> bool {
 ///
 /// Call it after [`Focusable::focus()`] in an operation that moves focus.
 pub fn mark_focus_gained() {
+    // A controller's Back sends nothing either: the app only gives the focus back.
+    if STEERED.get() {
+        note_act(LastAct::Used);
+    }
+
+    count_focus_gained();
+}
+
+fn count_focus_gained() {
     FOCUS_GENERATION.set(FOCUS_GENERATION.get().wrapping_add(1));
     mark_focus_dirty();
 }
@@ -464,6 +524,8 @@ where
     impl<T> Operation<T> for PressFocused {
         fn focusable(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn Focusable) {
             if state.is_focused() {
+                // A controller sends no event that says so.
+                note_act(LastAct::Used);
                 let _ = state.press();
             }
         }
@@ -716,7 +778,7 @@ where
                 // Focus the target widget.
                 if self.current == target {
                     state.focus();
-                    mark_focus_gained();
+                    count_focus_gained();
                 }
             }
             self.current += 1;
@@ -729,7 +791,8 @@ where
 
     fn apply_directional(scan: SpatialScan) -> FocusDirectional {
         // A controller sends no event that says so.
-        LAST_ACT.set(LastAct::Moved);
+        note_act(LastAct::Moved);
+        STEERED.set(true);
 
         // If the focused widget consumed the direction (e.g. scrolled),
         // don't move focus at all.
@@ -1698,6 +1761,51 @@ mod tests {
                 focus_directional_no_wrap(super::FocusDirection::Down),
             );
             assert_eq!(last_act(), LastAct::Moved);
+        }
+
+        /// A controller's Confirm and Back send no event.
+        #[test]
+        fn a_focus_the_app_gives_after_a_move_in_a_direction_is_no_move() {
+            use super::super::{LastAct, focus_directional_no_wrap, last_act, press_focused};
+
+            let mut fields: Vec<Field> = (0..2).map(|_| Field::default()).collect();
+            let down = || focus_directional_no_wrap(super::FocusDirection::Down);
+
+            run(&mut fields, down());
+            assert_eq!(last_act(), LastAct::Moved);
+            run(&mut fields, press_focused());
+            assert_eq!(last_act(), LastAct::Used, "Confirm");
+
+            run(&mut fields, down());
+            assert_eq!(last_act(), LastAct::Moved);
+            run(&mut fields, unfocus());
+            run(&mut fields, focus(Id::new("last")));
+            assert_eq!(last_act(), LastAct::Used, "Back closed something");
+        }
+
+        #[test]
+        fn a_button_is_held_until_its_own_release() {
+            use super::super::{is_pointer_held, note_event, release_pointer};
+            use crate::mouse::{Button, Event as Mouse};
+            use crate::{Event, window};
+
+            let press = |button| note_event(&Event::Mouse(Mouse::ButtonPressed(button)));
+            let release = |button| note_event(&Event::Mouse(Mouse::ButtonReleased(button)));
+
+            press(Button::Left);
+            press(Button::Right);
+            release(Button::Right);
+            assert!(is_pointer_held());
+            release(Button::Left);
+            assert!(!is_pointer_held());
+
+            press(Button::Left);
+            release_pointer();
+            assert!(!is_pointer_held(), "the system took the pointer");
+
+            press(Button::Left);
+            note_event(&Event::Window(window::Event::Unfocused));
+            assert!(!is_pointer_held(), "the release went to another window");
         }
 
         #[test]

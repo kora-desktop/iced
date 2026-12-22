@@ -1324,6 +1324,16 @@ mod tests {
                 press.clone(),
                 mouse::Cursor::Available(Point::new(150.0, 80.0)),
             );
+            // Another button's click leaves this one held.
+            for event in [
+                mouse::Event::ButtonPressed(mouse::Button::Right),
+                mouse::Event::ButtonReleased(mouse::Button::Right),
+            ] {
+                let _ = setup.send(
+                    Event::Mouse(event),
+                    mouse::Cursor::Available(Point::new(150.0, 80.0)),
+                );
+            }
             setup.move_to(10.0, 10.0);
             setup.move_to(12.0, 10.0);
             let _ = setup.redraw_with(OVER);
