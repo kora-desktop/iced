@@ -1234,8 +1234,10 @@ mod tests {
         }
     }
 
-    /// Tells for each event whether a mouse button was held at it.
-    struct Holding;
+    /// Tells for each event whether a mouse button was held at it, as its overlay does.
+    struct Holding {
+        has_overlay: bool,
+    }
 
     impl widget::Widget<bool, core::Theme, ()> for Holding {
         fn size(&self) -> Size<Length> {
@@ -1275,42 +1277,83 @@ mod tests {
             _viewport: &Rectangle,
         ) {
         }
+
+        fn overlay<'a>(
+            &'a mut self,
+            _tree: &'a mut widget::Tree,
+            _layout: layout::Layout<'a>,
+            _renderer: &(),
+            _viewport: &Rectangle,
+            _translation: core::Vector,
+        ) -> Option<overlay::Element<'a, bool, core::Theme, ()>> {
+            self.has_overlay
+                .then(|| overlay::Element::new(Box::new(HoldingOverlay)))
+        }
+    }
+
+    struct HoldingOverlay;
+
+    impl overlay::Overlay<bool, core::Theme, ()> for HoldingOverlay {
+        fn layout(&mut self, _renderer: &(), _bounds: Size) -> layout::Node {
+            layout::Node::new(Size::new(1.0, 1.0))
+        }
+
+        fn draw(
+            &self,
+            _renderer: &mut (),
+            _theme: &core::Theme,
+            _style: &renderer::Style,
+            _layout: layout::Layout<'_>,
+            _cursor: core::mouse::Cursor,
+        ) {
+        }
+
+        fn update(
+            &mut self,
+            _event: &Event,
+            _layout: layout::Layout<'_>,
+            _cursor: core::mouse::Cursor,
+            _renderer: &(),
+            shell: &mut Shell<'_, bool>,
+        ) {
+            shell.publish(widget::operation::focusable::is_pointer_held());
+        }
     }
 
     #[test]
     fn a_button_released_later_in_a_batch_is_held_until_then() {
-        let mut user_interface = UserInterface::build(
-            Element::new(Holding),
-            window::Settings::default().size,
-            Cache::default(),
-            &mut (),
-        );
+        use crate::core::mouse::{Button, Cursor, Event::ButtonPressed, Event::ButtonReleased};
+
         let moved = Event::Mouse(core::mouse::Event::CursorMoved {
             position: core::Point::new(10.0, 10.0),
         });
-        let mut held = Vec::new();
 
-        for events in [
-            vec![Event::Mouse(core::mouse::Event::ButtonPressed(
-                core::mouse::Button::Left,
-            ))],
-            vec![
-                moved.clone(),
-                Event::Mouse(core::mouse::Event::ButtonReleased(
-                    core::mouse::Button::Left,
-                )),
-                moved,
-            ],
-        ] {
-            let _ = user_interface.update(
-                &events,
-                core::mouse::Cursor::Unavailable,
+        for has_overlay in [false, true] {
+            let mut user_interface = UserInterface::build(
+                Element::new(Holding { has_overlay }),
+                window::Settings::default().size,
+                Cache::default(),
                 &mut (),
-                &mut held,
             );
-        }
+            let mut send = |events: &[Event]| {
+                let mut held = Vec::new();
+                let _ = user_interface.update(events, Cursor::Unavailable, &mut (), &mut held);
+                held
+            };
 
-        assert_eq!(held, [true, true, false, false]);
+            let _ = send(&[Event::Mouse(ButtonPressed(Button::Left))]);
+            let held = send(&[
+                moved.clone(),
+                Event::Mouse(ButtonReleased(Button::Left)),
+                moved.clone(),
+            ]);
+
+            // The overlay handles the whole batch, then the widget does.
+            for held in held.chunks(3) {
+                assert_eq!(held, [true, false, false], "with an overlay: {has_overlay}");
+            }
+            assert_eq!(held.len(), if has_overlay { 6 } else { 3 });
+        }
     }
 
     /// Publishes one message per redraw, after the draw or before it, and holds the keyboard.
