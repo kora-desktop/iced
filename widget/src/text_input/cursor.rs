@@ -1,10 +1,13 @@
 //! Track the cursor of a text input.
+use crate::core::text::bidi::Affinity;
 use crate::text_input::Value;
 
 /// The cursor of a text input.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct Cursor {
     state: State,
+    /// The letter its moving end stands at.
+    affinity: Affinity,
 }
 
 /// The state of a [`Cursor`].
@@ -26,6 +29,7 @@ impl Default for Cursor {
     fn default() -> Self {
         Cursor {
             state: State::Index(0),
+            affinity: Affinity::Before,
         }
     }
 }
@@ -58,8 +62,18 @@ impl Cursor {
         }
     }
 
+    pub(crate) fn affinity(&self) -> Affinity {
+        self.affinity
+    }
+
+    pub(crate) fn with_affinity(mut self, affinity: Affinity) -> Self {
+        self.affinity = affinity;
+        self
+    }
+
     pub(crate) fn move_to(&mut self, position: usize) {
         self.state = State::Index(position);
+        self.affinity = Affinity::Before;
     }
 
     pub(crate) fn move_right(&mut self, value: &Value) {
@@ -92,6 +106,8 @@ impl Cursor {
     }
 
     pub(crate) fn select_range(&mut self, start: usize, end: usize) {
+        self.affinity = Affinity::Before;
+
         if start == end {
             self.state = State::Index(start);
         } else {

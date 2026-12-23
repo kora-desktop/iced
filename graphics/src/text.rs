@@ -14,7 +14,9 @@ pub use cosmic_text;
 
 use crate::core::alignment;
 use crate::core::font::{self, Font};
-use crate::core::text::{ADVANCED_AUTO_SHAPING, Alignment, Ellipsis, Shaping, Span, Wrapping};
+use crate::core::text::{
+    ADVANCED_AUTO_SHAPING, Alignment, Ellipsis, Shaping, Span, Wrapping, bidi,
+};
 use crate::core::{Color, Pixels, Point, Rectangle, Size, Transformation};
 
 use std::borrow::Cow;
@@ -881,6 +883,48 @@ pub fn align(
     min_bounds
 }
 
+/// Returns where the letters of a line on the screen are drawn, times `scale`,
+/// if some of its text is read from right to left.
+pub(crate) fn bidi_line(
+    text: &str,
+    is_rtl: bool,
+    glyphs: &[cosmic_text::LayoutGlyph],
+    scale: f32,
+) -> Option<bidi::Line> {
+    use unicode_segmentation::UnicodeSegmentation;
+
+    if !glyphs.iter().any(|glyph| glyph.level.is_rtl()) {
+        return None;
+    }
+
+    let letters = glyphs
+        // A letter and its marks are glyphs of the same bytes.
+        .chunk_by(|a, b| a.start == b.start && a.end == b.end)
+        .flat_map(|glyphs| {
+            let (start, end) = (glyphs[0].start, glyphs[0].end);
+            let is_rtl = glyphs[0].level.is_rtl();
+            let left = glyphs.iter().map(|glyph| glyph.x).fold(f32::MAX, f32::min);
+            let width: f32 = glyphs.iter().map(|glyph| glyph.w).sum();
+            let cluster = text.get(start..end).unwrap_or_default();
+
+            // Letters drawn as one share its width.
+            let count = cluster.graphemes(true).count().max(1);
+            let width = width / count as f32;
+
+            cluster
+                .grapheme_indices(true)
+                .enumerate()
+                .map(move |(i, (at, letter))| bidi::Letter {
+                    bytes: start + at..start + at + letter.len(),
+                    x: scale * (left + width * if is_rtl { count - 1 - i } else { i } as f32),
+                    width: scale * width,
+                    is_rtl,
+                })
+        });
+
+    bidi::Line::new(letters, is_rtl)
+}
+
 /// Returns the attributes of the given [`Font`].
 pub fn to_attributes(font: Font) -> cosmic_text::Attrs<'static> {
     let attributes = unhinted(cosmic_text::Attrs::new())
@@ -1346,5 +1390,45 @@ mod tests {
                 "{align_x:?}: {width} wide, drawn from {left}"
             );
         }
+    }
+
+    #[test]
+    fn mixed_text_is_selected_where_it_is_drawn() {
+        use crate::core::text::{LineHeight, Paragraph as _};
+
+        let paragraph = |content| {
+            Paragraph::with_text(crate::core::Text {
+                content,
+                bounds: Size::new(400.0, f32::INFINITY),
+                size: Pixels(16.0),
+                line_height: LineHeight::default(),
+                font: Font::DEFAULT,
+                align_x: Alignment::Default,
+                align_y: crate::core::alignment::Vertical::Top,
+                shaping: Shaping::Advanced,
+                wrapping: Wrapping::default(),
+                ellipsis: Ellipsis::default(),
+                hint_factor: Some(1.0),
+                letter_spacing: None,
+            })
+        };
+
+        // "ab ", two bytes for each of four Hebrew letters, and " cd".
+        let mixed = paragraph("ab \u{5e9}\u{5dc}\u{5d5}\u{5dd} cd");
+        assert!(mixed.bidi_line(0).is_some());
+        assert_eq!(mixed.selection_bounds(0, 7).len(), 2, "to the middle of it");
+        assert_eq!(mixed.selection_bounds(0, 11).len(), 1, "all of it");
+
+        let word = mixed.selection_bounds(3, 11)[0];
+        let first = mixed.selection_bounds(3, 5)[0];
+        assert!((first.x + first.width - word.x - word.width).abs() < 0.1);
+
+        let hebrew = paragraph("\u{5e9}\u{5dc}\u{5d5}\u{5dd}");
+        let x = |index| hebrew.grapheme_position(0, index).expect("a place").x;
+        assert!((x(0) - hebrew.min_width()).abs() < 1.0);
+        assert!(x(0) > x(1) && x(1) > x(3) && x(3) > x(4));
+        assert!(x(4).abs() < 1.0);
+
+        assert_eq!(paragraph("ab cd").bidi_line(0), None);
     }
 }

@@ -1,5 +1,6 @@
 //! Draw paragraphs.
 use crate::alignment;
+use crate::text::bidi;
 use crate::text::{
     Alignment, Difference, Ellipsis, Hit, LineHeight, Shaping, Span, Target, Text, Wrapping,
 };
@@ -82,6 +83,12 @@ pub trait Paragraph: Sized + Default {
 
     /// Returns the distance to the given grapheme index in the [`Paragraph`].
     fn grapheme_position(&self, line: usize, index: usize) -> Option<Point>;
+
+    /// Returns where the letters of a `line` on the screen are drawn, if some of
+    /// its text is read from right to left.
+    fn bidi_line(&self, _line: usize) -> Option<bidi::Line> {
+        None
+    }
 
     /// Returns the minimum width that can fit the contents of the [`Paragraph`].
     fn min_width(&self) -> f32 {

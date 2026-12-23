@@ -1692,6 +1692,8 @@ where
                         ),
                     );
 
+                    let cursor = inside(cursor, text_bounds);
+
                     if let Some(clipped_cursor) = text_bounds.intersection(&cursor) {
                         renderer.fill_quad(
                             renderer::Quad {
@@ -1738,6 +1740,8 @@ where
                     self.line_height.to_absolute(text_size).into(),
                 ),
             );
+
+            let caret = inside(caret, text_bounds);
 
             if let Some(caret) = text_bounds.intersection(&caret) {
                 renderer.fill_quad(
@@ -2266,6 +2270,18 @@ impl<Message> Update<Message> {
             _ => None,
         }
     }
+}
+
+/// Keeps a `caret` that stands on the right edge of `bounds` in them, where
+/// right-to-left text starts.
+fn inside(mut caret: Rectangle, bounds: Rectangle) -> Rectangle {
+    let right = bounds.x + bounds.width;
+
+    if caret.x <= right {
+        caret.x = caret.x.min(right - caret.width);
+    }
+
+    caret
 }
 
 /// Whether these modifiers name an editing shortcut a focused editor owns.
