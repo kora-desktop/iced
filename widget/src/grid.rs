@@ -187,8 +187,8 @@ where
             return layout::Node::new(limits.resolve(size.width, size.height, Size::ZERO));
         }
 
-        let cell_width =
-            (available.width - self.spacing * (cells_per_row - 1) as f32) / cells_per_row as f32;
+        let cell_width = (available.width - self.spacing * (cells_per_row - 1) as f32).max(0.0)
+            / cells_per_row as f32;
 
         let cell_height = match self.height {
             Sizing::AspectRatio(ratio) => Some(cell_width / ratio),
@@ -196,7 +196,8 @@ where
             Sizing::EvenlyDistribute(_) => {
                 let total_rows = self.children.len().div_ceil(cells_per_row);
                 Some(
-                    (available.height - self.spacing * (total_rows - 1) as f32) / total_rows as f32,
+                    (available.height - self.spacing * (total_rows - 1) as f32).max(0.0)
+                        / total_rows as f32,
                 )
             }
         };

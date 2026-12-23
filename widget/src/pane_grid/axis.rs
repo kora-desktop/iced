@@ -25,7 +25,7 @@ impl Axis {
                 let height_top = (rectangle.height * ratio - spacing / 2.0)
                     .round()
                     .max(min_size_a)
-                    .min(rectangle.height - min_size_b - spacing);
+                    .min((rectangle.height - min_size_b - spacing).max(0.0));
 
                 let height_bottom = (rectangle.height - height_top - spacing).max(min_size_b);
 
@@ -48,7 +48,7 @@ impl Axis {
                 let width_left = (rectangle.width * ratio - spacing / 2.0)
                     .round()
                     .max(min_size_a)
-                    .min(rectangle.width - min_size_b - spacing);
+                    .min((rectangle.width - min_size_b - spacing).max(0.0));
 
                 let width_right = (rectangle.width - width_left - spacing).max(min_size_b);
 
