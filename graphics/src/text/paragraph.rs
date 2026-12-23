@@ -2,7 +2,7 @@
 use crate::core;
 use crate::core::alignment;
 use crate::core::text::{
-    Alignment, Ellipsis, Hit, LineHeight, Shaping, Span, Target, Text, Wrapping,
+    Alignment, Ellipsis, Hit, LineHeight, Shaping, Span, Target, Text, Wrapping, bidi,
 };
 use crate::core::{Font, Pixels, Point, Rectangle, Size};
 use crate::text;
@@ -699,6 +699,17 @@ impl core::text::Paragraph for Paragraph {
             let line_height = run.line_height;
             let line_start = internal.line_start(run.line_i);
 
+            if let Some(line) = text::bidi_line(run.text, run.rtl, run.glyphs, 1.0) {
+                let selected = start.saturating_sub(line_start)..end.saturating_sub(line_start);
+
+                bounds.extend(current_bounds.take());
+                bounds.extend(line.pieces(selected).into_iter().map(|(x, width)| {
+                    Rectangle::new(Point::new(x, line_top), Size::new(width, line_height))
+                        * (1.0 / self.0.hint_factor)
+                }));
+                continue;
+            }
+
             // Track character position within this run
             let run_start = run.glyphs.first().map(|g| g.start).unwrap_or(0) + line_start;
             let run_end = run.glyphs.last().map(|g| g.end).unwrap_or(0) + line_start;
@@ -747,6 +758,20 @@ impl core::text::Paragraph for Paragraph {
 
         let run = self.internal().buffer.layout_runs().nth(line)?;
 
+        if let Some(line) = text::bidi_line(run.text, run.rtl, run.glyphs, 1.0) {
+            let start = line.start().byte;
+            let byte = run.text[start..]
+                .grapheme_indices(true)
+                .nth(index)
+                .map_or(line.end().byte, |(at, _)| start + at);
+            let place = bidi::Place {
+                byte,
+                affinity: bidi::Affinity::Before,
+            };
+
+            return Some(Point::new(line.caret(place) / self.0.hint_factor, 0.0));
+        }
+
         // index represents a grapheme, not a glyph
         // Let's find the first glyph for the given grapheme cluster
         let mut last_start = None;
@@ -780,6 +805,12 @@ impl core::text::Paragraph for Paragraph {
             (glyph.x + glyph.x_offset * glyph.font_size + advance) / self.0.hint_factor,
             (glyph.y - glyph.y_offset * glyph.font_size) / self.0.hint_factor,
         ))
+    }
+
+    fn bidi_line(&self, line: usize) -> Option<bidi::Line> {
+        let run = self.internal().buffer.layout_runs().nth(line)?;
+
+        text::bidi_line(run.text, run.rtl, run.glyphs, 1.0 / self.0.hint_factor)
     }
 }
 
