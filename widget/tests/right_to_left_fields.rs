@@ -5,6 +5,7 @@ use iced_test::simulator;
 use iced_widget::container;
 use iced_widget::core::keyboard::{self, key::Named};
 use iced_widget::core::renderer::{self, Headless};
+use iced_widget::core::text::bidi::Direction;
 use iced_widget::core::time::Instant;
 use iced_widget::core::{Color, Element, Event, Font, Pixels, Point, Size, Theme, mouse, window};
 use iced_widget::text_editor::{self, Content, TextEditor};
@@ -63,6 +64,11 @@ enum Message {
 
 /// Shows `text` in a field of `lines`, or of one line if none, after `steps`.
 fn show(text: &str, lines: Option<f32>, steps: &[Do]) -> Shot {
+    show_in(None, text, lines, steps)
+}
+
+/// The same, with the field of one line read in `direction`.
+fn show_in(direction: Option<Direction>, text: &str, lines: Option<f32>, steps: &[Do]) -> Shot {
     let mut renderer = Renderer::new(Font::default(), Pixels(16.0));
     let mut cache = Cache::default();
     let mut value = text.to_owned();
@@ -84,6 +90,7 @@ fn show(text: &str, lines: Option<f32>, steps: &[Do]) -> Shot {
                     .into()
             } else {
                 TextInput::new("", &value)
+                    .direction(direction)
                     .on_input(Message::Input)
                     .style(|theme, status| text_input::Style {
                         selection: RED,
@@ -252,6 +259,81 @@ fn a_field_starts_where_its_text_is_read_from() {
         let ink = show(text, ONE_LINE, &[]).ink;
         assert!(ink.1 > SIZE.width - 22.0, "{text}: {ink:?}");
     }
+}
+
+#[test]
+fn a_field_is_read_in_the_direction_it_is_given() {
+    let mixed = format!("{HEBREW} ab");
+
+    for text in ["hello!", HEBREW, ARABIC, &mixed] {
+        for direction in [Direction::LeftToRight, Direction::RightToLeft] {
+            let show = |steps: &[Do]| show_in(Some(direction), text, ONE_LINE, steps);
+            let (left, right) = show(&[]).ink;
+            let (start, end) = if direction == Direction::RightToLeft {
+                assert!(right > SIZE.width - 22.0, "{text} {direction:?}: {right}");
+                (right, left)
+            } else {
+                assert!(left < 22.0, "{text} {direction:?}: {left}");
+                (left, right)
+            };
+            let home = show(&[Do::Click(100.0), Do::Key(Named::Home)]).caret();
+            let last = show(&[Do::Click(100.0), Do::Key(Named::End)]).caret();
+
+            assert!((home - start).abs() < 4.0, "{text} {direction:?}: {home}");
+            assert!((last - end).abs() < 4.0, "{text} {direction:?}: {last}");
+
+            let typed = |key| show(&[Do::Click(100.0), Do::Key(key), Do::Type('x')]).text;
+            assert_eq!(typed(Named::Home), format!("x{text}"));
+            assert_eq!(typed(Named::End), format!("{text}x"));
+        }
+    }
+}
+
+#[test]
+fn a_direction_orders_the_text_and_keys_and_clicks_follow() {
+    let right_to_left = |steps: &[Do]| show_in(Some(Direction::RightToLeft), "hello", None, steps);
+    let mut steps = vec![Do::Click(100.0), Do::Key(Named::Home)];
+    let mut carets = vec![right_to_left(&steps).caret()];
+
+    for _ in 0..5 {
+        steps.push(Do::Key(Named::ArrowLeft));
+        carets.push(right_to_left(&steps).caret());
+    }
+    assert!(
+        carets.windows(2).all(|pair| pair[1] < pair[0]),
+        "{carets:?}"
+    );
+
+    let _ = steps.drain(4..);
+    steps.push(Do::Type('x'));
+    assert_eq!(right_to_left(&steps).text, "helxlo");
+
+    // The letter at the left is the last of the Hebrew word in a line read from left to
+    // right, and the first of the English one otherwise.
+    let text = format!("{HEBREW} ab");
+
+    for (direction, typed) in [
+        (Direction::LeftToRight, format!("{HEBREW}x ab")),
+        (Direction::RightToLeft, format!("{HEBREW} xab")),
+    ] {
+        let show = |steps: &[Do]| show_in(Some(direction), &text, ONE_LINE, steps);
+        let left = show(&[]).ink.0;
+
+        assert_eq!(show(&[Do::Click(left + 1.0), Do::Type('x')]).text, typed);
+    }
+}
+
+#[test]
+fn an_empty_field_starts_at_the_side_of_its_direction() {
+    let caret = |direction| {
+        let click = [Do::Click(100.0)];
+
+        show_in(direction, "", ONE_LINE, &click).caret()
+    };
+
+    assert!(caret(None) < 22.0);
+    assert!(caret(Some(Direction::LeftToRight)) < 22.0);
+    assert!(caret(Some(Direction::RightToLeft)) > SIZE.width - 22.0);
 }
 
 #[test]

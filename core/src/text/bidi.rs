@@ -2,7 +2,7 @@
 //!
 //! In such a line the order of the text and the order on the screen differ, so
 //! neither can be found by adding up widths from the left.
-use crate::text::editor::Direction;
+use crate::text::editor;
 
 use std::ops::Range;
 
@@ -19,6 +19,29 @@ pub fn has_rtl(text: &str) -> bool {
                     | '\u{1e800}'..='\u{1efff}'
             )
         })
+}
+
+/// The direction a text is read in, whatever its letters are.
+///
+/// It decides the order of the pieces of a text that runs both ways.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    /// As English is read.
+    LeftToRight,
+    /// As Arabic and Hebrew are read.
+    RightToLeft,
+}
+
+impl Direction {
+    /// The invisible letter to put before `text` for it to be laid out in this
+    /// [`Direction`], or nothing where it is anyway.
+    pub fn mark(self, text: &str) -> &'static str {
+        match self {
+            Self::LeftToRight if has_rtl(text) => "\u{200e}",
+            Self::RightToLeft if !text.is_empty() => "\u{200f}",
+            _ => "",
+        }
+    }
 }
 
 /// A letter of a [`Line`], as it is drawn.
@@ -118,6 +141,18 @@ impl Line {
         letters.sort_by(|a, b| a.x.total_cmp(&b.x));
 
         Some(Self { letters, is_rtl })
+    }
+
+    /// The [`Line`] without the first `bytes` of its text, which are not counted
+    /// any more: a [mark](Direction::mark).
+    pub fn without_start(mut self, bytes: usize) -> Self {
+        self.letters.retain(|letter| letter.bytes.start >= bytes);
+
+        for letter in &mut self.letters {
+            letter.bytes = letter.bytes.start - bytes..letter.bytes.end - bytes;
+        }
+
+        self
     }
 
     /// Whether the paragraph of the [`Line`] is read from right to left.
@@ -242,11 +277,11 @@ impl Line {
         pieces
     }
 
-    /// The next place for a caret from `place` to the given [`Direction`], as the
+    /// The next place for a caret from `place` to the given [`Direction`](editor::Direction), as the
     /// eye sees it.
     ///
     /// Returns `None` past the last letter on that side.
-    pub fn step(&self, place: Place, side: Direction) -> Option<Place> {
+    pub fn step(&self, place: Place, side: editor::Direction) -> Option<Place> {
         let x = self.caret(place);
         let is_past = |letter: &&Letter| {
             // A letter half past the caret is the next one, whatever the rounding.
@@ -254,19 +289,19 @@ impl Line {
 
             letter.width > 0.0
                 && match side {
-                    Direction::Left => middle < x,
-                    Direction::Right => middle > x,
+                    editor::Direction::Left => middle < x,
+                    editor::Direction::Right => middle > x,
                 }
         };
 
         match side {
-            Direction::Left => self
+            editor::Direction::Left => self
                 .letters
                 .iter()
                 .rev()
                 .find(is_past)
                 .map(Letter::left_place),
-            Direction::Right => self.letters.iter().find(is_past).map(Letter::right_place),
+            editor::Direction::Right => self.letters.iter().find(is_past).map(Letter::right_place),
         }
     }
 }
@@ -289,10 +324,10 @@ mod tests {
     }
 
     /// Where a caret goes from one end of the line to the other.
-    fn walk(line: &Line, side: Direction) -> Vec<f32> {
+    fn walk(line: &Line, side: editor::Direction) -> Vec<f32> {
         let mut place = match side {
-            Direction::Left => line.letters.last().map(Letter::right_place),
-            Direction::Right => line.letters.first().map(Letter::left_place),
+            editor::Direction::Left => line.letters.last().map(Letter::right_place),
+            editor::Direction::Right => line.letters.first().map(Letter::left_place),
         };
         let mut seen = Vec::new();
 
@@ -379,9 +414,9 @@ mod tests {
             let line = line(drawn, rtl, is_rtl);
             let mut edges: Vec<_> = (0..=drawn.len()).map(|i| 10.0 * i as f32).collect();
 
-            assert_eq!(walk(&line, Direction::Right), edges, "{drawn:?}");
+            assert_eq!(walk(&line, editor::Direction::Right), edges, "{drawn:?}");
             edges.reverse();
-            assert_eq!(walk(&line, Direction::Left), edges, "{drawn:?}");
+            assert_eq!(walk(&line, editor::Direction::Left), edges, "{drawn:?}");
         }
     }
 }
