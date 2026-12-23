@@ -237,7 +237,7 @@ where
                 overlay.update(
                     event,
                     Layout::new(&layout),
-                    finger_cursor(event, cursor),
+                    event_cursor(event, cursor),
                     renderer,
                     &mut shell,
                 );
@@ -245,7 +245,7 @@ where
                 if let Some(reach) = shell.take_reach()
                     && is_free(overlay.mouse_interaction(
                         Layout::new(&layout),
-                        finger_cursor(event, cursor),
+                        event_cursor(event, cursor),
                         renderer,
                     ))
                 {
@@ -374,17 +374,17 @@ where
 
                 let mut shell = Shell::new(messages);
 
-                let event_cursor = if covered {
+                let cursor = if covered {
                     mouse::Cursor::Unavailable
                 } else {
-                    finger_cursor(event, base_cursor)
+                    event_cursor(event, base_cursor)
                 };
 
                 self.root.as_widget_mut().update(
                     &mut self.state,
                     event,
                     Layout::new(&self.base),
-                    event_cursor,
+                    cursor,
                     renderer,
                     &mut shell,
                     &viewport,
@@ -394,7 +394,7 @@ where
                     && is_free(self.root.as_widget().mouse_interaction(
                         &self.state,
                         Layout::new(&self.base),
-                        event_cursor,
+                        cursor,
                         &viewport,
                         renderer,
                     ))
@@ -1009,8 +1009,7 @@ impl State {
 /// Where a finger came down or left, for the cursor of that event.
 ///
 /// One batch can hold several fingers, and the batch's cursor is where the last
-/// one was, so a press or a lift is judged at its own finger. A move keeps the
-/// batch's cursor: a widget that follows one finger reads that finger's own moves.
+/// one was, so a press or a lift is judged at its own finger.
 fn finger_position(event: &Event) -> Option<Point> {
     match event {
         Event::Touch(
@@ -1034,11 +1033,21 @@ fn is_free(interaction: mouse::Interaction) -> bool {
 ///
 /// A finger's cursor levitates, so nothing hovers under it. It lands for the finger's
 /// own events, which widgets hit-test with it.
-fn finger_cursor(event: &Event, cursor: mouse::Cursor) -> mouse::Cursor {
-    match finger_position(event) {
-        Some(position) => mouse::Cursor::Available(position),
-        None if matches!(event, Event::Touch(_)) => cursor.land(),
-        None => cursor,
+///
+/// A move has its own place, not the batch's: what scrolls or moves its content passes
+/// only the cursor on in the content's place, so a widget in it can't read the event's.
+fn event_cursor(event: &Event, cursor: mouse::Cursor) -> mouse::Cursor {
+    if let Some(position) = finger_position(event) {
+        return mouse::Cursor::Available(position);
+    }
+
+    match (event, cursor) {
+        (_, mouse::Cursor::Unavailable) => cursor,
+        (Event::Touch(finger), _) => mouse::Cursor::Available(finger.position()),
+        (Event::Mouse(mouse::Event::CursorMoved { position }), mouse::Cursor::Available(_)) => {
+            mouse::Cursor::Available(*position)
+        }
+        _ => cursor,
     }
 }
 
@@ -1481,5 +1490,85 @@ mod tests {
 
         assert_eq!(redraw(mapped(true)), (1, false));
         assert_eq!(redraw(mapped(false)), (1, true));
+    }
+
+    /// Says where the cursor was for each pointer event.
+    struct Places;
+
+    impl widget::Widget<core::mouse::Cursor, core::Theme, Renderer> for Places {
+        fn size(&self) -> Size<Length> {
+            Size::new(Length::Fill, Length::Fill)
+        }
+
+        fn layout(
+            &mut self,
+            _tree: &mut widget::Tree,
+            _renderer: &Renderer,
+            limits: &layout::Limits,
+        ) -> layout::Node {
+            layout::Node::new(limits.max())
+        }
+
+        fn draw(
+            &self,
+            _tree: &widget::Tree,
+            _renderer: &mut Renderer,
+            _theme: &core::Theme,
+            _style: &renderer::Style,
+            _layout: layout::Layout<'_>,
+            _cursor: core::mouse::Cursor,
+            _viewport: &Rectangle,
+        ) {
+        }
+
+        fn update(
+            &mut self,
+            _tree: &mut widget::Tree,
+            _event: &Event,
+            _layout: layout::Layout<'_>,
+            cursor: core::mouse::Cursor,
+            _renderer: &Renderer,
+            shell: &mut Shell<'_, core::mouse::Cursor>,
+            _viewport: &Rectangle,
+        ) {
+            shell.publish(cursor);
+        }
+    }
+
+    fn places(events: &[Event], cursor: core::mouse::Cursor) -> Vec<core::mouse::Cursor> {
+        let mut renderer = ();
+        let mut messages = Vec::new();
+        let mut user_interface = UserInterface::build(
+            Element::new(Places),
+            window::Settings::default().size,
+            Cache::default(),
+            &mut renderer,
+        );
+        let _ = user_interface.update(events, cursor, &mut renderer, &mut messages);
+        messages
+    }
+
+    #[test]
+    fn each_move_in_a_batch_has_its_own_cursor() {
+        use core::mouse::Cursor::{Available, Levitating, Unavailable};
+        use core::{Point, touch};
+
+        let (a, b) = (Point::new(10.0, 20.0), Point::new(30.0, 40.0));
+        let mouse =
+            [a, b].map(|position| Event::Mouse(core::mouse::Event::CursorMoved { position }));
+        assert_eq!(places(&mouse, Available(b)), [Available(a), Available(b)]);
+        // The pointer is on something above, such as an open menu.
+        assert_eq!(places(&mouse, Unavailable), [Unavailable, Unavailable]);
+
+        let fingers = [(1, a), (2, b)].map(|(id, position)| {
+            Event::Touch(touch::Event::FingerMoved {
+                id: touch::Finger(id),
+                position,
+            })
+        });
+        assert_eq!(
+            places(&fingers, Levitating(b)),
+            [Available(a), Available(b)]
+        );
     }
 }
