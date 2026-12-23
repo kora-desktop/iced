@@ -293,7 +293,10 @@ where
 
             let limits = layout::Limits::new(
                 Size::ZERO,
-                Size::new(available.width - x, available.height - y),
+                Size::new(
+                    (available.width - x).max(0.0),
+                    (available.height - y).max(0.0),
+                ),
             )
             .width(width);
 
@@ -321,14 +324,20 @@ where
             available.height - total_fluid_height,
         );
 
-        let width_unit = (left.width
-            - spacing_x * self.columns.len().saturating_sub(1) as f32
-            - self.padding_x * 2.0)
-            / column_factors.iter().sum::<u16>() as f32;
+        // Nothing is left to share out once the spacing took more than there is
+        let share = |left: f32, factors: f32| if left > 0.0 { left / factors } else { 0.0 };
 
-        let height_unit =
-            (left.height - spacing_y * rows.saturating_sub(1) as f32 - self.padding_y * 2.0)
-                / total_row_factors as f32;
+        let width_unit = share(
+            left.width
+                - spacing_x * self.columns.len().saturating_sub(1) as f32
+                - self.padding_x * 2.0,
+            column_factors.iter().sum::<u16>() as f32,
+        );
+
+        let height_unit = share(
+            left.height - spacing_y * rows.saturating_sub(1) as f32 - self.padding_y * 2.0,
+            total_row_factors as f32,
+        );
 
         let mut x = self.padding_x;
         let mut y = self.padding_y;
