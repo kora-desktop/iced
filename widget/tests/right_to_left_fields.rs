@@ -69,6 +69,17 @@ fn show(text: &str, lines: Option<f32>, steps: &[Do]) -> Shot {
 
 /// The same, with the field of one line read in `direction`.
 fn show_in(direction: Option<Direction>, text: &str, lines: Option<f32>, steps: &[Do]) -> Shot {
+    show_field(direction, false, text, lines, steps)
+}
+
+/// The same, with dots for the letters of the field of one line if it `is_secure`.
+fn show_field(
+    direction: Option<Direction>,
+    is_secure: bool,
+    text: &str,
+    lines: Option<f32>,
+    steps: &[Do],
+) -> Shot {
     let mut renderer = Renderer::new(Font::default(), Pixels(16.0));
     let mut cache = Cache::default();
     let mut value = text.to_owned();
@@ -91,6 +102,7 @@ fn show_in(direction: Option<Direction>, text: &str, lines: Option<f32>, steps: 
             } else {
                 TextInput::new("", &value)
                     .direction(direction)
+                    .secure(is_secure)
                     .on_input(Message::Input)
                     .style(|theme, status| text_input::Style {
                         selection: RED,
@@ -320,6 +332,106 @@ fn a_direction_orders_the_text_and_keys_and_clicks_follow() {
         let left = show(&[]).ink.0;
 
         assert_eq!(show(&[Do::Click(left + 1.0), Do::Type('x')]).text, typed);
+    }
+}
+
+#[test]
+fn the_keys_of_a_password_follow_its_dots() {
+    // One, two and three bytes, where a dot has three.
+    let password = "ab\u{e9}d\u{20ac}";
+    let show = |steps: &[Do]| {
+        let direction = Some(Direction::RightToLeft);
+        let steps = [&[Do::Click(100.0)][..], steps].concat();
+
+        show_field(direction, true, password, ONE_LINE, &steps)
+    };
+    let typed = |steps: &[Do]| show(&[steps, &[Do::Type('x')]].concat()).text;
+    let (home, end) = (Do::Key(Named::Home), Do::Key(Named::End));
+    let letters: Vec<_> = password.chars().collect();
+
+    for count in 0..=letters.len() {
+        let with = |at: usize, removed: usize| {
+            let mut letters = letters.clone();
+            let _ = letters.splice(at..at + removed, ['x']);
+
+            letters.into_iter().collect::<String>()
+        };
+        let keys = |key: Do| vec![key; count];
+        let left = letters.len() - count;
+
+        let steps = [vec![home], keys(Do::Key(Named::ArrowLeft))].concat();
+        assert_eq!(typed(&steps), with(count, 0), "{count} from the start");
+
+        let steps = [vec![end], keys(Do::Key(Named::ArrowRight))].concat();
+        assert_eq!(typed(&steps), with(left, 0), "{count} from the end");
+
+        let steps = [vec![home], keys(Do::Shift(Named::ArrowLeft))].concat();
+        assert_eq!(typed(&steps), with(0, count), "{count} selected");
+
+        let steps = [vec![end], keys(Do::Shift(Named::ArrowRight))].concat();
+        assert_eq!(typed(&steps), with(left, count), "{count} selected back");
+    }
+
+    let carets: Vec<_> = (0..=letters.len())
+        .map(|count| {
+            let keys = vec![Do::Key(Named::ArrowLeft); count];
+
+            show(&[vec![home], keys].concat()).caret()
+        })
+        .collect();
+    assert!(
+        carets.windows(2).all(|pair| pair[1] < pair[0]),
+        "{carets:?}"
+    );
+}
+
+#[test]
+fn a_long_text_rests_at_the_side_of_its_direction() {
+    let text = "\u{5d5}".repeat(100);
+    let bounds = (15.0, SIZE.width - 15.0);
+
+    for direction in [Direction::LeftToRight, Direction::RightToLeft] {
+        let show = |steps: &[Do]| show_in(Some(direction), &text, ONE_LINE, steps);
+        let typed = |steps: &[Do]| show(&[steps, &[Do::Type('x')]].concat()).text;
+        let at = |steps: &[Do]| {
+            typed(steps)
+                .chars()
+                .position(|letter| letter == 'x')
+                .unwrap()
+        };
+        let rtl = direction == Direction::RightToLeft;
+        let click = Do::Click(110.0);
+        let (home, end) = (Do::Key(Named::Home), Do::Key(Named::End));
+
+        // The first letters are at the right end of the text, whatever its direction.
+        let resting = at(&[Do::Click(bounds.1 - 1.0)]);
+        if rtl {
+            assert!(resting <= 1, "{direction:?}: {resting}");
+        } else {
+            assert!(resting > 20, "{direction:?}: {resting}");
+            assert!(at(&[Do::Click(bounds.0 + 1.0)]) >= 99);
+        }
+
+        let (start, last) = (show(&[click, home]).caret(), show(&[click, end]).caret());
+        let (start_side, end_side) = if rtl {
+            (bounds.1, bounds.0)
+        } else {
+            (bounds.0, bounds.1)
+        };
+        assert!((start - start_side).abs() < 4.0, "{direction:?}: {start}");
+        assert!((last - end_side).abs() < 6.0, "{direction:?}: {last}");
+
+        // The End key scrolls to the other end, and a click goes to what is shown there.
+        let scrolled = at(&[
+            click,
+            end,
+            Do::Click(end_side + if rtl { 1.0 } else { -12.0 }),
+        ]);
+        if rtl {
+            assert!(scrolled >= 99, "{direction:?}: {scrolled}");
+        } else {
+            assert!(scrolled <= 4, "{direction:?}: {scrolled}");
+        }
     }
 }
 

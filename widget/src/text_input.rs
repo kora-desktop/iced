@@ -1887,9 +1887,11 @@ where
                             let is_forward =
                                 (side == Direction::Right) != state.value.is_right_to_left();
                             let edge = if is_forward { self.value.len() } else { 0 };
+                            // The letters are measured as they are drawn: a password's are dots.
+                            let shown = self.shown_value();
                             let leave = self.navigate_on_boundary
                                 && modifiers.is_empty()
-                                && is_at_edge(&state.value, &state.cursor, &self.value, side, edge);
+                                && is_at_edge(&state.value, &state.cursor, &shown, side, edge);
                             let cursor_before = state.cursor;
 
                             if (self.is_secure && modifiers.jump()) || modifiers.macos_command() {
@@ -1918,7 +1920,7 @@ where
                             } else if !step(
                                 &state.value,
                                 &mut state.cursor,
-                                &self.value,
+                                &shown,
                                 side,
                                 modifiers.shift(),
                             ) {
