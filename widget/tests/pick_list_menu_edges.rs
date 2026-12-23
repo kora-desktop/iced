@@ -100,7 +100,7 @@ fn a_menu_opens_beside_the_box_around_its_field() {
         let picker = pick_list(Some(&options[0]), options.as_slice(), String::clone)
             .on_select(|_| Picked)
             .width(Length::Fill)
-            .text_size(12)
+            .text_size(10)
             .line_height(iced_widget::core::Pixels(14.0))
             .padding(0)
             .menu_around([10, 20])
@@ -124,14 +124,14 @@ fn a_menu_opens_beside_the_box_around_its_field() {
 
         // The box is 14 high and 10 more on each side, and as wide as the window.
         let top = if at_bottom {
-            WINDOW.height - 34.0 - 90.0
+            WINDOW.height - 34.0 - 87.0
         } else {
             34.0
         };
         assert_eq!(
             menu,
-            Rectangle::new((0.0, top).into(), Size::new(WINDOW.width, 90.0)),
-            "three options of 14 and 8 more on each side, clear of the box"
+            Rectangle::new((0.0, top).into(), Size::new(WINDOW.width, 87.0)),
+            "three options of 13 and 8 more on each side, clear of the box"
         );
     }
 }
