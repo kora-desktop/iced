@@ -1,4 +1,5 @@
 //! Draw and interact with text.
+pub mod bidi;
 pub mod editor;
 pub mod highlighter;
 pub mod paragraph;
