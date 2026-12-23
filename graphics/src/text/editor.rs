@@ -1666,6 +1666,13 @@ fn caret_point(
         .and_then(|(line, visual_line)| bidi_line(line, visual_line))
     {
         offset = bidi.caret(to_place(cursor));
+
+        // Such a line starts at the right edge, where a caret would be cut off.
+        if let (Some(width), _) = buffer.size()
+            && offset <= width
+        {
+            offset = offset.min(width - hint_factor).max(0.0);
+        }
     }
 
     let (y, _) = visual_line_bounds(buffer, cursor.line, visual_line);
