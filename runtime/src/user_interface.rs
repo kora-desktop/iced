@@ -204,7 +204,9 @@ where
         let mut needs_update_before_draw = false;
         let viewport = Rectangle::with_size(self.bounds);
 
+        let held = operation::focusable::held_buttons();
         events.iter().for_each(operation::focusable::note_event);
+        held.restore();
 
         let mut maybe_overlay = self
             .root
@@ -228,6 +230,8 @@ where
             let mut event_statuses = Vec::new();
 
             for event in events {
+                operation::focusable::note_buttons(event);
+
                 let mut shell = Shell::new(messages);
 
                 overlay.update(
@@ -349,6 +353,7 @@ where
         };
 
         drop(maybe_overlay);
+        held.restore();
 
         // The latest drag to apply, kept apart from `self.selection.drag` so a
         // release in the same batch as the last move doesn't drop it.
@@ -361,6 +366,8 @@ where
             .zip(overlay_statuses)
             .zip(covered)
             .map(|((event, overlay_status), covered)| {
+                operation::focusable::note_buttons(event);
+
                 if matches!(overlay_status, event::Status::Captured) {
                     return overlay_status;
                 }
@@ -1233,6 +1240,128 @@ mod tests {
 
             assert_eq!(statuses, [core::event::Status::Captured]);
             assert_eq!(last_act(), act);
+        }
+    }
+
+    /// Tells for each event whether a mouse button was held at it, as its overlay does.
+    struct Holding {
+        has_overlay: bool,
+    }
+
+    impl widget::Widget<bool, core::Theme, ()> for Holding {
+        fn size(&self) -> Size<Length> {
+            Size::new(Length::Fill, Length::Fill)
+        }
+
+        fn layout(
+            &mut self,
+            _tree: &mut widget::Tree,
+            _renderer: &(),
+            limits: &layout::Limits,
+        ) -> layout::Node {
+            layout::Node::new(limits.max())
+        }
+
+        fn update(
+            &mut self,
+            _tree: &mut widget::Tree,
+            _event: &Event,
+            _layout: layout::Layout<'_>,
+            _cursor: core::mouse::Cursor,
+            _renderer: &(),
+            shell: &mut Shell<'_, bool>,
+            _viewport: &Rectangle,
+        ) {
+            shell.publish(widget::operation::focusable::is_pointer_held());
+        }
+
+        fn draw(
+            &self,
+            _tree: &widget::Tree,
+            _renderer: &mut (),
+            _theme: &core::Theme,
+            _style: &renderer::Style,
+            _layout: layout::Layout<'_>,
+            _cursor: core::mouse::Cursor,
+            _viewport: &Rectangle,
+        ) {
+        }
+
+        fn overlay<'a>(
+            &'a mut self,
+            _tree: &'a mut widget::Tree,
+            _layout: layout::Layout<'a>,
+            _renderer: &(),
+            _viewport: &Rectangle,
+            _translation: core::Vector,
+        ) -> Option<overlay::Element<'a, bool, core::Theme, ()>> {
+            self.has_overlay
+                .then(|| overlay::Element::new(Box::new(HoldingOverlay)))
+        }
+    }
+
+    struct HoldingOverlay;
+
+    impl overlay::Overlay<bool, core::Theme, ()> for HoldingOverlay {
+        fn layout(&mut self, _renderer: &(), _bounds: Size) -> layout::Node {
+            layout::Node::new(Size::new(1.0, 1.0))
+        }
+
+        fn draw(
+            &self,
+            _renderer: &mut (),
+            _theme: &core::Theme,
+            _style: &renderer::Style,
+            _layout: layout::Layout<'_>,
+            _cursor: core::mouse::Cursor,
+        ) {
+        }
+
+        fn update(
+            &mut self,
+            _event: &Event,
+            _layout: layout::Layout<'_>,
+            _cursor: core::mouse::Cursor,
+            _renderer: &(),
+            shell: &mut Shell<'_, bool>,
+        ) {
+            shell.publish(widget::operation::focusable::is_pointer_held());
+        }
+    }
+
+    #[test]
+    fn a_button_released_later_in_a_batch_is_held_until_then() {
+        use crate::core::mouse::{Button, Cursor, Event::ButtonPressed, Event::ButtonReleased};
+
+        let moved = Event::Mouse(core::mouse::Event::CursorMoved {
+            position: core::Point::new(10.0, 10.0),
+        });
+
+        for has_overlay in [false, true] {
+            let mut user_interface = UserInterface::build(
+                Element::new(Holding { has_overlay }),
+                window::Settings::default().size,
+                Cache::default(),
+                &mut (),
+            );
+            let mut send = |events: &[Event]| {
+                let mut held = Vec::new();
+                let _ = user_interface.update(events, Cursor::Unavailable, &mut (), &mut held);
+                held
+            };
+
+            let _ = send(&[Event::Mouse(ButtonPressed(Button::Left))]);
+            let held = send(&[
+                moved.clone(),
+                Event::Mouse(ButtonReleased(Button::Left)),
+                moved.clone(),
+            ]);
+
+            // The overlay handles the whole batch, then the widget does.
+            for held in held.chunks(3) {
+                assert_eq!(held, [true, false, false], "with an overlay: {has_overlay}");
+            }
+            assert_eq!(held.len(), if has_overlay { 6 } else { 3 });
         }
     }
 

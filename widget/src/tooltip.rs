@@ -1,13 +1,13 @@
 //! Tooltips display a hint of information over some element when hovered.
 //!
 //! By default, the tooltip is displayed immediately, however, this can be adjusted
-//! with [`Tooltip::delay`]. It also shows at once, whatever the delay, when a key or a screen
-//! reader moves the focus to a widget inside it.
+//! with [`Tooltip::delay`]. It also shows at once, whatever the delay, when Tab, an arrow, a
+//! controller's direction or a screen reader moves the focus to a widget inside it.
 //!
 //! Only the pointer's own move opens it, never a widget that slides or appears under a pointer
-//! that stands still. A press, a touch, Escape or a window that loses the focus or is hidden
-//! puts it away until the pointer or the focus comes back. A focus an app gives back after a
-//! press, Enter, Space or Escape, as when a dialog closes, does not open it.
+//! that stands still, nor a drag that passes over one. A press, a touch, Escape or a window that
+//! loses the focus or is hidden puts it away until the pointer or the focus comes back. A focus
+//! an app gives, for a shortcut or as a dialog closes, does not open it.
 //!
 //! # Example
 //! ```no_run
@@ -39,7 +39,7 @@ use crate::core::renderer;
 use crate::core::text;
 use crate::core::time::{Duration, Instant};
 use crate::core::touch;
-use crate::core::widget::operation::focusable::{LastAct, last_act};
+use crate::core::widget::operation::focusable::{LastAct, is_pointer_held, last_act};
 use crate::core::widget::{self, Widget};
 use crate::core::window;
 use crate::core::{Element, Event, Length, Padding, Pixels, Point, Rectangle, Shell, Size, Vector};
@@ -429,11 +429,6 @@ struct State {
     entered: bool,
     /// What the content's focus was last.
     focus: FindFocus,
-    /// The content has been looked at for a focus.
-    met: bool,
-    /// The content was seen to hold a focus it does not show, so it tells one by a key from one
-    /// by a press.
-    tells: bool,
     /// The focus shows the tooltip.
     focused: bool,
 }
@@ -503,7 +498,8 @@ impl State {
         }
 
         match (self.hover, over) {
-            (Hover::Idle, Some(cursor_position)) if moved => {
+            // A drag passes over what it crosses.
+            (Hover::Idle, Some(cursor_position)) if moved && !is_pointer_held() => {
                 self.hover = if delay == Duration::ZERO {
                     Hover::Open { cursor_position }
                 } else {
@@ -540,20 +536,15 @@ impl State {
         }
     }
 
-    /// Follows the focus. A new one opens the tooltip by what the person did last, whoever moved
-    /// it.
+    /// Follows the focus. A new one opens the tooltip if the person moved it there one step at a
+    /// time, or with a screen reader. One the app gives, for a shortcut or as a panel closes,
+    /// does not.
     fn follow(&mut self, focus: FindFocus) {
-        let new = !std::mem::replace(&mut self.met, true);
-        self.tells |= focus.held && !focus.visible;
-
         if focus.held && !self.focus.held {
             self.focused = match last_act() {
                 LastAct::Moved => focus.visible,
                 LastAct::Reader => true,
-                LastAct::Used => false,
-                LastAct::Pointer => focus.visible && self.tells,
-                // Content that comes up focused was focused by the app.
-                LastAct::Other => focus.visible && !new,
+                LastAct::Used | LastAct::Pointer | LastAct::Other => false,
             };
         } else if !focus.held || (self.focus.visible && !focus.visible) {
             self.focused = false;
@@ -910,18 +901,28 @@ mod tests {
             self.redraw();
         }
 
+        /// Moves the focus to the button by Tab.
+        fn tab(&mut self) {
+            self.key(key::Named::Tab);
+            self.focus(true);
+        }
+
         fn escape(&mut self) {
             self.key(key::Named::Escape);
         }
 
         fn key(&mut self, named: key::Named) {
+            self.combination(keyboard::Key::Named(named), keyboard::Modifiers::empty());
+        }
+
+        fn combination(&mut self, key: keyboard::Key, modifiers: keyboard::Modifiers) {
             let _ = self.send(
                 Event::Keyboard(keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Named(named),
-                    modified_key: keyboard::Key::Named(named),
+                    key: key.clone(),
+                    modified_key: key,
                     physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
                     location: keyboard::Location::Standard,
-                    modifiers: keyboard::Modifiers::empty(),
+                    modifiers,
                     text: None,
                     repeat: false,
                 }),
@@ -948,7 +949,7 @@ mod tests {
         setup.redraw();
         assert!(!setup.shown());
 
-        setup.focus(true);
+        setup.tab();
         assert!(setup.shown(), "a focus shows it without the hover delay");
 
         setup.focus(false);
@@ -958,7 +959,7 @@ mod tests {
     #[test]
     fn escape_hides_the_tooltip_until_the_focus_comes_back() {
         let mut setup = Setup::new(Duration::ZERO);
-        setup.focus(true);
+        setup.tab();
         assert!(setup.shown());
 
         setup.escape();
@@ -1102,7 +1103,7 @@ mod tests {
             assert!(!setup.shown(), "a press focused it");
 
             setup.focus(false);
-            setup.focus(true);
+            setup.tab();
             assert!(setup.shown(), "a key focused it");
         }
     }
@@ -1151,7 +1152,7 @@ mod tests {
     #[test]
     fn a_focus_given_back_shows_no_tooltip() {
         let mut setup = Setup::new(Duration::ZERO);
-        setup.focus(true);
+        setup.tab();
         setup.key(key::Named::Enter);
         setup.focus(false);
         setup.escape();
@@ -1238,7 +1239,7 @@ mod tests {
     fn a_focus_given_back_by_another_button_shows_no_tooltip() {
         for captured in [false, true] {
             let mut setup = Setup::new(Duration::ZERO);
-            setup.focus(true);
+            setup.tab();
             setup.key(key::Named::Enter);
             setup.key(key::Named::Tab);
             setup.focus(false);
@@ -1278,6 +1279,74 @@ mod tests {
 
             setup.focus(true);
             assert!(!setup.shown());
+        }
+    }
+
+    /// A shortcut closes a panel, which gives the focus back, or moves the focus itself.
+    #[test]
+    fn a_focus_moved_by_a_shortcut_shows_no_tooltip() {
+        use keyboard::{Key, Modifiers};
+
+        for (key, modifiers) in [
+            (Key::Character("b".into()), Modifiers::CTRL),
+            (Key::Character("1".into()), Modifiers::CTRL),
+            (Key::Named(key::Named::F6), Modifiers::empty()),
+            (Key::Named(key::Named::Tab), Modifiers::CTRL),
+            (Key::Named(key::Named::ArrowLeft), Modifiers::ALT),
+            (Key::Named(key::Named::Home), Modifiers::empty()),
+        ] {
+            let mut setup = Setup::new(Duration::ZERO);
+            setup.tab();
+            setup.focus(false);
+            setup.combination(key.clone(), modifiers);
+            setup.focus(true);
+            assert!(!setup.shown(), "{modifiers:?} {key:?}");
+
+            setup.focus(false);
+            setup.combination(Key::Named(key::Named::Tab), Modifiers::SHIFT);
+            setup.focus(true);
+            assert!(setup.shown(), "Shift and Tab");
+        }
+    }
+
+    #[test]
+    fn dragging_over_a_button_shows_no_tooltip() {
+        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+
+        for end in [
+            mouse::Event::ButtonReleased(mouse::Button::Left),
+            // A system drag took the release.
+            mouse::Event::CursorEntered,
+        ] {
+            let mut setup = Setup::new(Duration::ZERO);
+            setup.move_to(150.0, 80.0);
+            let _ = setup.send(
+                press.clone(),
+                mouse::Cursor::Available(Point::new(150.0, 80.0)),
+            );
+            // Another button's click leaves this one held.
+            for event in [
+                mouse::Event::ButtonPressed(mouse::Button::Right),
+                mouse::Event::ButtonReleased(mouse::Button::Right),
+            ] {
+                let _ = setup.send(
+                    Event::Mouse(event),
+                    mouse::Cursor::Available(Point::new(150.0, 80.0)),
+                );
+            }
+            setup.move_to(10.0, 10.0);
+            setup.move_to(12.0, 10.0);
+            let _ = setup.redraw_with(OVER);
+            assert!(!setup.shown());
+
+            let _ = setup.send(Event::Mouse(end), OVER);
+            assert!(!setup.shown());
+            setup.move_to(14.0, 10.0);
+            setup.move_to(16.0, 10.0);
+            assert!(
+                setup.shown(),
+                "the next move, with nothing held, does show it"
+            );
         }
     }
 
@@ -1345,6 +1414,10 @@ mod tests {
             OVER,
         );
         let _ = setup.send(
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            OVER,
+        );
+        let _ = setup.send(
             Event::Mouse(mouse::Event::CursorMoved {
                 position: Point::new(11.0, 10.0),
             }),
@@ -1370,7 +1443,7 @@ mod tests {
             let mut hovered = Setup::new(Duration::ZERO);
             hovered.move_to(10.0, 10.0);
             let mut focused = Setup::new(Duration::ZERO);
-            focused.focus(true);
+            focused.tab();
 
             for (mut setup, cursor) in [(hovered, OVER), (focused, mouse::Cursor::Unavailable)] {
                 assert!(setup.shown());
@@ -1418,7 +1491,7 @@ mod tests {
         let mut hovered = Setup::new(Duration::ZERO);
         hovered.move_to(10.0, 10.0);
         let mut focused = Setup::new(Duration::ZERO);
-        focused.focus(true);
+        focused.tab();
 
         for (mut setup, cursor) in [(hovered, OVER), (focused, mouse::Cursor::Unavailable)] {
             for _ in 0..3 {
