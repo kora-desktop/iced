@@ -18,6 +18,8 @@ mod focus_order;
 mod gradient_fade;
 mod menu_list;
 mod mouse_area;
+#[cfg(test)]
+mod no_room;
 mod opacity;
 mod pin;
 mod responsive;
