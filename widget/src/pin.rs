@@ -143,6 +143,7 @@ where
         let limits = limits.width(self.width).height(self.height);
 
         let available = limits.max() - Size::new(self.position.x, self.position.y);
+        let available = Size::new(available.width.max(0.0), available.height.max(0.0));
 
         let node = self
             .content

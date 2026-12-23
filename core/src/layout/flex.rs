@@ -55,6 +55,17 @@ impl Axis {
     }
 }
 
+/// The most an item may take of what is `available`: nothing once the spacing and the
+/// items before it took more than there is. What an endless item leaves of an endless
+/// axis is not a number, and still endless.
+fn room(available: f32) -> f32 {
+    if available.is_nan() {
+        f32::INFINITY
+    } else {
+        available.max(0.0)
+    }
+}
+
 /// Computes the flex layout with the given axis and limits, applying spacing,
 /// padding and alignment to the items as needed.
 ///
@@ -221,7 +232,7 @@ where
 
         if fill_main_factor == 0 && (!cross_compress || fill_cross_factor == 0) {
             let (max_width, max_height) = axis.pack(
-                available,
+                room(available),
                 if fill_cross_factor == 0 {
                     max_cross
                 } else {
@@ -269,7 +280,7 @@ where
                     continue;
                 }
 
-                let (max_width, max_height) = axis.pack(available, cross);
+                let (max_width, max_height) = axis.pack(room(available), cross);
 
                 let child_limits = Limits::with_compression(
                     Size::ZERO,
@@ -464,4 +475,205 @@ where
     let row_baseline = baselines.map(|(_, deepest)| padding.top + deepest);
 
     Node::with_children(size.expand(padding), nodes).with_baseline(row_baseline)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::renderer;
+    use crate::widget::{Tree, Widget};
+    use crate::{Layout, Rectangle, mouse};
+
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    type Seen = Rc<RefCell<Vec<Limits>>>;
+
+    /// An item that notes the limits it is laid out with.
+    struct Probe {
+        width: Length,
+        height: Length,
+        content: Size,
+        seen: Seen,
+    }
+
+    impl Widget<(), (), ()> for Probe {
+        fn size(&self) -> Size<Length> {
+            Size::new(self.width, self.height)
+        }
+
+        fn layout(&mut self, _: &mut Tree, (): &(), limits: &Limits) -> Node {
+            self.seen.borrow_mut().push(*limits);
+
+            Node::new(limits.resolve(self.width, self.height, self.content))
+        }
+
+        fn draw(
+            &self,
+            _: &Tree,
+            (): &mut (),
+            (): &(),
+            _: &renderer::Style,
+            _: Layout<'_>,
+            _: mouse::Cursor,
+            _: &Rectangle,
+        ) {
+        }
+    }
+
+    /// Lays out items with these main and cross lengths and `content` of their own, and
+    /// returns the limits they saw with the resulting node.
+    fn lay_out(
+        axis: Axis,
+        limits: &Limits,
+        lengths: Size<Length>,
+        padding: f32,
+        spacing: f32,
+        content: f32,
+        items: &[(Length, Length)],
+    ) -> (Vec<Limits>, Node) {
+        let seen = Seen::default();
+
+        let mut items: Vec<Element<'_, (), (), ()>> = items
+            .iter()
+            .map(|&(main, cross)| {
+                let (width, height) = axis.pack(main, cross);
+
+                Element::new(Probe {
+                    width,
+                    height,
+                    content: Size::new(content, content),
+                    seen: seen.clone(),
+                })
+            })
+            .collect();
+
+        let mut trees: Vec<_> = items.iter().map(Tree::new).collect();
+
+        let node = resolve(
+            axis,
+            &(),
+            limits,
+            lengths.width,
+            lengths.height,
+            Padding::new(padding),
+            spacing,
+            Alignment::Start,
+            &mut items,
+            &mut trees,
+        );
+
+        (seen.take(), node)
+    }
+
+    #[test]
+    fn no_item_sees_less_than_no_room() {
+        use Length::{Fill, Fixed, Shrink};
+
+        let lists: [&[(Length, Length)]; 5] = [
+            &[(Shrink, Shrink), (Shrink, Shrink), (Shrink, Shrink)],
+            &[(Shrink, Fill), (Shrink, Shrink), (Shrink, Fill)],
+            &[(Fill, Shrink), (Shrink, Shrink), (Fill, Fill)],
+            &[(Fixed(40.0), Shrink), (Shrink, Shrink), (Shrink, Fill)],
+            &[(Fixed(40.0), Fill), (Shrink, Fill), (Fill, Shrink)],
+        ];
+
+        for size in 0..=200 {
+            let size = size as f32;
+
+            for axis in [|| Axis::Vertical, || Axis::Horizontal] {
+                for lengths in [Size::new(Shrink, Shrink), Size::new(Fill, Fill)] {
+                    for padding in [0.0, 12.0] {
+                        for items in lists {
+                            let (seen, _) = lay_out(
+                                axis(),
+                                &Limits::new(Size::ZERO, Size::new(size, size)),
+                                lengths,
+                                padding,
+                                30.0,
+                                20.0,
+                                items,
+                            );
+
+                            assert!(seen.len() >= items.len());
+
+                            for limits in seen {
+                                for side in [
+                                    limits.min().width,
+                                    limits.min().height,
+                                    limits.max().width,
+                                    limits.max().height,
+                                ] {
+                                    assert!(
+                                        side >= 0.0,
+                                        "{:?} of {size} with {items:?} gave {limits:?}",
+                                        axis(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_item_after_an_endless_one_has_endless_room() {
+        let (seen, _) = lay_out(
+            Axis::Vertical,
+            &Limits::new(Size::ZERO, Size::new(100.0, f32::INFINITY)),
+            Size::new(Length::Shrink, Length::Shrink),
+            0.0,
+            30.0,
+            f32::INFINITY,
+            &[
+                (Length::Shrink, Length::Shrink),
+                (Length::Shrink, Length::Shrink),
+            ],
+        );
+
+        assert_eq!(seen[1].max().height, f32::INFINITY);
+    }
+
+    #[test]
+    fn items_with_room_share_it_as_before() {
+        let items = [
+            (Length::Shrink, Length::Shrink),
+            (Length::Fixed(30.7), Length::Shrink),
+            (Length::Fill, Length::Shrink),
+            (Length::Shrink, Length::Shrink),
+        ];
+
+        for axis in [|| Axis::Vertical, || Axis::Horizontal] {
+            let (seen, node) = lay_out(
+                axis(),
+                &Limits::new(Size::ZERO, Size::new(200.3, 200.3)),
+                Size::new(Length::Fill, Length::Fill),
+                10.1,
+                7.3,
+                20.9,
+                &items,
+            );
+
+            // The exact sums, in the order they are made
+            let first = 200.3 - (10.1 + 10.1) - 7.3 * 3.0 - 30.7;
+            let second = first - 20.9;
+            let rest = second - 20.9;
+
+            // The fixed item is laid out first and the fluid one last
+            let mains: Vec<f32> = seen
+                .iter()
+                .map(|limits| axis().main(limits.max()))
+                .collect();
+            assert_eq!(mains, [30.7, first, second, rest]);
+
+            let sizes: Vec<f32> = node
+                .children()
+                .iter()
+                .map(|child| axis().main(child.size()))
+                .collect();
+            assert_eq!(sizes, [20.9, 30.7, rest, 20.9]);
+        }
+    }
 }
