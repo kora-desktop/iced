@@ -54,6 +54,8 @@ use crate::core::layout;
 use crate::core::mouse::{self, click};
 use crate::core::overlay;
 use crate::core::renderer;
+use crate::core::text::bidi::{Affinity, Place};
+use crate::core::text::editor::Direction;
 use crate::core::text::paragraph::{self, Paragraph as _};
 use crate::core::text::{self, Text};
 use crate::core::time::{Duration, Instant};
@@ -117,7 +119,7 @@ where
     size: Option<Pixels>,
     letter_spacing: Option<Pixels>,
     line_height: text::LineHeight,
-    alignment: alignment::Horizontal,
+    alignment: Option<alignment::Horizontal>,
     on_input: Option<Box<dyn Fn(String) -> Message + 'a>>,
     on_paste: Option<Box<dyn Fn(String) -> Message + 'a>>,
     on_submit: Option<Message>,
@@ -158,7 +160,7 @@ where
             size: None,
             letter_spacing: None,
             line_height: text::LineHeight::default(),
-            alignment: alignment::Horizontal::Left,
+            alignment: None,
             on_input: None,
             on_paste: None,
             on_submit: None,
@@ -359,8 +361,11 @@ where
     }
 
     /// Sets the horizontal alignment of the [`TextInput`].
+    ///
+    /// By default, the text starts where it is read from: at the right if its
+    /// first letter is of a script read from right to left, at the left otherwise.
     pub fn align_x(mut self, alignment: impl Into<alignment::Horizontal>) -> Self {
-        self.alignment = alignment.into();
+        self.alignment = Some(alignment.into());
         self
     }
 
@@ -518,26 +523,36 @@ where
         value: &Value,
         text_bounds: Rectangle,
     ) -> Rectangle {
-        let caret_index = match state.cursor.state(value) {
-            cursor::State::Index(position) => position,
-            cursor::State::Selection { start, end } => start.min(end),
+        let (caret_index, affinity) = match state.cursor.state(value) {
+            cursor::State::Index(position) => (position, state.cursor.affinity()),
+            cursor::State::Selection { start, end } => (start.min(end), Affinity::After),
         };
 
         let text = state.value.raw();
         let (cursor_x, scroll_offset) =
-            measure_cursor_and_scroll_offset(text, text_bounds, caret_index);
+            measure_cursor_and_scroll_offset(text, text_bounds, value, caret_index, affinity);
         let scroll_offset = dragged(text_bounds, value, state).unwrap_or(scroll_offset);
 
-        let alignment_offset =
-            alignment_offset(text_bounds.width, text.min_width(), self.alignment);
+        let alignment = self.alignment_of(state);
+        let alignment_offset = alignment_offset(text_bounds.width, text.min_width(), alignment);
+        let x = (text_bounds.x + cursor_x).floor() - scroll_offset + alignment_offset;
 
         Rectangle::new(
             Point::new(
-                (text_bounds.x + cursor_x).floor() - scroll_offset + alignment_offset,
+                keep_in(x, 1.0, text_bounds, starts_at_the_right(state)),
                 text_bounds.y,
             ),
             Size::new(1.0, text_bounds.height),
         )
+    }
+
+    /// The alignment of the text, or of the placeholder where there is none.
+    fn alignment_of(&self, state: &State<Renderer::Paragraph>) -> alignment::Horizontal {
+        self.alignment.unwrap_or(if starts_at_the_right(state) {
+            alignment::Horizontal::Right
+        } else {
+            alignment::Horizontal::Left
+        })
     }
 
     fn input_method<'b>(
@@ -562,7 +577,7 @@ where
         let alignment_offset = alignment_offset(
             text_bounds.width,
             state.value.raw().min_width(),
-            self.alignment,
+            self.alignment_of(state),
         );
 
         InputMethod::Enabled {
@@ -665,15 +680,23 @@ where
 
         let text = value.to_string();
 
-        let (cursor, offset, is_selecting) = if let Some(focus) = state
+        let starts_at_the_right = starts_at_the_right(state);
+        let alignment = self.alignment_of(state);
+
+        let (cursor, color, offset, is_selecting) = if let Some(focus) = state
             .is_focused
             .as_ref()
             .filter(|focus| focus.is_window_focused)
         {
             match state.cursor.state(value) {
                 cursor::State::Index(position) => {
-                    let (text_value_width, offset) =
-                        measure_cursor_and_scroll_offset(state.value.raw(), text_bounds, position);
+                    let (text_value_width, offset) = measure_cursor_and_scroll_offset(
+                        state.value.raw(),
+                        text_bounds,
+                        value,
+                        position,
+                        state.cursor.affinity(),
+                    );
 
                     let is_cursor_visible = !is_disabled
                         && ((focus.now - focus.updated_at).as_millis()
@@ -681,94 +704,103 @@ where
                             .is_multiple_of(2);
 
                     let cursor = if is_cursor_visible {
-                        Some((
-                            renderer::Quad {
-                                bounds: Rectangle {
-                                    x: text_bounds.x + text_value_width,
-                                    y: text_bounds.y,
-                                    width: if renderer::CRISP {
-                                        (1.0 / renderer.scale_factor().unwrap_or(1.0)).max(1.0)
-                                    } else {
-                                        1.0
-                                    },
-                                    height: text_bounds.height,
-                                },
-                                ..renderer::Quad::default()
+                        vec![(
+                            text_value_width,
+                            if renderer::CRISP {
+                                (1.0 / renderer.scale_factor().unwrap_or(1.0)).max(1.0)
+                            } else {
+                                1.0
                             },
-                            self.caret.unwrap_or(style.value),
-                        ))
+                        )]
                     } else {
-                        None
+                        Vec::new()
                     };
 
-                    (cursor, offset, false)
+                    (cursor, self.caret.unwrap_or(style.value), offset, false)
                 }
                 cursor::State::Selection { start, end } => {
-                    let left = start.min(end);
-                    let right = end.max(start);
-
-                    let (left_position, left_offset) =
-                        measure_cursor_and_scroll_offset(state.value.raw(), text_bounds, left);
-
-                    let (right_position, right_offset) =
-                        measure_cursor_and_scroll_offset(state.value.raw(), text_bounds, right);
-
-                    let width = right_position - left_position;
+                    let (_, offset) = measure_cursor_and_scroll_offset(
+                        state.value.raw(),
+                        text_bounds,
+                        value,
+                        end,
+                        state.cursor.affinity(),
+                    );
 
                     (
-                        Some((
-                            renderer::Quad {
-                                bounds: Rectangle {
-                                    x: text_bounds.x + left_position,
-                                    y: text_bounds.y,
-                                    width,
-                                    height: text_bounds.height,
-                                },
-                                ..renderer::Quad::default()
-                            },
-                            style.selection,
-                        )),
-                        if end == right {
-                            right_offset
-                        } else {
-                            left_offset
-                        },
+                        selection_pieces(state.value.raw(), value, start.min(end), start.max(end)),
+                        style.selection,
+                        offset,
                         true,
                     )
                 }
             }
         } else {
-            (None, 0.0, false)
+            let offset = rest_offset(state.value.raw(), text_bounds);
+
+            (Vec::new(), Color::TRANSPARENT, offset, false)
         };
 
-        let cursor = cursor.filter(|_| !touch_selection::platform_draws());
+        let cursor = if touch_selection::platform_draws() {
+            Vec::new()
+        } else {
+            cursor
+        };
 
         let offset = dragged(text_bounds, value, state).unwrap_or(offset);
 
         let draw = |renderer: &mut Renderer, viewport| {
-            let paragraph = if text.is_empty()
+            let is_placeholder = text.is_empty()
                 && state
                     .preedit
                     .as_ref()
                     .map(|preedit| preedit.content.is_empty())
-                    .unwrap_or(true)
-            {
-                state.placeholder.raw()
+                    .unwrap_or(true);
+
+            let (paragraph, offset) = if is_placeholder {
+                let placeholder = state.placeholder.raw();
+
+                (placeholder, rest_offset(placeholder, text_bounds))
             } else {
-                state.value.raw()
+                (state.value.raw(), offset)
             };
 
             let alignment_offset =
-                alignment_offset(text_bounds.width, paragraph.min_width(), self.alignment);
+                alignment_offset(text_bounds.width, paragraph.min_width(), alignment);
 
-            if let Some((cursor, color)) = cursor {
-                renderer.with_translation(
-                    Vector::new(alignment_offset - offset, 0.0),
-                    |renderer| {
-                        renderer.fill_quad(cursor, color);
-                    },
-                );
+            // The caret of an empty field stands where its placeholder starts.
+            let start = if is_placeholder && starts_at_the_right {
+                paragraph.min_width()
             } else {
+                0.0
+            };
+
+            for &(x, width) in &cursor {
+                let x = text_bounds.x + start + x;
+                let shift = alignment_offset - offset;
+                let shift = if is_selecting {
+                    shift
+                } else {
+                    keep_in(x + shift, width, text_bounds, starts_at_the_right) - x
+                };
+
+                renderer.with_translation(Vector::new(shift, 0.0), |renderer| {
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: Rectangle {
+                                x,
+                                y: text_bounds.y,
+                                width,
+                                height: text_bounds.height,
+                            },
+                            ..renderer::Quad::default()
+                        },
+                        color,
+                    );
+                });
+            }
+
+            if cursor.is_empty() {
                 // Drawing an empty quad helps some renderers to track the damage of the blinking cursor
                 renderer.fill_quad(renderer::Quad::default(), Color::TRANSPARENT);
             }
@@ -834,7 +866,7 @@ where
         let text_bounds = layout.children().next().unwrap().bounds();
         let shown = self.shown_value();
         let state = state::<Renderer>(tree);
-        let origin = touch_origin(text_bounds, &shown, state, self.alignment);
+        let origin = touch_origin(text_bounds, &shown, state, self.alignment_of(state));
 
         let outcome = match *event {
             touch::Event::FingerPressed { id, position } => {
@@ -1031,6 +1063,11 @@ fn touch_origin<P: text::Paragraph>(
 /// The grapheme index nearest `x`, in the text's own space.
 fn index_at<P: text::Paragraph>(state: &State<P>, shown: &Value, x: f32) -> usize {
     let paragraph = state.value.raw();
+
+    if let Some(line) = paragraph.bidi_line(0) {
+        return index_at_byte(shown, line.place_at(x).byte, false);
+    }
+
     let text = shown.to_string();
     let hit = paragraph
         .hit_test(Point::new(x.max(0.0), paragraph.min_height() / 2.0))
@@ -1053,23 +1090,19 @@ fn touch_selection_of<P: text::Paragraph>(
     shown: &Value,
     line_height: f32,
 ) -> text::editor::Selection {
-    let x = |index: usize| {
-        state
-            .value
-            .raw()
-            .grapheme_position(0, index)
-            .map_or(0.0, |point| point.x)
-    };
+    let paragraph = state.value.raw();
 
     match state.cursor.state(shown) {
-        cursor::State::Index(index) => text::editor::Selection::Caret(Point::new(x(index), 0.0)),
-        cursor::State::Selection { start, end } => {
-            let (low, high) = (x(start.min(end)), x(start.max(end)));
-            text::editor::Selection::Range(vec![Rectangle::new(
-                Point::new(low, 0.0),
-                Size::new(high - low, line_height),
-            )])
-        }
+        cursor::State::Index(index) => text::editor::Selection::Caret(Point::new(
+            caret_x(paragraph, shown, index, state.cursor.affinity()),
+            0.0,
+        )),
+        cursor::State::Selection { start, end } => text::editor::Selection::Range(
+            selection_pieces(paragraph, shown, start.min(end), start.max(end))
+                .into_iter()
+                .map(|(x, width)| Rectangle::new(Point::new(x, 0.0), Size::new(width, line_height)))
+                .collect(),
+        ),
     }
 }
 
@@ -1218,7 +1251,7 @@ where
         } else {
             self.value.clone()
         };
-        let origin = touch_origin(text_bounds, &shown, state, self.alignment);
+        let origin = touch_origin(text_bounds, &shown, state, self.alignment_of(state));
         let clip = (text_bounds + translation).intersection(&(*viewport + translation))?;
         let class = &self.class;
         let font = self.font.unwrap_or_else(|| renderer.default_font());
@@ -1383,7 +1416,7 @@ where
                         let alignment_offset = alignment_offset(
                             text_bounds.width,
                             state.value.raw().min_width(),
-                            self.alignment,
+                            self.alignment_of(state),
                         );
 
                         cursor_position.x - text_bounds.x - alignment_offset
@@ -1394,7 +1427,8 @@ where
 
                     match click.kind() {
                         click::Kind::Single => {
-                            let position = if target > 0.0 {
+                            let is_mixed = state.value.raw().bidi_line(0).is_some();
+                            let (position, affinity) = if target > 0.0 || is_mixed {
                                 let value = if self.is_secure {
                                     self.value.secure()
                                 } else {
@@ -1405,7 +1439,7 @@ where
                             } else {
                                 None
                             }
-                            .unwrap_or(0);
+                            .unwrap_or_default();
 
                             if state.keyboard_modifiers.shift() {
                                 state
@@ -1415,6 +1449,7 @@ where
                                 state.cursor.move_to(position);
                             }
 
+                            state.cursor = state.cursor.with_affinity(affinity);
                             state.is_dragging = Some(Drag::Select);
                         }
                         click::Kind::Double => {
@@ -1423,13 +1458,13 @@ where
 
                                 state.is_dragging = None;
                             } else {
-                                let position = find_cursor_position(
+                                let (position, _) = find_cursor_position(
                                     text_layout.bounds(),
                                     &self.value,
                                     state,
                                     target,
                                 )
-                                .unwrap_or(0);
+                                .unwrap_or_default();
 
                                 state.cursor.select_range(
                                     self.value.previous_start_of_word(position),
@@ -1469,7 +1504,7 @@ where
                         let alignment_offset = alignment_offset(
                             text_bounds.width,
                             state.value.raw().min_width(),
-                            self.alignment,
+                            self.alignment_of(state),
                         );
 
                         position.x - text_bounds.x - alignment_offset
@@ -1481,9 +1516,9 @@ where
                         self.value.clone()
                     };
 
-                    let position =
+                    let (position, affinity) =
                         find_cursor_position(text_layout.bounds(), &value, state, target)
-                            .unwrap_or(0);
+                            .unwrap_or_default();
 
                     let selection_before = state.cursor.selection(&value);
 
@@ -1492,6 +1527,7 @@ where
                             state
                                 .cursor
                                 .select_range(state.cursor.start(&value), position);
+                            state.cursor = state.cursor.with_affinity(affinity);
                         }
                         Drag::SelectWords { anchor } => {
                             if position < *anchor {
@@ -1814,6 +1850,7 @@ where
                                 );
                             } else {
                                 state.cursor.move_to(self.value.len());
+                                state.cursor = state.cursor.with_affinity(Affinity::After);
                             }
 
                             if cursor_before != state.cursor {
@@ -1824,12 +1861,25 @@ where
 
                             shell.capture_event();
                         }
-                        keyboard::Key::Named(key::Named::ArrowLeft) => {
+                        keyboard::Key::Named(
+                            arrow @ (key::Named::ArrowLeft | key::Named::ArrowRight),
+                        ) => {
+                            let side = if arrow == key::Named::ArrowLeft {
+                                Direction::Left
+                            } else {
+                                Direction::Right
+                            };
+                            let is_forward =
+                                (side == Direction::Right) != is_right_to_left(state.value.raw());
+                            let edge = if is_forward { self.value.len() } else { 0 };
                             let leave = self.navigate_on_boundary
                                 && modifiers.is_empty()
-                                && matches!(
-                                    state.cursor.state(&self.value),
-                                    cursor::State::Index(0)
+                                && is_at_edge(
+                                    state.value.raw(),
+                                    &state.cursor,
+                                    &self.value,
+                                    side,
+                                    edge,
                                 );
                             let cursor_before = state.cursor;
 
@@ -1837,57 +1887,46 @@ where
                                 if modifiers.shift() {
                                     state
                                         .cursor
-                                        .select_range(state.cursor.start(&self.value), 0);
+                                        .select_range(state.cursor.start(&self.value), edge);
                                 } else {
-                                    state.cursor.move_to(0);
+                                    state.cursor.move_to(edge);
                                 }
                             } else if modifiers.jump() {
-                                if modifiers.shift() {
-                                    state.cursor.select_left_by_words(&self.value);
-                                } else {
-                                    state.cursor.move_left_by_words(&self.value);
+                                match (modifiers.shift(), is_forward) {
+                                    (true, true) => {
+                                        state.cursor.select_right_by_words(&self.value);
+                                    }
+                                    (true, false) => {
+                                        state.cursor.select_left_by_words(&self.value);
+                                    }
+                                    (false, true) => {
+                                        state.cursor.move_right_by_words(&self.value);
+                                    }
+                                    (false, false) => {
+                                        state.cursor.move_left_by_words(&self.value);
+                                    }
                                 }
-                            } else if modifiers.shift() {
-                                state.cursor.select_left(&self.value);
-                            } else {
-                                state.cursor.move_left(&self.value);
-                            }
-
-                            if cursor_before != state.cursor {
-                                focus.updated_at = Instant::now();
-
-                                shell.request_redraw();
-                            }
-
-                            if !leave {
-                                shell.capture_event();
-                            }
-                        }
-                        keyboard::Key::Named(key::Named::ArrowRight) => {
-                            let leave = self.navigate_on_boundary
-                                && modifiers.is_empty()
-                                && matches!(state.cursor.state(&self.value), cursor::State::Index(i) if i == self.value.len());
-                            let cursor_before = state.cursor;
-
-                            if (self.is_secure && modifiers.jump()) || modifiers.macos_command() {
-                                if modifiers.shift() {
-                                    state.cursor.select_range(
-                                        state.cursor.start(&self.value),
-                                        self.value.len(),
-                                    );
-                                } else {
-                                    state.cursor.move_to(self.value.len());
+                            } else if !step(
+                                state.value.raw(),
+                                &mut state.cursor,
+                                &self.value,
+                                side,
+                                modifiers.shift(),
+                            ) {
+                                match (modifiers.shift(), side) {
+                                    (true, Direction::Left) => {
+                                        state.cursor.select_left(&self.value);
+                                    }
+                                    (true, Direction::Right) => {
+                                        state.cursor.select_right(&self.value);
+                                    }
+                                    (false, Direction::Left) => {
+                                        state.cursor.move_left(&self.value);
+                                    }
+                                    (false, Direction::Right) => {
+                                        state.cursor.move_right(&self.value);
+                                    }
                                 }
-                            } else if modifiers.jump() {
-                                if modifiers.shift() {
-                                    state.cursor.select_right_by_words(&self.value);
-                                } else {
-                                    state.cursor.move_right_by_words(&self.value);
-                                }
-                            } else if modifiers.shift() {
-                                state.cursor.select_right(&self.value);
-                            } else {
-                                state.cursor.move_right(&self.value);
                             }
 
                             if cursor_before != state.cursor {
@@ -2496,6 +2535,7 @@ impl<P: text::Paragraph> State<P> {
     /// Moves the [`Cursor`] of the [`TextInput`] to the end of the input text.
     pub fn move_cursor_to_end(&mut self) {
         self.cursor.move_to(usize::MAX);
+        self.cursor = self.cursor.with_affinity(Affinity::After);
     }
 
     /// Moves the [`Cursor`] of the [`TextInput`] to an arbitrary location.
@@ -2700,11 +2740,7 @@ fn dragged<P: text::Paragraph>(
             cursor::State::Index(index) => index,
             cursor::State::Selection { end, .. } => end,
         };
-        let x = state
-            .value
-            .raw()
-            .grapheme_position(0, caret)
-            .map_or(0.0, |position| position.x);
+        let x = caret_x(state.value.raw(), value, caret, state.cursor.affinity());
 
         x >= offset && x <= offset + text_bounds.width
     };
@@ -2723,12 +2759,17 @@ fn offset<P: text::Paragraph>(text_bounds: Rectangle, value: &Value, state: &Sta
             cursor::State::Selection { end, .. } => end,
         };
 
-        let (_, offset) =
-            measure_cursor_and_scroll_offset(state.value.raw(), text_bounds, focus_position);
+        let (_, offset) = measure_cursor_and_scroll_offset(
+            state.value.raw(),
+            text_bounds,
+            value,
+            focus_position,
+            cursor.affinity(),
+        );
 
         offset
     } else {
-        0.0
+        rest_offset(state.value.raw(), text_bounds)
     }
 }
 
@@ -2769,12 +2810,18 @@ fn text_layout<P: text::Paragraph>(
 ) -> input_method::TextLayout {
     let paragraph = state.value.raw();
     let scroll = offset(text_bounds, value, state);
+    let start = text_bounds.x - scroll + alignment_offset;
+    let line = paragraph.bidi_line(0);
     let x = |index| {
-        let position = paragraph
-            .grapheme_position(0, index)
-            .map_or(paragraph.min_width(), |position| position.x);
-
-        text_bounds.x + position - scroll + alignment_offset
+        start
+            + if let Some(line) = &line {
+                line.caret(Place {
+                    byte: value.byte_offset(index),
+                    affinity: Affinity::Before,
+                })
+            } else {
+                caret_x(paragraph, value, index, Affinity::Before)
+            }
     };
     let rectangle = |x, width| {
         Rectangle::new(
@@ -2791,6 +2838,15 @@ fn text_layout<P: text::Paragraph>(
         unicode_segmentation::UnicodeSegmentation::graphemes(text.as_str(), true).enumerate()
     {
         let (left, right) = (x(index), x(index + 1));
+        let (left, right) = if let Some(line) = &line {
+            let bytes = value.byte_offset(index)..value.byte_offset(index + 1);
+
+            line.pieces(bytes)
+                .first()
+                .map_or((right, right), |&(x, width)| (start + x, start + x + width))
+        } else {
+            (left, right)
+        };
 
         boxes.push(rectangle(left, right - left));
         boxes.extend(grapheme.chars().skip(1).map(|_| rectangle(right, 0.0)));
@@ -2814,15 +2870,165 @@ const CARET_ROOM: f32 = 5.0;
 fn measure_cursor_and_scroll_offset(
     paragraph: &impl text::Paragraph,
     text_bounds: Rectangle,
+    value: &Value,
     cursor_index: usize,
+    affinity: Affinity,
 ) -> (f32, f32) {
-    let grapheme_position = paragraph
-        .grapheme_position(0, cursor_index)
-        .unwrap_or(Point::ORIGIN);
+    let x = caret_x(paragraph, value, cursor_index, affinity);
 
-    let offset = ((grapheme_position.x + CARET_ROOM) - text_bounds.width).max(0.0);
+    let offset = if is_right_to_left(paragraph) {
+        x.min(rest_offset(paragraph, text_bounds))
+    } else {
+        ((x + CARET_ROOM) - text_bounds.width).max(0.0)
+    };
 
-    (grapheme_position.x, offset)
+    (x, offset)
+}
+
+/// How far a field that is not in use is scrolled: to where its text starts.
+fn rest_offset(paragraph: &impl text::Paragraph, text_bounds: Rectangle) -> f32 {
+    if is_right_to_left(paragraph) {
+        (paragraph.min_width() - text_bounds.width).max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// Whether the text is read from right to left, as its first letter is.
+fn is_right_to_left(paragraph: &impl text::Paragraph) -> bool {
+    paragraph.bidi_line(0).is_some_and(|line| line.is_rtl())
+}
+
+/// Whether the text starts at the right, or the placeholder where there is none.
+fn starts_at_the_right<P: text::Paragraph>(state: &State<P>) -> bool {
+    let value = state.value.raw();
+
+    is_right_to_left(if value.min_width() > 0.0 {
+        value
+    } else {
+        state.placeholder.raw()
+    })
+}
+
+/// Where to draw a caret at `x`: the start of right-to-left text is the right
+/// edge of the field, where a caret would be cut off.
+fn keep_in(x: f32, width: f32, text_bounds: Rectangle, starts_at_the_right: bool) -> f32 {
+    if starts_at_the_right {
+        x.min(text_bounds.x + text_bounds.width - width)
+    } else {
+        x
+    }
+}
+
+/// Where a caret before the grapheme at `index` stands, from the left of the text.
+fn caret_x(
+    paragraph: &impl text::Paragraph,
+    value: &Value,
+    index: usize,
+    affinity: Affinity,
+) -> f32 {
+    if let Some(line) = paragraph.bidi_line(0) {
+        line.caret(Place {
+            byte: value.byte_offset(index),
+            affinity,
+        })
+    } else {
+        paragraph
+            .grapheme_position(0, index)
+            .map_or(0.0, |position| position.x)
+    }
+}
+
+/// Where the text from `start` to `end` is drawn: the left edge and the width of
+/// each piece. There is more than one where the direction changes inside it.
+fn selection_pieces(
+    paragraph: &impl text::Paragraph,
+    value: &Value,
+    start: usize,
+    end: usize,
+) -> Vec<(f32, f32)> {
+    if let Some(line) = paragraph.bidi_line(0) {
+        line.pieces(value.byte_offset(start)..value.byte_offset(end))
+    } else {
+        let left = caret_x(paragraph, value, start, Affinity::Before);
+        let right = caret_x(paragraph, value, end, Affinity::Before);
+
+        vec![(left, right - left)]
+    }
+}
+
+/// Whether the caret has no letter left on the given side, where `edge` is the
+/// grapheme index of the text's end there.
+fn is_at_edge(
+    paragraph: &impl text::Paragraph,
+    cursor: &Cursor,
+    value: &Value,
+    side: Direction,
+    edge: usize,
+) -> bool {
+    let cursor::State::Index(index) = cursor.state(value) else {
+        return false;
+    };
+
+    paragraph.bidi_line(0).map_or(index == edge, |line| {
+        let place = Place {
+            byte: value.byte_offset(index),
+            affinity: cursor.affinity(),
+        };
+
+        line.step(place, side).is_none()
+    })
+}
+
+/// Moves the cursor to the given side as the eye sees it, in text that is not all
+/// read from left to right. Returns whether it is such a text.
+fn step(
+    paragraph: &impl text::Paragraph,
+    cursor: &mut Cursor,
+    value: &Value,
+    side: Direction,
+    is_selecting: bool,
+) -> bool {
+    let Some(line) = paragraph.bidi_line(0) else {
+        return false;
+    };
+    let place = |index, affinity| Place {
+        byte: value.byte_offset(index),
+        affinity,
+    };
+
+    let (anchor, index) = match cursor.state(value) {
+        cursor::State::Index(index) => (index, index),
+        cursor::State::Selection { start, end } if is_selecting => (start, end),
+        cursor::State::Selection { start, end } => {
+            let (first, last) = (start.min(end), start.max(end));
+            let starts_left = line.caret(place(first, Affinity::After))
+                < line.caret(place(last, Affinity::Before));
+
+            let (index, affinity) = if starts_left == (side == Direction::Left) {
+                (first, Affinity::After)
+            } else {
+                (last, Affinity::Before)
+            };
+            cursor.move_to(index);
+            *cursor = cursor.with_affinity(affinity);
+
+            return true;
+        }
+    };
+
+    if let Some(next) = line.step(place(index, cursor.affinity()), side) {
+        let index = index_at_byte(value, next.byte, false);
+
+        if is_selecting {
+            cursor.select_range(anchor, index);
+        } else {
+            cursor.move_to(index);
+        }
+        *cursor = cursor.with_affinity(next.affinity);
+    }
+
+    true
 }
 
 /// Computes the position of the text cursor at the given X coordinate of
@@ -2832,8 +3038,15 @@ fn find_cursor_position<P: text::Paragraph>(
     value: &Value,
     state: &State<P>,
     x: f32,
-) -> Option<usize> {
+) -> Option<(usize, Affinity)> {
     let offset = offset(text_bounds, value, state);
+
+    if let Some(line) = state.value.raw().bidi_line(0) {
+        let place = line.place_at(x + offset);
+
+        return Some((index_at_byte(value, place.byte, false), place.affinity));
+    }
+
     let value = value.to_string();
 
     let char_offset = state
@@ -2842,13 +3055,14 @@ fn find_cursor_position<P: text::Paragraph>(
         .hit_test(Point::new(x + offset, text_bounds.height / 2.0))
         .map(text::Hit::cursor)?;
 
-    Some(
+    Some((
         unicode_segmentation::UnicodeSegmentation::graphemes(
             &value[..char_offset.min(value.len())],
             true,
         )
         .count(),
-    )
+        Affinity::Before,
+    ))
 }
 
 fn replace_paragraph<Renderer>(

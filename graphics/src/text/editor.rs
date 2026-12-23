@@ -3,7 +3,7 @@ use crate::core::text::editor::{
     self, Action, Cursor, Direction, Edit, Motion, Position, Selection,
 };
 use crate::core::text::highlighter::{self, Highlighter};
-use crate::core::text::{LineHeight, Wrapping};
+use crate::core::text::{LineHeight, Wrapping, bidi};
 use crate::core::{Font, Pixels, Point, Rectangle, Size};
 use crate::text;
 
@@ -33,6 +33,9 @@ struct Internal {
     version: text::Version,
     /// Whether nothing changed since `update` laid it out.
     settled: bool,
+    /// Whether the cursor stands where its line ends, not at the last letter: in
+    /// right-to-left text they may be drawn apart.
+    is_at_edge: bool,
     /// Around everything it draws, once asked for.
     ink: OnceLock<Option<super::ink::Ink>>,
 }
@@ -220,7 +223,8 @@ impl editor::Editor for Editor {
     fn caret_at(&self, point: Point) -> Option<Point> {
         let internal = self.internal();
         let buffer = buffer_from_editor(&internal.editor);
-        let cursor = buffer.hit(
+        let cursor = hit(
+            buffer,
             point.x * internal.hint_factor,
             point.y * internal.hint_factor,
         )?;
@@ -259,27 +263,32 @@ impl editor::Editor for Editor {
                     // A ligature's chars share its glyph.
                     let from = starts.partition_point(|&start| start < glyph.start);
                     let to = starts.partition_point(|&start| start < glyph.end);
-                    let width = glyph.w / (to - from).max(1) as f32;
+                    let count = to - from;
+                    let width = glyph.w / count.max(1) as f32;
 
                     for (k, slot) in found[from..to].iter_mut().enumerate() {
-                        *slot = Some(Rectangle {
+                        let is_rtl = glyph.level.is_rtl();
+                        let k = if is_rtl { count - 1 - k } else { k };
+                        let char_box = Rectangle {
                             x: glyph.x + width * k as f32,
                             y: top,
                             width,
                             height,
-                        });
+                        };
+                        *slot = Some((char_box, is_rtl));
                     }
                 }
 
-                end = Rectangle::new(Point::new(run.w, top), Size::new(0.0, height));
+                let end_x = bidi_line(line, run).map_or(run.w, |line| line.caret(line.end()));
+                end = Rectangle::new(Point::new(end_x, top), Size::new(0.0, height));
                 top += height;
             }
 
             for slot in found {
-                let char_box = slot.unwrap_or(previous);
+                let (char_box, is_rtl) = slot.unwrap_or((previous, false));
                 boxes.push(char_box);
                 previous = Rectangle {
-                    x: char_box.x + char_box.width,
+                    x: char_box.x + if is_rtl { 0.0 } else { char_box.width },
                     width: 0.0,
                     ..char_box
                 };
@@ -331,7 +340,11 @@ impl editor::Editor for Editor {
                             },
                         )
                         .enumerate()
-                        .map(move |(visual_line, region)| (line_index, visual_line, region))
+                        .flat_map(move |(visual_line, regions)| {
+                            regions
+                                .into_iter()
+                                .map(move |region| (line_index, visual_line, region))
+                        })
                     })
                     .filter_map(|(line_index, visual_line, (x, width))| {
                         if width > 0.0 {
@@ -353,7 +366,11 @@ impl editor::Editor for Editor {
 
                 Selection::Range(regions)
             }
-            _ => Selection::Caret(caret_point(buffer, cursor, internal.hint_factor)),
+            _ => {
+                let cursor = placed(cursor, internal.is_at_edge);
+
+                Selection::Caret(caret_point(buffer, cursor, internal.hint_factor))
+            }
         };
 
         *internal.selection.write().expect("Write to cursor cache") = Some(cursor.clone());
@@ -433,6 +450,11 @@ impl editor::Editor for Editor {
 
         self.with_internal_mut(|internal| {
             let editor = &mut internal.editor;
+            let was_at_edge = internal.is_at_edge;
+
+            if !matches!(action, Action::Scroll { .. } | Action::Focus) {
+                internal.is_at_edge = false;
+            }
 
             match action {
                 // Motion events
@@ -447,22 +469,29 @@ impl editor::Editor for Editor {
                             | Motion::End
                             | Motion::DocumentStart
                             | Motion::DocumentEnd => {
-                                editor.action(
-                                    font_system.raw(),
-                                    cosmic_text::Action::Motion(to_motion(motion)),
-                                );
+                                internal.is_at_edge =
+                                    move_cursor(editor, font_system.raw(), motion, false);
                             }
                             // Other motions simply move the cursor to one end of the selection
-                            _ => editor.set_cursor(match motion.direction() {
-                                Direction::Left => start,
-                                Direction::Right => end,
-                            }),
+                            _ => {
+                                let is_flipped =
+                                    matches!(
+                                        motion,
+                                        Motion::Left
+                                            | Motion::Right
+                                            | Motion::WordLeft
+                                            | Motion::WordRight
+                                    ) && ends_on_the_left(buffer_from_editor(editor), start, end);
+
+                                editor.set_cursor(match (motion.direction(), is_flipped) {
+                                    (Direction::Left, false) | (Direction::Right, true) => start,
+                                    (Direction::Right, false) | (Direction::Left, true) => end,
+                                });
+                            }
                         }
                     } else {
-                        editor.action(
-                            font_system.raw(),
-                            cosmic_text::Action::Motion(to_motion(motion)),
-                        );
+                        internal.is_at_edge =
+                            move_cursor(editor, font_system.raw(), motion, was_at_edge);
                     }
                 }
 
@@ -474,10 +503,8 @@ impl editor::Editor for Editor {
                         editor.set_selection(cosmic_text::Selection::Normal(cursor));
                     }
 
-                    editor.action(
-                        font_system.raw(),
-                        cosmic_text::Action::Motion(to_motion(motion)),
-                    );
+                    internal.is_at_edge =
+                        move_cursor(editor, font_system.raw(), motion, was_at_edge);
 
                     // Deselect if selection matches cursor position
                     if let Some((start, end)) = editor.selection_bounds()
@@ -532,12 +559,14 @@ impl editor::Editor for Editor {
                     match edit {
                         Edit::Insert(c) => {
                             editor.action(font_system.raw(), cosmic_text::Action::Insert(c));
+                            stay_at_typed(editor);
                         }
                         Edit::Paste(text) => {
                             editor.action(
                                 font_system.raw(),
                                 cosmic_text::Action::Paste((*text).clone()),
                             );
+                            stay_at_typed(editor);
                         }
                         Edit::Indent => {
                             editor.action(font_system.raw(), cosmic_text::Action::Indent);
@@ -639,6 +668,7 @@ impl editor::Editor for Editor {
                             y: (position.y * internal.hint_factor) as i32,
                         },
                     );
+                    internal.is_at_edge = aim_cursor(editor, position, internal.hint_factor);
                 }
                 Action::Drag(position) => {
                     editor.action(
@@ -648,6 +678,7 @@ impl editor::Editor for Editor {
                             y: (position.y * internal.hint_factor) as i32,
                         },
                     );
+                    internal.is_at_edge = aim_cursor(editor, position, internal.hint_factor);
 
                     // Deselect if selection matches cursor position
                     if let Some((start, end)) = editor.selection_bounds()
@@ -691,6 +722,8 @@ impl editor::Editor for Editor {
 
     fn move_to(&mut self, cursor: Cursor) {
         self.with_internal_mut(|internal| {
+            internal.is_at_edge = false;
+
             // TODO: Expose `Affinity`
             internal.editor.set_cursor(cosmic_text::Cursor {
                 line: cursor.position.line,
@@ -1130,6 +1163,7 @@ impl Default for Internal {
             hint_factor: 1.0,
             version: text::Version::default(),
             settled: false,
+            is_at_edge: false,
             ink: OnceLock::new(),
         }
     }
@@ -1150,6 +1184,7 @@ impl Internal {
             hint_factor: self.hint_factor,
             version: self.version,
             settled: self.settled,
+            is_at_edge: self.is_at_edge,
             ink: OnceLock::new(),
         }
     }
@@ -1259,10 +1294,14 @@ fn highlight_line(
     line: &cosmic_text::BufferLine,
     from: usize,
     to: usize,
-) -> impl Iterator<Item = (f32, f32)> + '_ {
+) -> impl Iterator<Item = Vec<(f32, f32)>> + '_ {
     let layout = line.layout_opt().map(Vec::as_slice).unwrap_or_default();
 
     layout.iter().map(move |visual_line| {
+        if let Some(bidi) = bidi_line(line, visual_line) {
+            return bidi.pieces(from..to);
+        }
+
         let start = visual_line
             .glyphs
             .first()
@@ -1277,7 +1316,7 @@ fn highlight_line(
         let range = start.max(from)..end.min(to);
 
         if range.is_empty() {
-            (0.0, 0.0)
+            Vec::new()
         } else {
             let first_glyph = visual_line
                 .glyphs
@@ -1294,9 +1333,235 @@ fn highlight_line(
                 .map(|glyph| glyph.w)
                 .sum();
 
-            (x, width)
+            vec![(x, width)]
         }
     })
+}
+
+/// Where the letters of `visual_line` of `line` are drawn, if some of its text
+/// is read from right to left.
+fn bidi_line(
+    line: &cosmic_text::BufferLine,
+    visual_line: &cosmic_text::LayoutLine,
+) -> Option<bidi::Line> {
+    let is_rtl = line.shape_opt().is_some_and(|shape| shape.rtl);
+
+    text::bidi_line(line.text(), is_rtl, &visual_line.glyphs, 1.0)
+}
+
+fn to_place(cursor: cosmic_text::Cursor) -> bidi::Place {
+    bidi::Place {
+        byte: cursor.index,
+        affinity: match cursor.affinity {
+            cosmic_text::Affinity::Before => bidi::Affinity::Before,
+            cosmic_text::Affinity::After => bidi::Affinity::After,
+        },
+    }
+}
+
+fn to_cursor(line: usize, place: bidi::Place) -> cosmic_text::Cursor {
+    cosmic_text::Cursor::new_with_affinity(
+        line,
+        place.byte,
+        match place.affinity {
+            bidi::Affinity::Before => cosmic_text::Affinity::Before,
+            bidi::Affinity::After => cosmic_text::Affinity::After,
+        },
+    )
+}
+
+/// The cursor nearest to `(x, y)`, in physical pixels.
+fn hit(buffer: &cosmic_text::Buffer, x: f32, y: f32) -> Option<cosmic_text::Cursor> {
+    bidi_hit(buffer, x, y).or_else(|| buffer.hit(x, y))
+}
+
+/// As [`hit`], on a line with right-to-left text only.
+fn bidi_hit(buffer: &cosmic_text::Buffer, x: f32, y: f32) -> Option<cosmic_text::Cursor> {
+    let run = buffer
+        .layout_runs()
+        .find(|run| (run.line_top..run.line_top + run.line_height).contains(&y))?;
+    let line = text::bidi_line(run.text, run.rtl, run.glyphs, 1.0)?;
+    let mut place = line.place_at(x);
+
+    // At an edge where the text goes on in another line, the cursor stays in this one.
+    if place.byte == line.start().byte && place.byte > 0 {
+        place.affinity = bidi::Affinity::After;
+    } else if place.byte == line.end().byte && place.byte < run.text.len() {
+        place.affinity = bidi::Affinity::Before;
+    }
+
+    Some(to_cursor(run.line_i, place))
+}
+
+/// The `cursor` as it is drawn: at the edge where its line ends, or at a letter.
+fn placed(cursor: cosmic_text::Cursor, is_at_edge: bool) -> cosmic_text::Cursor {
+    if is_at_edge {
+        cosmic_text::Cursor {
+            affinity: cosmic_text::Affinity::After,
+            ..cursor
+        }
+    } else {
+        cursor
+    }
+}
+
+/// Moves the cursor of `editor` to a `cursor` as it is drawn. Returns whether that
+/// is the edge where its line ends, which `cosmic_text` has no cursor for.
+fn place_cursor(
+    editor: &mut cosmic_text::Editor<'static>,
+    mut cursor: cosmic_text::Cursor,
+) -> bool {
+    let is_at_edge = cursor.affinity == cosmic_text::Affinity::After
+        && buffer_from_editor(editor)
+            .lines
+            .get(cursor.line)
+            .is_some_and(|line| cursor.index >= line.text().len());
+
+    if is_at_edge {
+        cursor.affinity = cosmic_text::Affinity::Before;
+    }
+    editor.set_cursor(cursor);
+
+    is_at_edge && is_in_rtl(editor)
+}
+
+/// Whether the line of the cursor has right-to-left text.
+fn is_in_rtl(editor: &cosmic_text::Editor<'static>) -> bool {
+    buffer_from_editor(editor)
+        .lines
+        .get(editor.cursor().line)
+        .is_some_and(|line| bidi::has_rtl(line.text()))
+}
+
+/// Puts the cursor where `position` points, if that is on a line with
+/// right-to-left text: `cosmic_text` puts it at another letter where the
+/// direction changes. Returns whether that is where the line ends.
+fn aim_cursor(
+    editor: &mut cosmic_text::Editor<'static>,
+    position: Point,
+    hint_factor: f32,
+) -> bool {
+    let (x, y) = (position.x * hint_factor, position.y * hint_factor);
+
+    bidi_hit(buffer_from_editor(editor), x, y).is_some_and(|cursor| place_cursor(editor, cursor))
+}
+
+/// Keeps the cursor at the text just put in, not at the letter after it, on a
+/// line with right-to-left text: they may be drawn apart.
+fn stay_at_typed(editor: &mut cosmic_text::Editor<'static>) {
+    if is_in_rtl(editor) {
+        let cursor = editor.cursor();
+
+        editor.set_cursor(cosmic_text::Cursor {
+            affinity: cosmic_text::Affinity::Before,
+            ..cursor
+        });
+    }
+}
+
+/// Moves the cursor by `motion`, from where its line ends if it `is_at_edge`.
+/// Returns whether it is where a line ends then.
+fn move_cursor(
+    editor: &mut cosmic_text::Editor<'static>,
+    font_system: &mut cosmic_text::FontSystem,
+    motion: Motion,
+    is_at_edge: bool,
+) -> bool {
+    if matches!(motion, Motion::Left | Motion::Right)
+        && let Some(next) = step(
+            buffer_from_editor(editor),
+            placed(editor.cursor(), is_at_edge),
+            motion.direction(),
+        )
+    {
+        return place_cursor(editor, next);
+    }
+
+    editor.action(font_system, cosmic_text::Action::Motion(to_motion(motion)));
+
+    if !is_in_rtl(editor) {
+        return false;
+    }
+
+    // `cosmic_text` keeps the letter the cursor stood at.
+    let affinity = match motion {
+        Motion::Home | Motion::DocumentStart => cosmic_text::Affinity::Before,
+        Motion::End | Motion::DocumentEnd => cosmic_text::Affinity::After,
+        _ => return false,
+    };
+
+    let cursor = editor.cursor();
+
+    place_cursor(editor, cosmic_text::Cursor { affinity, ..cursor })
+}
+
+/// The next cursor to the given side as the eye sees it, on a line with
+/// right-to-left text.
+fn step(
+    buffer: &cosmic_text::Buffer,
+    cursor: cosmic_text::Cursor,
+    side: Direction,
+) -> Option<cosmic_text::Cursor> {
+    let line = buffer.lines.get(cursor.line)?;
+    let layout = line.layout_opt()?;
+    let (visual_line, _) = visual_position(layout, cursor);
+    let bidi = bidi_line(line, layout.get(visual_line)?)?;
+
+    if let Some(place) = bidi.step(to_place(cursor), side) {
+        return Some(to_cursor(cursor.line, place));
+    }
+
+    // Past the line's edge, reading goes on in the line below or above.
+    let is_forward = (side == Direction::Left) == bidi.is_rtl();
+    let start_of =
+        |glyphs: &[cosmic_text::LayoutGlyph]| glyphs.iter().map(|glyph| glyph.start).min();
+    let end_of = |glyphs: &[cosmic_text::LayoutGlyph]| glyphs.iter().map(|glyph| glyph.end).max();
+
+    Some(if is_forward {
+        if let Some(below) = layout.get(visual_line + 1) {
+            let start = start_of(&below.glyphs).unwrap_or(cursor.index);
+            cosmic_text::Cursor::new_with_affinity(cursor.line, start, cosmic_text::Affinity::After)
+        } else if cursor.line + 1 < buffer.lines.len() {
+            cosmic_text::Cursor::new_with_affinity(cursor.line + 1, 0, cosmic_text::Affinity::After)
+        } else {
+            cursor
+        }
+    } else if let Some(above) = visual_line.checked_sub(1).and_then(|i| layout.get(i)) {
+        let end = end_of(&above.glyphs).unwrap_or(cursor.index);
+        cosmic_text::Cursor::new_with_affinity(cursor.line, end, cosmic_text::Affinity::Before)
+    } else if let Some(above) = cursor.line.checked_sub(1) {
+        cosmic_text::Cursor::new_with_affinity(
+            above,
+            buffer.lines[above].text().len(),
+            cosmic_text::Affinity::Before,
+        )
+    } else {
+        cursor
+    })
+}
+
+/// Whether the text from `start` to `end` is drawn with its end on the left.
+fn ends_on_the_left(
+    buffer: &cosmic_text::Buffer,
+    start: cosmic_text::Cursor,
+    end: cosmic_text::Cursor,
+) -> bool {
+    let Some(line) = buffer.lines.get(start.line) else {
+        return false;
+    };
+    let layout = line.layout_opt().map(Vec::as_slice).unwrap_or_default();
+    let (visual_line, _) = visual_position(layout, start);
+    let Some(bidi) = layout
+        .get(visual_line)
+        .and_then(|visual_line| bidi_line(line, visual_line))
+    else {
+        return false;
+    };
+    if start.line == end.line && visual_position(layout, end).0 == visual_line {
+        bidi.caret(to_place(end)) < bidi.caret(to_place(start))
+    } else {
+        bidi.is_rtl()
+    }
 }
 
 /// The height of a visual line: the buffer's, or taller where a highlight's
@@ -1388,16 +1653,35 @@ fn caret_point(
 ) -> Point {
     // A line laid out again off screen has no layout until it is
     // shaped: measure it as an empty line rather than panic.
-    let layout = buffer
-        .lines
-        .get(cursor.line)
+    let line = buffer.lines.get(cursor.line);
+    let layout = line
         .and_then(cosmic_text::BufferLine::layout_opt)
         .map(Vec::as_slice)
         .unwrap_or_default();
 
+    let (visual_line, mut offset) = visual_position(layout, cursor);
+
+    if let Some(bidi) = line
+        .zip(layout.get(visual_line))
+        .and_then(|(line, visual_line)| bidi_line(line, visual_line))
+    {
+        offset = bidi.caret(to_place(cursor));
+    }
+
+    let (y, _) = visual_line_bounds(buffer, cursor.line, visual_line);
+
+    Point::new(offset / hint_factor, y / hint_factor)
+}
+
+/// Which line of `layout` has `cursor`, and how far in it is if the text is read
+/// from left to right.
+fn visual_position(
+    layout: &[cosmic_text::LayoutLine],
+    cursor: cosmic_text::Cursor,
+) -> (usize, f32) {
     let mut lines = layout.iter().enumerate();
 
-    let (visual_line, offset) = lines
+    lines
         .find_map(|(i, line)| {
             // In mixed-direction text the first glyph may not start the line.
             let glyphs = line.glyphs.iter();
@@ -1434,11 +1718,7 @@ fn caret_point(
         .unwrap_or((
             layout.len().saturating_sub(1),
             layout.last().map(|line| line.w).unwrap_or(0.0),
-        ));
-
-    let (y, _) = visual_line_bounds(buffer, cursor.line, visual_line);
-
-    Point::new(offset / hint_factor, y / hint_factor)
+        ))
 }
 
 /// Moves the selection to the text at `(x, y)`, in physical pixels, as one
@@ -1453,7 +1733,7 @@ fn move_selection(
     let Some((start, end)) = editor.selection_bounds() else {
         return;
     };
-    let Some(target) = buffer_from_editor(editor).hit(x, y) else {
+    let Some(target) = hit(buffer_from_editor(editor), x, y) else {
         return;
     };
     let key = |c: cosmic_text::Cursor| (c.line, c.index);
@@ -2113,6 +2393,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_end_of_right_to_left_text_is_scrolled_to() {
+        let text = "\u{5e9}\u{5dc}\u{5d5}\u{5dd} ".repeat(8) + "12";
+        let mut editor = Editor::with_text(&text);
+
+        editor.perform(Action::Move(Motion::End));
+        update(
+            &mut editor,
+            Size::new(NARROW, LINE_HEIGHT + 1.0),
+            &mut PlainText::new(&()),
+        );
+
+        assert!(scroll(&editor) > 0.0, "the caret is below the viewport");
+    }
+
+    #[test]
+    fn a_line_ends_at_its_edge_and_can_be_left_from_there() {
+        // A number at the end of right-to-left text is drawn at the left, but read
+        // from the left: the last digit is not where the line ends.
+        let mut editor = Editor::with_text("\u{5e9}\u{5dc}\u{5d5}\u{5dd} 12\nab");
+        let bounds = Size::new(WIDE, 10.0 * LINE_HEIGHT);
+        let mut at = |action| {
+            editor.perform(action);
+            update(&mut editor, bounds, &mut PlainText::new(&()));
+            (caret(&editor).x, editor.cursor().position)
+        };
+
+        let _ = at(Action::Move(Motion::DocumentStart));
+        let (edge, end) = at(Action::Move(Motion::End));
+        let (after_one, _) = at(Action::Move(Motion::Right));
+        let (after_two, same) = at(Action::Move(Motion::Right));
+        assert_eq!(end, same);
+        assert!(edge < after_one && after_one < after_two);
+
+        let _ = at(Action::Move(Motion::End));
+        let (_, below) = at(Action::Move(Motion::Left));
+        assert_eq!((below.line, below.column), (1, 0));
     }
 
     #[test]
