@@ -809,7 +809,7 @@ fn a_box_that_comes_or_goes_is_redrawn_alone() {
         crate::graphics::damage::diff(
             previous,
             current,
-            |layer| vec![layer.drawn_area()],
+            |layer| layer.drawn_area().into_iter().collect(),
             crate::Layer::damage,
         )
         .len()
@@ -1961,4 +1961,49 @@ fn random_boxes_redrawn_in_part_match_a_full_redraw() {
 
 fn rectangle(x: f32, y: f32, width: f32, height: f32) -> Rectangle {
     Rectangle::new(Point::new(x, y), Size::new(width, height))
+}
+
+/// A menu that opens is a layer more, which may draw anywhere in the window.
+#[test]
+fn a_layer_that_comes_or_goes_is_redrawn_where_it_draws() {
+    let mut renderer = Renderer::new(Font::DEFAULT, Pixels(16.0));
+    let menu = rectangle(20.0, 10.0, 10.0, 10.0);
+    let mut layers = |open: bool| {
+        renderer.reset(screen());
+        renderer.fill_quad(
+            Quad {
+                bounds: screen(),
+                ..Quad::default()
+            },
+            Color::WHITE,
+        );
+        renderer.with_layer(screen(), |renderer| {
+            if open {
+                renderer.with_layer(screen(), |renderer| {
+                    renderer.fill_quad(
+                        Quad {
+                            bounds: menu,
+                            ..Quad::default()
+                        },
+                        Color::BLACK,
+                    );
+                });
+            }
+        });
+        renderer.layers().to_vec()
+    };
+    let (closed, open) = (layers(false), layers(true));
+
+    for (previous, current) in [(&closed, &open), (&open, &closed)] {
+        let damage = crate::graphics::damage::diff(
+            previous,
+            current,
+            |layer| layer.drawn_area().into_iter().collect(),
+            crate::Layer::damage,
+        );
+        assert!(!damage.is_empty(), "the menu is redrawn");
+        for area in damage {
+            assert!(area.is_within(&menu.expand(2.0)), "{area:?}");
+        }
+    }
 }

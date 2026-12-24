@@ -40,11 +40,9 @@ where
                 .as_mut()
                 .map(|nested| recurse(nested, renderer, bounds));
 
-            if let Some(nested_node) = nested_node {
-                layout::Node::with_children(node.size(), vec![node, nested_node])
-            } else {
-                layout::Node::with_children(node.size(), vec![node])
-            }
+            // As large as the window, as a group is: it is what the overlay can draw in, and a
+            // shadow reaches past the overlay's own bounds.
+            layout::Node::with_children(bounds, std::iter::once(node).chain(nested_node).collect())
         }
 
         recurse(&mut self.overlay, renderer, bounds)
@@ -69,6 +67,7 @@ where
         ) where
             Renderer: renderer::Renderer,
         {
+            let window = layout.bounds();
             let mut layouts = layout.children();
 
             if let Some(layout) = layouts.next() {
@@ -89,7 +88,7 @@ where
                     })
                     .unwrap_or_default();
 
-                renderer.with_layer(layout.bounds(), |renderer| {
+                renderer.with_layer(window, |renderer| {
                     overlay.draw(
                         renderer,
                         theme,
