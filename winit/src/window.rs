@@ -523,9 +523,10 @@ where
         }
 
         if self.ime_state != Some((cursor, purpose)) {
+            let area = cursor * self.state.application_scale_factor();
             self.raw.set_ime_cursor_area(
-                LogicalPosition::new(cursor.x, cursor.y),
-                LogicalSize::new(cursor.width, cursor.height),
+                LogicalPosition::new(area.x, area.y),
+                LogicalSize::new(area.width, area.height),
             );
             self.raw.set_ime_purpose(conversion::ime_purpose(purpose));
 
