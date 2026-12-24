@@ -8,18 +8,99 @@ use crate::graphics::mesh::{self, Mesh};
 
 use rustc_hash::FxHashMap;
 use std::collections::hash_map;
-use std::sync::Weak;
+use std::ops::Range;
+use std::sync::{Arc, Weak};
 
 const INITIAL_INDEX_COUNT: usize = 1_000;
 const INITIAL_VERTEX_COUNT: usize = 1_000;
 
+/// The most MSAA pages of the size of the frame drawn ahead after the main one.
+const MAX_EXTRA: usize = 4;
+
+/// How many frames an MSAA page outlives its last use.
+const KEPT: usize = 4;
+
+/// Where a batch drawn ahead is.
+#[derive(Debug, Clone, Copy)]
+struct Drawn {
+    page: msaa::Page,
+    /// The pixels it covers on the target.
+    extent: Rectangle<u32>,
+    /// How far they are moved on the page.
+    by: (i32, i32),
+}
+
+/// Finds room on pages of `size` for pixels that overlap on the target: row after row, each as
+/// tall as the first thing in it.
+#[derive(Debug)]
+pub(crate) struct Shelves {
+    size: Size<u32>,
+    /// How far apart things are.
+    gap: u32,
+    most: usize,
+    pages: Vec<Size<u32>>,
+    at: Point<u32>,
+    row: u32,
+}
+
+impl Shelves {
+    pub fn new(size: Size<u32>, gap: u32, most: usize) -> Self {
+        Self {
+            size,
+            gap,
+            most,
+            pages: Vec::new(),
+            at: Point::new(0, 0),
+            row: 0,
+        }
+    }
+
+    /// How much of each page is taken.
+    pub fn pages(&self) -> &[Size<u32>] {
+        &self.pages
+    }
+
+    /// The page and the corner something of `size` goes to. Things take the least room when the
+    /// tallest come first.
+    pub fn place(&mut self, size: Size<u32>) -> Option<(usize, Point<u32>)> {
+        if size.width > self.size.width || size.height > self.size.height {
+            return None;
+        }
+        if !self.pages.is_empty() && self.at.x + size.width > self.size.width {
+            self.at = Point::new(0, self.at.y + self.row + self.gap);
+            self.row = 0;
+        }
+        if self.pages.is_empty() || self.at.y + size.height > self.size.height {
+            if self.pages.len() == self.most {
+                return None;
+            }
+            self.pages.push(Size::new(0, 0));
+            self.at = Point::new(0, 0);
+            self.row = 0;
+        }
+
+        let page = self.pages.len() - 1;
+        let at = self.at;
+        let taken = &mut self.pages[page];
+        taken.width = taken.width.max(at.x + size.width);
+        taken.height = taken.height.max(at.y + size.height);
+        self.at.x += size.width + self.gap;
+        self.row = self.row.max(size.height);
+
+        Some((page, at))
+    }
+}
+
 pub type Batch = Vec<Item>;
+
+/// The steps a pixel has where the rasterizer puts corners.
+const SUBPIXELS: f32 = 256.0;
 
 #[derive(Debug)]
 pub enum Item {
     Group {
         transformation: Transformation,
-        meshes: Vec<Mesh>,
+        meshes: Arc<[Mesh]>,
     },
     Cached {
         transformation: Transformation,
@@ -60,8 +141,10 @@ impl Storage {
         belt: &mut wgpu::util::StagingBelt,
         solid: &solid::Pipeline,
         gradient: &gradient::Pipeline,
+        staged: &mut Staged,
         cache: &mesh::Cache,
         new_transformation: Transformation,
+        grid: [f32; 2],
     ) {
         match self.uploads.entry(cache.id()) {
             hash_map::Entry::Occupied(entry) => {
@@ -71,15 +154,16 @@ impl Storage {
                     && (upload.version != cache.version()
                         || upload.transformation != new_transformation)
                 {
-                    upload.layer.prepare(
-                        device,
-                        encoder,
-                        belt,
-                        solid,
-                        gradient,
+                    upload.layer.draws.clear();
+                    staged.stage(
+                        &mut upload.layer.draws,
                         cache.batch(),
                         new_transformation,
+                        grid,
                     );
+                    upload
+                        .layer
+                        .upload(device, encoder, belt, solid, gradient, staged);
 
                     upload.batch = cache.downgrade();
                     upload.version = cache.version();
@@ -89,15 +173,8 @@ impl Storage {
             hash_map::Entry::Vacant(entry) => {
                 let mut layer = Layer::new(device, solid, gradient);
 
-                layer.prepare(
-                    device,
-                    encoder,
-                    belt,
-                    solid,
-                    gradient,
-                    cache.batch(),
-                    new_transformation,
-                );
+                staged.stage(&mut layer.draws, cache.batch(), new_transformation, grid);
+                layer.upload(device, encoder, belt, solid, gradient, staged);
 
                 let _ = entry.insert(Upload {
                     layer,
@@ -130,21 +207,35 @@ pub struct Pipeline {
 
 pub struct State {
     msaa: Option<msaa::State>,
-    layers: Vec<Layer>,
-    prepare_layer: usize,
+    /// The meshes recorded for this frame, all in the same buffers.
+    fresh: Option<Layer>,
+    /// The meshes of this frame not sent to the device yet.
+    staged: Staged,
+    /// The first mesh of each group in `fresh`.
+    groups: Vec<usize>,
+    cached: Staged,
     storage: Storage,
-    /// The first prepared layer of each batch this frame, by the address of its items.
+    /// The first prepared group of each batch this frame, by the address of its items.
     starts: FxHashMap<usize, usize>,
-    /// The pixels each batch drawn ahead covers on the main MSAA targets this frame.
-    drawn: FxHashMap<usize, Option<Rectangle<u32>>>,
+    /// Where each batch drawn ahead is this frame, if it draws at all.
+    drawn: FxHashMap<usize, Option<Drawn>>,
     /// Whether the main MSAA targets hold this frame's batches drawn ahead.
     ahead: bool,
+    /// The size of the frame.
+    frame: Size<u32>,
+    /// What of the frame is drawn, when not all of it is.
+    region: Option<Rectangle<u32>>,
+    /// How many MSAA pages each of the last frames needed after the main one.
+    extra: [usize; KEPT],
     /// Turns drawing ahead off, to compare against the pass per batch.
     #[cfg(test)]
     pub(crate) behind: bool,
     /// The MSAA passes drawn this frame.
     #[cfg(test)]
     pub(crate) passes: u32,
+    /// How many batches were drawn elsewhere than where they land.
+    #[cfg(test)]
+    pub(crate) moved: usize,
 }
 
 impl State {
@@ -154,16 +245,23 @@ impl State {
                 .msaa
                 .as_ref()
                 .map(|pipeline| msaa::State::new(device, pipeline)),
-            layers: Vec::new(),
-            prepare_layer: 0,
+            fresh: None,
+            staged: Staged::default(),
+            groups: Vec::new(),
+            cached: Staged::default(),
             storage: Storage::new(),
             starts: FxHashMap::default(),
             drawn: FxHashMap::default(),
             ahead: false,
+            frame: Size::new(0, 0),
+            region: None,
+            extra: [0; KEPT],
             #[cfg(test)]
             behind: false,
             #[cfg(test)]
             passes: 0,
+            #[cfg(test)]
+            moved: 0,
         }
     }
 
@@ -177,16 +275,22 @@ impl State {
         scale: Transformation,
         target_size: Size<u32>,
     ) {
-        let projection =
-            if let Some((state, pipeline)) = self.msaa.as_mut().zip(pipeline.msaa.as_ref()) {
-                state.prepare(device, encoder, belt, pipeline, target_size) * scale
-            } else {
-                Transformation::orthographic(target_size.width, target_size.height) * scale
-            };
+        self.frame = target_size;
+        let (projection, page) = if let Some((state, pipeline)) =
+            self.msaa.as_mut().zip(pipeline.msaa.as_ref())
+        {
+            let projection = state.prepare(device, encoder, belt, pipeline, target_size);
+            (projection, pipeline.size())
+        } else {
+            let projection = Transformation::orthographic(target_size.width, target_size.height);
+            (projection, target_size)
+        };
+        let projection = projection * scale;
+        let grid = [page.width, page.height].map(|pixels| pixels as f32 / 2.0 * SUBPIXELS);
 
         let _ = self
             .starts
-            .insert(items.as_ptr() as usize, self.prepare_layer);
+            .insert(items.as_ptr() as usize, self.groups.len());
 
         for item in items {
             match item {
@@ -194,23 +298,13 @@ impl State {
                     transformation,
                     meshes,
                 } => {
-                    if self.layers.len() <= self.prepare_layer {
-                        self.layers
-                            .push(Layer::new(device, &pipeline.solid, &pipeline.gradient));
-                    }
+                    let fresh = self.fresh.get_or_insert_with(|| {
+                        Layer::new(device, &pipeline.solid, &pipeline.gradient)
+                    });
 
-                    let layer = &mut self.layers[self.prepare_layer];
-                    layer.prepare(
-                        device,
-                        encoder,
-                        belt,
-                        &pipeline.solid,
-                        &pipeline.gradient,
-                        meshes,
-                        projection * *transformation,
-                    );
-
-                    self.prepare_layer += 1;
+                    self.groups.push(fresh.draws.len());
+                    self.staged
+                        .stage(&mut fresh.draws, meshes, projection * *transformation, grid);
                 }
                 Item::Cached {
                     transformation,
@@ -222,11 +316,33 @@ impl State {
                         belt,
                         &pipeline.solid,
                         &pipeline.gradient,
+                        &mut self.cached,
                         cache,
                         projection * *transformation,
+                        grid,
                     );
                 }
             }
+        }
+    }
+
+    /// Sends the meshes recorded for this frame to the device, once every batch is prepared.
+    pub fn upload(
+        &mut self,
+        pipeline: &Pipeline,
+        device: &wgpu::Device,
+        belt: &mut wgpu::util::StagingBelt,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        if let Some(fresh) = &mut self.fresh {
+            fresh.upload(
+                device,
+                encoder,
+                belt,
+                &pipeline.solid,
+                &pipeline.gradient,
+                &mut self.staged,
+            );
         }
     }
 
@@ -235,11 +351,11 @@ impl State {
         pipeline: &Pipeline,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
-        start: usize,
         batch: &Batch,
         bounds: Rectangle,
         screen_transformation: Transformation,
-    ) -> usize {
+    ) {
+        let start = self.start_of(batch);
         // The main targets keep the meshes drawn ahead until the frame ends.
         let page = if self.ahead {
             msaa::Page::Spare
@@ -260,26 +376,53 @@ impl State {
             state.spare(pipeline);
         }
 
+        let size = target.texture().size();
+        let whole = Rectangle {
+            x: 0,
+            y: 0,
+            width: size.width,
+            height: size.height,
+        };
+        // As in `prerender`, the region clips what is composited alone, and so does the layer.
+        let shown = bounds
+            .intersection(&Rectangle::<f32>::from(whole))
+            .and_then(Rectangle::snap);
+        let bounds = match msaa {
+            Some(_) => {
+                Rectangle::with_size(Size::new(self.frame.width as f32, self.frame.height as f32))
+            }
+            None => bounds,
+        };
+        let extent = match msaa {
+            Some((_, pipeline)) => {
+                let Some(extent) = self
+                    .extent(start, batch, bounds, screen_transformation, pipeline.size())
+                    .zip(shown)
+                    .and_then(|(extent, shown)| intersection(&extent, &shown))
+                    .and_then(|extent| self.within(extent))
+                else {
+                    return;
+                };
+                extent
+            }
+            None => whole,
+        };
+
         render(
             encoder,
             target,
+            self.frame,
             msaa.map(|(state, pipeline)| (state, pipeline, page)),
+            extent,
             &pipeline.solid,
             &pipeline.gradient,
             bounds,
             self.items(start, batch, screen_transformation),
         );
-
-        groups(batch)
     }
 
-    /// How many prepared meshes `batch` takes, for a layer drawn elsewhere.
-    pub fn len_of(&self, batch: &Batch) -> usize {
-        groups(batch)
-    }
-
-    /// Where the prepared meshes of `batch` start, for [`render`](Self::render).
-    pub fn start_of(&self, batch: &Batch) -> usize {
+    /// Where the prepared meshes of `batch` start.
+    fn start_of(&self, batch: &Batch) -> usize {
         self.starts
             .get(&(batch.as_ptr() as usize))
             .copied()
@@ -287,16 +430,25 @@ impl State {
     }
 
     /// Draws, in one MSAA pass ahead of the frame, every batch that overlaps no
-    /// batch before it. `render_in_pass` then composites each one inside the
-    /// frame's pass, where `render` would end that pass for a full-target MSAA
-    /// pass and blit per batch.
+    /// batch before it, and the others on a few more pages of that size: side by
+    /// side if the frame `moves` them, else each in its place. Edges may round
+    /// differently once moved, so a frame that may be drawn in part moves nothing.
+    /// `render_in_pass` then composites each one inside the frame's pass, where
+    /// `render` would end that pass for a full-target MSAA pass and blit per batch.
+    ///
+    /// In a frame drawn in part, only what reaches `region` is drawn, but whole:
+    /// some drivers round the edges of a triangle the scissor cuts differently.
     pub fn prerender<'b>(
         &mut self,
         pipeline: &Pipeline,
+        device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         batches: impl IntoIterator<Item = (&'b Batch, Rectangle)>,
         screen_transformation: Transformation,
+        region: Option<Rectangle<u32>>,
+        moves: bool,
     ) {
+        self.region = region;
         self.drawn.clear();
         self.ahead = false;
 
@@ -305,11 +457,18 @@ impl State {
             return;
         }
 
-        let Some(msaa) = pipeline.msaa.as_ref().filter(|_| self.msaa.is_some()) else {
+        let Some((frame, msaa)) = self
+            .msaa
+            .as_ref()
+            .map(msaa::State::frame)
+            .zip(pipeline.msaa.as_ref())
+        else {
             return;
         };
 
+        let size = msaa.size();
         let mut plan = Vec::new();
+        let mut covered = Vec::new();
         let mut taken: Vec<Rectangle<u32>> = Vec::new();
 
         for (batch, bounds) in batches {
@@ -323,59 +482,182 @@ impl State {
                 continue;
             }
 
-            match self.extent(start, batch, bounds, screen_transformation) {
+            let extent = self
+                .extent(start, batch, bounds, screen_transformation, size)
+                .filter(|extent| region.is_none_or(|region| overlaps(&region, extent)));
+            match extent {
                 None => {
                     let _ = self.drawn.insert(key, None);
                 }
                 Some(extent) if !taken.iter().any(|other| overlaps(other, &extent)) => {
                     taken.push(extent);
-                    let _ = self.drawn.insert(key, Some(extent));
-                    plan.push((start, batch, bounds));
+                    let drawn = Drawn {
+                        page: msaa::Page::Main,
+                        extent,
+                        by: (0, 0),
+                    };
+                    let _ = self.drawn.insert(key, Some(drawn));
+                    plan.push((start, batch, bounds, drawn));
                 }
-                Some(_) => {}
+                Some(extent) => covered.push((start, batch, bounds, extent)),
             }
         }
 
-        if plan.is_empty() {
+        if moves {
+            covered.sort_by_key(|(.., extent)| std::cmp::Reverse(extent.height));
+        }
+        let mut shelves = Shelves::new(frame, 0, MAX_EXTRA);
+        let mut in_place: [Vec<Rectangle<u32>>; MAX_EXTRA] = Default::default();
+        let mut plans = vec![plan];
+        for (start, batch, bounds, extent) in covered {
+            let place = if moves {
+                shelves.place(Size::new(extent.width, extent.height))
+            } else {
+                in_place
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(_, taken)| !taken.iter().any(|other| overlaps(other, &extent)))
+                    .map(|(page, taken)| {
+                        taken.push(extent);
+                        (page, Point::new(extent.x, extent.y))
+                    })
+            };
+            // What finds no room is drawn where it comes.
+            let Some((page, at)) = place else {
+                continue;
+            };
+            let drawn = Drawn {
+                page: msaa::Page::Extra(page),
+                extent,
+                by: (at.x as i32 - extent.x as i32, at.y as i32 - extent.y as i32),
+            };
+            let _ = self.drawn.insert(batch.as_ptr() as usize, Some(drawn));
+            #[cfg(test)]
+            {
+                self.moved += usize::from(drawn.by != (0, 0));
+            }
+            if plans.len() < page + 2 {
+                plans.resize_with(page + 2, Vec::new);
+            }
+            plans[page + 1].push((start, batch, bounds, drawn));
+        }
+
+        // Also when no canvas is left, so that its pages go.
+        self.extra.rotate_right(1);
+        self.extra[0] = plans.len() - 1;
+        if let Some(state) = &self.msaa {
+            state.keep(msaa, device, self.extra.iter().copied().max().unwrap_or(0));
+        }
+
+        // Nothing on the main page: nothing overlaps it either.
+        if plans[0].is_empty() {
             return;
         }
 
-        #[cfg(test)]
-        {
-            self.passes += 1;
-        }
+        for plan in plans {
+            let Some((.., Drawn { page, .. })) = plan.first() else {
+                continue;
+            };
 
-        let mut render_pass = msaa.render_pass(encoder, msaa::Page::Main, wgpu::StoreOp::Discard);
+            #[cfg(test)]
+            {
+                self.passes += 1;
+            }
 
-        for (start, batch, bounds) in plan {
-            for (layer, meshes, transformation) in self.items(start, batch, screen_transformation) {
-                layer.render(
-                    &pipeline.solid,
-                    &pipeline.gradient,
-                    meshes,
-                    bounds,
-                    transformation,
-                    &mut render_pass,
-                );
+            let mut render_pass = msaa.render_pass(encoder, *page, wgpu::StoreOp::Discard);
+
+            for (start, batch, bounds, drawn) in plan {
+                if drawn.by != (0, 0) {
+                    render_pass.set_viewport(
+                        drawn.by.0 as f32,
+                        drawn.by.1 as f32,
+                        size.width as f32,
+                        size.height as f32,
+                        0.0,
+                        1.0,
+                    );
+                }
+                for (prepared, meshes, transformation) in
+                    self.items(start, batch, screen_transformation)
+                {
+                    prepared.render(
+                        &pipeline.solid,
+                        &pipeline.gradient,
+                        meshes,
+                        bounds,
+                        transformation,
+                        Some((drawn.extent, drawn.by)),
+                        &mut render_pass,
+                    );
+                }
             }
         }
 
         self.ahead = true;
     }
 
+    /// The part of `extent` that is drawn this frame.
+    fn within(&self, extent: Rectangle<u32>) -> Option<Rectangle<u32>> {
+        self.region
+            .map_or(Some(extent), |region| intersection(&extent, &region))
+    }
+
+    /// The pixels a batch drawn ahead draws on, if any.
+    pub fn extent_ahead(&self, batch: &Batch) -> Option<Rectangle<u32>> {
+        let drawn = (*self.drawn.get(&(batch.as_ptr() as usize))?)?;
+
+        Some(drawn.extent)
+    }
+
+    /// Whether a batch was drawn ahead.
+    pub fn is_ahead(&self, batch: &Batch) -> bool {
+        self.drawn.contains_key(&(batch.as_ptr() as usize))
+    }
+
+    /// Draws what a batch drawn ahead has in `within`, moved `by` pixels.
+    pub fn render_moved(
+        &self,
+        pipeline: &Pipeline,
+        render_pass: &mut wgpu::RenderPass<'_>,
+        batch: &Batch,
+        within: Size<u32>,
+        by: Point<u32>,
+    ) {
+        let Some((state, msaa)) = self.msaa.as_ref().zip(pipeline.msaa.as_ref()) else {
+            return;
+        };
+        let Some(Some(drawn)) = self.drawn.get(&(batch.as_ptr() as usize)) else {
+            return;
+        };
+        let within = Rectangle {
+            x: 0,
+            y: 0,
+            width: within.width,
+            height: within.height,
+        };
+        if let Some(extent) = intersection(&drawn.extent, &within) {
+            render_pass.set_scissor_rect(
+                extent.x + by.x,
+                extent.y + by.y,
+                extent.width,
+                extent.height,
+            );
+            let by = (by.x as i32 - drawn.by.0, by.y as i32 - drawn.by.1);
+            state.blit(msaa, render_pass, drawn.page, by);
+        }
+    }
+
     /// Draws a batch inside `render_pass`, which draws on `target`, when it was
-    /// drawn ahead or needs no MSAA. Returns how many prepared layers it used, or
-    /// `None` when it needs `render`.
+    /// drawn ahead or needs no MSAA. Returns whether it did, or it needs `render`.
     pub fn render_in_pass(
         &self,
         pipeline: &Pipeline,
         render_pass: &mut wgpu::RenderPass<'_>,
         target: &wgpu::TextureView,
-        start: usize,
         batch: &Batch,
         bounds: Rectangle,
         screen_transformation: Transformation,
-    ) -> Option<usize> {
+    ) -> bool {
         let size = target.texture().size();
         let whole = Rectangle {
             x: 0,
@@ -386,11 +668,16 @@ impl State {
 
         match self.msaa.as_ref().zip(pipeline.msaa.as_ref()) {
             Some((state, msaa)) => {
-                let extent = *self.drawn.get(&(batch.as_ptr() as usize))?;
+                let Some(&drawn) = self.drawn.get(&(batch.as_ptr() as usize)) else {
+                    return false;
+                };
 
-                if let Some(extent) = extent.and_then(|extent| intersection(&extent, &whole)) {
+                if let Some(drawn) = drawn
+                    && let Some(extent) =
+                        intersection(&drawn.extent, &whole).and_then(|extent| self.within(extent))
+                {
                     render_pass.set_scissor_rect(extent.x, extent.y, extent.width, extent.height);
-                    state.blit(msaa, render_pass, msaa::Page::Main);
+                    state.blit(msaa, render_pass, drawn.page, (-drawn.by.0, -drawn.by.1));
                 }
             }
             None => {
@@ -399,16 +686,17 @@ impl State {
                     size.height as f32,
                 )));
 
-                for (layer, meshes, transformation) in bounds
+                for (prepared, meshes, transformation) in bounds
                     .into_iter()
-                    .flat_map(|_| self.items(start, batch, screen_transformation))
+                    .flat_map(|_| self.items(self.start_of(batch), batch, screen_transformation))
                 {
-                    layer.render(
+                    prepared.render(
                         &pipeline.solid,
                         &pipeline.gradient,
                         meshes,
                         bounds.unwrap_or(Rectangle::INFINITE),
                         transformation,
+                        None,
                         render_pass,
                     );
                 }
@@ -417,29 +705,34 @@ impl State {
 
         render_pass.set_scissor_rect(whole.x, whole.y, whole.width, whole.height);
 
-        Some(groups(batch))
+        true
     }
 
-    /// The prepared layers and meshes of a batch.
+    /// The meshes of a batch, and where each item's are.
     fn items<'a>(
         &'a self,
         start: usize,
         batch: &'a Batch,
         screen_transformation: Transformation,
-    ) -> impl Iterator<Item = (&'a Layer, &'a [Mesh], Transformation)> + 'a {
-        let mut layer = start;
+    ) -> impl Iterator<Item = (Prepared<'a>, &'a [Mesh], Transformation)> + 'a {
+        let mut group = start;
 
         batch.iter().filter_map(move |item| match item {
             Item::Group {
                 transformation,
                 meshes,
             } => {
-                let prepared = &self.layers[layer];
-                layer += 1;
+                let layer = self.fresh.as_ref()?;
+                let start = self.groups[group];
+                let prepared = Prepared {
+                    layer,
+                    draws: &layer.draws[start..start + meshes.len()],
+                };
+                group += 1;
 
                 Some((
                     prepared,
-                    meshes.as_slice(),
+                    &meshes[..],
                     screen_transformation * *transformation,
                 ))
             }
@@ -450,7 +743,10 @@ impl State {
                 let upload = self.storage.get(cache)?;
 
                 Some((
-                    &upload.layer,
+                    Prepared {
+                        layer: &upload.layer,
+                        draws: &upload.layer.draws,
+                    },
                     cache.batch(),
                     screen_transformation * *transformation,
                 ))
@@ -458,21 +754,27 @@ impl State {
         })
     }
 
-    /// The pixels a batch draws on, as `Layer::render` clips its meshes.
+    /// The pixels a batch draws on, as `Layer::render` clips its meshes to
+    /// their layer and their triangles reach, on targets of `size`.
     fn extent(
         &self,
         start: usize,
         batch: &Batch,
         bounds: Rectangle,
         screen_transformation: Transformation,
+        size: Size<u32>,
     ) -> Option<Rectangle<u32>> {
         self.items(start, batch, screen_transformation)
-            .flat_map(|(_, meshes, transformation)| {
-                meshes.iter().filter_map(move |mesh| {
-                    bounds
-                        .intersection(&(mesh.clip_bounds() * transformation))
-                        .and_then(Rectangle::snap)
-                })
+            .flat_map(|(prepared, meshes, transformation)| {
+                meshes
+                    .iter()
+                    .zip(prepared.draws)
+                    .filter_map(move |(mesh, draw)| {
+                        let clip = bounds
+                            .intersection(&(mesh.clip_bounds() * transformation))
+                            .and_then(Rectangle::snap)?;
+                        intersection(&clip, &on_pixels(draw.reach?, size)?)
+                    })
             })
             .reduce(|a, b| union(&a, &b))
     }
@@ -480,7 +782,11 @@ impl State {
     pub fn trim(&mut self) {
         self.storage.trim();
 
-        self.prepare_layer = 0;
+        self.groups.clear();
+        self.staged.clear();
+        if let Some(fresh) = &mut self.fresh {
+            fresh.draws.clear();
+        }
         self.starts.clear();
         self.drawn.clear();
         self.ahead = false;
@@ -500,6 +806,12 @@ impl Pipeline {
         }
     }
 
+    /// How many MSAA pages are kept after the main one.
+    #[cfg(all(test, feature = "css", feature = "geometry"))]
+    pub(crate) fn extra_pages(&self) -> usize {
+        self.msaa.as_ref().map_or(0, msaa::Pipeline::extra_pages)
+    }
+
     /// Builds the gradient pipeline ahead of its first use.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn build_gradient(&self) {
@@ -507,13 +819,8 @@ impl Pipeline {
     }
 }
 
-/// How many prepared layers a batch uses.
-fn groups(batch: &Batch) -> usize {
-    batch
-        .iter()
-        .filter(|item| matches!(item, Item::Group { .. }))
-        .count()
-}
+#[cfg(all(test, feature = "css", feature = "geometry"))]
+pub(crate) use msaa::made as pages_made;
 
 fn overlaps(a: &Rectangle<u32>, b: &Rectangle<u32>) -> bool {
     intersection(a, b).is_some()
@@ -533,6 +840,27 @@ fn intersection(a: &Rectangle<u32>, b: &Rectangle<u32>) -> Option<Rectangle<u32>
     })
 }
 
+/// Every pixel a box in clip space touches, on targets of `size`.
+fn on_pixels([left, top, right, bottom]: [f32; 4], size: Size<u32>) -> Option<Rectangle<u32>> {
+    // A pixel more on each side covers how the device rounds.
+    let along = |from: f32, to: f32, length: u32| {
+        let pixels = |at: f32| (at + 1.0) / 2.0 * length as f32;
+        let first = (pixels(from).floor() - 1.0).clamp(0.0, length as f32) as u32;
+        let last = (pixels(to).ceil() + 1.0).clamp(0.0, length as f32) as u32;
+
+        (last > first).then(|| (first, last - first))
+    };
+    let (x, width) = along(left, right, size.width)?;
+    let (y, height) = along(-bottom, -top, size.height)?;
+
+    Some(Rectangle {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
 fn union(a: &Rectangle<u32>, b: &Rectangle<u32>) -> Rectangle<u32> {
     let x = a.x.min(b.x);
     let y = a.y.min(b.y);
@@ -548,11 +876,13 @@ fn union(a: &Rectangle<u32>, b: &Rectangle<u32>) -> Rectangle<u32> {
 fn render<'a>(
     encoder: &mut wgpu::CommandEncoder,
     target: &wgpu::TextureView,
+    frame: Size<u32>,
     msaa: Option<(&msaa::State, &msaa::Pipeline, msaa::Page)>,
+    extent: Rectangle<u32>,
     solid: &solid::Pipeline,
     gradient: &gradient::Pipeline,
     bounds: Rectangle,
-    group: impl Iterator<Item = (&'a Layer, &'a [Mesh], Transformation)>,
+    group: impl Iterator<Item = (Prepared<'a>, &'a [Mesh], Transformation)>,
 ) {
     {
         let mut render_pass = if let Some((_state, pipeline, page)) = msaa {
@@ -577,29 +907,163 @@ fn render<'a>(
                 multiview_mask: None,
             })
         };
+        // The target may be smaller than the frame, whose top left corner it is.
+        if msaa.is_none() {
+            render_pass.set_viewport(0.0, 0.0, frame.width as f32, frame.height as f32, 0.0, 1.0);
+        }
 
-        for (layer, meshes, transformation) in group {
-            layer.render(
+        for (prepared, meshes, transformation) in group {
+            prepared.render(
                 solid,
                 gradient,
                 meshes,
                 bounds,
                 transformation,
+                None,
                 &mut render_pass,
             );
         }
     }
 
     if let Some((state, pipeline, page)) = msaa {
-        state.render(pipeline, encoder, target, page);
+        state.render(pipeline, encoder, target, page, extent);
     }
 }
 
+/// Meshes on the device, in buffers of their own.
 #[derive(Debug)]
 pub struct Layer {
     index_buffer: Buffer<u32>,
     solid: solid::Layer,
     gradient: gradient::Layer,
+    draws: Vec<Draw>,
+}
+
+/// Where a mesh is in the buffers of its [`Layer`].
+#[derive(Debug)]
+struct Draw {
+    indices: Range<u32>,
+    /// Where its uniforms start, in bytes.
+    uniforms: u32,
+    /// Around its triangles, in clip space.
+    reach: Option<[f32; 4]>,
+}
+
+/// Some of the meshes of a [`Layer`].
+#[derive(Debug, Clone, Copy)]
+struct Prepared<'a> {
+    layer: &'a Layer,
+    draws: &'a [Draw],
+}
+
+/// What goes into the buffers of a [`Layer`], gathered so that each is written once: a canvas may
+/// hold hundreds of small batches.
+#[derive(Debug, Default)]
+struct Staged {
+    indices: Vec<u32>,
+    solids: Vec<mesh::SolidVertex2D>,
+    solid_uniforms: Vec<Uniforms>,
+    gradients: Vec<mesh::GradientVertex2D>,
+    gradient_uniforms: Vec<Uniforms>,
+}
+
+impl Staged {
+    fn clear(&mut self) {
+        self.indices.clear();
+        self.solids.clear();
+        self.solid_uniforms.clear();
+        self.gradients.clear();
+        self.gradient_uniforms.clear();
+    }
+
+    /// Adds `meshes`, and where each one goes to `draws`.
+    fn stage(
+        &mut self,
+        draws: &mut Vec<Draw>,
+        meshes: &[Mesh],
+        transformation: Transformation,
+        grid: [f32; 2],
+    ) {
+        for mesh in meshes {
+            let clip_bounds = mesh.clip_bounds() * transformation;
+            let snap_distance = clip_bounds
+                .snap()
+                .map(|snapped_bounds| {
+                    Point::new(snapped_bounds.x as f32, snapped_bounds.y as f32)
+                        - clip_bounds.position()
+                })
+                // An endless clip has no corner to put on the grid.
+                .filter(|distance| distance.x.is_finite() && distance.y.is_finite())
+                .unwrap_or(Vector::ZERO);
+
+            let transform = transformation
+                * mesh.transformation()
+                * Transformation::translate(snap_distance.x, snap_distance.y);
+
+            let (first_vertex, uniforms, reach) = match mesh {
+                Mesh::Solid { buffers, .. } => {
+                    let first = self.solids.len();
+                    self.solids.extend_from_slice(&buffers.vertices);
+
+                    (
+                        first,
+                        &mut self.solid_uniforms,
+                        reach(buffers.vertices.iter().map(|v| v.position), transform),
+                    )
+                }
+                Mesh::Gradient { buffers, .. } => {
+                    let first = self.gradients.len();
+                    self.gradients.extend_from_slice(&buffers.vertices);
+
+                    (
+                        first,
+                        &mut self.gradient_uniforms,
+                        reach(buffers.vertices.iter().map(|v| v.position), transform),
+                    )
+                }
+            };
+
+            // Most meshes of a canvas are placed alike.
+            let transform = Uniforms::new(transform, grid);
+            if uniforms
+                .last()
+                .is_none_or(|last| last.transform != transform.transform)
+            {
+                uniforms.push(transform);
+            }
+            let uniforms = (uniforms.len() - 1) * std::mem::size_of::<Uniforms>();
+
+            let first_index = self.indices.len() as u32;
+            self.indices.extend(
+                mesh.indices()
+                    .iter()
+                    .map(|index| index + first_vertex as u32),
+            );
+
+            draws.push(Draw {
+                indices: first_index..self.indices.len() as u32,
+                uniforms: uniforms as u32,
+                reach,
+            });
+        }
+    }
+}
+
+/// Around `points` once `transformation` maps them to clip space, where y goes up.
+fn reach(
+    points: impl Iterator<Item = [f32; 2]>,
+    transformation: Transformation,
+) -> Option<[f32; 4]> {
+    let around = points.fold(None, |around: Option<[f32; 4]>, [x, y]| {
+        let [left, top, right, bottom] = around.unwrap_or([x, y, x, y]);
+
+        Some([left.min(x), top.min(y), right.max(x), bottom.max(y)])
+    });
+    let [left, top, right, bottom] = around?;
+    let a = Point::new(left, top) * transformation;
+    let b = Point::new(right, bottom) * transformation;
+
+    Some([a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y)])
 }
 
 impl Layer {
@@ -613,39 +1077,41 @@ impl Layer {
             ),
             solid: solid::Layer::new(device, &solid.constants_layout),
             gradient: gradient::Layer::new(device, &gradient.constants_layout),
+            draws: Vec::new(),
         }
     }
 
-    fn prepare(
+    /// Writes what is `staged`, and empties it.
+    fn upload(
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         belt: &mut wgpu::util::StagingBelt,
         solid: &solid::Pipeline,
         gradient: &gradient::Pipeline,
-        meshes: &[Mesh],
-        transformation: Transformation,
+        staged: &mut Staged,
     ) {
-        // Count the total amount of vertices & indices we need to handle
-        let count = mesh::attribute_count_of(meshes);
-
-        // Then we ensure the current attribute buffers are big enough, resizing if necessary.
-        // We are not currently using the return value of these functions as we have no system in
-        // place to calculate mesh diff, or to know whether or not that would be more performant for
-        // the majority of use cases. Therefore we will write GPU data every frame (for now).
-        let _ = self.index_buffer.resize(device, count.indices);
-        let _ = self.solid.vertices.resize(device, count.solid_vertices);
+        let _ = self.index_buffer.resize(device, staged.indices.len());
+        let _ = self.solid.vertices.resize(device, staged.solids.len());
         let _ = self
             .gradient
             .vertices
-            .resize(device, count.gradient_vertices);
+            .resize(device, staged.gradients.len());
 
-        if self.solid.uniforms.resize(device, count.solids) {
+        if self
+            .solid
+            .uniforms
+            .resize(device, staged.solid_uniforms.len())
+        {
             self.solid.constants =
                 solid::Layer::bind_group(device, &self.solid.uniforms.raw, &solid.constants_layout);
         }
 
-        if self.gradient.uniforms.resize(device, count.gradients) {
+        if self
+            .gradient
+            .uniforms
+            .resize(device, staged.gradient_uniforms.len())
+        {
             self.gradient.constants = gradient::Layer::bind_group(
                 device,
                 &self.gradient.uniforms.raw,
@@ -653,67 +1119,44 @@ impl Layer {
             );
         }
 
-        let mut solid_vertex_offset = 0;
-        let mut solid_uniform_offset = 0;
-        let mut gradient_vertex_offset = 0;
-        let mut gradient_uniform_offset = 0;
-        let mut index_offset = 0;
+        write(&mut self.index_buffer, encoder, belt, &staged.indices);
+        write(&mut self.solid.vertices, encoder, belt, &staged.solids);
+        write(
+            &mut self.solid.uniforms,
+            encoder,
+            belt,
+            &staged.solid_uniforms,
+        );
+        write(
+            &mut self.gradient.vertices,
+            encoder,
+            belt,
+            &staged.gradients,
+        );
+        write(
+            &mut self.gradient.uniforms,
+            encoder,
+            belt,
+            &staged.gradient_uniforms,
+        );
 
-        for mesh in meshes {
-            let clip_bounds = mesh.clip_bounds() * transformation;
-            let snap_distance = clip_bounds
-                .snap()
-                .map(|snapped_bounds| {
-                    Point::new(snapped_bounds.x as f32, snapped_bounds.y as f32)
-                        - clip_bounds.position()
-                })
-                .unwrap_or(Vector::ZERO);
-
-            let uniforms = Uniforms::new(
-                transformation
-                    * mesh.transformation()
-                    * Transformation::translate(snap_distance.x, snap_distance.y),
-            );
-
-            let indices = mesh.indices();
-
-            index_offset += self
-                .index_buffer
-                .write(encoder, belt, index_offset, indices);
-
-            match mesh {
-                Mesh::Solid { buffers, .. } => {
-                    solid_vertex_offset += self.solid.vertices.write(
-                        encoder,
-                        belt,
-                        solid_vertex_offset,
-                        &buffers.vertices,
-                    );
-
-                    solid_uniform_offset +=
-                        self.solid
-                            .uniforms
-                            .write(encoder, belt, solid_uniform_offset, &[uniforms]);
-                }
-                Mesh::Gradient { buffers, .. } => {
-                    gradient_vertex_offset += self.gradient.vertices.write(
-                        encoder,
-                        belt,
-                        gradient_vertex_offset,
-                        &buffers.vertices,
-                    );
-
-                    gradient_uniform_offset += self.gradient.uniforms.write(
-                        encoder,
-                        belt,
-                        gradient_uniform_offset,
-                        &[uniforms],
-                    );
-                }
-            }
-        }
+        staged.clear();
     }
+}
 
+/// Writes `contents` at the start of `buffer`, if there is any.
+fn write<T: bytemuck::Pod>(
+    buffer: &mut Buffer<T>,
+    encoder: &mut wgpu::CommandEncoder,
+    belt: &mut wgpu::util::StagingBelt,
+    contents: &[T],
+) {
+    if !contents.is_empty() {
+        let _ = buffer.write(encoder, belt, 0, contents);
+    }
+}
+
+impl Prepared<'_> {
     fn render(
         &self,
         solid: &solid::Pipeline,
@@ -721,34 +1164,32 @@ impl Layer {
         meshes: &[Mesh],
         bounds: Rectangle,
         transformation: Transformation,
+        moved: Option<(Rectangle<u32>, (i32, i32))>,
         render_pass: &mut wgpu::RenderPass<'_>,
     ) {
-        let mut num_solids = 0;
-        let mut num_gradients = 0;
-        let mut solid_offset = 0;
-        let mut gradient_offset = 0;
-        let mut index_offset = 0;
-        let mut last_is_solid = None;
+        let layer = self.layer;
+        // Whether the pipeline in use is the one of solid meshes, and its uniforms.
+        let mut bound: Option<(bool, u32)> = None;
 
-        for mesh in meshes {
+        for (mesh, draw) in meshes.iter().zip(self.draws) {
             // Without its pipeline a gradient mesh is left out.
             let refused = matches!(mesh, Mesh::Gradient { .. }) && gradient.pipeline().is_none();
             let Some(clip_bounds) = bounds
                 .intersection(&(mesh.clip_bounds() * transformation))
                 .and_then(Rectangle::snap)
                 .filter(|_| !refused)
+                .and_then(|clip| match moved {
+                    Some((extent, by)) => {
+                        let clip = intersection(&clip, &extent)?;
+                        Some(Rectangle {
+                            x: (clip.x as i32 + by.0) as u32,
+                            y: (clip.y as i32 + by.1) as u32,
+                            ..clip
+                        })
+                    }
+                    None => Some(clip),
+                })
             else {
-                match mesh {
-                    Mesh::Solid { buffers, .. } => {
-                        solid_offset += buffers.vertices.len();
-                        num_solids += 1;
-                    }
-                    Mesh::Gradient { buffers, .. } => {
-                        gradient_offset += buffers.vertices.len();
-                        num_gradients += 1;
-                    }
-                }
-                index_offset += mesh.indices().len();
                 continue;
             };
 
@@ -759,68 +1200,32 @@ impl Layer {
                 clip_bounds.height,
             );
 
-            match mesh {
-                Mesh::Solid { buffers, .. } => {
-                    if !last_is_solid.unwrap_or(false) {
-                        render_pass.set_pipeline(&solid.pipeline);
-
-                        last_is_solid = Some(true);
-                    }
-
-                    render_pass.set_bind_group(
-                        0,
-                        &self.solid.constants,
-                        &[(num_solids * std::mem::size_of::<Uniforms>()) as u32],
-                    );
-
-                    render_pass.set_vertex_buffer(
-                        0,
-                        self.solid
-                            .vertices
-                            .range(solid_offset, solid_offset + buffers.vertices.len()),
-                    );
-
-                    num_solids += 1;
-                    solid_offset += buffers.vertices.len();
+            let is_solid = matches!(mesh, Mesh::Solid { .. });
+            if bound.is_none() {
+                render_pass
+                    .set_index_buffer(layer.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            }
+            if bound.is_none_or(|(solids, _)| solids != is_solid) {
+                if is_solid {
+                    render_pass.set_pipeline(&solid.pipeline);
+                    render_pass.set_vertex_buffer(0, layer.solid.vertices.slice(..));
+                } else if let Some(pipeline) = gradient.pipeline() {
+                    render_pass.set_pipeline(pipeline);
+                    render_pass.set_vertex_buffer(0, layer.gradient.vertices.slice(..));
                 }
-                Mesh::Gradient { buffers, .. } => {
-                    if last_is_solid.unwrap_or(true)
-                        && let Some(pipeline) = gradient.pipeline()
-                    {
-                        render_pass.set_pipeline(pipeline);
-
-                        last_is_solid = Some(false);
-                    }
-
-                    render_pass.set_bind_group(
-                        0,
-                        &self.gradient.constants,
-                        &[(num_gradients * std::mem::size_of::<Uniforms>()) as u32],
-                    );
-
-                    render_pass.set_vertex_buffer(
-                        0,
-                        self.gradient
-                            .vertices
-                            .range(gradient_offset, gradient_offset + buffers.vertices.len()),
-                    );
-
-                    num_gradients += 1;
-                    gradient_offset += buffers.vertices.len();
-                }
-            };
-
-            render_pass.set_index_buffer(
-                self.index_buffer
-                    .range(index_offset, index_offset + mesh.indices().len()),
-                wgpu::IndexFormat::Uint32,
-            );
+            }
+            if bound != Some((is_solid, draw.uniforms)) {
+                let constants = if is_solid {
+                    &layer.solid.constants
+                } else {
+                    &layer.gradient.constants
+                };
+                render_pass.set_bind_group(0, constants, &[draw.uniforms]);
+            }
+            bound = Some((is_solid, draw.uniforms));
 
             crate::profile::draw_call();
-
-            render_pass.draw_indexed(0..mesh.indices().len() as u32, 0, 0..1);
-
-            index_offset += mesh.indices().len();
+            render_pass.draw_indexed(draw.indices.clone(), 0, 0..1);
         }
     }
 }
@@ -853,16 +1258,19 @@ fn multisample_state(antialiasing: Option<Antialiasing>) -> wgpu::MultisampleSta
 #[repr(C)]
 pub struct Uniforms {
     transform: [f32; 16],
+    /// How many steps of the rasterizer's grid half of the page has.
+    grid: [f32; 2],
     /// Uniform values must be 256-aligned;
     /// see: [`wgpu::Limits`] `min_uniform_buffer_offset_alignment`.
-    _padding: [f32; 48],
+    _padding: [f32; 46],
 }
 
 impl Uniforms {
-    pub fn new(transform: Transformation) -> Self {
+    pub fn new(transform: Transformation, grid: [f32; 2]) -> Self {
         Self {
             transform: transform.into(),
-            _padding: [0.0; 48],
+            grid,
+            _padding: [0.0; 46],
         }
     }
 
@@ -1176,5 +1584,66 @@ mod gradient {
                 },
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod shelf_tests {
+    use super::*;
+
+    #[test]
+    fn nothing_on_a_page_overlaps() {
+        let size = Size::new(100, 60);
+        let mut shelves = Shelves::new(size, 2, 2);
+        let mut placed: Vec<(usize, Rectangle<u32>)> = Vec::new();
+
+        for (width, height) in [(40, 30), (40, 28), (40, 20), (100, 20), (10, 10), (90, 9)] {
+            let Some((page, at)) = shelves.place(Size::new(width, height)) else {
+                continue;
+            };
+            let taken = Rectangle {
+                x: at.x,
+                y: at.y,
+                width,
+                height,
+            };
+            assert!(at.x + width <= size.width && at.y + height <= size.height);
+            assert!(
+                placed
+                    .iter()
+                    .all(|(other, there)| *other != page || !overlaps(there, &taken))
+            );
+            placed.push((page, taken));
+        }
+
+        assert_eq!(placed.len(), 6);
+        assert_eq!(shelves.pages().len(), 2);
+    }
+
+    #[test]
+    fn what_is_too_large_finds_no_room() {
+        let mut shelves = Shelves::new(Size::new(100, 60), 0, 1);
+
+        assert_eq!(shelves.place(Size::new(101, 10)), None);
+        assert!(shelves.place(Size::new(100, 60)).is_some());
+        assert_eq!(shelves.place(Size::new(1, 1)), None);
+    }
+
+    #[test]
+    fn a_mesh_reaches_the_pixels_around_its_triangles() {
+        let size = Size::new(200, 100);
+        let projection = Transformation::orthographic(200, 100);
+        let reach = reach([[10.0, 20.0], [30.0, 25.5]].into_iter(), projection);
+
+        assert_eq!(
+            on_pixels(reach.expect("two points"), size),
+            Some(Rectangle {
+                x: 9,
+                y: 18,
+                width: 22,
+                height: 9,
+            })
+        );
+        assert_eq!(super::reach(std::iter::empty(), projection), None);
     }
 }

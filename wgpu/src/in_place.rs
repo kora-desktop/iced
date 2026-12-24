@@ -5,7 +5,7 @@
 //! in most lists of cards.
 use crate::Renderer;
 use crate::core::border::Radius;
-use crate::core::{Point, Rectangle, Vector};
+use crate::core::{Point, Rectangle, Size, Vector};
 use crate::graphics::Image;
 use crate::graphics::group::Picture;
 use crate::layer::Layer;
@@ -162,10 +162,26 @@ impl Renderer {
         };
         let clip = Clip::new(in_picture, radii);
 
+        // The edges of its picture would cut the shapes that leave the group.
+        let shapes = self.layers.as_slice()[layers.clone()]
+            .iter()
+            .any(|layer| !layer.triangles.is_empty());
+        let edges = shapes.then(|| {
+            let size = crate::group::physical_size(picture, scale_factor);
+            Rectangle::with_size(Size::new(size.width as f32, size.height as f32))
+        });
+
         let mut drawn = [0; 4];
         let mut placed = Vec::with_capacity(layers.len());
         for layer in &self.layers.as_slice()[layers.clone()] {
-            match place(layer, &clip, &mut self.text, scale_factor, &mut drawn) {
+            match place(
+                layer,
+                &clip,
+                edges,
+                &mut self.text,
+                scale_factor,
+                &mut drawn,
+            ) {
                 Some(layer) => placed.push(layer),
                 None => return false,
             }
@@ -197,11 +213,13 @@ fn radius([top_left, top_right, bottom_right, bottom_left]: [f32; 4], by: f32) -
     }
 }
 
-/// Where `layer` draws in place in the group's `clip`, or none if it would look different.
+/// Where `layer` draws in place in the group's `clip` and inside `edges`, or none if it would
+/// look different.
 /// Counts in `drawn` the things that each corner of the clip cuts.
 fn place(
     layer: &Layer,
     clip: &Clip,
+    edges: Option<Rectangle>,
     state: &mut text::State,
     scale_factor: f32,
     drawn: &mut [usize; 4],
@@ -210,7 +228,10 @@ fn place(
         return None;
     }
     let own = layer.rounded_clip(scale_factor);
-    let Some(bounds) = (layer.bounds * scale_factor).intersection(&clip.bounds) else {
+    let Some(bounds) = (layer.bounds * scale_factor)
+        .intersection(&clip.bounds)
+        .and_then(|bounds| edges.map_or(Some(bounds), |edges| bounds.intersection(&edges)))
+    else {
         return Some(Placed {
             bounds: Rectangle::new(clip.bounds.position(), crate::core::Size::ZERO),
             rounded: None,
@@ -275,7 +296,7 @@ fn place(
             triangle::Item::Group {
                 transformation,
                 meshes,
-            } => (*transformation, meshes.as_slice()),
+            } => (*transformation, &**meshes),
             triangle::Item::Cached {
                 transformation,
                 cache,

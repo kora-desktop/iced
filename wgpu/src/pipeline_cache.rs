@@ -326,6 +326,7 @@ pub const BLUR: &str = "blur";
 pub const FILTER: &str = "filter";
 pub const GROUP: &str = "group";
 pub const GLASS: &str = "glass";
+pub const SHEET: &str = "sheet";
 
 /// Every pipeline built on first use, the likeliest to be drawn first, then the cheapest.
 #[cfg(not(target_arch = "wasm32"))]

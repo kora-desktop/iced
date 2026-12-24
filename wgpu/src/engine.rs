@@ -11,6 +11,7 @@ use crate::health::Health;
 use crate::pipeline_cache;
 use crate::primitive;
 use crate::quad;
+use crate::sheet;
 use crate::text;
 use crate::triangle;
 
@@ -169,6 +170,11 @@ impl Engine {
     pub(crate) fn filter_pipeline(&self) -> Option<&filter::Pipeline> {
         pipeline_cache::used(pipeline_cache::FILTER);
         self.lazy.filter(&self.device, self.format)
+    }
+
+    pub(crate) fn sheet_pipeline(&self) -> Option<&sheet::Pipeline> {
+        pipeline_cache::used(pipeline_cache::SHEET);
+        self.lazy.sheet(&self.device, self.format)
     }
 
     pub(crate) fn group_pipeline(&self) -> Option<&group::Pipeline> {
@@ -346,6 +352,7 @@ struct Lazy {
     blur: OnceLock<Option<blur::Pipeline>>,
     filter: OnceLock<Option<filter::Pipeline>>,
     group: OnceLock<Option<group::Pipeline>>,
+    sheet: OnceLock<Option<sheet::Pipeline>>,
     glass: OnceLock<Option<glass::Pipeline>>,
 }
 
@@ -409,6 +416,16 @@ impl Lazy {
         })
     }
 
+    fn sheet(
+        &self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> Option<&sheet::Pipeline> {
+        build(&self.sheet, "sheet pipeline", device, || {
+            sheet::Pipeline::new(device, format)
+        })
+    }
+
     fn glass(
         &self,
         device: &wgpu::Device,
@@ -426,7 +443,8 @@ impl Lazy {
             pipeline_cache::GRADIENT_FADE
             | pipeline_cache::CACHED_SCALE
             | pipeline_cache::CACHED_DRAW
-            | pipeline_cache::BLUR => true,
+            | pipeline_cache::BLUR
+            | pipeline_cache::SHEET => true,
             pipeline_cache::FILTER | pipeline_cache::GROUP | pipeline_cache::GLASS => {
                 crate::core::css::ENABLED
             }
@@ -449,6 +467,9 @@ impl Lazy {
             }
             pipeline_cache::BLUR => {
                 let _ = self.blur(device, format);
+            }
+            pipeline_cache::SHEET => {
+                let _ = self.sheet(device, format);
             }
             pipeline_cache::FILTER if crate::core::css::ENABLED => {
                 let _ = self.filter(device, format);
