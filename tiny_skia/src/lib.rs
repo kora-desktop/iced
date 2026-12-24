@@ -339,6 +339,16 @@ fn draw_layers(
                     .picture()
                     .and_then(|picture| direct.get(picture).copied().flatten())
                 {
+                    // A hidden picture has no warp, which would pass for one with a canvas below.
+                    if !shown {
+                        open.push(OpenGroup {
+                            region: *region,
+                            area: None,
+                            damage: below,
+                            warp: None,
+                        });
+                        continue;
+                    }
                     let picture = &pictures[region.picture().unwrap_or_default()];
                     let outer = open.last().and_then(|group| group.warp.as_ref());
                     let target = open.iter().rposition(|group| group.warp.is_none());
