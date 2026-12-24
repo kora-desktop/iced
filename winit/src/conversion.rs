@@ -162,6 +162,66 @@ pub fn window_attributes(
     attributes
 }
 
+/// `event` with the position of a drag in the pixels of the widgets. winit gives it in the
+/// surface's own logical pixels, and every other position in physical ones.
+pub fn scale_dnd(
+    event: winit::event::WindowEvent,
+    application_scale_factor: f32,
+) -> winit::event::WindowEvent {
+    use winit::event::{DndWindowEvent, WindowEvent};
+
+    let scale = |at: f64| at / f64::from(application_scale_factor);
+
+    match event {
+        WindowEvent::Dnd(DndWindowEvent::Enter { x, y, mime_types }) => {
+            WindowEvent::Dnd(DndWindowEvent::Enter {
+                x: scale(x),
+                y: scale(y),
+                mime_types,
+            })
+        }
+        WindowEvent::Dnd(DndWindowEvent::Motion { x, y }) => {
+            WindowEvent::Dnd(DndWindowEvent::Motion {
+                x: scale(x),
+                y: scale(y),
+            })
+        }
+        event => event,
+    }
+}
+
+/// How the icon of a drag is drawn, so that it is as large as the widgets it came from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DragIconScale {
+    /// The pixels of the buffer to one of the surface, a whole number for `wl_surface`.
+    pub buffer: i32,
+    /// The pixels of the buffer to one of the icon's own layout.
+    pub draw: f32,
+}
+
+impl DragIconScale {
+    /// At least two pixels to one, as the drag may cross to a sharper output.
+    pub fn new(window_scale_factor: f64, application_scale_factor: f32) -> Self {
+        let buffer = window_scale_factor.ceil().max(2.0);
+
+        Self {
+            buffer: buffer as i32,
+            draw: buffer as f32 * application_scale_factor,
+        }
+    }
+
+    /// The buffer for an icon laid out at `size`: whole surface pixels, as the protocol asks.
+    pub fn buffer_size(self, size: Size) -> Size<u32> {
+        let side = |length: f32| {
+            // An exact size may come out a hair above its whole number.
+            let pixels = (length * self.draw - 1e-3).ceil().max(1.0) as u32;
+            pixels.next_multiple_of(self.buffer as u32)
+        };
+
+        Size::new(side(size.width), side(size.height))
+    }
+}
+
 /// Converts a winit window event into an iced event.
 pub fn window_event(
     event: winit::event::WindowEvent,

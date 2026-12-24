@@ -152,6 +152,11 @@ where
         self.viewport.scale_factor()
     }
 
+    /// The factor the program draws the window at, on top of the window's own.
+    pub fn application_scale_factor(&self) -> f32 {
+        self.scale_factor
+    }
+
     pub fn cursor(&self) -> mouse::Cursor {
         self.pointer.cursor(self.viewport.scale_factor())
     }
