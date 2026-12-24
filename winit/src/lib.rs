@@ -1672,6 +1672,12 @@ async fn run_instance<P>(
                     }
 
                     let with_scroll = scroll_tracker.around(iced_id, &event);
+                    let event = match window_manager.get_mut(root_window) {
+                        Some(root) => {
+                            conversion::scale_dnd(event, root.state.application_scale_factor())
+                        }
+                        None => event,
+                    };
 
                     events.extend(with_scroll(conversion::window_event(
                         event,
@@ -2230,6 +2236,10 @@ async fn run_instance<P>(
                                 &mut clipboard_requests,
                                 &mut *current_compositor,
                                 window.state.viewport(),
+                                conversion::DragIconScale::new(
+                                    window.raw.scale_factor(),
+                                    window.state.application_scale_factor(),
+                                ),
                                 window.state.theme(),
                                 window.state.text_color(),
                             );
@@ -2263,6 +2273,10 @@ async fn run_instance<P>(
                                 &mut clipboard_requests,
                                 &mut *current_compositor,
                                 window.state.viewport(),
+                                conversion::DragIconScale::new(
+                                    window.raw.scale_factor(),
+                                    window.state.application_scale_factor(),
+                                ),
                                 window.state.theme(),
                                 window.state.text_color(),
                             );
@@ -2751,7 +2765,10 @@ async fn run_instance<P>(
 
                             let with_scroll = scroll_tracker.around(id, &window_event);
                             let event = conversion::window_event(
-                                window_event,
+                                conversion::scale_dnd(
+                                    window_event,
+                                    window.state.application_scale_factor(),
+                                ),
                                 window.state.scale_factor(),
                                 window.state.modifiers(),
                             )
@@ -3026,6 +3043,10 @@ async fn run_instance<P>(
                                             &mut clipboard_requests,
                                             comp,
                                             window.state.viewport(),
+                                            conversion::DragIconScale::new(
+                                                window.raw.scale_factor(),
+                                                window.state.application_scale_factor(),
+                                            ),
                                             window.state.theme(),
                                             window.state.text_color(),
                                         );
@@ -3051,6 +3072,10 @@ async fn run_instance<P>(
                                             &mut clipboard_requests,
                                             comp,
                                             window.state.viewport(),
+                                            conversion::DragIconScale::new(
+                                                window.raw.scale_factor(),
+                                                window.state.application_scale_factor(),
+                                            ),
                                             window.state.theme(),
                                             window.state.text_color(),
                                         );
@@ -4995,6 +5020,7 @@ fn resolve_dnd_icon_elements<P, C>(
     clipboard_requests: &mut core::Clipboard,
     compositor: &mut C,
     viewport: &graphics::Viewport,
+    icon_scale: conversion::DragIconScale,
     theme: &P::Theme,
     text_color: core::Color,
 ) where
@@ -5024,10 +5050,6 @@ fn resolve_dnd_icon_elements<P, C>(
                     // Create a fresh offscreen renderer.
                     let mut icon_renderer = compositor.create_renderer();
 
-                    // Use 2x scale for crisp rendering on HiDPI displays.
-                    // The Wayland compositor will handle scaling the surface appropriately.
-                    let icon_scale = viewport.scale_factor().max(2.0);
-
                     // Layout the element to determine its natural size.
                     let lim = core::layout::Limits::new(
                         core::Size::new(1.0, 1.0),
@@ -5055,12 +5077,9 @@ fn resolve_dnd_icon_elements<P, C>(
                     );
 
                     // Convert logical size to physical size using our icon scale.
-                    let physical = core::Size::new(
-                        (size.width * icon_scale).ceil() as u32,
-                        (size.height * icon_scale).ceil() as u32,
-                    );
+                    let physical = icon_scale.buffer_size(size);
                     let icon_viewport =
-                        graphics::Viewport::with_physical_size(physical, icon_scale);
+                        graphics::Viewport::with_physical_size(physical, icon_scale.draw);
 
                     // Build a UserInterface for the element and draw it.
                     let mut ui = UserInterface::build(
@@ -5089,7 +5108,7 @@ fn resolve_dnd_icon_elements<P, C>(
 
                     let w = icon_viewport.physical_width();
                     let h = icon_viewport.physical_height();
-                    let scale_int = icon_scale.ceil() as i32;
+                    let scale_int = icon_scale.buffer;
 
                     tracing::debug!(
                         w,
