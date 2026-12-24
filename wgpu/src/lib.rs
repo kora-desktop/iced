@@ -63,6 +63,7 @@ mod group;
 mod in_place;
 mod metal;
 mod pipeline_cache;
+mod present_time;
 mod quad;
 mod raster;
 mod shader;

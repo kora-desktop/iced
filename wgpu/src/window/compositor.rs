@@ -1042,6 +1042,8 @@ fn present_and_tell(
         match acquired {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                crate::present_time::stamp(surface, &renderer.engine.device);
+
                 let view = &frame
                     .texture
                     .create_view(&wgpu::TextureViewDescriptor::default());
