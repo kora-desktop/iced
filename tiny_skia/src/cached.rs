@@ -418,7 +418,7 @@ pub enum Record {
     Placed {
         start: usize,
         area: Rectangle,
-        clip: (Rectangle, Option<Radius>),
+        clip: (Rectangle, Option<(Rectangle, Radius)>),
     },
     /// Drawn apart from the frame, whole and unscaled.
     Apart { area: Rectangle, frame: Frame },

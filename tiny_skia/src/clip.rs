@@ -105,9 +105,9 @@ pub fn first_pixel(edge: f32) -> f32 {
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(not(feature = "svg"), allow(dead_code))]
 pub struct LayerClip {
-    /// The bounds of the layer, and the radius of its corners if they are rounded.
     pub bounds: Rectangle,
-    pub radius: Option<Radius>,
+    /// The rounded rectangle that cuts it too, if there is one.
+    pub rounded: Option<(Rectangle, Radius)>,
     /// The part of the frame that is drawn, in whole pixels.
     pub part: Rectangle,
 }
@@ -116,6 +116,14 @@ impl LayerClip {
     /// The part of the layer that is drawn.
     pub fn visible(&self) -> Option<Rectangle> {
         self.part.intersection(&self.bounds)
+    }
+
+    /// What cuts its rounded clip: the part alone where that has the bounds of the layer.
+    pub fn around_rounded(&self) -> Option<Rectangle> {
+        match self.rounded {
+            Some((clip, _)) if clip == self.bounds => Some(self.part),
+            _ => self.visible(),
+        }
     }
 
     /// The whole pixels of the layer that are drawn.
@@ -140,8 +148,8 @@ impl LayerClip {
     pub fn shows(&self, bounds: Rectangle) -> bool {
         bounds.is_within(&self.bounds.expand(HAIR))
             && !self
-                .radius
-                .is_some_and(|radius| is_in_a_corner(bounds.expand(2.0), self.bounds, radius))
+                .rounded
+                .is_some_and(|(clip, radius)| is_in_a_corner(bounds.expand(2.0), clip, radius))
     }
 }
 

@@ -958,7 +958,7 @@ mod tests {
     /// The least a stack of layers needs to place groups.
     #[cfg(feature = "css")]
     #[derive(Debug)]
-    struct Plain(Rectangle, Option<Radius>);
+    struct Plain(Rectangle, Option<(Rectangle, Radius)>);
 
     #[cfg(feature = "css")]
     impl Default for Plain {
@@ -973,11 +973,11 @@ mod tests {
             Self(bounds, None)
         }
 
-        fn set_clip_radius(&mut self, radius: Radius) {
-            self.1 = Some(radius);
+        fn set_rounded(&mut self, rounded: Option<(Rectangle, Radius)>) {
+            self.1 = rounded;
         }
 
-        fn clip_radius(&self) -> Option<Radius> {
+        fn rounded(&self) -> Option<(Rectangle, Radius)> {
             self.1
         }
 

@@ -46,20 +46,15 @@ pub trait Layer: Default {
     /// Merges a [`Layer`] with the current one.
     fn merge(&mut self, _layer: &mut Self);
 
-    /// Sets the corner radius of this layer's clip region.
+    /// Sets the rectangle with rounded corners that cuts this layer on top of its bounds,
+    /// in the same lengths. It may reach past them.
     ///
-    /// Layers clip rectangularly by default; backends that support rounded
-    /// clipping override this to round the clip to the given `radius` (in the
-    /// layer's own physical-pixel space). The default is a no-op.
-    fn set_clip_radius(&mut self, _radius: crate::core::border::Radius) {}
+    /// Layers clip rectangularly by default, and ignore it; backends that support rounded
+    /// clipping override this.
+    fn set_rounded(&mut self, _rounded: Option<(Rectangle, Radius)>) {}
 
     /// Returns this layer's rounded clip, when the backend supports one.
-    fn clip_radius(&self) -> Option<crate::core::border::Radius> {
-        None
-    }
-
-    /// The rectangle whose corners this layer's clip rounds, where that is not its bounds.
-    fn rounded_bounds(&self) -> Option<Rectangle> {
+    fn rounded(&self) -> Option<(Rectangle, Radius)> {
         None
     }
 }
@@ -69,14 +64,22 @@ pub trait Layer: Default {
 pub struct Stack<T: Layer> {
     layers: Vec<T>,
     transformations: Vec<Transformation>,
-    previous: Vec<usize>,
+    /// The layer each open clip was started in, and whether that clip is held.
+    previous: Vec<(usize, bool)>,
     current: usize,
     active_count: usize,
     split_on_pop: bool,
     input: Input,
-    /// The clips every clip started in the current picture is cut to, with their corners;
-    /// `None` starts a picture, which none of them cut.
-    held: Vec<Option<(Rectangle, Radius)>>,
+    /// The clips that cut every clip started in them, the innermost last: it is cut to the
+    /// others already. `None` starts what none of them cut, such as a picture.
+    held: Vec<Option<Held>>,
+}
+
+/// A clip that cuts every clip started in it.
+#[derive(Debug, Clone, Copy)]
+struct Held {
+    bounds: Rectangle,
+    rounded: Option<(Rectangle, Radius)>,
 }
 
 /// The focused input of a frame.
@@ -161,70 +164,105 @@ impl<T: Layer> Stack<T> {
 
     /// Pushes a new clipping region in the [`Stack`]; creating a new layer in the
     /// process.
+    ///
+    /// Inside a rounded clip, it is cut to that clip and its corners.
     pub fn push_clip(&mut self, bounds: Rectangle) {
-        self.previous.push(self.current);
+        self.previous.push((self.current, false));
 
         self.current = self.active_count;
         self.active_count += 1;
 
-        let (bounds, radius) = self.cut_to_held(bounds * self.transformation());
+        let mut bounds = bounds * self.transformation();
+        let mut rounded = None;
+        if let Some(held) = self.held() {
+            bounds = bounds
+                .intersection(&held.bounds)
+                .unwrap_or(Rectangle::new(bounds.position(), Size::ZERO));
+            rounded = held.rounded.filter(|clip| rounds(bounds, *clip));
+        }
 
         if self.current == self.layers.len() {
             self.layers.push(T::with_bounds(bounds));
         } else {
             self.layers[self.current].resize(bounds);
         }
-        if let Some(radius) = radius {
-            self.layers[self.current].set_clip_radius(radius);
+        if rounded.is_some() {
+            self.layers[self.current].set_rounded(rounded);
         }
+    }
+
+    /// The clip that cuts what starts now, if there is one.
+    fn held(&self) -> Option<Held> {
+        self.held.last().copied().flatten()
     }
 
     /// Cuts every clip started from now on, until [`release_clip`](Self::release_clip), to
     /// the current one and its rounded corners, as a picture drawn through it would be.
     pub fn hold_clip(&mut self) {
         let layer = &self.layers[self.current];
-        let radius = layer.clip_radius().unwrap_or_default();
-        self.held.push(Some((layer.bounds(), radius)));
+        self.held.push(Some(Held {
+            bounds: layer.bounds(),
+            rounded: layer.rounded(),
+        }));
     }
 
-    /// Ends what [`hold_clip`](Self::hold_clip) started.
+    /// Cuts no clip started from now on, until [`release_clip`](Self::release_clip), to the
+    /// clips around it: for what is drawn at another size than it lands.
+    pub fn suspend_clip(&mut self) {
+        // One without room still hides all that is in it.
+        let hides = |held: &Held| held.bounds.width <= 0.0 || held.bounds.height <= 0.0;
+        self.held.push(self.held().filter(hides));
+    }
+
+    /// Ends what [`hold_clip`](Self::hold_clip) or [`suspend_clip`](Self::suspend_clip)
+    /// started.
     pub fn release_clip(&mut self) {
         let _ = self.held.pop();
     }
 
-    /// `bounds` cut to the clips held in the current picture, and the corners it shares
-    /// with them, rounded as theirs are.
-    fn cut_to_held(&self, mut bounds: Rectangle) -> (Rectangle, Option<Radius>) {
-        let mut corners: Option<Radius> = None;
-        for (clip, radius) in self.held.iter().rev().map_while(Option::as_ref) {
-            bounds = bounds
-                .intersection(clip)
-                .unwrap_or(Rectangle::new(bounds.position(), Size::ZERO));
-            let shared = shared_corners(bounds, *clip, *radius);
-            corners = Some(corners.map_or(shared, |corners| largest(corners, shared)));
-        }
-        (
-            bounds,
-            corners.filter(|corners| *corners != Radius::default()),
-        )
+    /// Whether a clip around the current one's content cuts what is drawn at `bounds`, in
+    /// the lengths of the current [`Transformation`].
+    pub fn cuts(&self, bounds: Rectangle) -> bool {
+        let bounds = bounds * self.transformation();
+        self.held().is_some_and(|held| {
+            !bounds.is_within(&held.bounds.expand(0.01))
+                || held.rounded.is_some_and(|clip| rounds(bounds, clip))
+        })
+    }
+
+    /// `radii`, clockwise from the top left, of a box that no clip cuts, at `bounds` on the
+    /// screen: each corner on one of the current rounded clip is at least as round as that.
+    pub fn rounded_corners(&self, bounds: Rectangle, radii: [f32; 4]) -> [f32; 4] {
+        let Some(clip) = self.layers[self.current].rounded() else {
+            return radii;
+        };
+        let shared = shared_corners(bounds, clip);
+        std::array::from_fn(|corner| radii[corner].max(shared[corner]))
     }
 
     /// Pushes a new *rounded* clipping region; like [`Self::push_clip`] but with the
     /// clip corners rounded by `radius`. Backends that don't support rounded clipping
     /// fall back to the rectangular clip.
+    ///
+    /// Every clip started in it is cut to it and its corners, until it ends.
     pub fn push_clip_rounded(&mut self, bounds: Rectangle, radius: Radius) {
-        let scale = self.transformation().scale_factor();
-        let own = bounds * self.transformation();
+        let transformation = self.transformation();
+        let own = (
+            bounds * transformation,
+            radius * transformation.scale_factor(),
+        );
         self.push_clip(bounds);
         let layer = &mut self.layers[self.current];
-        // Cut to a held clip, it keeps only the corners the cut leaves where they were.
-        let radius = if matches!(self.held.last(), Some(Some(_))) {
-            let kept = shared_corners(layer.bounds(), own, radius * scale);
-            layer.clip_radius().map_or(kept, |held| largest(held, kept))
-        } else {
-            radius * scale
+        let rounded = match layer.rounded() {
+            Some(around) => nested(layer.bounds(), own, around),
+            None => own,
         };
-        layer.set_clip_radius(radius);
+        layer.set_rounded(Some(rounded));
+
+        self.hold_clip();
+        if let Some((_, held)) = self.previous.last_mut() {
+            *held = true;
+        }
     }
 
     /// The bounds with each edge moved to the nearest whole pixel at the given
@@ -252,7 +290,11 @@ impl<T: Layer> Stack<T> {
     pub fn pop_clip(&mut self) {
         self.flush();
 
-        self.current = self.previous.pop().unwrap();
+        let (previous, held) = self.previous.pop().unwrap();
+        self.current = previous;
+        if held {
+            self.release_clip();
+        }
         if self.split_on_pop {
             self.split();
         }
@@ -303,7 +345,7 @@ impl<T: Layer> Stack<T> {
     pub fn split(&mut self) {
         self.flush();
         let bounds = self.layers[self.current].bounds();
-        let radius = self.layers[self.current].clip_radius();
+        let rounded = self.layers[self.current].rounded();
         self.current = self.active_count;
         self.active_count += 1;
         if self.current == self.layers.len() {
@@ -311,9 +353,7 @@ impl<T: Layer> Stack<T> {
         } else {
             self.layers[self.current].resize(bounds);
         }
-        if let Some(radius) = radius {
-            self.layers[self.current].set_clip_radius(radius);
-        }
+        self.layers[self.current].set_rounded(rounded);
         self.split_on_pop = true;
     }
 
@@ -329,13 +369,11 @@ impl<T: Layer> Stack<T> {
     /// in them is ordered as it is without: later content goes back under an inner layer.
     pub fn push_own(&mut self) {
         let bounds = self.layers[self.current].bounds();
-        let radius = self.layers[self.current].clip_radius();
+        let rounded = self.layers[self.current].rounded();
         self.transformations.push(Transformation::IDENTITY);
         self.push_clip(bounds);
         let _ = self.transformations.pop();
-        if let Some(radius) = radius {
-            self.layers[self.current].set_clip_radius(radius);
-        }
+        self.layers[self.current].set_rounded(rounded);
     }
 
     /// Ends what [`push_own`](Self::push_own) started. What comes next is drawn over it.
@@ -362,7 +400,9 @@ impl<T: Layer> Stack<T> {
             scale_factor,
             transformation: self.transformation(),
             clip: layer.bounds(),
-            clip_radius: layer.clip_radius(),
+            clip_radius: layer
+                .rounded()
+                .map(|clip| corners(shared_corners(layer.bounds(), clip))),
             in_picture: false,
         }
     }
@@ -423,8 +463,7 @@ impl<T: Layer> Stack<T> {
                 // previous targets and the clips match, rounded corners included
                 if end > target_start
                     || candidate.bounds() != target.bounds()
-                    || candidate.clip_radius() != target.clip_radius()
-                    || candidate.rounded_bounds() != target.rounded_bounds()
+                    || candidate.rounded() != target.rounded()
                 {
                     // It is the topmost layer of the next block
                     current += 1;
@@ -475,21 +514,97 @@ impl<T: Layer> Stack<T> {
     }
 }
 
-/// The corners of `clip` that `bounds`, inside it, ends on, rounded as `radius` rounds them.
-fn shared_corners(bounds: Rectangle, clip: Rectangle, radius: Radius) -> Radius {
-    // Sums for the same edge in different lengths can round apart by this much.
-    const EDGE: f32 = 0.01;
-    let on = |a: f32, b: f32| (a - b).abs() <= EDGE;
-    let left = on(bounds.x, clip.x);
-    let top = on(bounds.y, clip.y);
-    let right = on(bounds.x + bounds.width, clip.x + clip.width);
-    let bottom = on(bounds.y + bounds.height, clip.y + clip.height);
-    let keep = |shared: bool, radius: f32| if shared { radius } else { 0.0 };
+/// Radii clockwise from the top left as a [`Radius`].
+fn corners([top_left, top_right, bottom_right, bottom_left]: [f32; 4]) -> Radius {
     Radius {
-        top_left: keep(left && top, radius.top_left),
-        top_right: keep(right && top, radius.top_right),
-        bottom_right: keep(right && bottom, radius.bottom_right),
-        bottom_left: keep(left && bottom, radius.bottom_left),
+        top_left,
+        top_right,
+        bottom_right,
+        bottom_left,
+    }
+}
+
+/// How far each corner of `bounds`, clockwise from the top left, is from the same corner of
+/// `of`, to the inside.
+fn insets(bounds: Rectangle, of: Rectangle) -> [(f32, f32); 4] {
+    let left = bounds.x - of.x;
+    let top = bounds.y - of.y;
+    let right = of.x + of.width - bounds.x - bounds.width;
+    let bottom = of.y + of.height - bounds.y - bounds.height;
+    [(left, top), (right, top), (right, bottom), (left, bottom)]
+}
+
+/// Which corners of a rounded clip cut something of what `bounds` can draw.
+fn cut_corners(bounds: Rectangle, (clip, radius): (Rectangle, Radius)) -> [bool; 4] {
+    if bounds.width <= 0.0 || bounds.height <= 0.0 {
+        return [false; 4];
+    }
+    let radii = fitted_radii(radius.into(), clip.size());
+    let insets = insets(bounds, clip);
+    std::array::from_fn(|corner| {
+        let (radius, (x, y)) = (radii[corner], insets[corner]);
+        let (x, y) = (radius - x.max(0.0), radius - y.max(0.0));
+        x > 0.0 && y > 0.0 && x.hypot(y) > radius
+    })
+}
+
+/// Whether a rounded clip cuts more of `bounds` than its rectangle does.
+fn rounds(bounds: Rectangle, clip: (Rectangle, Radius)) -> bool {
+    cut_corners(bounds, clip).contains(&true)
+}
+
+/// The radii of the corners of a rounded clip that `bounds` ends on, and none for the others.
+fn shared_corners(bounds: Rectangle, (clip, radius): (Rectangle, Radius)) -> [f32; 4] {
+    // A clip can be moved to whole pixels where what is in it is not.
+    const NEAR: f32 = 0.5;
+    if bounds == clip {
+        return radius.into();
+    }
+    let radii = fitted_radii(radius.into(), clip.size());
+    let insets = insets(bounds, clip);
+    std::array::from_fn(|corner| {
+        let (x, y) = insets[corner];
+        if x.abs() <= NEAR && y.abs() <= NEAR {
+            radii[corner]
+        } else {
+            0.0
+        }
+    })
+}
+
+/// The rounded clip of a layer at `bounds` in the rounded clip `around`, which reaches a corner
+/// of it, when the layer has a rounded clip of its `own`.
+///
+/// A layer has one. Where each cuts something the other does not, it has the corners of both
+/// that its bounds end on.
+fn nested(
+    bounds: Rectangle,
+    own: (Rectangle, Radius),
+    around: (Rectangle, Radius),
+) -> (Rectangle, Radius) {
+    let own_radii = fitted_radii(own.1.into(), own.0.size());
+    let around_radii = fitted_radii(around.1.into(), around.0.size());
+    let insets = insets(own.0, around.0);
+    let reached = cut_corners(bounds, around);
+    // From the centre of the outer corner, the farthest point of the inner one.
+    let passes = |corner: usize| {
+        let (radius, outer) = (own_radii[corner], around_radii[corner]);
+        let (x, y) = insets[corner];
+        let past = x < -0.01 || y < -0.01;
+        let (x, y) = (outer - x - radius, outer - y - radius);
+        // A rounder corner is inside, unless its box is not.
+        let farther = x >= 0.0 && y >= 0.0 && x.hypot(y) + radius > outer + 0.01;
+        reached[corner] && (past || farther)
+    };
+
+    if !(0..4).any(passes) {
+        own
+    } else if !rounds(bounds, own) {
+        around
+    } else {
+        let (own, around) = (shared_corners(bounds, own), shared_corners(bounds, around));
+        let radii: [f32; 4] = std::array::from_fn(|corner| own[corner].max(around[corner]));
+        (bounds, corners(radii))
     }
 }
 
@@ -511,16 +626,6 @@ pub fn fitted_radii(radii: [f32; 4], size: Size) -> [f32; 4] {
     [top_left, top_right, bottom_right, bottom_left].map(|radius| radius * factor)
 }
 
-/// Each corner as round as the rounder of the two.
-fn largest(a: Radius, b: Radius) -> Radius {
-    Radius {
-        top_left: a.top_left.max(b.top_left),
-        top_right: a.top_right.max(b.top_right),
-        bottom_right: a.bottom_right.max(b.bottom_right),
-        bottom_left: a.bottom_left.max(b.bottom_left),
-    }
-}
-
 impl<T: Layer> Default for Stack<T> {
     fn default() -> Self {
         Self::new()
@@ -537,7 +642,7 @@ mod tests {
     #[derive(Debug)]
     struct Test {
         bounds: Rectangle,
-        radius: Option<Radius>,
+        rounded: Option<(Rectangle, Radius)>,
         drawn: Vec<(usize, &'static str)>,
     }
 
@@ -551,7 +656,7 @@ mod tests {
         fn with_bounds(bounds: Rectangle) -> Self {
             Self {
                 bounds,
-                radius: None,
+                rounded: None,
                 drawn: Vec::new(),
             }
         }
@@ -564,7 +669,7 @@ mod tests {
 
         fn resize(&mut self, bounds: Rectangle) {
             self.bounds = bounds;
-            self.radius = None;
+            self.rounded = None;
         }
 
         fn reset(&mut self) {
@@ -585,12 +690,12 @@ mod tests {
             self.drawn.append(&mut layer.drawn);
         }
 
-        fn set_clip_radius(&mut self, radius: Radius) {
-            self.radius = Some(radius);
+        fn set_rounded(&mut self, rounded: Option<(Rectangle, Radius)>) {
+            self.rounded = rounded;
         }
 
-        fn clip_radius(&self) -> Option<Radius> {
-            self.radius
+        fn rounded(&self) -> Option<(Rectangle, Radius)> {
+            self.rounded
         }
     }
 
@@ -638,26 +743,19 @@ mod tests {
             layer.bounds,
             Rectangle::new(Point::new(10.0, 10.0), Size::new(49.0, 29.0))
         );
-        assert_eq!(
-            layer.radius,
-            Some(Radius {
-                top_left: 8.0,
-                top_right: 0.0,
-                bottom_right: 0.0,
-                bottom_left: 0.0,
-            })
-        );
+        assert_eq!(layer.rounded, Some((own, Radius::from(8.0))));
         stack.pop_clip();
 
         // A picture is cut where it is put down, not inside.
         let _ = stack.push_picture(Size::new(200.0, 200.0), Transformation::IDENTITY);
         stack.push_clip(Rectangle::new(Point::ORIGIN, Size::new(150.0, 150.0)));
         assert_eq!(stack.current_mut().0.bounds.width, 150.0);
-        assert_eq!(stack.current_mut().0.radius, None);
+        assert_eq!(stack.current_mut().0.rounded, None);
         stack.pop_clip();
         let _ = stack.pop_picture();
 
         stack.release_clip();
+        stack.pop_clip();
         stack.push_clip(Rectangle::new(Point::ORIGIN, Size::new(150.0, 150.0)));
         assert_eq!(stack.current_mut().0.bounds.width, 150.0, "released");
     }
@@ -680,14 +778,205 @@ mod tests {
             Rectangle::new(Point::new(20.0, 20.0), Size::new(10.0, 10.0))
         );
         assert_eq!(
-            layer.radius,
-            Some(Radius {
-                top_left: 8.0,
-                top_right: 0.0,
-                bottom_right: 0.0,
-                bottom_left: 0.0,
-            })
+            layer.rounded,
+            Some((
+                Rectangle::new(Point::new(20.0, 20.0), Size::new(20.0, 20.0)),
+                Radius::from(8.0)
+            )),
+            "the corners it loses are outside its bounds"
         );
+    }
+
+    const CARD: Rectangle = Rectangle {
+        x: 10.0,
+        y: 20.0,
+        width: 100.0,
+        height: 80.0,
+    };
+
+    fn rect(x: f32, y: f32, width: f32, height: f32) -> Rectangle {
+        Rectangle::new(Point::new(x, y), Size::new(width, height))
+    }
+
+    /// The bounds and the rounded clip of the layer that `start` starts in a rounded card.
+    fn in_card(start: impl FnOnce(&mut Stack<Test>)) -> (Rectangle, Option<(Rectangle, Radius)>) {
+        let mut stack = Stack::<Test>::new();
+        stack.push_clip_rounded(CARD, Radius::from(16.0));
+        start(&mut stack);
+        let (layer, _) = stack.current_mut();
+        (layer.bounds, layer.rounded)
+    }
+
+    #[test]
+    fn a_clip_in_a_rounded_one_is_cut_to_it_and_its_corners() {
+        let card = Some((CARD, Radius::from(16.0)));
+
+        let foot = rect(10.0, 90.0, 100.0, 10.0);
+        assert_eq!(in_card(|stack| stack.push_clip(foot)), (foot, card));
+
+        let past = in_card(|stack| stack.push_clip(CARD.expand(30.0)));
+        assert_eq!(past, (CARD, card));
+
+        let near = rect(12.0, 50.0, 50.0, 48.0);
+        assert_eq!(in_card(|stack| stack.push_clip(near)), (near, card));
+
+        let deep = in_card(|stack| {
+            stack.push_clip(rect(30.0, 40.0, 10.0, 10.0));
+            stack.push_clip(foot);
+        });
+        assert_eq!(deep, (foot, card), "whatever is between them");
+
+        let split = in_card(|stack| {
+            stack.push_clip(foot);
+            stack.split();
+        });
+        assert_eq!(split, (foot, card));
+    }
+
+    #[test]
+    fn a_clip_clear_of_the_corners_stays_rectangular() {
+        let list = rect(10.0, 36.0, 100.0, 48.0);
+        assert_eq!(in_card(|stack| stack.push_clip(list)), (list, None));
+
+        // In the square of a corner, and inside its curve.
+        let inside = rect(15.0, 25.0, 20.0, 20.0);
+        assert_eq!(in_card(|stack| stack.push_clip(inside)), (inside, None));
+
+        let (bounds, rounded) = in_card(|stack| stack.push_clip(rect(500.0, 0.0, 9.0, 9.0)));
+        assert_eq!((bounds.size(), rounded), (Size::ZERO, None));
+    }
+
+    #[test]
+    fn a_rounded_clip_ends_with_its_own_layer() {
+        let mut stack = Stack::<Test>::new();
+        stack.push_clip_rounded(CARD, Radius::from(16.0));
+        stack.push_clip_rounded(rect(10.0, 20.0, 50.0, 50.0), Radius::from(4.0));
+        stack.pop_clip();
+        stack.push_clip(CARD);
+        assert_eq!(
+            stack.current_mut().0.rounded,
+            Some((CARD, Radius::from(16.0)))
+        );
+        stack.pop_clip();
+        stack.pop_clip();
+        stack.push_clip(CARD.expand(5.0));
+        let (layer, _) = stack.current_mut();
+        assert_eq!((layer.bounds, layer.rounded), (CARD.expand(5.0), None));
+    }
+
+    #[test]
+    fn a_rounded_clip_in_another_keeps_the_corners_that_cut() {
+        let rounded = |bounds: Rectangle, radius: f32| {
+            in_card(|stack| stack.push_clip_rounded(bounds, Radius::from(radius)))
+        };
+
+        for (bounds, radius) in [
+            (rect(40.0, 40.0, 30.0, 30.0), 4.0),
+            // Around the same centres, as the inside of a border.
+            (CARD.shrink(1.0), 15.0),
+            (CARD, 20.0),
+        ] {
+            assert_eq!(
+                rounded(bounds, radius),
+                (bounds, Some((bounds, Radius::from(radius))))
+            );
+        }
+
+        assert_eq!(
+            rounded(CARD.expand(8.0), 6.0),
+            (CARD, Some((CARD, Radius::from(16.0)))),
+            "its own corners are cut off"
+        );
+
+        // It ends on the bottom of the card, and has its own corners at the top.
+        let half = rect(10.0, 60.0, 100.0, 40.0);
+        assert_eq!(
+            rounded(half, 6.0),
+            (
+                half,
+                Some((
+                    half,
+                    Radius {
+                        top_left: 6.0,
+                        top_right: 6.0,
+                        bottom_right: 16.0,
+                        bottom_left: 16.0,
+                    }
+                ))
+            )
+        );
+    }
+
+    #[test]
+    fn a_rounded_clip_cuts_through_what_moves_and_scales() {
+        let mut stack = Stack::<Test>::new();
+        stack.push_transformation(Transformation::scale(2.0));
+        stack.push_clip_rounded(CARD, Radius::from(16.0));
+        let card = Some((CARD * 2.0, Radius::from(32.0)));
+        assert_eq!(stack.current_mut().0.rounded, card);
+
+        stack.push_transformation(Transformation::translate(10.0, -30.0));
+        stack.push_transformation(Transformation::scale(0.5));
+        // (0, 200, 40, 60) lands at (20, 140, 40, 60) on the screen.
+        stack.push_clip(rect(0.0, 200.0, 40.0, 60.0));
+        let (layer, _) = stack.current_mut();
+        assert_eq!(layer.bounds, rect(20.0, 140.0, 40.0, 60.0));
+        assert_eq!(layer.rounded, card);
+    }
+
+    #[test]
+    fn a_suspended_clip_cuts_nothing_but_one_without_room() {
+        let mut stack = Stack::<Test>::new();
+        stack.push_clip_rounded(CARD, Radius::from(16.0));
+        stack.suspend_clip();
+        stack.push_clip(CARD.expand(5.0));
+        let (layer, _) = stack.current_mut();
+        assert_eq!((layer.bounds, layer.rounded), (CARD.expand(5.0), None));
+        stack.pop_clip();
+        stack.release_clip();
+        assert!(stack.cuts(CARD));
+
+        stack.push_clip(Rectangle::default());
+        stack.hold_clip();
+        stack.suspend_clip();
+        stack.push_clip(CARD);
+        assert_eq!(stack.current_mut().0.bounds.size(), Size::ZERO);
+    }
+
+    #[test]
+    fn a_box_no_clip_cuts_takes_the_corners_it_shares() {
+        let mut stack = Stack::<Test>::new();
+        let foot = rect(10.0, 60.0, 100.0, 40.0);
+        assert_eq!(stack.rounded_corners(foot, [2.0; 4]), [2.0; 4]);
+        stack.push_clip_rounded(CARD, Radius::from(16.0));
+        assert_eq!(
+            stack.rounded_corners(foot, [2.0; 4]),
+            [2.0, 2.0, 16.0, 16.0]
+        );
+    }
+
+    #[test]
+    fn a_layer_with_the_corners_of_the_clip_around_it_merges_only_with_its_like() {
+        let foot = rect(10.0, 90.0, 100.0, 10.0);
+        let mut stack = Stack::<Test>::new();
+        let draw = |stack: &mut Stack<Test>, what| {
+            stack.push_clip(foot);
+            stack.current_mut().0.drawn.push(what);
+            stack.pop_clip();
+        };
+        draw(&mut stack, (QUAD, "outside"));
+        stack.push_clip_rounded(CARD, Radius::from(16.0));
+        draw(&mut stack, (QUAD, "ground"));
+        draw(&mut stack, (TEXT, "label"));
+        stack.pop_clip();
+        stack.merge();
+
+        let drawn: Vec<Vec<_>> = stack
+            .iter()
+            .filter(|layer| !layer.drawn.is_empty())
+            .map(|layer| layer.drawn.iter().map(|(_, name)| *name).collect())
+            .collect();
+        assert_eq!(drawn, [vec!["outside"], vec!["ground", "label"]]);
     }
 
     #[test]
@@ -743,7 +1032,7 @@ mod tests {
 
                 (
                     layer.bounds,
-                    layer.radius.map_or(0.0, |radius| radius.top_left),
+                    layer.rounded.map_or(0.0, |(_, radius)| radius.top_left),
                     names,
                 )
             })

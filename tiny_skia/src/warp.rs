@@ -171,6 +171,8 @@ pub fn drawable(layer: &Layer, flat: bool) -> bool {
                 .quads
                 .iter()
                 .all(|(quad, background)| projectable(quad, background)))
+        // A map takes one clip of the layer's own.
+        && layer.rounded.is_none_or(|(clip, _)| clip == layer.bounds)
 }
 
 /// Whether a quad can be drawn through a map with perspective: one without
@@ -190,7 +192,7 @@ pub fn draw_layer(
 ) {
     let layout = warp.layout;
     let local = layer.bounds * layout * scale_factor;
-    let radius = layer.bounds_radius.map(|radius| {
+    let radius = layer.rounded.map(|(_, radius)| {
         let radius = <[f32; 4]>::from(radius * layout.scale_factor() * scale_factor);
         crate::graphics::layer::fitted_radii(radius, local.size())
     });

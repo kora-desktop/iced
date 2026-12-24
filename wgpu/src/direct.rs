@@ -21,6 +21,8 @@ fn drawable(layer: &Layer, flat: bool) -> bool {
         && layer.text.is_empty()
         && layer.overlay_quads.is_empty()
         && (flat || layer.quads.projectable())
+        // A map takes one clip of the layer's own.
+        && layer.rounded.is_none_or(|(clip, _)| clip == layer.bounds)
 }
 
 /// Whether the layers draw one quad and nothing else, so that fading them as

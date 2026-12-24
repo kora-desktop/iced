@@ -578,7 +578,14 @@ fn draw_layer(
     // Build the mask from the *full* bounds so the corners land in the
     // right place, cut to the area this redraw cleared: a quad reaching past
     // the damage would cover what the redraw leaves as it was.
-    let rounded_clip = layer.bounds_radius;
+    let layer_clip = clip::LayerClip {
+        bounds: physical_bounds,
+        rounded: layer
+            .rounded
+            .map(|(bounds, radius)| (bounds * scale_factor, radius * scale_factor)),
+        part: damage_bounds,
+    };
+    let rounded_clip = layer_clip.rounded;
     // Canvases, pictures and texts set the mask they need, and boxes well inside a plain clip
     // read none. Each of a page's many small layers refilled a mask as large as the clip.
     let unread = layer.backdrop.is_none()
@@ -593,8 +600,9 @@ fn draw_layer(
                             .is_within(&layer_bounds)
                 }));
     let clip_to_layer = |clip: &mut Clip<'_>| {
-        if let Some(radius) = rounded_clip {
-            let _ = clip.rounded(physical_bounds, radius * scale_factor, damage_bounds);
+        if let Some((bounds, radius)) = rounded_clip {
+            let within = layer_clip.around_rounded().unwrap_or(layer_bounds);
+            let _ = clip.rounded(bounds, radius, within);
         } else {
             let _ = clip.rectangle(layer_bounds);
         }
@@ -704,12 +712,6 @@ fn draw_layer(
 
         render_span.finish();
     }
-
-    let layer_clip = clip::LayerClip {
-        bounds: physical_bounds,
-        radius: rounded_clip.map(|radius| radius * scale_factor),
-        part: damage_bounds,
-    };
 
     if !layer.images.is_empty() {
         let render_span = debug::render(debug::Primitive::Image);
@@ -1171,12 +1173,14 @@ impl core::Renderer for Renderer {
         let scale_factor = self.scale_factor.unwrap_or(1.0);
 
         let target = bounds * transformation;
-        let apart = graphics::cached::apart(bounds, transformation, frame, scale_factor, false);
+        // Its layers are cut where they are now, and it can land elsewhere.
+        let cut = self.layers.cuts(bounds);
+        let apart = graphics::cached::apart(bounds, transformation, frame, scale_factor, cut);
         let take = self.cached.take(key, target, apart);
         let record = match take {
             Take::Placed => {
                 let (layer, _) = self.layers.current_mut();
-                let clip = (layer.bounds, layer.bounds_radius);
+                let clip = (layer.bounds, layer.rounded);
                 self.layers.split_in_place();
                 cached::Record::Placed {
                     start: self.layers.active_count() - 1,
@@ -1225,9 +1229,9 @@ impl core::Renderer for Renderer {
                 }
                 let mut layers = self.layers.as_slice()[drawn.clone()].to_vec();
                 for layer in &mut layers {
-                    if (layer.bounds, layer.bounds_radius) == clip {
+                    if (layer.bounds, layer.rounded) == clip {
                         layer.bounds = area.expand(1.0);
-                        layer.bounds_radius = None;
+                        layer.rounded = None;
                     }
                 }
                 self.cached
@@ -1678,6 +1682,10 @@ impl renderer::Headless for Renderer {
         window::compositor::screenshot(self, &viewport, background_color)
     }
 }
+
+#[cfg(test)]
+#[path = "nested_clip_tests.rs"]
+mod nested_clip_tests;
 
 #[cfg(test)]
 #[path = "rounded_damage_tests.rs"]

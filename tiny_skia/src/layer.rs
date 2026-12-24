@@ -14,8 +14,8 @@ pub type Stack = layer::Stack<Layer>;
 #[derive(Debug, Clone)]
 pub struct Layer {
     pub bounds: Rectangle,
-    /// When `Some`, the clip is rounded by these per-corner radii (in physical pixels).
-    pub bounds_radius: Option<core::border::Radius>,
+    /// When `Some`, this rounded rectangle cuts the layer on top of its bounds.
+    pub rounded: Option<(Rectangle, core::border::Radius)>,
     pub backdrop: Option<(core::renderer::BackdropFilter, f32)>,
     /// The filters `backdrop` runs in place of its blur and saturation, in order; only
     /// without the `css` feature, which draws them as glass in paint order.
@@ -478,7 +478,7 @@ impl Layer {
     }
 
     fn content_damage(previous: &Self, current: &Self) -> Vec<Rectangle> {
-        if previous.bounds != current.bounds || previous.bounds_radius != current.bounds_radius {
+        if previous.bounds != current.bounds || previous.rounded != current.rounded {
             return vec![previous.bounds, current.bounds];
         }
 
@@ -618,7 +618,7 @@ impl Default for Layer {
     fn default() -> Self {
         Self {
             bounds: Rectangle::INFINITE,
-            bounds_radius: None,
+            rounded: None,
             backdrop: None,
             backdrop_steps: Vec::new(),
             group_opacity: 1.0,
@@ -652,12 +652,12 @@ impl graphics::Layer for Layer {
 
     fn resize(&mut self, bounds: Rectangle) {
         self.bounds = bounds;
-        self.bounds_radius = None;
+        self.rounded = None;
     }
 
     fn reset(&mut self) {
         self.bounds = Rectangle::INFINITE;
-        self.bounds_radius = None;
+        self.rounded = None;
 
         self.backdrop = None;
         self.backdrop_steps.clear();
@@ -680,12 +680,12 @@ impl graphics::Layer for Layer {
         self.cached = None;
     }
 
-    fn set_clip_radius(&mut self, radius: core::border::Radius) {
-        self.bounds_radius = Some(radius);
+    fn set_rounded(&mut self, rounded: Option<(Rectangle, core::border::Radius)>) {
+        self.rounded = rounded;
     }
 
-    fn clip_radius(&self) -> Option<core::border::Radius> {
-        self.bounds_radius
+    fn rounded(&self) -> Option<(Rectangle, core::border::Radius)> {
+        self.rounded
     }
 
     fn start(&self) -> usize {

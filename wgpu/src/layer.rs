@@ -560,16 +560,12 @@ impl graphics::Layer for Layer {
         }
     }
 
-    fn set_clip_radius(&mut self, radius: core::border::Radius) {
-        self.rounded = Some((self.bounds, radius));
+    fn set_rounded(&mut self, rounded: Option<(Rectangle, core::border::Radius)>) {
+        self.rounded = rounded;
     }
 
-    fn clip_radius(&self) -> Option<core::border::Radius> {
-        self.rounded.map(|(_, radius)| radius)
-    }
-
-    fn rounded_bounds(&self) -> Option<Rectangle> {
-        self.rounded.map(|(bounds, _)| bounds)
+    fn rounded(&self) -> Option<(Rectangle, core::border::Radius)> {
+        self.rounded
     }
 
     fn start(&self) -> usize {

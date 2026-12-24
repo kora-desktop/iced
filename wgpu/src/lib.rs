@@ -104,6 +104,8 @@ mod in_place_tests;
 #[cfg(test)]
 mod mesh_tests;
 #[cfg(test)]
+mod nested_clip_tests;
+#[cfg(test)]
 mod opacity_tests;
 #[cfg(test)]
 mod pass_tests;
@@ -4820,6 +4822,8 @@ impl core::Renderer for Renderer {
         // (otherwise it draws into the current layer and active_count won't change)
         // Note: start_layer calls push_clip which applies the transformation,
         // so we pass the original content-space expanded bounds here.
+        // It is drawn at another size than it lands, so no clip around it can cut it.
+        self.layers.suspend_clip();
         self.start_layer(expanded);
 
         // Apply render_scale transformation inside the layer so that text/SVGs
@@ -4849,6 +4853,7 @@ impl core::Renderer for Renderer {
         }
         // Pop the clip layer we pushed in start_cached_scale
         self.end_layer();
+        self.layers.release_clip();
         self.layers.flush();
         let layer_count = self.layers.active_count();
         let _ = self.cached_scale_state.end(layer_count);
@@ -5064,6 +5069,9 @@ impl core::Renderer for Renderer {
         // Flush current layer to ensure all prior content is committed
         self.layers.flush();
         let layer_count = self.layers.active_count();
+
+        // The blur is drawn apart from the layers, so no clip of theirs rounds it.
+        let border_radius = self.layers.rounded_corners(screen_bounds, border_radius);
 
         // Record this blur region with the current layer index (using screen-space bounds)
         let blur = blur::BackdropBlur::with_border_radius_and_fade(

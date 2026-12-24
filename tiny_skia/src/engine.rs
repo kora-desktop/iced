@@ -649,12 +649,14 @@ impl Engine {
                 };
 
                 let transformation = transformation * *local_transformation;
-                let clip_mask = if let Some(radius) = layer.radius {
-                    let Some(within) = layer.part.intersection(&(raw.clip_bounds * transformation))
+                let clip_mask = if let Some((rounded, radius)) = layer.rounded {
+                    let Some(within) = layer
+                        .around_rounded()
+                        .and_then(|part| part.intersection(&(raw.clip_bounds * transformation)))
                     else {
                         return;
                     };
-                    clip.rounded(layer.bounds, radius, within)
+                    clip.rounded(rounded, radius, within)
                 } else if let Some(clip_bounds) =
                     visible.intersection(&(raw.clip_bounds * transformation))
                 {
@@ -806,8 +808,13 @@ impl Engine {
                 };
 
                 let clip_mask = if !_layer.shows((*bounds * _transformation).rotate(svg.rotation)) {
-                    Some(match _layer.radius {
-                        Some(radius) => _clip.rounded(_layer.bounds, radius, _layer.part),
+                    Some(match _layer.rounded {
+                        Some((rounded, radius)) => {
+                            let Some(within) = _layer.around_rounded() else {
+                                return;
+                            };
+                            _clip.rounded(rounded, radius, within)
+                        }
                         None => _clip.rectangle(visible),
                     })
                 } else {
@@ -2308,7 +2315,7 @@ mod tests {
             &mut Clip::new(&mut mask, &mut crate::clip::Held::default()),
             &LayerClip {
                 bounds: EVERYTHING,
-                radius: None,
+                rounded: None,
                 part: EVERYTHING,
             },
         );
