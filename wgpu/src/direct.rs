@@ -212,14 +212,20 @@ impl Renderer {
                 .inverse()
                 .and_then(|forward| forward.bounds(clip))
                 .unwrap_or(whole);
+            let map = Homography::new(found.matrix, scale_factor);
             let Some(scissor) = landed.intersection(&below) else {
-                // Nothing of it shows; draw it nowhere.
+                // Nothing of it shows, nor of what is inside it; draw it nowhere.
                 self.direct[regions[index].picture().unwrap_or_default()] =
                     Some(Rectangle::default());
+                placed[index] = Some(Placed {
+                    map,
+                    layout: found.layout,
+                    clips,
+                    scissor: Rectangle::default(),
+                });
                 continue;
             };
 
-            let map = Homography::new(found.matrix, scale_factor);
             for (layer, warp) in layers
                 .iter()
                 .zip(warps.iter_mut())
