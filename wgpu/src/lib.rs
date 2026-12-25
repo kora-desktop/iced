@@ -92,6 +92,8 @@ mod ground_tests;
 #[cfg(test)]
 mod health_tests;
 #[cfg(all(test, feature = "image"))]
+mod idle_image_tests;
+#[cfg(all(test, feature = "image"))]
 mod image_edge_tests;
 #[cfg(all(test, feature = "image", feature = "svg"))]
 mod image_order_tests;
@@ -477,7 +479,7 @@ impl Renderer {
         self.engine.trim();
 
         #[cfg(any(feature = "svg", feature = "image"))]
-        self.image_cache.borrow_mut().trim();
+        self.image_cache.borrow_mut().release();
     }
 
     /// Draws the next frame whole: the last one may not have reached the kept texture.
@@ -709,7 +711,12 @@ impl Renderer {
         #[cfg(any(feature = "svg", feature = "image"))]
         {
             self.image.trim();
-            self.image_cache.borrow_mut().trim();
+            let cache = self.image_cache.get_mut();
+            #[cfg(feature = "image")]
+            for image in self.cached_draw_state.images() {
+                cache.keep_image(image);
+            }
+            cache.trim();
         }
     }
 
@@ -1226,17 +1233,21 @@ impl Renderer {
                 if capture.holds(index) {
                     let cache = self.image_cache.borrow();
                     let placed = layer.cached.as_ref().and_then(|it| it.content.upgrade());
+                    let drawn = || {
+                        layer.images.iter().filter_map(|image| match image {
+                            graphics::Image::Raster { image, .. } => Some(image.handle.id()),
+                            graphics::Image::Vector { .. } => None,
+                        })
+                    };
                     capture.content.awaits(
-                        layer
-                            .images
-                            .iter()
-                            .filter_map(|image| match image {
-                                graphics::Image::Raster { image, .. } => Some(image.handle.id()),
-                                graphics::Image::Vector { .. } => None,
-                            })
+                        drawn()
                             .chain(placed.iter().flat_map(|it| it.awaited().clone()))
                             .filter(|id| cache.is_pending(*id)),
                     );
+                    capture
+                        .content
+                        .images()
+                        .extend(drawn().chain(placed.iter().flat_map(|it| it.images().clone())));
                 }
             }
 
@@ -4592,7 +4603,7 @@ impl core::Renderer for Renderer {
 
     fn tick(&mut self) {
         #[cfg(feature = "image")]
-        self.image_cache.get_mut().receive();
+        self.image_cache.get_mut().tick();
     }
 
     fn reset(&mut self, new_bounds: Rectangle) {

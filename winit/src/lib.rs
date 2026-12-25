@@ -560,6 +560,18 @@ where
                                 kind: PopupPointerEventKind::Button { button, pressed },
                             });
                         }
+                        winit::platform::wayland::PopupEvent::PointerWheel { id, delta, phase } => {
+                            let _ = self.sender.unbounded_send(Event::PopupPointerEvent {
+                                winit_popup_id: id.0,
+                                kind: PopupPointerEventKind::Wheel(
+                                    winit::event::WindowEvent::MouseWheel {
+                                        device_id: winit::event::DeviceId::dummy(),
+                                        delta,
+                                        phase,
+                                    },
+                                ),
+                            });
+                        }
                         winit::platform::wayland::PopupEvent::Touch {
                             id,
                             finger,
@@ -954,10 +966,21 @@ where
 ))]
 #[derive(Debug)]
 enum PopupPointerEventKind {
-    Enter { x: f64, y: f64 },
+    Enter {
+        x: f64,
+        y: f64,
+    },
     Leave,
-    Motion { x: f64, y: f64 },
-    Button { button: u32, pressed: bool },
+    Motion {
+        x: f64,
+        y: f64,
+    },
+    Button {
+        button: u32,
+        pressed: bool,
+    },
+    /// The `MouseWheel` a window would get, in logical pixels.
+    Wheel(winit::event::WindowEvent),
     Touch(winit::event::Touch),
 }
 
@@ -973,10 +996,10 @@ impl PopupPointerEventKind {
 
         let entered = matches!(self, Self::Enter { .. }).then_some(Mouse(Event::CursorEntered));
         let event = match *self {
-            Self::Enter { x, y } | Self::Motion { x, y } => Mouse(Event::CursorMoved {
+            Self::Enter { x, y } | Self::Motion { x, y } => Some(Mouse(Event::CursorMoved {
                 position: core::Point::new(x as f32, y as f32),
-            }),
-            Self::Leave => Mouse(Event::CursorLeft),
+            })),
+            Self::Leave => Some(Mouse(Event::CursorLeft)),
             Self::Button { button, pressed } => {
                 // Convert Linux evdev button codes to iced mouse button
                 let button = match button {
@@ -987,17 +1010,21 @@ impl PopupPointerEventKind {
                     0x114 | 0x115 => Button::Forward,
                     other => Button::Other(other as u16),
                 };
-                Mouse(if pressed {
+                Some(Mouse(if pressed {
                     Event::ButtonPressed(button)
                 } else {
                     Event::ButtonReleased(button)
-                })
+                }))
+            }
+            Self::Wheel(ref wheel) => {
+                let modifiers = winit::keyboard::ModifiersState::empty();
+                conversion::window_event(wheel.clone(), 1.0, modifiers)
             }
             // Its place is in logical pixels already.
-            Self::Touch(touch) => core::Event::Touch(conversion::touch_event(touch, 1.0)),
+            Self::Touch(touch) => Some(core::Event::Touch(conversion::touch_event(touch, 1.0))),
         };
 
-        entered.into_iter().chain([event])
+        entered.into_iter().chain(event)
     }
 }
 
@@ -1681,10 +1708,19 @@ async fn run_instance<P>(
                     let iced_id = popup.iced_id;
                     let root_window = popup.root_window;
 
+                    let mut with_scroll = match &kind {
+                        PopupPointerEventKind::Wheel(wheel) => {
+                            Some(scroll_tracker.around(iced_id, wheel))
+                        }
+                        _ => None,
+                    };
                     let pointer = popup_pointers.entry(iced_id).or_default();
                     for event in kind.events() {
                         pointer.update(&event);
-                        events.push((iced_id, event));
+                        match with_scroll.take() {
+                            Some(with_scroll) => events.extend(with_scroll(Some(event))),
+                            None => events.push((iced_id, event)),
+                        }
                     }
 
                     // Request redraw on the root window to trigger popup rendering
@@ -2344,6 +2380,152 @@ async fn run_instance<P>(
 
                         window.draw_preedit();
 
+                        let popups_start = Instant::now();
+                        // Render child popups for this window, and before it: a compositor that
+                        // shows each at once then answers them no later than the window, whose
+                        // next frame draws them again. Only a mapped window can parent one.
+                        #[cfg(all(
+                            unix,
+                            not(any(
+                                target_os = "macos",
+                                target_os = "ios",
+                                target_os = "android"
+                            ))
+                        ))]
+                        {
+                            for (_popup_id, popup) in popup_manager.iter_mut() {
+                                // Only render popups whose tree hangs off this window
+                                if !window.presented
+                                    || popup.root_window != id
+                                    || !popup.configured
+                                    || popup.must_wait()
+                                {
+                                    continue;
+                                }
+
+                                let (Some(bounds), Some(renderer)) =
+                                    (popup.layout_bounds(), popup.renderer.as_mut())
+                                else {
+                                    continue;
+                                };
+
+                                // Build or rebuild popup UI using cached state
+                                let cache = ui_caches.remove(&popup.iced_id).unwrap_or_default();
+                                let mut popup_ui = UserInterface::build(
+                                    program.view(popup.iced_id),
+                                    bounds,
+                                    cache,
+                                    renderer,
+                                );
+
+                                // A popup fitted to its content follows it. winit moves
+                                // its viewport, blur and window geometry to the new size
+                                // before the next frame, whose buffer then lands with
+                                // them in one commit, so this one is skipped. A size that
+                                // changes every frame still draws every other one.
+                                let refit = popup.refit(popup_ui.content_size());
+                                if let Some(size) = refit {
+                                    popup.resize(size, current_compositor);
+                                    if let Some(winit_popup_id) = popup.winit_popup_id {
+                                        let _ = control_sender.start_send(Control::ResizePopup {
+                                            winit_popup_id,
+                                            width: size.width,
+                                            height: size.height,
+                                        });
+                                    }
+                                }
+                                if refit.is_some() && !popup.refitted {
+                                    popup.refitted = true;
+                                    let _ = ui_caches.insert(popup.iced_id, popup_ui.into_cache());
+                                    window.request_frame("popup refit");
+                                    continue;
+                                }
+                                popup.refitted = false;
+
+                                if let (Some(surface), Some(renderer), Some(viewport)) = (
+                                    popup.surface.as_mut(),
+                                    popup.renderer.as_mut(),
+                                    popup.viewport.as_ref(),
+                                ) {
+                                    // Get cursor position for this popup
+                                    let popup_cursor = popup_pointers
+                                        .get(&popup.iced_id)
+                                        .copied()
+                                        .unwrap_or_default()
+                                        .cursor();
+
+                                    // Send RedrawRequested through update() so widgets
+                                    // (like button) can update their visual status
+                                    // (hovered, pressed, etc.) based on cursor position.
+                                    let redraw_event = core::Event::Window(
+                                        window::Event::RedrawRequested(Instant::now()),
+                                    );
+                                    let (popup_state, _) = popup_ui.update(
+                                        std::slice::from_ref(&redraw_event),
+                                        popup_cursor,
+                                        renderer,
+                                        &mut messages,
+                                    );
+
+                                    popup::request_redraw(
+                                        window,
+                                        popup::wanted_frame(&popup_state),
+                                    );
+
+                                    // Draw the popup
+                                    popup.frames.begin(window.state.theme());
+                                    popup_ui.draw(
+                                        renderer,
+                                        window.state.theme(),
+                                        &renderer::Style {
+                                            text_color: window.state.text_color(),
+                                        },
+                                        popup_cursor,
+                                    );
+                                    if crate::core::animation::transition::take_frame_request() {
+                                        window.request_frame("popup transition");
+                                    }
+
+                                    // Update cursor icon on parent window based on popup interaction
+                                    if let user_interface::State::Updated {
+                                        mouse_interaction,
+                                        ..
+                                    } = popup_state
+                                    {
+                                        window.update_mouse(mouse_interaction);
+                                    }
+
+                                    // Cache the UI for next frame
+                                    let cache = popup_ui.into_cache();
+                                    let _ = ui_caches.insert(popup.iced_id, cache);
+
+                                    // Present the popup surface with transparent background
+                                    // so rounded corners and shadows render correctly
+                                    let mut is_announced = false;
+                                    let presented = current_compositor.present(
+                                        renderer,
+                                        surface,
+                                        viewport,
+                                        crate::core::Color::TRANSPARENT,
+                                        || {
+                                            if let Some(frames) = &popup.frame_answers {
+                                                frames.pre_present_notify();
+                                                is_announced = true;
+                                            }
+                                        },
+                                    );
+                                    let again = popup.follow_up(
+                                        presented,
+                                        is_announced,
+                                        current_compositor,
+                                    );
+                                    popup::request_redraw(window, again);
+                                }
+                            }
+                        }
+
+                        let in_popups = popups_start.elapsed();
+
                         let Some(surface) = window.surface.as_mut() else {
                             continue;
                         };
@@ -2360,17 +2542,6 @@ async fn run_instance<P>(
                                 present_span.finish();
                                 window.surface_errors.reset_outdated();
                                 launch::presented(&window.raw);
-                                first_present();
-                                #[cfg(target_os = "ios")]
-                                window.drew();
-                                frame_log::frame(
-                                    frame_start,
-                                    frame_events,
-                                    frame_drawn,
-                                    frame_start.elapsed(),
-                                );
-
-                                // Render child popups for this window
                                 #[cfg(all(
                                     unix,
                                     not(any(
@@ -2379,136 +2550,24 @@ async fn run_instance<P>(
                                         target_os = "android"
                                     ))
                                 ))]
+                                if !std::mem::replace(&mut window.presented, true)
+                                    && popup_manager
+                                        .configured_popups()
+                                        .any(|popup| popup.root_window == id)
                                 {
-                                    for (_popup_id, popup) in popup_manager.iter_mut() {
-                                        // Only render popups whose tree hangs off this window
-                                        if popup.root_window != id
-                                            || !popup.configured
-                                            || popup.must_wait()
-                                        {
-                                            continue;
-                                        }
-
-                                        let (Some(bounds), Some(renderer)) =
-                                            (popup.layout_bounds(), popup.renderer.as_mut())
-                                        else {
-                                            continue;
-                                        };
-
-                                        // Build or rebuild popup UI using cached state
-                                        let cache =
-                                            ui_caches.remove(&popup.iced_id).unwrap_or_default();
-                                        let mut popup_ui = UserInterface::build(
-                                            program.view(popup.iced_id),
-                                            bounds,
-                                            cache,
-                                            renderer,
-                                        );
-
-                                        // A popup fitted to its content follows it. winit moves
-                                        // its viewport, blur and window geometry to the new size
-                                        // before the next frame, whose buffer then lands with
-                                        // them in one commit, so this one is skipped. A size that
-                                        // changes every frame still draws every other one.
-                                        let refit = popup.refit(popup_ui.content_size());
-                                        if let Some(size) = refit {
-                                            popup.resize(size, current_compositor);
-                                            if let Some(winit_popup_id) = popup.winit_popup_id {
-                                                let _ = control_sender.start_send(
-                                                    Control::ResizePopup {
-                                                        winit_popup_id,
-                                                        width: size.width,
-                                                        height: size.height,
-                                                    },
-                                                );
-                                            }
-                                        }
-                                        if refit.is_some() && !popup.refitted {
-                                            popup.refitted = true;
-                                            let _ = ui_caches
-                                                .insert(popup.iced_id, popup_ui.into_cache());
-                                            window.request_frame("popup refit");
-                                            continue;
-                                        }
-                                        popup.refitted = false;
-
-                                        if let (Some(surface), Some(renderer), Some(viewport)) = (
-                                            popup.surface.as_mut(),
-                                            popup.renderer.as_mut(),
-                                            popup.viewport.as_ref(),
-                                        ) {
-                                            // Get cursor position for this popup
-                                            let popup_cursor = popup_pointers
-                                                .get(&popup.iced_id)
-                                                .copied()
-                                                .unwrap_or_default()
-                                                .cursor();
-
-                                            // Send RedrawRequested through update() so widgets
-                                            // (like button) can update their visual status
-                                            // (hovered, pressed, etc.) based on cursor position.
-                                            let redraw_event = core::Event::Window(
-                                                window::Event::RedrawRequested(Instant::now()),
-                                            );
-                                            let (popup_state, _) = popup_ui.update(
-                                                std::slice::from_ref(&redraw_event),
-                                                popup_cursor,
-                                                renderer,
-                                                &mut messages,
-                                            );
-
-                                            popup::request_redraw(window, &popup_state);
-
-                                            // Draw the popup
-                                            popup.frames.begin(window.state.theme());
-                                            popup_ui.draw(
-                                                renderer,
-                                                window.state.theme(),
-                                                &renderer::Style {
-                                                    text_color: window.state.text_color(),
-                                                },
-                                                popup_cursor,
-                                            );
-                                            if crate::core::animation::transition::take_frame_request() {
-                                                window.request_frame("popup transition");
-                                            }
-
-                                            // Update cursor icon on parent window based on popup interaction
-                                            if let user_interface::State::Updated {
-                                                mouse_interaction,
-                                                ..
-                                            } = popup_state
-                                            {
-                                                window.update_mouse(mouse_interaction);
-                                            }
-
-                                            // Cache the UI for next frame
-                                            let cache = popup_ui.into_cache();
-                                            let _ = ui_caches.insert(popup.iced_id, cache);
-
-                                            // Present the popup surface with transparent background
-                                            // so rounded corners and shadows render correctly
-                                            let presented = current_compositor.present(
-                                                renderer,
-                                                surface,
-                                                viewport,
-                                                crate::core::Color::TRANSPARENT,
-                                                || {
-                                                    if let Some(frames) = &popup.frame_answers {
-                                                        frames.pre_present_notify();
-                                                    }
-                                                },
-                                            );
-                                            // What was not presented is not shown either.
-                                            popup.outdated = presented.is_err();
-
-                                            if presented.is_ok() {
-                                                // Mapped now, so it can parent a popup.
-                                                popup.presented = true;
-                                            }
-                                        }
-                                    }
+                                    // They waited until it is mapped.
+                                    window.request_frame("popups");
                                 }
+                                first_present();
+                                #[cfg(target_os = "ios")]
+                                window.drew();
+                                frame_log::frame(
+                                    frame_start,
+                                    frame_events,
+                                    frame_drawn,
+                                    // The log tells of the window alone.
+                                    frame_start.elapsed().saturating_sub(in_popups),
+                                );
 
                                 // The frame is on screen, with its popups: a
                                 // watch on the door looks whether it moved.
@@ -3252,7 +3311,10 @@ async fn run_instance<P>(
                                         .iter_mut()
                                         .find(|(wid, _)| *wid == popup.root_window)
                                     {
-                                        popup::request_redraw(root, &popup_state);
+                                        popup::request_redraw(
+                                            root,
+                                            popup::wanted_frame(&popup_state),
+                                        );
                                         root.request_frame("popup");
                                     }
                                 }
@@ -4709,6 +4771,15 @@ fn run_action<'a, P, C>(
             for (_id, window) in window_manager.iter_mut() {
                 window.renderer.tick();
             }
+            #[cfg(all(
+                unix,
+                not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+            ))]
+            for (_id, popup) in popup_manager.iter_mut() {
+                if let Some(renderer) = &mut popup.renderer {
+                    renderer.tick();
+                }
+            }
         }
         Action::Reload => {
             for (id, window) in window_manager.iter_mut() {
@@ -5462,7 +5533,7 @@ mod tests {
     ))]
     #[test]
     fn a_popup_is_told_when_the_pointer_enters_it() {
-        use crate::core::mouse::{Button, Event as Mouse};
+        use crate::core::mouse::{Button, Event as Mouse, ScrollDelta};
         use crate::core::widget::operation::focusable::{is_pointer_held, note_event};
 
         let send = |kind: PopupPointerEventKind| {
@@ -5494,6 +5565,28 @@ mod tests {
             send(PopupPointerEventKind::Motion { x: 4.0, y: 8.0 }),
             [Mouse::CursorMoved { position }]
         );
+
+        let wheel = |delta| {
+            send(PopupPointerEventKind::Wheel(
+                winit::event::WindowEvent::MouseWheel {
+                    device_id: winit::event::DeviceId::dummy(),
+                    delta,
+                    phase: winit::event::TouchPhase::Moved,
+                },
+            ))
+        };
+        for (told, delta) in [
+            (
+                winit::event::MouseScrollDelta::LineDelta(0.0, -1.0),
+                ScrollDelta::Lines { x: 0.0, y: -1.0 },
+            ),
+            (
+                winit::event::MouseScrollDelta::PixelDelta((0.0, -4.0).into()),
+                ScrollDelta::Pixels { x: 0.0, y: -4.0 },
+            ),
+        ] {
+            assert_eq!(wheel(told), [Mouse::WheelScrolled { delta }]);
+        }
     }
 
     #[cfg(all(
