@@ -49,14 +49,16 @@ impl Pointer {
     }
 
     pub fn update(&mut self, event: &Event) {
-        use mouse::Event::{ButtonPressed, ButtonReleased, CursorLeft, CursorMoved};
+        use mouse::Event::{ButtonPressed, ButtonReleased, CursorLeft, CursorMoved, WheelScrolled};
         use touch::Event::{FingerLifted, FingerLost, FingerMoved, FingerPressed};
 
         match event {
             Event::Mouse(CursorMoved { position }) => *self = Self::mouse(*position),
             Event::Mouse(CursorLeft) => self.mouse = None,
             // A mouse at rest is used where it was.
-            Event::Mouse(ButtonPressed(_) | ButtonReleased(_)) if self.mouse.is_some() => {
+            Event::Mouse(ButtonPressed(_) | ButtonReleased(_) | WheelScrolled { .. })
+                if self.mouse.is_some() =>
+            {
                 self.finger = None;
             }
             Event::Touch(
@@ -721,6 +723,8 @@ mod tests {
         let moved = Event::Mouse(mouse::Event::CursorMoved { position: at_mouse });
         let left = Event::Mouse(mouse::Event::CursorLeft);
         let clicked = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let delta = mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 };
+        let turned = Event::Mouse(mouse::Event::WheelScrolled { delta });
         let id = touch::Finger(0);
         let tapped =
             |event: fn(touch::Finger, Point) -> touch::Event| Event::Touch(event(id, at_finger));
@@ -735,13 +739,11 @@ mod tests {
         assert_eq!(after(&down), mouse::Cursor::Levitating(at_finger));
         assert_eq!(after(&up), mouse::Cursor::Levitating(at_finger));
         assert_eq!(after(&moved), mouse::Cursor::Available(at_mouse));
-        assert_eq!(after(&up), mouse::Cursor::Levitating(at_finger));
-        let clicked = after(&clicked);
-        assert_eq!(
-            clicked,
-            mouse::Cursor::Available(at_mouse),
-            "a mouse at rest"
-        );
+        for used in [clicked, turned] {
+            assert_eq!(after(&up), mouse::Cursor::Levitating(at_finger));
+            let at_rest = mouse::Cursor::Available(at_mouse);
+            assert_eq!(after(&used), at_rest, "{used:?}");
+        }
         assert_eq!(after(&left), mouse::Cursor::Unavailable);
     }
 
