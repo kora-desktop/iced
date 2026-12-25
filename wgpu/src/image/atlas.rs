@@ -107,6 +107,12 @@ impl Atlas {
         }
     }
 
+    /// The bytes of its texture, all layers of it.
+    #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
+    pub fn bytes(&self) -> u64 {
+        u64::from(self.size.width) * u64::from(self.size.height) * 4 * self.layers.len() as u64
+    }
+
     pub fn bind_group(&self) -> &Arc<wgpu::BindGroup> {
         &self.texture_bind_group
     }
