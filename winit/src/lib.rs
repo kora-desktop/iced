@@ -2466,7 +2466,10 @@ async fn run_instance<P>(
                                         &mut messages,
                                     );
 
-                                    popup::request_redraw(window, &popup_state);
+                                    popup::request_redraw(
+                                        window,
+                                        popup::wanted_frame(&popup_state),
+                                    );
 
                                     // Draw the popup
                                     popup.frames.begin(window.state.theme());
@@ -2497,6 +2500,7 @@ async fn run_instance<P>(
 
                                     // Present the popup surface with transparent background
                                     // so rounded corners and shadows render correctly
+                                    let mut is_announced = false;
                                     let presented = current_compositor.present(
                                         renderer,
                                         surface,
@@ -2505,16 +2509,16 @@ async fn run_instance<P>(
                                         || {
                                             if let Some(frames) = &popup.frame_answers {
                                                 frames.pre_present_notify();
+                                                is_announced = true;
                                             }
                                         },
                                     );
-                                    // What was not presented is not shown either.
-                                    popup.outdated = presented.is_err();
-
-                                    if presented.is_ok() {
-                                        // Mapped now, so it can parent a popup.
-                                        popup.presented = true;
-                                    }
+                                    let again = popup.follow_up(
+                                        presented,
+                                        is_announced,
+                                        current_compositor,
+                                    );
+                                    popup::request_redraw(window, again);
                                 }
                             }
                         }
@@ -3303,7 +3307,10 @@ async fn run_instance<P>(
                                         .iter_mut()
                                         .find(|(wid, _)| *wid == popup.root_window)
                                     {
-                                        popup::request_redraw(root, &popup_state);
+                                        popup::request_redraw(
+                                            root,
+                                            popup::wanted_frame(&popup_state),
+                                        );
                                         root.request_frame("popup");
                                     }
                                 }
