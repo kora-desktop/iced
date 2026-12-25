@@ -316,6 +316,7 @@ mod stub {
 
 // The pipelines built on first use, by the names a launch records.
 pub const QUAD_FULL: &str = "quad full";
+pub const QUAD_SHADOW: &str = "quad shadow";
 pub const QUAD_GRADIENT: &str = "quad gradient";
 pub const QUAD_GRADIENT_CSS: &str = "quad gradient css";
 pub const TRIANGLE_GRADIENT: &str = "triangle gradient";
@@ -329,11 +330,12 @@ pub const GLASS: &str = "glass";
 
 /// Every pipeline built on first use, the likeliest to be drawn first, then the cheapest.
 #[cfg(not(target_arch = "wasm32"))]
-pub const LAZY: [&str; 7] = [
+pub const LAZY: [&str; 8] = [
     CACHED_DRAW,
     BLUR,
     QUAD_GRADIENT,
     QUAD_FULL,
+    QUAD_SHADOW,
     TRIANGLE_GRADIENT,
     CACHED_SCALE,
     GRADIENT_FADE,

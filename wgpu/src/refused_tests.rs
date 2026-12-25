@@ -57,35 +57,53 @@ fn pixel(pixels: &[u8], x: u32, y: u32) -> [u8; 3] {
     [pixels[i], pixels[i + 1], pixels[i + 2]]
 }
 
+/// A card with a red shadow, which is kept outside a rounded clip only.
+fn shadowed(renderer: &mut Renderer, clipped: bool) {
+    let shadow = Shadow {
+        color: Color::from_rgb(1.0, 0.0, 0.0),
+        offset: Vector::new(0.0, 0.0),
+        blur_radius: 4.0,
+        ..Shadow::default()
+    };
+    if clipped {
+        renderer.with_layer_rounded(screen(), 0.0.into(), |renderer| {
+            quad(renderer, CARD, Color::WHITE, shadow);
+        });
+    } else {
+        quad(renderer, CARD, Color::WHITE, shadow);
+    }
+}
+
 /// A quad whose shadow needs the full quad pipeline draws with the plain one, without it.
 #[test]
 #[ignore = "draws on a GPU"]
 fn a_quad_draws_without_its_shadow_when_the_full_pipeline_is_refused() {
-    let card = Rectangle::new([10.0, 5.0].into(), Size::new(20.0, 10.0));
-    let shadowed = |renderer: &mut Renderer| {
-        quad(
-            renderer,
-            card,
-            Color::WHITE,
-            Shadow {
-                color: Color::from_rgb(1.0, 0.0, 0.0),
-                offset: Vector::new(0.0, 0.0),
-                blur_radius: 4.0,
-                ..Shadow::default()
-            },
-        );
-    };
-
-    let (refused, errors) = draw(Some("quad full pipeline"), shadowed);
+    let (refused, errors) = draw(Some("quad full pipeline"), |r| shadowed(r, true));
     let (plain, _) = draw(None, |renderer| {
-        quad(renderer, card, Color::WHITE, Shadow::default());
+        quad(renderer, CARD, Color::WHITE, Shadow::default());
     });
-    let (drawn, _) = draw(None, shadowed);
+    let (drawn, _) = draw(None, |r| shadowed(r, true));
 
     assert_eq!(errors, 0);
     assert_eq!(refused, plain);
     // Drawn with its pipeline, the shadow reddens the edge around the card.
     assert_ne!(pixel(&drawn, 8, 10), pixel(&plain, 8, 10));
+}
+
+/// A shadow that cannot be kept is blurred in every pixel, and one that can needs no more than
+/// the pipeline of kept ones.
+#[test]
+#[ignore = "draws on a GPU"]
+fn a_shadow_draws_when_either_of_its_pipelines_is_refused() {
+    let (refused, errors) = draw(Some("quad shadow pipeline"), |r| shadowed(r, false));
+    let (blurred, _) = draw(None, |r| shadowed(r, true));
+    assert_eq!(errors, 0);
+    assert_eq!(refused, blurred);
+
+    let (refused, errors) = draw(Some("quad full pipeline"), |r| shadowed(r, false));
+    let (kept, _) = draw(None, |r| shadowed(r, false));
+    assert_eq!(errors, 0);
+    assert_eq!(refused, kept);
 }
 
 /// A gradient mesh is left out, and what is drawn beside it still draws.

@@ -273,6 +273,9 @@ impl Engine {
             pipeline_cache::QUAD_FULL => {
                 let _ = self.quad_pipeline.full();
             }
+            pipeline_cache::QUAD_SHADOW => {
+                let _ = self.quad_pipeline.shadow();
+            }
             pipeline_cache::QUAD_GRADIENT => {
                 let _ = self.quad_pipeline.gradient();
             }
