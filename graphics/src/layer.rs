@@ -246,6 +246,20 @@ impl<T: Layer> Stack<T> {
         }
     }
 
+    /// The bounds of a picture that covers whole pixels at the given scale factor, moved to
+    /// start on one, as a browser places it in a box that is not turned: a clip along its edge
+    /// lands there too. Another keeps its bounds, or it would change its size as it moves.
+    pub fn picture_on_whole_pixels(&self, bounds: Rectangle, scale_factor: f32) -> Rectangle {
+        let scale = self.transformation().scale_factor() * scale_factor;
+        let is_whole = |side: f32| (side * scale - (side * scale).round()).abs() < 0.01;
+        if !is_whole(bounds.width) || !is_whole(bounds.height) {
+            return bounds;
+        }
+        let corner = Rectangle::new(bounds.position(), Size::ZERO);
+        let corner = self.on_whole_pixels(corner, scale_factor);
+        Rectangle::new(corner.position(), bounds.size())
+    }
+
     /// Pops the current clipping region from the [`Stack`] and restores the previous one.
     ///
     /// The current layer will be recorded for drawing.
