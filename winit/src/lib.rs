@@ -560,6 +560,18 @@ where
                                 kind: PopupPointerEventKind::Button { button, pressed },
                             });
                         }
+                        winit::platform::wayland::PopupEvent::PointerWheel { id, delta, phase } => {
+                            let _ = self.sender.unbounded_send(Event::PopupPointerEvent {
+                                winit_popup_id: id.0,
+                                kind: PopupPointerEventKind::Wheel(
+                                    winit::event::WindowEvent::MouseWheel {
+                                        device_id: winit::event::DeviceId::dummy(),
+                                        delta,
+                                        phase,
+                                    },
+                                ),
+                            });
+                        }
                         winit::platform::wayland::PopupEvent::Touch {
                             id,
                             finger,
@@ -954,10 +966,21 @@ where
 ))]
 #[derive(Debug)]
 enum PopupPointerEventKind {
-    Enter { x: f64, y: f64 },
+    Enter {
+        x: f64,
+        y: f64,
+    },
     Leave,
-    Motion { x: f64, y: f64 },
-    Button { button: u32, pressed: bool },
+    Motion {
+        x: f64,
+        y: f64,
+    },
+    Button {
+        button: u32,
+        pressed: bool,
+    },
+    /// The `MouseWheel` a window would get, in logical pixels.
+    Wheel(winit::event::WindowEvent),
     Touch(winit::event::Touch),
 }
 
@@ -973,10 +996,10 @@ impl PopupPointerEventKind {
 
         let entered = matches!(self, Self::Enter { .. }).then_some(Mouse(Event::CursorEntered));
         let event = match *self {
-            Self::Enter { x, y } | Self::Motion { x, y } => Mouse(Event::CursorMoved {
+            Self::Enter { x, y } | Self::Motion { x, y } => Some(Mouse(Event::CursorMoved {
                 position: core::Point::new(x as f32, y as f32),
-            }),
-            Self::Leave => Mouse(Event::CursorLeft),
+            })),
+            Self::Leave => Some(Mouse(Event::CursorLeft)),
             Self::Button { button, pressed } => {
                 // Convert Linux evdev button codes to iced mouse button
                 let button = match button {
@@ -987,17 +1010,21 @@ impl PopupPointerEventKind {
                     0x114 | 0x115 => Button::Forward,
                     other => Button::Other(other as u16),
                 };
-                Mouse(if pressed {
+                Some(Mouse(if pressed {
                     Event::ButtonPressed(button)
                 } else {
                     Event::ButtonReleased(button)
-                })
+                }))
+            }
+            Self::Wheel(ref wheel) => {
+                let modifiers = winit::keyboard::ModifiersState::empty();
+                conversion::window_event(wheel.clone(), 1.0, modifiers)
             }
             // Its place is in logical pixels already.
-            Self::Touch(touch) => core::Event::Touch(conversion::touch_event(touch, 1.0)),
+            Self::Touch(touch) => Some(core::Event::Touch(conversion::touch_event(touch, 1.0))),
         };
 
-        entered.into_iter().chain([event])
+        entered.into_iter().chain(event)
     }
 }
 
@@ -1681,10 +1708,19 @@ async fn run_instance<P>(
                     let iced_id = popup.iced_id;
                     let root_window = popup.root_window;
 
+                    let mut with_scroll = match &kind {
+                        PopupPointerEventKind::Wheel(wheel) => {
+                            Some(scroll_tracker.around(iced_id, wheel))
+                        }
+                        _ => None,
+                    };
                     let pointer = popup_pointers.entry(iced_id).or_default();
                     for event in kind.events() {
                         pointer.update(&event);
-                        events.push((iced_id, event));
+                        match with_scroll.take() {
+                            Some(with_scroll) => events.extend(with_scroll(Some(event))),
+                            None => events.push((iced_id, event)),
+                        }
                     }
 
                     // Request redraw on the root window to trigger popup rendering
@@ -5462,7 +5498,7 @@ mod tests {
     ))]
     #[test]
     fn a_popup_is_told_when_the_pointer_enters_it() {
-        use crate::core::mouse::{Button, Event as Mouse};
+        use crate::core::mouse::{Button, Event as Mouse, ScrollDelta};
         use crate::core::widget::operation::focusable::{is_pointer_held, note_event};
 
         let send = |kind: PopupPointerEventKind| {
@@ -5494,6 +5530,28 @@ mod tests {
             send(PopupPointerEventKind::Motion { x: 4.0, y: 8.0 }),
             [Mouse::CursorMoved { position }]
         );
+
+        let wheel = |delta| {
+            send(PopupPointerEventKind::Wheel(
+                winit::event::WindowEvent::MouseWheel {
+                    device_id: winit::event::DeviceId::dummy(),
+                    delta,
+                    phase: winit::event::TouchPhase::Moved,
+                },
+            ))
+        };
+        for (told, delta) in [
+            (
+                winit::event::MouseScrollDelta::LineDelta(0.0, -1.0),
+                ScrollDelta::Lines { x: 0.0, y: -1.0 },
+            ),
+            (
+                winit::event::MouseScrollDelta::PixelDelta((0.0, -4.0).into()),
+                ScrollDelta::Pixels { x: 0.0, y: -4.0 },
+            ),
+        ] {
+            assert_eq!(wheel(told), [Mouse::WheelScrolled { delta }]);
+        }
     }
 
     #[cfg(all(
