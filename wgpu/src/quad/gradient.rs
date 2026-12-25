@@ -29,6 +29,17 @@ impl Gradient {
         }
     }
 
+    /// Whether it is no more than a gradient along one side of a plain box.
+    pub fn is_fade(&self) -> bool {
+        let quad = &self.quad;
+
+        self.gradient.is_straight()
+            && quad.border_only == 0
+            && quad.border_radius.iter().all(|radius| *radius <= 0.0)
+            && quad.border_widths.iter().all(|width| *width <= 0.0)
+            && quad.shadow_color.components()[3] <= 0.0
+    }
+
     /// Whether it covers each pixel it draws on whole, and hides what is below.
     #[cfg(feature = "css")]
     pub fn fills_whole_pixels(&self, scale_factor: f32) -> bool {
@@ -185,9 +196,44 @@ impl Instances {
 #[derive(Debug, Clone)]
 pub struct Pipeline {
     pipeline: wgpu::RenderPipeline,
+    /// Draws the ones that are no more than a fade.
+    #[cfg(not(target_arch = "wasm32"))]
+    fade: Option<wgpu::RenderPipeline>,
 }
 
 impl Pipeline {
+    /// The pipeline of plain gradients, with the one for fades beside it. The web has none: its
+    /// gradients keep four stops.
+    pub fn plain(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        constants_layout: &wgpu::BindGroupLayout,
+    ) -> Self {
+        let plain = || {
+            Self::new(
+                device,
+                format,
+                constants_layout,
+                crate::shader::QUAD_GRADIENT,
+            )
+        };
+
+        #[cfg(target_arch = "wasm32")]
+        return plain();
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (plain, fade) = crate::engine::both(plain, || {
+                quad::fade::build(device, format, constants_layout)
+            });
+
+            Self {
+                fade: Some(fade),
+                ..plain
+            }
+        }
+    }
+
     pub fn new(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
@@ -436,7 +482,11 @@ impl Pipeline {
             },
         );
 
-        Self { pipeline }
+        Self {
+            pipeline,
+            #[cfg(not(target_arch = "wasm32"))]
+            fade: None,
+        }
     }
 
     pub fn render<'a>(
@@ -455,6 +505,30 @@ impl Pipeline {
         crate::profile::draw_call();
 
         render_pass.draw(0..6, range.start as u32..range.end as u32);
+    }
+
+    /// Draws gradients that are each a [fade](Gradient::is_fade), in a layer nothing clips.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn render_fades<'a>(
+        &'a self,
+        render_pass: &mut wgpu::RenderPass<'a>,
+        (constants, offset): (&'a wgpu::BindGroup, u32),
+        instances: &'a Instances,
+        range: Range<usize>,
+    ) {
+        let Some(fade) = &self.fade else {
+            return self.render(render_pass, (constants, offset), instances, range);
+        };
+        render_pass.set_pipeline(fade);
+        render_pass.set_bind_group(0, constants, &[offset]);
+        render_pass.set_vertex_buffer(0, instances.buffer.slice(..));
+
+        crate::profile::draw_call();
+
+        render_pass.draw(
+            0..quad::fade::VERTICES,
+            range.start as u32..range.end as u32,
+        );
     }
 }
 

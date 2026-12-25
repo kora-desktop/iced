@@ -86,6 +86,8 @@ mod capture_tests;
 #[cfg(test)]
 mod damage_tests;
 #[cfg(test)]
+mod fade_tests;
+#[cfg(test)]
 mod glass_tests;
 #[cfg(test)]
 mod ground_tests;
