@@ -26,8 +26,9 @@ enum Message {
     Acted,
 }
 
-const LEFT: Point = Point::new(50.0, 10.0);
-const RIGHT: Point = Point::new(110.0, 10.0);
+// High up: a text editor is 10 px high with the renderer that draws nothing.
+const LEFT: Point = Point::new(50.0, 4.0);
+const RIGHT: Point = Point::new(110.0, 4.0);
 
 fn list() -> View {
     pick_list(None::<&str>, ["one", "two"], ToString::to_string)
