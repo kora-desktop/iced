@@ -732,7 +732,7 @@ where
                     // bounds or on the drop-down, either way we close the overlay.
                     self.close(state, shell);
                     shell.capture_event();
-                } else if cursor.is_over(layout.bounds()) {
+                } else if cursor.is_over(layout.bounds()) && !shell.is_event_captured() {
                     self.open(state, shell);
                     shell.capture_event();
                 }
