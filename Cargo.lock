@@ -2982,6 +2982,7 @@ dependencies = [
  "iced_debug",
  "iced_graphics",
  "iced_widget",
+ "image",
  "log",
  "lyon",
  "naga",

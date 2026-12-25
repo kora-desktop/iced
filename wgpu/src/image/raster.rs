@@ -62,10 +62,16 @@ pub struct Cache {
     map: FxHashMap<image::Id, Memory>,
     hits: FxHashSet<image::Id>,
     idle: Idle<image::Id>,
-    /// The images with a texture of their own.
+    /// The large images, each with a texture of its own.
     large: Timed<image::Id>,
+    /// The own sizes of images that went: a layout still has room for them, though they are
+    /// decoded again only once they are drawn.
+    gone: FxHashMap<image::Id, Size<u32>>,
     should_trim: bool,
 }
+
+/// How many sizes of images that went are kept.
+const MOST_GONE: usize = 4096;
 
 impl Cache {
     pub fn get_mut(&mut self, handle: &image::Handle) -> Option<&mut Memory> {
@@ -79,19 +85,34 @@ impl Cache {
         let _ = self.hits.insert(handle.id());
 
         self.should_trim = true;
-
-        if let Memory::Device {
-            bind_group: Some(_),
-            size,
-            levels,
-            ..
-        } = &memory
-        {
-            let bytes = (u64::from(size.width) * u64::from(size.height) * 4) >> (2 * levels);
-            self.large.landed(handle.id(), bytes, Instant::now());
-        }
+        let _ = self.gone.remove(&handle.id());
 
         self.map.insert(handle.id(), memory)
+    }
+
+    /// Records that the image is a large one, with a texture of `bytes`.
+    pub fn landed(&mut self, id: image::Id, bytes: u64) {
+        self.large.landed(id, bytes, Instant::now());
+    }
+
+    /// The own size of the image, if it is known. Measuring a large one does not keep it: it is
+    /// laid out where nobody sees it too.
+    pub fn measure(&mut self, id: image::Id) -> Option<Size<u32>> {
+        if let Some(memory) = self.map.get(&id) {
+            let _ = self.hits.insert(id);
+
+            return Some(memory.dimensions());
+        }
+
+        self.gone.get(&id).copied()
+    }
+
+    fn went(&mut self, id: image::Id, size: Size<u32>) {
+        if self.gone.len() >= MOST_GONE {
+            self.gone.clear();
+        }
+
+        let _ = self.gone.insert(id, size);
     }
 
     pub fn peek(&self, id: image::Id) -> Option<&Memory> {
@@ -130,13 +151,16 @@ impl Cache {
             }
 
             self.large.dropped(&id, now);
+            self.idle.touch(&id);
 
             if let Some(Memory::Device {
                 bind_group: Some(bind_group),
+                size,
                 ..
             }) = self.map.remove(&id)
             {
                 log::debug!("Dropping large image: {id:?}");
+                self.went(id, size);
                 on_drop(bind_group);
             }
         }
@@ -144,21 +168,26 @@ impl Cache {
         self.large.next()
     }
 
-    /// The bytes of the images with a texture of their own.
+    /// How many images have a texture of their own.
     #[cfg(test)]
-    pub fn large_bytes(&self) -> u64 {
-        self.map
-            .values()
-            .filter_map(|memory| match memory {
+    pub fn textures(&self) -> usize {
+        let is_own = |memory: &&Memory| {
+            matches!(
+                memory,
                 Memory::Device {
                     bind_group: Some(_),
-                    size,
-                    levels,
                     ..
-                } => Some((u64::from(size.width) * u64::from(size.height) * 4) >> (2 * levels)),
-                _ => None,
-            })
-            .sum()
+                }
+            )
+        };
+
+        self.map.values().filter(is_own).count()
+    }
+
+    /// How many images count the passes they are not used in.
+    #[cfg(test)]
+    pub fn counted(&self) -> usize {
+        self.idle.len()
     }
 
     /// Ends a frame: the large images it did not draw are idle from now on.
@@ -179,6 +208,7 @@ impl Cache {
         let hits = &self.hits;
         let idle = &mut self.idle;
         let large = &mut self.large;
+        let mut went = Vec::new();
         let now = Instant::now();
 
         self.map.retain(|id, memory| {
@@ -196,6 +226,9 @@ impl Cache {
             if !retain {
                 log::debug!("Dropping image allocation: {id:?}");
                 large.dropped(id, now);
+                if !matches!(memory, Memory::Error(_)) {
+                    went.push((*id, memory.dimensions()));
+                }
 
                 if let Memory::Device {
                     entry, bind_group, ..
@@ -212,6 +245,9 @@ impl Cache {
             retain
         });
 
+        for (id, size) in went {
+            self.went(id, size);
+        }
         self.hits.clear();
         self.should_trim = false;
     }

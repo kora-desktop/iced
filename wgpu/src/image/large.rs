@@ -12,13 +12,20 @@ pub const LINGER: Duration = Duration::from_secs(2);
 /// The longest one is kept that keeps coming back.
 const LONGEST: Duration = Duration::from_secs(60);
 
-/// The bytes that idle large images may hold together.
+/// The bytes of the textures that idle large images may hold together.
 const MOST_IDLE: u64 = 256 << 20;
+
+/// How much later than the first of them is due the idle images are looked at,
+/// so that those of a film go in a few steps rather than one by one.
+pub const TOGETHER: Duration = Duration::from_millis(250);
 
 /// The large images of a cache, which go once they were idle for a while.
 ///
 /// One that comes back soon after it went, as in a slideshow, is kept longer
-/// the next time, so that it is not uploaded again each time around.
+/// the next time, so that it is not uploaded again each time around. That
+/// holds while a round is shorter than [`LONGEST`] and its images are smaller
+/// than [`MOST_IDLE`] together: a program that loops through more allocates
+/// the next image before it shows it.
 #[derive(Debug)]
 pub struct Timed<K> {
     images: FxHashMap<K, Large>,
@@ -34,9 +41,9 @@ struct Large {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
-    /// Used in this frame, or landed during it.
+    /// Used in this frame.
     Used(u64),
-    /// Not since then.
+    /// Not since then, or landed then.
     Idle(Instant),
     /// Dropped, and last used then.
     Gone(Instant),
@@ -52,15 +59,20 @@ impl<K> Default for Timed<K> {
 }
 
 impl<K: Hash + Eq + Copy> Timed<K> {
-    /// Records that `key` landed, `bytes` large.
+    /// Records that `key` landed in a texture of `bytes`. It is idle until a
+    /// frame uses it: what asked for it may be gone.
     pub fn landed(&mut self, key: K, bytes: u64, now: Instant) {
-        let linger = match self.images.get(&key) {
+        let (linger, state) = match self.images.get(&key) {
             Some(Large {
                 state: State::Gone(used),
                 ..
-            }) => (now.saturating_duration_since(*used) * 2).clamp(LINGER, LONGEST),
-            Some(large) => large.linger,
-            None => LINGER,
+            }) => (
+                (now.saturating_duration_since(*used) * 2).clamp(LINGER, LONGEST),
+                State::Idle(now),
+            ),
+            // A finer copy of it.
+            Some(large) => (large.linger, large.state),
+            None => (LINGER, State::Idle(now)),
         };
 
         let _ = self.images.insert(
@@ -68,7 +80,7 @@ impl<K: Hash + Eq + Copy> Timed<K> {
             Large {
                 bytes,
                 linger,
-                state: State::Used(self.frame),
+                state,
             },
         );
     }
@@ -108,7 +120,7 @@ impl<K: Hash + Eq + Copy> Timed<K> {
     }
 
     /// The images whose time is up, and the longest idle of the others where they take too much
-    /// together. The caller drops them.
+    /// together: never the last used, however large. The caller drops them.
     pub fn expired(&mut self, now: Instant) -> Vec<K> {
         self.images.retain(|_, large| match large.state {
             State::Gone(used) => now.saturating_duration_since(used) < LONGEST,
@@ -129,10 +141,12 @@ impl<K: Hash + Eq + Copy> Timed<K> {
         let mut held = 0;
 
         idle.into_iter()
-            .filter_map(|(used, key, bytes, linger)| {
+            .enumerate()
+            .filter_map(|(at, (used, key, bytes, linger))| {
                 held += bytes;
+                let is_too_much = at > 0 && held > MOST_IDLE;
 
-                (held > MOST_IDLE || now.saturating_duration_since(used) >= linger).then_some(key)
+                (is_too_much || now.saturating_duration_since(used) >= linger).then_some(key)
             })
             .collect()
     }
@@ -269,6 +283,32 @@ mod tests {
         assert_eq!(gone, first, "the oldest first");
         let held = (120 - gone.len()) as u64 * 32 * MB;
         assert!(held <= MOST_IDLE + 64 * MB, "{} MB", held / MB);
+    }
+
+    #[test]
+    fn an_image_that_nobody_shows_when_it_lands_goes_too() {
+        let start = Instant::now();
+        let mut images = Timed::default();
+        images.landed(1, 19 * MB, start);
+        assert!(frame(&mut images, start, &[]).is_empty());
+        assert_eq!(images.next(), Some(start + LINGER));
+        assert_eq!(drop_due(&mut images, start + LINGER), [1]);
+
+        // A finer copy of one on the screen does not end its use.
+        images.landed(2, 19 * MB, start);
+        assert!(frame(&mut images, start, &[2]).is_empty());
+        images.landed(2, 76 * MB, start + seconds(5.0));
+        assert_eq!(images.next(), None);
+    }
+
+    #[test]
+    fn one_image_over_the_budget_has_its_time() {
+        let start = Instant::now();
+        let mut images = Timed::default();
+        images.landed(1, 2 * MOST_IDLE, start);
+        assert!(frame(&mut images, start, &[1]).is_empty());
+        assert!(frame(&mut images, start, &[]).is_empty());
+        assert_eq!(drop_due(&mut images, start + LINGER), [1]);
     }
 
     #[test]

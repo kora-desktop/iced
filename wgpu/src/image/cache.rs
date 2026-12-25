@@ -176,6 +176,11 @@ impl Cache {
     pub fn measure_image(&mut self, handle: &core::image::Handle) -> Option<Size<u32>> {
         self.receive();
 
+        // One that went is only loaded again once it is drawn.
+        if let Some(size) = self.raster.cache.measure(handle.id()) {
+            return Some(size);
+        }
+
         let image = load_image(
             &mut self.raster.cache,
             &mut self.raster.pending,
@@ -367,18 +372,19 @@ impl Cache {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let is_set = |at| self.wake.is_some_and(|wake| wake > now && wake <= at);
+            // Images that went idle one after another go together.
+            let next = _next.map(|at| at + crate::image::large::TOGETHER);
 
-            if let Some(at) = _next.filter(|at| !is_set(*at)) {
+            if let Some(at) = next.filter(|at| !is_set(*at)) {
                 self.worker.wake(at);
                 self.wake = Some(at);
             }
         }
     }
 
-    /// The bytes of the images with a texture of their own.
     #[cfg(all(test, feature = "image"))]
-    pub fn large_bytes(&self) -> u64 {
-        self.raster.cache.large_bytes()
+    pub fn raster(&self) -> &crate::image::raster::Cache {
+        &self.raster.cache
     }
 
     /// What `image` is drawn with now, to tell whether it still is later; `None` while its
@@ -448,42 +454,46 @@ impl Cache {
                     bind_group,
                     size,
                     levels,
+                    large,
                 } => {
                     let callbacks = self.raster.pending.remove(&handle.id());
+                    let callbacks = callbacks.unwrap_or_default();
 
-                    let allocation = if let Some(callbacks) = callbacks {
+                    // A finer copy of an image already on the device takes
+                    // over the allocation the program holds.
+                    let held = match self.raster.cache.peek(handle.id()) {
+                        Some(Memory::Device {
+                            allocation: Some(allocation),
+                            ..
+                        }) => core::image::Allocation::upgrade(allocation),
+                        _ => None,
+                    };
+                    let allocation = held.or_else(|| {
                         #[allow(unsafe_code)]
-                        let allocation = unsafe { core::image::allocate(&handle, size) };
+                        (!callbacks.is_empty())
+                            .then(|| unsafe { core::image::allocate(&handle, size) })
+                    });
 
-                        let reference = allocation.downgrade();
-
+                    if let Some(allocation) = &allocation {
                         for callback in callbacks {
                             callback(Ok(allocation.clone()));
                         }
-
-                        Some(reference)
-                    } else {
-                        None
-                    };
-
-                    // A finer copy of an image already on the device takes
-                    // over its allocation, and frees it.
-                    let allocation =
-                        allocation.or_else(|| match self.raster.cache.get_mut(&handle) {
-                            Some(Memory::Device { allocation, .. }) => allocation.take(),
-                            _ => None,
-                        });
+                    }
 
                     let replaced = self.raster.cache.insert(
                         &handle,
                         Memory::Device {
                             entry,
                             bind_group: Some(bind_group),
-                            allocation,
+                            allocation: allocation.as_ref().map(core::image::Allocation::downgrade),
                             size,
                             levels,
                         },
                     );
+
+                    if let Some(bytes) = large {
+                        self.raster.cache.landed(handle.id(), bytes);
+                    }
 
                     if let Some(replaced) = replaced {
                         free(replaced, &mut self.atlas, &self.worker);
@@ -779,6 +789,9 @@ mod worker {
             bind_group: Arc<wgpu::BindGroup>,
             size: Size<u32>,
             levels: u32,
+            /// The bytes of its texture, if the image is large. An encoded one has a
+            /// texture of its own whatever its size.
+            large: Option<u64>,
         },
         Error {
             handle: image::Handle,
@@ -918,6 +931,8 @@ mod worker {
             self.belt.recall();
 
             let bind_group = atlas.bind_group().clone();
+            let is_large = rgba.len() >= crate::graphics::image::LARGE;
+            let large = is_large.then(|| atlas.bytes());
 
             self.queue.on_submitted_work_done(move || {
                 let _ = output.send(Work::Upload {
@@ -926,6 +941,7 @@ mod worker {
                     bind_group,
                     size,
                     levels,
+                    large,
                 });
 
                 callback(&shell);

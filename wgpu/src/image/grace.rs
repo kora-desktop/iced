@@ -29,7 +29,7 @@ pub const GRACE: u32 = 60;
 /// Entries in use are absent: the map only grows with what is going stale,
 /// and shrinks again as soon as an entry is drawn or dropped. It holds no
 /// key its cache does not, because every trim visits every cached entry and
-/// either touches or expires it.
+/// either touches or expires it, and one that goes by the clock is touched.
 #[derive(Debug)]
 pub struct Idle<K> {
     passes: FxHashMap<K, u32>,
@@ -47,6 +47,12 @@ impl<K: Hash + Eq + Copy> Idle<K> {
     /// Records that `key` was used, ending its idle streak.
     pub fn touch(&mut self, key: &K) {
         let _ = self.passes.remove(key);
+    }
+
+    /// How many entries are idle.
+    #[cfg(all(test, feature = "image"))]
+    pub fn len(&self) -> usize {
+        self.passes.len()
     }
 
     /// Counts one unused pass for `key`.
