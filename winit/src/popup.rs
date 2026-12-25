@@ -15,6 +15,7 @@ use std::ptr::NonNull;
 
 use winit::event::WindowEvent;
 use winit::keyboard::ModifiersState;
+use winit::platform::wayland::PopupFrames;
 use winit::raw_window_handle;
 
 /// Unique ID for a popup surface within iced.
@@ -203,6 +204,10 @@ where
     pub configured: bool,
     /// Whether a frame has been presented, which maps the popup.
     pub presented: bool,
+    /// Tells whether the compositor has shown the last frame, once the popup is configured.
+    pub frame_answers: Option<PopupFrames>,
+    /// Whether the last frame has another size than the popup, or failed.
+    pub outdated: bool,
     /// Where the compositor put the popup's surface, from its parent's
     /// surface origin, in logical pixels; `None` until configured.
     pub offset: Option<(i32, i32)>,
@@ -229,6 +234,15 @@ where
         refit(self.fit_within.is_some(), self.logical_size, content)
     }
 
+    /// Whether the popup can't be drawn before the compositor has shown its last frame.
+    ///
+    /// Presenting waits for that, and nothing shows a popup that is covered or was dismissed. Its
+    /// next frame is drawn once `Event::PopupShown` comes. One of a new size doesn't wait: the
+    /// compositor may have nothing to show until then.
+    pub fn must_wait(&self) -> bool {
+        !self.outdated && (self.frame_answers.as_ref()).is_some_and(PopupFrames::must_wait)
+    }
+
     /// Resize the surface the popup renders to, to `logical` pixels.
     pub fn resize(&mut self, logical: Size<u32>, compositor: &mut C) {
         let scale = self.scale_factor;
@@ -236,6 +250,7 @@ where
         let physical_h = (logical.height as f32 * scale).ceil() as u32;
 
         self.logical_size = logical;
+        self.outdated |= self.size != Size::new(physical_w, physical_h);
         self.size = Size::new(physical_w, physical_h);
         self.viewport = Some(Viewport::with_physical_size(
             Size::new(physical_w, physical_h),
@@ -468,6 +483,8 @@ where
                 renderer: None,
                 configured: false,
                 presented: false,
+                frame_answers: None,
+                outdated: false,
                 offset: None,
                 modifiers: ModifiersState::empty(),
             },
@@ -489,6 +506,7 @@ where
         height: u32,
         offset: (i32, i32),
         popup_surface: PopupSurface,
+        frame_answers: PopupFrames,
         compositor: &mut C,
     ) -> bool {
         if let Some(popup) = self.entries.get_mut(&id) {
@@ -499,6 +517,7 @@ where
             }
             popup.winit_popup_id = Some(winit_popup_id);
             popup.configured = true;
+            popup.frame_answers = Some(frame_answers);
             popup.logical_size = Size::new(width, height);
 
             // width/height from Wayland are in logical coordinates

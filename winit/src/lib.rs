@@ -509,6 +509,7 @@ where
                             // Get raw handles for the popup surface
                             if let Some((surface_ptr, display_ptr)) =
                                 event_loop.popup_raw_handles(id)
+                                && let Some(frames) = event_loop.popup_frames(id)
                             {
                                 let _ = self.sender.unbounded_send(Event::PopupConfigured {
                                     winit_popup_id: id.0,
@@ -517,11 +518,17 @@ where
                                     offset: (x, y),
                                     surface_ptr,
                                     display_ptr,
+                                    frames,
                                 });
                             }
                         }
                         winit::platform::wayland::PopupEvent::Done { id } => {
                             let _ = self.sender.unbounded_send(Event::PopupClosed {
+                                winit_popup_id: id.0,
+                            });
+                        }
+                        winit::platform::wayland::PopupEvent::Shown { id } => {
+                            let _ = self.sender.unbounded_send(Event::PopupShown {
                                 winit_popup_id: id.0,
                             });
                         }
@@ -995,6 +1002,7 @@ impl PopupPointerEventKind {
 }
 
 #[derive(Debug)]
+#[allow(clippy::enum_variant_names)]
 enum Event<Message: 'static> {
     WindowCreated {
         id: window::Id,
@@ -1031,6 +1039,15 @@ enum Event<Message: 'static> {
         offset: (i32, i32),
         surface_ptr: std::ptr::NonNull<std::ffi::c_void>,
         display_ptr: std::ptr::NonNull<std::ffi::c_void>,
+        frames: winit::platform::wayland::PopupFrames,
+    },
+    /// The compositor showed the last frame of a popup whose next one waited for that.
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+    ))]
+    PopupShown {
+        winit_popup_id: u64,
     },
     #[cfg(all(
         unix,
@@ -1587,6 +1604,7 @@ async fn run_instance<P>(
                 offset,
                 surface_ptr,
                 display_ptr,
+                frames,
             } => {
                 // Create PopupSurface wrapper for compositor
                 let popup_surface = popup::PopupSurface::new(surface_ptr, display_ptr);
@@ -1602,6 +1620,7 @@ async fn run_instance<P>(
                         height,
                         offset,
                         popup_surface,
+                        frames,
                         comp,
                     );
 
@@ -1621,6 +1640,17 @@ async fn run_instance<P>(
             ))]
             Event::PopupCreateFailed { iced_id } => {
                 popup_manager.creation_failed(iced_id);
+            }
+            #[cfg(all(
+                unix,
+                not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+            ))]
+            Event::PopupShown { winit_popup_id } => {
+                if let Some(popup) = popup_manager.get(popup::PopupId(winit_popup_id))
+                    && let Some(root) = window_manager.get_mut(popup.root_window)
+                {
+                    root.request_frame("popup shown");
+                }
             }
             #[cfg(all(
                 unix,
@@ -2352,7 +2382,10 @@ async fn run_instance<P>(
                                 {
                                     for (_popup_id, popup) in popup_manager.iter_mut() {
                                         // Only render popups whose tree hangs off this window
-                                        if popup.root_window != id || !popup.configured {
+                                        if popup.root_window != id
+                                            || !popup.configured
+                                            || popup.must_wait()
+                                        {
                                             continue;
                                         }
 
@@ -2455,16 +2488,21 @@ async fn run_instance<P>(
 
                                             // Present the popup surface with transparent background
                                             // so rounded corners and shadows render correctly
-                                            if current_compositor
-                                                .present(
-                                                    renderer,
-                                                    surface,
-                                                    viewport,
-                                                    crate::core::Color::TRANSPARENT,
-                                                    || {},
-                                                )
-                                                .is_ok()
-                                            {
+                                            let presented = current_compositor.present(
+                                                renderer,
+                                                surface,
+                                                viewport,
+                                                crate::core::Color::TRANSPARENT,
+                                                || {
+                                                    if let Some(frames) = &popup.frame_answers {
+                                                        frames.pre_present_notify();
+                                                    }
+                                                },
+                                            );
+                                            // What was not presented is not shown either.
+                                            popup.outdated = presented.is_err();
+
+                                            if presented.is_ok() {
                                                 // Mapped now, so it can parent a popup.
                                                 popup.presented = true;
                                             }
