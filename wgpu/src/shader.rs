@@ -53,6 +53,7 @@ mod tests {
             GROUP,
             IMAGE,
             QUAD_SOLID,
+            QUAD_SHADOW,
             QUAD_GRADIENT,
             QUAD_FADE,
             QUAD_PANEL,

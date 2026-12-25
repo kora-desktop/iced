@@ -2,10 +2,12 @@
 mod fade;
 mod gradient;
 mod panel;
+mod shadow;
 mod solid;
 
 use gradient::Gradient;
 use renderer::Panel;
+use shadow::{Shadow, Shadows, Shape};
 use solid::Solid;
 
 use crate::Buffer;
@@ -362,14 +364,35 @@ impl State {
             solid: solid::Instances::new(device),
             gradient: None,
             panel: css::Only::default(),
+            shadows: Shadows::default(),
         });
+        let unclipped =
+            warp.is_none() && clip.bounds == Clip::NONE.bounds && clip.radius == Clip::NONE.radius;
 
         let solid = shared.solid.len();
+        let mut kept = Vec::new();
         match warp {
             Some(warp) => shared.solid.extend(quads.solids.iter().map(|solid| Solid {
                 quad: warp.quad(solid.quad),
                 ..*solid
             })),
+            None if unclipped && quads.effects => {
+                let shadows = &mut shared.shadows;
+                shared
+                    .solid
+                    .extend(quads.solids.iter().enumerate().map(|(index, solid)| {
+                        let shadow = Shadow::of(solid, scale).filter(|shadow| {
+                            shadows.keeps(device, || pipeline.solid.kept(), shadow.shape)
+                        });
+                        match shadow {
+                            Some(shadow) => {
+                                kept.push((index, shadow.shape));
+                                shadow.place(solid)
+                            }
+                            None => *solid,
+                        }
+                    }));
+            }
             None => shared.solid.extend(quads.solids.iter().copied()),
         }
 
@@ -403,10 +426,9 @@ impl State {
                 .constants
                 .push(&Uniforms::new(transformation, scale, clip, warp)),
             scale,
-            unclipped: warp.is_none()
-                && clip.bounds == Clip::NONE.bounds
-                && clip.radius == Clip::NONE.radius,
+            unclipped,
             solid,
+            kept,
             gradient,
             panel,
         });
@@ -415,6 +437,7 @@ impl State {
     /// Sends what the layers prepared to the GPU, once for all of them.
     pub fn upload(
         &mut self,
+        pipeline: &Pipeline,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         belt: &mut wgpu::util::StagingBelt,
@@ -424,6 +447,9 @@ impl State {
         };
         shared.constants.upload(device, encoder, belt);
         shared.solid.upload(device, encoder, belt);
+        if let Some(shadow) = pipeline.solid.built_shadow() {
+            shared.shadows.draw(device, encoder, shadow);
+        }
         if let Some(gradient) = &mut shared.gradient {
             gradient.upload(device, encoder, belt);
         }
@@ -468,10 +494,29 @@ impl State {
                         let solids = &quads.solids[solid_offset..solid_offset + count];
                         let mut start = 0;
 
-                        // Quads with a shadow or a dash keep the full shader, in order.
-                        for piece in solids.chunk_by(|a, b| a.has_effects() == b.has_effects()) {
+                        // Quads with a shadow or a dash keep the full shader, in order, but for
+                        // the shadows that are kept.
+                        let mask = |index: usize| {
+                            let at = layer.kept.binary_search_by_key(&index, |kept| kept.0);
+                            shared.shadows.bind_group(&layer.kept[at.ok()?].1)
+                        };
+                        for piece in solids.chunk_by(|a, b| {
+                            !a.has_effects() && !b.has_effects()
+                                || layer.kept.is_empty() && a.has_effects() == b.has_effects()
+                        }) {
                             let offset = solid_offset + start;
-                            if piece[0].has_effects() {
+                            if let Some(mask) = mask(offset)
+                                && let Some(shadow) = pipeline.solid.built_shadow()
+                            {
+                                shadow.render(
+                                    render_pass,
+                                    constants,
+                                    mask,
+                                    &shared.solid,
+                                    layer.solid + offset,
+                                    &piece[0],
+                                );
+                            } else if piece[0].has_effects() {
                                 pipeline.solid.render(
                                     render_pass,
                                     constants,
@@ -568,6 +613,7 @@ impl State {
             let panel = shared.panel.get().and_then(Option::as_ref);
             shared.constants.buffer.size()
                 + shared.solid.bytes()
+                + shared.shadows.bytes()
                 + shared
                     .gradient
                     .as_ref()
@@ -576,11 +622,19 @@ impl State {
         })
     }
 
+    /// Frees the shadows it keeps.
+    pub fn release_memory(&mut self) {
+        if let Some(shared) = &mut self.shared {
+            shared.shadows = Shadows::default();
+        }
+    }
+
     pub fn trim(&mut self) {
         self.layers.clear();
         if let Some(shared) = &mut self.shared {
             shared.constants.bytes.clear();
             shared.solid.clear();
+            shared.shadows.trim();
             if let Some(gradient) = &mut shared.gradient {
                 gradient.clear();
             }
@@ -661,6 +715,10 @@ impl Pipeline {
             .as_ref()
     }
 
+    pub(crate) fn shadow(&self) -> Option<&shadow::Pipeline> {
+        self.solid.shadow()
+    }
+
     pub(crate) fn css_gradient(&self) -> Option<&gradient::Pipeline> {
         let pipeline = self.css_gradient.get()?;
         crate::pipeline_cache::used(crate::pipeline_cache::QUAD_GRADIENT_CSS);
@@ -710,6 +768,8 @@ struct Layer {
     /// Whether the layer has no rounded clip, so its quads can draw split.
     unclipped: bool,
     solid: usize,
+    /// Its solid quads whose shadow is kept, by their place among them.
+    kept: Vec<(usize, Shape)>,
     gradient: usize,
     panel: usize,
 }
@@ -801,6 +861,7 @@ struct Shared {
     solid: solid::Instances,
     gradient: Option<gradient::Instances>,
     panel: css::Only<Option<panel::Instances>>,
+    shadows: Shadows,
 }
 
 /// What a [`Batch`] draws, for folding a group's opacity into it.

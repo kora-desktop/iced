@@ -460,6 +460,8 @@ impl Renderer {
         self.group_pool = group::Pool::default();
         self.glass = glass::State::default();
         self.cached_draw_state.release();
+        self.quad.release_memory();
+        self.overlay_quad.release_memory();
         self.forget_frame();
         self.kept = None;
         self.backdrops = None;
@@ -1286,9 +1288,11 @@ impl Renderer {
         }
 
         let device = &self.engine.device;
-        self.quad.upload(device, encoder, &mut self.staging_belt);
+        let quads = &self.engine.quad_pipeline;
+        self.quad
+            .upload(quads, device, encoder, &mut self.staging_belt);
         self.overlay_quad
-            .upload(device, encoder, &mut self.staging_belt);
+            .upload(quads, device, encoder, &mut self.staging_belt);
         #[cfg(any(feature = "svg", feature = "image"))]
         self.image.upload(device, encoder, &mut self.staging_belt);
 
