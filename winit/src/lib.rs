@@ -553,6 +553,24 @@ where
                                 kind: PopupPointerEventKind::Button { button, pressed },
                             });
                         }
+                        winit::platform::wayland::PopupEvent::Touch {
+                            id,
+                            finger,
+                            phase,
+                            x,
+                            y,
+                        } => {
+                            let _ = self.sender.unbounded_send(Event::PopupPointerEvent {
+                                winit_popup_id: id.0,
+                                kind: PopupPointerEventKind::Touch(winit::event::Touch {
+                                    device_id: winit::event::DeviceId::dummy(),
+                                    phase,
+                                    location: winit::dpi::PhysicalPosition::new(x, y),
+                                    force: None,
+                                    id: finger,
+                                }),
+                            });
+                        }
                         winit::platform::wayland::PopupEvent::Window { id, event } => {
                             let _ = self.sender.unbounded_send(Event::PopupWindowEvent {
                                 winit_popup_id: id.0,
@@ -933,6 +951,7 @@ enum PopupPointerEventKind {
     Leave,
     Motion { x: f64, y: f64 },
     Button { button: u32, pressed: bool },
+    Touch(winit::event::Touch),
 }
 
 #[cfg(all(
@@ -941,15 +960,16 @@ enum PopupPointerEventKind {
 ))]
 impl PopupPointerEventKind {
     /// The events a window would get for it.
-    fn events(&self) -> impl Iterator<Item = core::mouse::Event> + use<> {
+    fn events(&self) -> impl Iterator<Item = core::Event> + use<> {
+        use core::Event::Mouse;
         use core::mouse::{Button, Event};
 
-        let entered = matches!(self, Self::Enter { .. }).then_some(Event::CursorEntered);
+        let entered = matches!(self, Self::Enter { .. }).then_some(Mouse(Event::CursorEntered));
         let event = match *self {
-            Self::Enter { x, y } | Self::Motion { x, y } => Event::CursorMoved {
+            Self::Enter { x, y } | Self::Motion { x, y } => Mouse(Event::CursorMoved {
                 position: core::Point::new(x as f32, y as f32),
-            },
-            Self::Leave => Event::CursorLeft,
+            }),
+            Self::Leave => Mouse(Event::CursorLeft),
             Self::Button { button, pressed } => {
                 // Convert Linux evdev button codes to iced mouse button
                 let button = match button {
@@ -960,12 +980,14 @@ impl PopupPointerEventKind {
                     0x114 | 0x115 => Button::Forward,
                     other => Button::Other(other as u16),
                 };
-                if pressed {
+                Mouse(if pressed {
                     Event::ButtonPressed(button)
                 } else {
                     Event::ButtonReleased(button)
-                }
+                })
             }
+            // Its place is in logical pixels already.
+            Self::Touch(touch) => core::Event::Touch(conversion::touch_event(touch, 1.0)),
         };
 
         entered.into_iter().chain([event])
@@ -1200,7 +1222,7 @@ async fn run_instance<P>(
         unix,
         not(any(target_os = "macos", target_os = "ios", target_os = "android"))
     ))]
-    let mut popup_cursor_position: FxHashMap<window::Id, core::Point> = FxHashMap::default();
+    let mut popup_pointers: FxHashMap<window::Id, popup::Pointer> = FxHashMap::default();
 
     let mut scroll_tracker = scroll::Tracker::default();
     let mut compositor = None;
@@ -1610,7 +1632,7 @@ async fn run_instance<P>(
                     let iced_id = removed.iced_id;
                     let _ = ui_caches.remove(&iced_id);
                     let _ = user_interfaces.remove(&iced_id);
-                    let _ = popup_cursor_position.remove(&iced_id);
+                    let _ = popup_pointers.remove(&iced_id);
                     events.push((iced_id, core::Event::Window(core::window::Event::Closed)));
                 }
                 // A watch on the door looks again: what it follows may have gone.
@@ -1629,18 +1651,10 @@ async fn run_instance<P>(
                     let iced_id = popup.iced_id;
                     let root_window = popup.root_window;
 
+                    let pointer = popup_pointers.entry(iced_id).or_default();
                     for event in kind.events() {
-                        match event {
-                            // Store cursor position for the popup
-                            core::mouse::Event::CursorMoved { position } => {
-                                let _ = popup_cursor_position.insert(iced_id, position);
-                            }
-                            core::mouse::Event::CursorLeft => {
-                                let _ = popup_cursor_position.remove(&iced_id);
-                            }
-                            _ => {}
-                        }
-                        events.push((iced_id, core::Event::Mouse(event)));
+                        pointer.update(&event);
+                        events.push((iced_id, event));
                     }
 
                     // Request redraw on the root window to trigger popup rendering
@@ -2216,7 +2230,9 @@ async fn run_instance<P>(
                             let popup_has_cursor = popup_manager
                                 .iter()
                                 .any(|(_, p)| p.root_window == id && p.configured)
-                                && popup_cursor_position.values().next().is_some();
+                                && popup_pointers
+                                    .values()
+                                    .any(|pointer| pointer.is_mouse_over());
 
                             #[cfg(not(all(
                                 unix,
@@ -2389,10 +2405,11 @@ async fn run_instance<P>(
                                             popup.viewport.as_ref(),
                                         ) {
                                             // Get cursor position for this popup
-                                            let popup_cursor = popup_cursor_position
+                                            let popup_cursor = popup_pointers
                                                 .get(&popup.iced_id)
-                                                .map(|pos| core::mouse::Cursor::Available(*pos))
-                                                .unwrap_or(core::mouse::Cursor::Unavailable);
+                                                .copied()
+                                                .unwrap_or_default()
+                                                .cursor();
 
                                             // Send RedrawRequested through update() so widgets
                                             // (like button) can update their visual status
@@ -2723,8 +2740,8 @@ async fn run_instance<P>(
                                 ));
                             }
 
-                            // If a mouse button is pressed on a window that has active popups,
-                            // dismiss those popups (click-outside-to-close behavior).
+                            // If a mouse button or a finger is pressed on a window that has active
+                            // popups, dismiss those popups (click-outside-to-close behavior).
                             #[cfg(all(
                                 unix,
                                 not(any(
@@ -2738,7 +2755,10 @@ async fn run_instance<P>(
                                 winit::event::WindowEvent::MouseInput {
                                     state: winit::event::ElementState::Pressed,
                                     ..
-                                }
+                                } | winit::event::WindowEvent::Touch(winit::event::Touch {
+                                    phase: winit::event::TouchPhase::Started,
+                                    ..
+                                })
                             ) {
                                 let child_popups = popup_manager.subtrees_leaf_first(
                                     popup_manager
@@ -2751,7 +2771,7 @@ async fn run_instance<P>(
                                         .map(|(pid, _)| *pid),
                                 );
                                 for (_, iced_id) in &child_popups {
-                                    let _ = popup_cursor_position.remove(iced_id);
+                                    let _ = popup_pointers.remove(iced_id);
                                 }
                                 destroy_popups(
                                     child_popups,
@@ -2808,7 +2828,7 @@ async fn run_instance<P>(
                             &mut window_manager,
                             &mut user_interfaces,
                             &mut popup_manager,
-                            &mut popup_cursor_position,
+                            &mut popup_pointers,
                             &mut ui_caches,
                             &mut events,
                             &messages,
@@ -3153,10 +3173,11 @@ async fn run_instance<P>(
                                     let mut popup_ui =
                                         UserInterface::build(popup_view, bounds, cache, renderer);
 
-                                    let popup_cursor = popup_cursor_position
+                                    let popup_cursor = popup_pointers
                                         .get(&iced_id)
-                                        .map(|pos| core::mouse::Cursor::Available(*pos))
-                                        .unwrap_or(core::mouse::Cursor::Unavailable);
+                                        .copied()
+                                        .unwrap_or_default()
+                                        .cursor();
 
                                     let (_ui_state, statuses) = popup_ui.update(
                                         &popup_events,
@@ -5411,7 +5432,11 @@ mod tests {
 
         let send = |kind: PopupPointerEventKind| {
             kind.events()
-                .inspect(|event| note_event(&crate::core::Event::Mouse(*event)))
+                .inspect(note_event)
+                .map(|event| match event {
+                    crate::core::Event::Mouse(event) => event,
+                    event => panic!("{event:?}"),
+                })
                 .collect::<Vec<_>>()
         };
         let position = crate::core::Point::new(4.0, 8.0);
@@ -5433,6 +5458,31 @@ mod tests {
         assert_eq!(
             send(PopupPointerEventKind::Motion { x: 4.0, y: 8.0 }),
             [Mouse::CursorMoved { position }]
+        );
+    }
+
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+    ))]
+    #[test]
+    fn a_popup_is_told_of_a_finger_on_it() {
+        use crate::core::touch::{Event as Touch, Finger};
+
+        let down = PopupPointerEventKind::Touch(winit::event::Touch {
+            device_id: winit::event::DeviceId::dummy(),
+            phase: winit::event::TouchPhase::Started,
+            location: winit::dpi::PhysicalPosition::new(4.0, 8.0),
+            force: None,
+            id: 3,
+        });
+        let (id, position) = (Finger(3), crate::core::Point::new(4.0, 8.0));
+        assert_eq!(
+            down.events().collect::<Vec<_>>(),
+            [crate::core::Event::Touch(Touch::FingerPressed {
+                id,
+                position
+            })]
         );
     }
 
