@@ -4771,6 +4771,15 @@ fn run_action<'a, P, C>(
             for (_id, window) in window_manager.iter_mut() {
                 window.renderer.tick();
             }
+            #[cfg(all(
+                unix,
+                not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+            ))]
+            for (_id, popup) in popup_manager.iter_mut() {
+                if let Some(renderer) = &mut popup.renderer {
+                    renderer.tick();
+                }
+            }
         }
         Action::Reload => {
             for (id, window) in window_manager.iter_mut() {
