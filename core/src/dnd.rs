@@ -68,7 +68,7 @@ pub enum Event {
         y: f64,
     },
 
-    /// The drag offer left our surface without a drop.
+    /// The drag offer left our surface, also right after a [`Drop`](Self::Drop).
     Leave,
 
     /// The user dropped the data on our surface.
@@ -80,11 +80,14 @@ pub enum Event {
 
     /// Data was received for a previously requested MIME type.
     ///
-    /// This is the response to [`Request::RequestData`].
+    /// This is the response to [`Request::RequestData`], one for each.
+    ///
+    /// It can come a while after the [`Drop`](Self::Drop), with [`Leave`](Self::Leave)
+    /// and pointer events in between, so remember where the drop landed.
     DataReceived {
         /// The MIME type of the received data.
         mime_type: String,
-        /// The raw bytes of the data.
+        /// The raw bytes of the data, empty when none came.
         data: Vec<u8>,
     },
 
@@ -104,7 +107,8 @@ pub enum SourceEvent {
     /// (same-app) drags this is handled automatically by the runtime.
     SendRequested,
 
-    /// The drag was cancelled (e.g. user pressed Escape).
+    /// The drag was cancelled (e.g. user pressed Escape), or could not start: with no button or
+    /// finger held on the window, say.
     Cancelled,
 
     /// The drop was performed by the destination.
