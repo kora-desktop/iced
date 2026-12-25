@@ -5,6 +5,8 @@ mod atlas;
 mod grace;
 
 #[cfg(feature = "image")]
+pub(crate) mod large;
+#[cfg(feature = "image")]
 mod raster;
 
 #[cfg(feature = "svg")]
@@ -693,10 +695,13 @@ fn add_instance(
         _tile: tile,
         _rotation: rotation,
         _opacity: opacity,
-        _position_in_atlas: [x as f32 / atlas_size as f32, y as f32 / atlas_size as f32],
+        _position_in_atlas: [
+            x as f32 / atlas_size.width as f32,
+            y as f32 / atlas_size.height as f32,
+        ],
         _size_in_atlas: [
-            width as f32 / atlas_size as f32,
-            height as f32 / atlas_size as f32,
+            width as f32 / atlas_size.width as f32,
+            height as f32 / atlas_size.height as f32,
         ],
         _layer: layer as u32,
     };
