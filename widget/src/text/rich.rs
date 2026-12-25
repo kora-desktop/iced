@@ -4,6 +4,8 @@ use crate::core::layout;
 use crate::core::mouse::{self, click};
 use crate::core::renderer;
 use crate::core::text::{ADVANCED_AUTO_SHAPING, Highlight, Hit, Paragraph, Span, Target};
+use crate::core::time::Instant;
+use crate::core::touch;
 use crate::core::widget::operation::accessible::{Accessible, Role};
 use crate::core::widget::operation::{self, Focusable, Operation};
 use crate::core::widget::text::{
@@ -14,6 +16,7 @@ use crate::core::{
     self, Color, Element, Event, Layout, Length, Pixels, Point, Rectangle, Shell, Size, Vector,
     Widget, clipboard,
 };
+use crate::tap::{LONG_PRESS, SLOP};
 
 /// The highlight under selected text when none is set.
 const DEFAULT_SELECTION_COLOR: Color = Color::from_rgba(0.3, 0.5, 0.9, 0.35);
@@ -270,7 +273,7 @@ where
     }
 
     /// Sets the message that will be produced when a link of the [`Rich`] text
-    /// is clicked.
+    /// is clicked, or tapped with a finger.
     ///
     /// If the spans of the [`Rich`] text contain no links, you may need to call
     /// this method with `on_link_click(never)` in order for the compiler to infer
@@ -338,6 +341,20 @@ where
     }
 }
 
+impl<Link, Message, Theme, Renderer> Rich<'_, Link, Message, Theme, Renderer>
+where
+    Link: Clone + 'static,
+    Theme: Catalog,
+    Renderer: core::text::Renderer,
+{
+    /// What a click on the link of the span at `index` produces.
+    fn click(&self, index: usize) -> Option<Message> {
+        let link = self.spans.as_ref().as_ref().get(index)?.link.clone()?;
+
+        Some(self.on_link_click.as_ref()?(link))
+    }
+}
+
 impl<'a, Link, Message, Theme, Renderer> Default for Rich<'a, Link, Message, Theme, Renderer>
 where
     Link: Clone + 'a,
@@ -378,9 +395,76 @@ impl Focusable for LinkFocus<'_> {
     }
 }
 
+/// The last finger heard of, anywhere in the window, and the link it may tap.
+#[derive(Debug, Clone, Copy)]
+struct Finger {
+    id: touch::Finger,
+    /// The link it came down on, until the touch turns out to be no tap.
+    link: Option<usize>,
+    /// Where it came down in the window, and when.
+    position: Point,
+    at: Instant,
+    heard: Instant,
+}
+
+impl Finger {
+    /// Follows the fingers with an `event` of one that is over `link`, and returns the link
+    /// that this event taps.
+    ///
+    /// A tap is the touch of one finger that stays in place and lifts before a long press.
+    fn follow(last: &mut Option<Self>, event: &touch::Event, link: Option<usize>) -> Option<usize> {
+        let now = Instant::now();
+        let heard = Self {
+            id: event.finger(),
+            link: None,
+            position: event.position(),
+            at: now,
+            heard: now,
+        };
+
+        if let touch::Event::FingerPressed { .. } = event {
+            // The lift of a finger that is silent for long may have gone to something else.
+            let is_alone =
+                last.is_none_or(|finger| finger.id == heard.id || now - finger.heard >= LONG_PRESS);
+
+            *last = Some(Self {
+                link: link.filter(|_| is_alone),
+                ..heard
+            });
+            return None;
+        }
+
+        let finger = last.get_or_insert(heard);
+
+        if finger.id != heard.id {
+            finger.link = None;
+            return None;
+        }
+
+        finger.heard = now;
+
+        if finger.position.distance(heard.position) > SLOP {
+            finger.link = None;
+        }
+
+        if let touch::Event::FingerMoved { .. } = event {
+            return None;
+        }
+
+        let finger = last.take()?;
+
+        finger.link.filter(|_| {
+            matches!(event, touch::Event::FingerLifted { .. })
+                && finger.link == link
+                && now - finger.at < LONG_PRESS
+        })
+    }
+}
+
 struct State<Link, P: Paragraph> {
     spans: Vec<Span<'static, Link, P::Font>>,
     span_pressed: Option<usize>,
+    finger: Option<Finger>,
     link_focused: Option<usize>,
     /// Whether the focused link is to be clicked on the next event.
     link_pressed: bool,
@@ -408,6 +492,7 @@ where
         tree::State::new(State::<Link, _> {
             spans: Vec::new(),
             span_pressed: None,
+            finger: None,
             link_focused: None,
             link_pressed: false,
             paragraph: Renderer::Paragraph::default(),
@@ -689,15 +774,9 @@ where
                 state.link_focused = None;
                 shell.request_redraw();
             } else if (state.link_pressed || (is_enter && !shell.is_event_captured()))
-                && let Some(on_link_click) = &self.on_link_click
-                && let Some(link) = self
-                    .spans
-                    .as_ref()
-                    .as_ref()
-                    .get(index)
-                    .and_then(|span| span.link.clone())
+                && let Some(message) = self.click(index)
             {
-                shell.publish(on_link_click(link));
+                shell.publish(message);
 
                 if is_enter {
                     shell.capture_event();
@@ -787,6 +866,17 @@ where
                     }
 
                     state.last_click = Some(click_obj);
+                }
+            }
+            Event::Touch(event) if self.on_link_click.is_some() => {
+                let link = self.hovered_link.filter(|_| !shell.is_event_captured());
+
+                // The press is not captured, so that a drag from a link scrolls what is around.
+                if let Some(index) = Finger::follow(&mut state.finger, event, link)
+                    && let Some(message) = self.click(index)
+                {
+                    shell.publish(message);
+                    shell.capture_event();
                 }
             }
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
@@ -933,15 +1023,9 @@ where
                 // Handle link release
                 if let Some(span) = state.span_pressed.take()
                     && Some(span) == self.hovered_link
-                    && let Some(on_link_clicked) = &self.on_link_click
-                    && let Some(link) = self
-                        .spans
-                        .as_ref()
-                        .as_ref()
-                        .get(span)
-                        .and_then(|span| span.link.clone())
+                    && let Some(message) = self.click(span)
                 {
-                    shell.publish(on_link_clicked(link));
+                    shell.publish(message);
                 }
 
                 // End selection drag - handle both local and global selection
