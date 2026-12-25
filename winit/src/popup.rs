@@ -7,6 +7,8 @@ use crate::core::{Event, Point, Size, mouse, theme, touch, window};
 use crate::graphics::{Compositor, Viewport};
 use crate::program::Program;
 use crate::runtime::platform_specific::wayland::popup as runtime_popup;
+use crate::runtime::user_interface;
+use crate::window::Window;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ptr::NonNull;
@@ -77,6 +79,26 @@ impl Pointer {
 
     pub fn is_mouse_over(self) -> bool {
         self.mouse.is_some()
+    }
+}
+
+/// Asks `window`, which draws a popup, for the frame the popup wants after it was `updated`. One
+/// that is due stays due.
+pub fn request_redraw<P, C>(window: &mut Window<P, C>, updated: &user_interface::State)
+where
+    P: Program,
+    C: Compositor<Renderer = P::Renderer>,
+    P::Theme: theme::Base,
+{
+    let due = window.redraw_at;
+    window.request_redraw(wanted_frame(updated), "popup");
+    window.redraw_at = due.into_iter().chain(window.redraw_at).min();
+}
+
+fn wanted_frame(updated: &user_interface::State) -> window::RedrawRequest {
+    match updated {
+        user_interface::State::Updated { redraw_request, .. } => *redraw_request,
+        user_interface::State::Outdated { .. } => window::RedrawRequest::Wait,
     }
 }
 
@@ -625,9 +647,13 @@ where
 mod tests {
     use super::{
         KeyboardOptIns, ParentError, Pointer, PopupId, PopupParent, refit, resolve_parent,
-        subtree_leaf_first, track_modifiers,
+        subtree_leaf_first, track_modifiers, wanted_frame,
     };
+    use crate::core::time::{Duration, Instant};
     use crate::core::{Event, Point, Size, mouse, touch, window};
+    use crate::runtime::UserInterface;
+    use crate::runtime::user_interface::Cache;
+    use iced_widget::{Space, mouse_area};
     use winit::event::WindowEvent;
     use winit::keyboard::ModifiersState;
 
@@ -636,6 +662,38 @@ mod tests {
     // (36px) shorter.
     const OPENED: Size<u32> = Size::new(280, 356);
     const SHRUNK: Size = Size::new(280.0, 320.0);
+
+    #[test]
+    fn a_finger_held_on_a_popup_is_due_a_frame_at_the_long_press() {
+        let row = mouse_area(Space::new().width(100).height(40)).on_right_press(());
+        let mut ui: UserInterface<'_, (), crate::core::Theme, ()> =
+            UserInterface::build(row, Size::new(100.0, 40.0), Cache::default(), &mut ());
+        let press = Event::Touch(touch::Event::FingerPressed {
+            id: touch::Finger(0),
+            position: Point::new(10.0, 10.0),
+        });
+        let mut pointer = Pointer::default();
+        pointer.update(&press);
+        let mut messages = Vec::new();
+        let mut frame_after = |event| {
+            let (updated, _) = ui.update(&[event], pointer.cursor(), &mut (), &mut messages);
+            wanted_frame(&updated)
+        };
+
+        let pressed = Instant::now();
+        let redrawn = || Event::Window(window::Event::RedrawRequested(Instant::now()));
+        for event in [press, redrawn()] {
+            let window::RedrawRequest::At(at) = frame_after(event) else {
+                panic!("a finger that stays sends nothing more")
+            };
+            let long_press = at.saturating_duration_since(pressed);
+            assert!(long_press >= Duration::from_millis(500), "{long_press:?}");
+            std::thread::sleep(at.saturating_duration_since(Instant::now()) / 2);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(frame_after(redrawn()), window::RedrawRequest::Wait);
+        assert_eq!(messages, [()]);
+    }
 
     #[test]
     fn the_mouse_hovers_on_a_popup_and_a_finger_does_not() {

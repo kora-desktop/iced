@@ -2424,8 +2424,7 @@ async fn run_instance<P>(
                                                 &mut messages,
                                             );
 
-                                            // Nothing reads this update's redraw request.
-                                            let _ = crate::core::frame_trace::take_caller();
+                                            popup::request_redraw(window, &popup_state);
 
                                             // Draw the popup
                                             popup.frames.begin(window.state.theme());
@@ -3179,15 +3178,12 @@ async fn run_instance<P>(
                                         .unwrap_or_default()
                                         .cursor();
 
-                                    let (_ui_state, statuses) = popup_ui.update(
+                                    let (popup_state, statuses) = popup_ui.update(
                                         &popup_events,
                                         popup_cursor,
                                         renderer,
                                         &mut messages,
                                     );
-
-                                    // Nothing reads this update's redraw request.
-                                    let _ = crate::core::frame_trace::take_caller();
 
                                     // A keyboard popup's keys and focus reach subscriptions
                                     // under its own ID, as a window's do; pointer input stays
@@ -3218,6 +3214,7 @@ async fn run_instance<P>(
                                         .iter_mut()
                                         .find(|(wid, _)| *wid == popup.root_window)
                                     {
+                                        popup::request_redraw(root, &popup_state);
                                         root.request_frame("popup");
                                     }
                                 }
