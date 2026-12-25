@@ -5249,6 +5249,12 @@ fn run_clipboard<Message: Send>(
                             tracing::trace!(has_icon, ?icon_dims, "DnD: start_drag succeeded");
                         } else {
                             tracing::warn!(has_icon, ?icon_dims, "DnD: start_drag failed");
+                            // The widget waits for the end of a drag that never began.
+                            let cancelled = core::dnd::SourceEvent::Cancelled;
+                            proxy.send_action(Action::Event {
+                                window,
+                                event: core::Event::Dnd(core::dnd::Event::SourceEvent(cancelled)),
+                            });
                         }
                     }
                     core::dnd::Request::AcceptMimeType(mime) => {
