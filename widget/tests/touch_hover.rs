@@ -6,7 +6,7 @@
 #![cfg(not(feature = "wgpu"))]
 use iced_test::Simulator;
 use iced_widget::core::time::{Duration, Instant};
-use iced_widget::core::{Element, Event, Point, Settings, Size, Theme, touch, window};
+use iced_widget::core::{Element, Event, Point, Settings, Size, Theme, mouse, touch, window};
 use iced_widget::{Space, button, column, hover, mouse_area, scrollable, text, tooltip};
 
 use std::cell::RefCell;
@@ -102,9 +102,12 @@ fn a_tooltip_opens_for_the_mouse_and_not_for_a_finger() {
     frame(&mut ui);
     assert!(ui.find("the tip").is_err(), "a lifted finger opened it");
 
-    ui.point_at(AT);
-    frame(&mut ui);
-    frame(&mut ui);
+    // A press puts the tip away until the pointer comes back.
+    for position in [Point::new(300.0, 200.0), AT] {
+        ui.point_at(position);
+        let _ = ui.simulate([Event::Mouse(mouse::Event::CursorMoved { position })]);
+        frame(&mut ui);
+    }
     assert!(ui.find("the tip").is_ok(), "the mouse did not open it");
 }
 
