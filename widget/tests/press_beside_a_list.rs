@@ -26,8 +26,8 @@ enum Message {
     Acted,
 }
 
-// High up: a text editor is 10 px high with the renderer that draws nothing.
-const LEFT: Point = Point::new(50.0, 4.0);
+// On what is small too: a checkbox, and a text editor with the renderer that draws nothing.
+const LEFT: Point = Point::new(10.0, 4.0);
 const RIGHT: Point = Point::new(110.0, 4.0);
 
 fn list() -> View {
