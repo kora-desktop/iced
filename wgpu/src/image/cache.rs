@@ -18,6 +18,9 @@ pub struct Cache {
     vector: crate::image::vector::Cache,
     #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
     worker: Worker,
+    /// When the worker asks for a [`tick`](Self::tick), if it does.
+    #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
+    wake: Option<crate::core::time::Instant>,
 }
 
 impl Cache {
@@ -43,6 +46,8 @@ impl Cache {
             vector: crate::image::vector::Cache::default(),
             #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
             worker,
+            #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
+            wake: None,
         }
     }
 
@@ -309,7 +314,20 @@ impl Cache {
         self.worker.uploads.set(true);
     }
 
+    /// Ends a frame, and frees what was not drawn for long enough.
     pub fn trim(&mut self) {
+        #[cfg(feature = "image")]
+        self.raster.cache.end_frame();
+
+        self.free_idle(false);
+    }
+
+    /// Frees every idle large image too, after the device ran out of memory.
+    pub fn release(&mut self) {
+        self.free_idle(true);
+    }
+
+    fn free_idle(&mut self, _all: bool) {
         #[cfg(feature = "image")]
         {
             self.receive();
@@ -317,10 +335,50 @@ impl Cache {
                 #[cfg(not(target_arch = "wasm32"))]
                 self.worker.drop(_bind_group);
             });
+            self.trim_large(_all);
         }
 
         #[cfg(feature = "svg")]
         self.vector.trim(&mut self.atlas); // TODO: Concurrency
+    }
+
+    /// Takes in what landed, and frees the large images that were idle for long enough, though
+    /// no frame is drawn.
+    #[cfg(feature = "image")]
+    pub fn tick(&mut self) {
+        self.receive();
+        self.trim_large(false);
+    }
+
+    /// Keeps the image for another frame, as drawing it does.
+    #[cfg(feature = "image")]
+    pub fn keep_image(&mut self, id: core::image::Id) {
+        self.raster.cache.keep(id);
+    }
+
+    #[cfg(feature = "image")]
+    fn trim_large(&mut self, all: bool) {
+        let now = crate::core::time::Instant::now();
+        let _next = self.raster.cache.trim_large(now, all, |_bind_group| {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.worker.drop(_bind_group);
+        });
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let is_set = |at| self.wake.is_some_and(|wake| wake > now && wake <= at);
+
+            if let Some(at) = _next.filter(|at| !is_set(*at)) {
+                self.worker.wake(at);
+                self.wake = Some(at);
+            }
+        }
+    }
+
+    /// The bytes of the images with a texture of their own.
+    #[cfg(all(test, feature = "image"))]
+    pub fn large_bytes(&self) -> u64 {
+        self.raster.cache.large_bytes()
     }
 
     /// What `image` is drawn with now, to tell whether it still is later; `None` while its
@@ -351,6 +409,9 @@ impl Cache {
 
     /// Keeps what `images` are drawn with, as drawing them does: they are still on the screen.
     pub fn keep(&mut self, images: &[crate::graphics::Image], scale: f32) {
+        #[cfg(not(feature = "svg"))]
+        let _ = scale;
+
         for image in images {
             match image {
                 #[cfg(feature = "image")]
@@ -543,6 +604,7 @@ fn free(
 #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
 mod worker {
     use crate::core::image;
+    use crate::core::time::{Duration, Instant};
     use crate::core::{Bytes, Size};
     use crate::graphics::Shell;
     use crate::image::atlas::{self, Atlas};
@@ -551,7 +613,6 @@ mod worker {
     use std::sync::mpsc;
     use std::sync::{Arc, Condvar, Mutex};
     use std::thread;
-    use std::time::Duration;
 
     /// Longest an upload is held, for a renderer whose frames never reach a surface.
     const UPLOAD_HOLD: Duration = Duration::from_secs(1);
@@ -662,6 +723,11 @@ mod worker {
             let _ = self.jobs.send(Job::Drop(bind_group));
         }
 
+        /// Asks the shell for a tick at `at`.
+        pub fn wake(&self, at: Instant) {
+            let _ = self.jobs.send(Job::Wake(at));
+        }
+
         pub fn try_recv(&self) -> Result<Work, mpsc::TryRecvError> {
             self.work.try_recv()
         }
@@ -702,6 +768,7 @@ mod worker {
             levels: u32,
         },
         Drop(Arc<wgpu::BindGroup>),
+        Wake(Instant),
         Quit,
     }
 
@@ -721,13 +788,29 @@ mod worker {
 
     impl Instance {
         fn run(mut self) {
+            let mut wake: Option<Instant> = None;
+
             loop {
                 if self.quit.try_recv().is_ok() {
                     return;
                 }
 
-                let Ok(job) = self.jobs.recv() else {
-                    return;
+                if wake.is_some_and(|at| at <= Instant::now()) {
+                    wake = None;
+                    self.shell.tick();
+                }
+
+                let job = match wake {
+                    Some(at) => self
+                        .jobs
+                        .recv_timeout(at.saturating_duration_since(Instant::now())),
+                    None => self.jobs.recv().map_err(Into::into),
+                };
+
+                let job = match job {
+                    Ok(job) => job,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 };
 
                 match job {
@@ -776,6 +859,11 @@ mod worker {
                     }
                     Job::Drop(bind_group) => {
                         drop(bind_group);
+                        // Its memory is freed here, not with the next frame: there may be none.
+                        let _ = self.device.poll(wgpu::PollType::Poll);
+                    }
+                    Job::Wake(at) => {
+                        wake = Some(wake.map_or(at, |wake| wake.min(at)));
                     }
                     Job::Quit => return,
                 }
@@ -808,7 +896,7 @@ mod worker {
                 &self.device,
                 self.backend,
                 self.texture_layout.clone(),
-                width.max(height),
+                uploaded,
             );
 
             let Some(entry) = atlas.upload(

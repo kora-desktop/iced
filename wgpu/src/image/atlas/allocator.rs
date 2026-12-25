@@ -10,8 +10,8 @@ pub struct Allocator {
 impl Allocator {
     const PADDING: u32 = 1;
 
-    pub fn new(size: u32) -> Allocator {
-        let raw = AtlasAllocator::new(Size::new(size as i32, size as i32));
+    pub fn new(size: core::Size<u32>) -> Allocator {
+        let raw = AtlasAllocator::new(Size::new(size.width as i32, size.height as i32));
 
         Allocator {
             raw,

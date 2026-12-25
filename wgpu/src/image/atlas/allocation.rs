@@ -6,11 +6,11 @@ pub enum Allocation {
     Partial {
         layer: usize,
         region: allocator::Region,
-        atlas_size: u32,
+        atlas_size: Size<u32>,
     },
     Full {
         layer: usize,
-        size: u32,
+        size: Size<u32>,
     },
 }
 
@@ -25,7 +25,7 @@ impl Allocation {
     pub fn size(&self) -> Size<u32> {
         match self {
             Allocation::Partial { region, .. } => region.size(),
-            Allocation::Full { size, .. } => Size::new(*size, *size),
+            Allocation::Full { size, .. } => *size,
         }
     }
 
@@ -43,7 +43,7 @@ impl Allocation {
         }
     }
 
-    pub fn atlas_size(&self) -> u32 {
+    pub fn atlas_size(&self) -> Size<u32> {
         match self {
             Allocation::Partial { atlas_size, .. } => *atlas_size,
             Allocation::Full { size, .. } => *size,

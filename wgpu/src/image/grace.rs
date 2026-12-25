@@ -7,6 +7,9 @@
 //! for every cover along a scroll. The caches instead count the consecutive
 //! trim passes in which an entry went unused and drop it only once that
 //! streak has outrun the grace.
+//!
+//! Passes only come with something new to upload, which is too seldom for an
+//! image of many megabytes: those go by the clock, see `large`.
 
 use rustc_hash::FxHashMap;
 
