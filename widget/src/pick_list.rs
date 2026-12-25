@@ -1154,7 +1154,7 @@ where
             .shaping(self.shaping)
             .keyboard(true)
             .headers(self.headers)
-            .on_press_beside(|| {
+            .on_press_beside(move || {
                 is_open.set(false);
 
                 on_close.cloned()
