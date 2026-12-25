@@ -2344,6 +2344,7 @@ async fn run_instance<P>(
 
                         window.draw_preedit();
 
+                        let popups_start = Instant::now();
                         // Render child popups for this window, and before it: a compositor that
                         // shows each at once then answers them no later than the window, whose
                         // next frame draws them again. Only a mapped window can parent one.
@@ -2483,6 +2484,8 @@ async fn run_instance<P>(
                             }
                         }
 
+                        let in_popups = popups_start.elapsed();
+
                         let Some(surface) = window.surface.as_mut() else {
                             continue;
                         };
@@ -2522,7 +2525,8 @@ async fn run_instance<P>(
                                     frame_start,
                                     frame_events,
                                     frame_drawn,
-                                    frame_start.elapsed(),
+                                    // The log tells of the window alone.
+                                    frame_start.elapsed().saturating_sub(in_popups),
                                 );
 
                                 // The frame is on screen, with its popups: a
