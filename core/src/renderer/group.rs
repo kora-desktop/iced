@@ -31,6 +31,13 @@ pub struct Group {
     /// vertical writing is not a box: a browser places its glyphs where they
     /// are.
     pub snap: bool,
+    /// Whether it is drawn at twice its size and brought down where it needs
+    /// no picture otherwise, so that an edge many shapes share, as the faces
+    /// of a turned cube do, stays smooth: each shape drawn over the last hides
+    /// more of the pixels it only partly covers. Text in it is softer.
+    ///
+    /// It is drawn as if this was not set where that would be too large.
+    pub fine: bool,
 }
 
 /// How a group is repeated, like a CSS background: the bounds of the group are
@@ -57,6 +64,7 @@ impl Default for Group {
             backdrop_root: false,
             tile: None,
             snap: true,
+            fine: false,
         }
     }
 }

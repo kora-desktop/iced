@@ -18,6 +18,13 @@ const MAX_OPEN_FRAMES: f32 = 4.0;
 /// How many frames' worth of pixels all the groups of one frame may draw.
 const MAX_DRAWN_FRAMES: f32 = 32.0;
 
+/// How many times larger a [`fine`](Group::fine) group is drawn.
+const FINE: f32 = 2.0;
+
+/// How many pixels the picture of a [`fine`](Group::fine) group may have:
+/// one that covers 1024 by 1024 pixels of the frame.
+const MAX_FINE: f32 = 2048.0 * 2048.0;
+
 /// How far a group is enlarged before its pixels are stretched instead.
 const MAX_SCALE: f32 = 8.0;
 
@@ -54,6 +61,8 @@ pub struct Picture {
     /// How far the box moves to put its corner on the pixel grid when it is
     /// drawn straight through its matrix, as a browser places it.
     pub to_grid: Vector,
+    /// Whether it is drawn larger than it lands to smooth its edges.
+    pub fine: bool,
 }
 
 /// The shape of glass: a rounded rectangle, in the lengths of its picture.
@@ -141,6 +150,7 @@ impl Picture {
             && self.blend == Blend::Normal
             && self.tile.is_none()
             && !self.full
+            && !self.fine
             && self.glass.is_none()
     }
 
@@ -153,6 +163,7 @@ impl Picture {
             && self.blend == Blend::Normal
             && self.tile.is_none()
             && !self.full
+            && !self.fine
     }
 
     /// Whether every pixel of the picture lands on one pixel below, at the
@@ -292,7 +303,11 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
         && group.tile.is_none()
         && let Some(transformation) = moved
     {
-        return Placement::Direct(transformation);
+        return group
+            .fine
+            .then(|| fine(at.transformation * transformation, bounds, at, budget))
+            .flatten()
+            .unwrap_or(Placement::Direct(transformation));
     }
 
     // A mask would clear the whole window.
@@ -435,9 +450,52 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
             } else {
                 to_grid(bounds, &at) * transformation
             },
+            fine: false,
         },
         to_picture * transformation,
     )
+}
+
+/// The picture of a [`fine`](Group::fine) group that `transformation` takes to
+/// where it lands: larger by a whole number, so that each pixel below is the
+/// mean of the pixels that land in it. Nothing where that is too large.
+fn fine(
+    transformation: Transformation,
+    bounds: Rectangle,
+    at: Place,
+    budget: &mut Budget,
+) -> Option<Placement> {
+    let region = region(bounds * transformation, 0.0, Matrix::IDENTITY, at);
+    let size = region.size() * FINE;
+    let area = size.width * size.height;
+    let fits = size.width <= at.frame.width
+        && size.height <= at.frame.height
+        && area * at.scale_factor * at.scale_factor <= MAX_FINE;
+    if !fits || !budget.take(area, area, at.frame.area().max(1.0)) {
+        return None;
+    }
+
+    let corner = Transformation::translate(-region.x, -region.y);
+    let unscale = Transformation::translate(region.x, region.y) * Transformation::scale(1.0 / FINE);
+    Some(Placement::Picture(
+        Picture {
+            size,
+            matrix: unscale.into(),
+            clip: at.clip,
+            clip_radius: at.clip_radius,
+            filters: Vec::new(),
+            opacity: 1.0,
+            blend: Blend::Normal,
+            tile: None,
+            full: false,
+            root: false,
+            glass: None,
+            unscale,
+            to_grid: Vector::ZERO,
+            fine: true,
+        },
+        Transformation::scale(FINE) * corner * transformation,
+    ))
 }
 
 /// The picture of what is behind `bounds` through `filters`, for glass with
@@ -499,6 +557,7 @@ pub fn glass(
         }),
         unscale: Transformation::IDENTITY,
         to_grid: Vector::ZERO,
+        fine: false,
     })
 }
 
@@ -1301,5 +1360,53 @@ mod tests {
             place(&group, whole, at(), &mut budget),
             Placement::Picture(..)
         ));
+    }
+
+    #[test]
+    fn a_fine_group_is_drawn_at_twice_its_size_where_it_fits() {
+        let fine = |bounds, at: Place, budget: &mut Budget| {
+            let group = Group {
+                fine: true,
+                ..Group::default()
+            };
+            place(&group, bounds, at, budget)
+        };
+        let small = Rectangle::new(Point::new(100.25, 50.0), Size::new(60.0, 40.0));
+
+        let mut budget = Budget::default();
+        let Placement::Picture(picture, transformation) = fine(small, at(), &mut budget) else {
+            panic!("no picture");
+        };
+        // Whole pixels around it, at a scale factor of two.
+        assert_eq!(picture.size, Size::new(121.0, 80.0));
+        assert!(!picture.plain() && !picture.fades_only());
+        let corner = small.position();
+        let lands = picture.matrix.project(corner * transformation).unwrap();
+        assert!((lands.x - corner.x).abs() < 1.0e-3 && (lands.y - corner.y).abs() < 1.0e-3);
+        budget.close(&picture);
+        assert_eq!(budget.open, 0.0);
+
+        // Twice as large as this does not fit the frame.
+        let wide = Rectangle::new(Point::ORIGIN, Size::new(201.0, 10.0));
+        let in_place = Placement::Direct(Transformation::IDENTITY);
+        assert_eq!(fine(wide, at(), &mut budget), in_place);
+
+        // Nor does it have too many pixels, however large the frame.
+        let frame = Rectangle::with_size(Size::new(8000.0, 8000.0));
+        let large = Place {
+            frame,
+            clip: frame,
+            scale_factor: 1.0,
+            ..at()
+        };
+        let most = Rectangle::with_size(Size::new(1024.0, 1024.0));
+        let more = Rectangle::with_size(Size::new(1024.0, 1025.0));
+        let picture = |placement| matches!(placement, Placement::Picture(..));
+        assert!(picture(fine(most, large, &mut budget)));
+        assert_eq!(fine(more, large, &mut budget), in_place);
+
+        // A frame that has drawn enough draws it as it is.
+        budget.drawn = f32::MAX;
+        assert_eq!(fine(small, at(), &mut budget), in_place);
     }
 }
