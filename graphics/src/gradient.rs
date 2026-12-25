@@ -349,6 +349,21 @@ impl Packed {
         core::css::ENABLED && self.gradient_type > 3
     }
 
+    /// Whether it blends two or more stops along one side of what it fills, laid out where it
+    /// draws.
+    pub fn is_straight(&self) -> bool {
+        let [x, y, x_end, y_end] = self.direction;
+        let (across, down) = ((x_end - x).abs(), (y_end - y).abs());
+        let along = across.max(down);
+        let second = f16::from_bits(self.offsets[0] as u16).to_f32();
+
+        self.gradient_type == 0
+            && self.origin == [0.0; 3]
+            && second <= 1.0
+            && along > 0.0
+            && across.min(down) <= along * 1.0e-4
+    }
+
     /// Whether it hides all of what is below it.
     pub fn is_opaque(&self) -> bool {
         let tiled = self.gradient_type & (1 << 7) != 0;
