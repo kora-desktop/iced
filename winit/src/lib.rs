@@ -2344,6 +2344,145 @@ async fn run_instance<P>(
 
                         window.draw_preedit();
 
+                        // Render child popups for this window, and before it: a compositor that
+                        // shows each at once then answers them no later than the window, whose
+                        // next frame draws them again. Only a mapped window can parent one.
+                        #[cfg(all(
+                            unix,
+                            not(any(
+                                target_os = "macos",
+                                target_os = "ios",
+                                target_os = "android"
+                            ))
+                        ))]
+                        {
+                            for (_popup_id, popup) in popup_manager.iter_mut() {
+                                // Only render popups whose tree hangs off this window
+                                if !window.presented
+                                    || popup.root_window != id
+                                    || !popup.configured
+                                    || popup.must_wait()
+                                {
+                                    continue;
+                                }
+
+                                let (Some(bounds), Some(renderer)) =
+                                    (popup.layout_bounds(), popup.renderer.as_mut())
+                                else {
+                                    continue;
+                                };
+
+                                // Build or rebuild popup UI using cached state
+                                let cache = ui_caches.remove(&popup.iced_id).unwrap_or_default();
+                                let mut popup_ui = UserInterface::build(
+                                    program.view(popup.iced_id),
+                                    bounds,
+                                    cache,
+                                    renderer,
+                                );
+
+                                // A popup fitted to its content follows it. winit moves
+                                // its viewport, blur and window geometry to the new size
+                                // before the next frame, whose buffer then lands with
+                                // them in one commit, so this one is skipped. A size that
+                                // changes every frame still draws every other one.
+                                let refit = popup.refit(popup_ui.content_size());
+                                if let Some(size) = refit {
+                                    popup.resize(size, current_compositor);
+                                    if let Some(winit_popup_id) = popup.winit_popup_id {
+                                        let _ = control_sender.start_send(Control::ResizePopup {
+                                            winit_popup_id,
+                                            width: size.width,
+                                            height: size.height,
+                                        });
+                                    }
+                                }
+                                if refit.is_some() && !popup.refitted {
+                                    popup.refitted = true;
+                                    let _ = ui_caches.insert(popup.iced_id, popup_ui.into_cache());
+                                    window.request_frame("popup refit");
+                                    continue;
+                                }
+                                popup.refitted = false;
+
+                                if let (Some(surface), Some(renderer), Some(viewport)) = (
+                                    popup.surface.as_mut(),
+                                    popup.renderer.as_mut(),
+                                    popup.viewport.as_ref(),
+                                ) {
+                                    // Get cursor position for this popup
+                                    let popup_cursor = popup_pointers
+                                        .get(&popup.iced_id)
+                                        .copied()
+                                        .unwrap_or_default()
+                                        .cursor();
+
+                                    // Send RedrawRequested through update() so widgets
+                                    // (like button) can update their visual status
+                                    // (hovered, pressed, etc.) based on cursor position.
+                                    let redraw_event = core::Event::Window(
+                                        window::Event::RedrawRequested(Instant::now()),
+                                    );
+                                    let (popup_state, _) = popup_ui.update(
+                                        std::slice::from_ref(&redraw_event),
+                                        popup_cursor,
+                                        renderer,
+                                        &mut messages,
+                                    );
+
+                                    popup::request_redraw(window, &popup_state);
+
+                                    // Draw the popup
+                                    popup.frames.begin(window.state.theme());
+                                    popup_ui.draw(
+                                        renderer,
+                                        window.state.theme(),
+                                        &renderer::Style {
+                                            text_color: window.state.text_color(),
+                                        },
+                                        popup_cursor,
+                                    );
+                                    if crate::core::animation::transition::take_frame_request() {
+                                        window.request_frame("popup transition");
+                                    }
+
+                                    // Update cursor icon on parent window based on popup interaction
+                                    if let user_interface::State::Updated {
+                                        mouse_interaction,
+                                        ..
+                                    } = popup_state
+                                    {
+                                        window.update_mouse(mouse_interaction);
+                                    }
+
+                                    // Cache the UI for next frame
+                                    let cache = popup_ui.into_cache();
+                                    let _ = ui_caches.insert(popup.iced_id, cache);
+
+                                    // Present the popup surface with transparent background
+                                    // so rounded corners and shadows render correctly
+                                    let presented = current_compositor.present(
+                                        renderer,
+                                        surface,
+                                        viewport,
+                                        crate::core::Color::TRANSPARENT,
+                                        || {
+                                            if let Some(frames) = &popup.frame_answers {
+                                                frames.pre_present_notify();
+                                            }
+                                        },
+                                    );
+                                    // What was not presented is not shown either.
+                                    popup.outdated = presented.is_err();
+
+                                    if presented.is_ok() {
+                                        // Mapped now, so it can parent a popup.
+                                        popup.presented = true;
+                                    }
+                                }
+                            }
+                        }
+
                         let Some(surface) = window.surface.as_mut() else {
                             continue;
                         };
@@ -2360,6 +2499,22 @@ async fn run_instance<P>(
                                 present_span.finish();
                                 window.surface_errors.reset_outdated();
                                 launch::presented(&window.raw);
+                                #[cfg(all(
+                                    unix,
+                                    not(any(
+                                        target_os = "macos",
+                                        target_os = "ios",
+                                        target_os = "android"
+                                    ))
+                                ))]
+                                if !std::mem::replace(&mut window.presented, true)
+                                    && popup_manager
+                                        .configured_popups()
+                                        .any(|popup| popup.root_window == id)
+                                {
+                                    // They waited until it is mapped.
+                                    window.request_frame("popups");
+                                }
                                 first_present();
                                 #[cfg(target_os = "ios")]
                                 window.drew();
@@ -2369,146 +2524,6 @@ async fn run_instance<P>(
                                     frame_drawn,
                                     frame_start.elapsed(),
                                 );
-
-                                // Render child popups for this window
-                                #[cfg(all(
-                                    unix,
-                                    not(any(
-                                        target_os = "macos",
-                                        target_os = "ios",
-                                        target_os = "android"
-                                    ))
-                                ))]
-                                {
-                                    for (_popup_id, popup) in popup_manager.iter_mut() {
-                                        // Only render popups whose tree hangs off this window
-                                        if popup.root_window != id
-                                            || !popup.configured
-                                            || popup.must_wait()
-                                        {
-                                            continue;
-                                        }
-
-                                        let (Some(bounds), Some(renderer)) =
-                                            (popup.layout_bounds(), popup.renderer.as_mut())
-                                        else {
-                                            continue;
-                                        };
-
-                                        // Build or rebuild popup UI using cached state
-                                        let cache =
-                                            ui_caches.remove(&popup.iced_id).unwrap_or_default();
-                                        let mut popup_ui = UserInterface::build(
-                                            program.view(popup.iced_id),
-                                            bounds,
-                                            cache,
-                                            renderer,
-                                        );
-
-                                        // A popup fitted to its content follows it. winit moves
-                                        // its viewport, blur and window geometry to the new size
-                                        // before the next frame, whose buffer then lands with
-                                        // them in one commit, so this one is skipped. A size that
-                                        // changes every frame still draws every other one.
-                                        let refit = popup.refit(popup_ui.content_size());
-                                        if let Some(size) = refit {
-                                            popup.resize(size, current_compositor);
-                                            if let Some(winit_popup_id) = popup.winit_popup_id {
-                                                let _ = control_sender.start_send(
-                                                    Control::ResizePopup {
-                                                        winit_popup_id,
-                                                        width: size.width,
-                                                        height: size.height,
-                                                    },
-                                                );
-                                            }
-                                        }
-                                        if refit.is_some() && !popup.refitted {
-                                            popup.refitted = true;
-                                            let _ = ui_caches
-                                                .insert(popup.iced_id, popup_ui.into_cache());
-                                            window.request_frame("popup refit");
-                                            continue;
-                                        }
-                                        popup.refitted = false;
-
-                                        if let (Some(surface), Some(renderer), Some(viewport)) = (
-                                            popup.surface.as_mut(),
-                                            popup.renderer.as_mut(),
-                                            popup.viewport.as_ref(),
-                                        ) {
-                                            // Get cursor position for this popup
-                                            let popup_cursor = popup_pointers
-                                                .get(&popup.iced_id)
-                                                .copied()
-                                                .unwrap_or_default()
-                                                .cursor();
-
-                                            // Send RedrawRequested through update() so widgets
-                                            // (like button) can update their visual status
-                                            // (hovered, pressed, etc.) based on cursor position.
-                                            let redraw_event = core::Event::Window(
-                                                window::Event::RedrawRequested(Instant::now()),
-                                            );
-                                            let (popup_state, _) = popup_ui.update(
-                                                std::slice::from_ref(&redraw_event),
-                                                popup_cursor,
-                                                renderer,
-                                                &mut messages,
-                                            );
-
-                                            popup::request_redraw(window, &popup_state);
-
-                                            // Draw the popup
-                                            popup.frames.begin(window.state.theme());
-                                            popup_ui.draw(
-                                                renderer,
-                                                window.state.theme(),
-                                                &renderer::Style {
-                                                    text_color: window.state.text_color(),
-                                                },
-                                                popup_cursor,
-                                            );
-                                            if crate::core::animation::transition::take_frame_request() {
-                                                window.request_frame("popup transition");
-                                            }
-
-                                            // Update cursor icon on parent window based on popup interaction
-                                            if let user_interface::State::Updated {
-                                                mouse_interaction,
-                                                ..
-                                            } = popup_state
-                                            {
-                                                window.update_mouse(mouse_interaction);
-                                            }
-
-                                            // Cache the UI for next frame
-                                            let cache = popup_ui.into_cache();
-                                            let _ = ui_caches.insert(popup.iced_id, cache);
-
-                                            // Present the popup surface with transparent background
-                                            // so rounded corners and shadows render correctly
-                                            let presented = current_compositor.present(
-                                                renderer,
-                                                surface,
-                                                viewport,
-                                                crate::core::Color::TRANSPARENT,
-                                                || {
-                                                    if let Some(frames) = &popup.frame_answers {
-                                                        frames.pre_present_notify();
-                                                    }
-                                                },
-                                            );
-                                            // What was not presented is not shown either.
-                                            popup.outdated = presented.is_err();
-
-                                            if presented.is_ok() {
-                                                // Mapped now, so it can parent a popup.
-                                                popup.presented = true;
-                                            }
-                                        }
-                                    }
-                                }
 
                                 // The frame is on screen, with its popups: a
                                 // watch on the door looks whether it moved.
