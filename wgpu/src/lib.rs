@@ -4702,7 +4702,13 @@ impl core::Renderer for Renderer {
             && !self.groups.holds_others(&region);
         if alone && self.draw_in_place(region.start..region.end, &picture, scale_factor) {
             self.groups.forget_last();
+            return;
         }
+        let layers = self.layers.as_slice();
+        self.groups.refund(&region, || {
+            let mut layers = layers[region.start..region.end].iter();
+            layers.all(|layer| direct::drawable(layer, false))
+        });
     }
 
     fn start_stretch(&mut self, bounds: Rectangle, intensity: Vector) {

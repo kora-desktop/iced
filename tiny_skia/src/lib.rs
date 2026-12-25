@@ -378,6 +378,7 @@ fn draw_layers(
                     let warp = warp::Warp::new(
                         graphics::group::Homography::new(found.matrix, scale_factor),
                         found.layout,
+                        picture.enlarged,
                         picture.clip * laid * scale_factor,
                         picture.clip_radius.map(|radius| {
                             <[f32; 4]>::from(radius * laid.scale_factor() * scale_factor)
@@ -1384,6 +1385,11 @@ impl core::Renderer for Renderer {
     fn end_group(&mut self) {
         if let Some((region, picture)) = self.groups.end_group(&mut self.layers) {
             keep_picture(self.layers.as_mut_slice(), region, picture);
+            let layers = self.layers.as_slice();
+            self.groups.refund(&region, || {
+                let mut layers = layers[region.start..region.end].iter();
+                layers.all(|layer| warp::drawable(layer, false))
+            });
         }
     }
 

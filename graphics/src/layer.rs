@@ -228,7 +228,9 @@ impl<T: Layer> Stack<T> {
     }
 
     /// The bounds with each edge moved to the nearest whole pixel at the given
-    /// scale factor, as a browser clips a box that is not turned.
+    /// scale factor, as a browser clips a box that is not turned: by the rule of
+    /// [`snap_to_pixels`](crate::snap_to_pixels), so that a picture, its clip and the box
+    /// around them land on the same pixels.
     pub fn on_whole_pixels(&self, bounds: Rectangle, scale_factor: f32) -> Rectangle {
         let transformation = self.transformation();
         let scale = transformation.scale_factor() * scale_factor;
@@ -236,13 +238,12 @@ impl<T: Layer> Stack<T> {
             return bounds;
         }
         let shift = transformation.translation() * scale_factor;
-        let land = |value: f32, shift: f32| ((value * scale + shift).round() - shift) / scale;
-        let (x, y) = (land(bounds.x, shift.x), land(bounds.y, shift.y));
+        let landed = crate::snap_to_pixels(bounds * transformation * scale_factor);
         Rectangle {
-            x,
-            y,
-            width: land(bounds.x + bounds.width, shift.x) - x,
-            height: land(bounds.y + bounds.height, shift.y) - y,
+            x: (landed.x - shift.x) / scale,
+            y: (landed.y - shift.y) / scale,
+            width: landed.width / scale,
+            height: landed.height / scale,
         }
     }
 
@@ -378,6 +379,7 @@ impl<T: Layer> Stack<T> {
             clip: layer.bounds(),
             clip_radius: layer.clip_radius(),
             in_picture: false,
+            enlarged: 1.0,
         }
     }
 

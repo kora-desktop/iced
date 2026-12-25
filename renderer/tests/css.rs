@@ -24,10 +24,12 @@ mod grids;
 #[path = "css/scenes.rs"]
 mod scenes;
 
+use iced_graphics::core::image::{FilterMethod, Handle, Image};
 use iced_graphics::core::renderer::{Group, Headless, Panel, Quad};
+use iced_graphics::core::svg::{self, Svg};
 use iced_graphics::core::{
-    Background, Color, Degrees, Font, Gradient, Matrix, Pixels, Point, Radians, Rectangle, Size,
-    Vector, border, gradient,
+    Background, Border, Color, Degrees, Font, Gradient, Matrix, Pixels, Point, Radians, Rectangle,
+    Size, Vector, border, gradient,
 };
 use scenes::{Scene, Target};
 
@@ -474,6 +476,7 @@ fn covered(pixels: &[u8]) -> f32 {
 fn thin_face_covers_its_width<R: Target + Headless>(renderer: &str) {
     let bounds = scenes::rect(110.0, 50.0, 100.0, 100.0);
     let black = Color::BLACK;
+    let dark = Image::new(Handle::from_rgba(8, 8, [0, 0, 0, 255].repeat(64)));
     let gradient = Gradient::Linear(
         gradient::Linear::new(Radians::from(Degrees(90.0)))
             .add_stop(0.0, black)
@@ -500,15 +503,18 @@ fn thin_face_covers_its_width<R: Target + Headless>(renderer: &str) {
             let area = twice.abs() / 2.0 * scale * scale;
             let height = bounds.height * scale;
             // tiny-skia fills a plain shape itself, by a few samples in each pixel.
-            let plain = (renderer != "tiny-skia").then_some(("a colour", black.into()));
-            for (kind, background) in plain
-                .into_iter()
-                .chain([("a gradient", Background::Gradient(gradient))])
-            {
+            let plain = (renderer != "tiny-skia").then_some(("a colour", Some(black.into())));
+            // A face with a picture on it is drawn as a picture itself.
+            let faces = [
+                ("a gradient", Some(Background::Gradient(gradient))),
+                ("a picture", None),
+            ];
+            for (kind, background) in plain.into_iter().chain(faces) {
                 let found = covered(&paint::<R>(renderer, scale, |renderer| {
                     renderer.with_css(|renderer| {
-                        renderer.with_group(bounds, &map.into(), |renderer| {
-                            scenes::fill(renderer, bounds, background);
+                        renderer.with_group(bounds, &map.into(), |renderer| match background {
+                            Some(background) => scenes::fill(renderer, bounds, background),
+                            None => renderer.draw_image(dark.clone(), bounds, bounds),
                         });
                     });
                 }));
@@ -599,10 +605,79 @@ fn an_edge_shapes_share_stays_smooth_on_a_gpu() {
     shared_edges_stay_smooth::<iced_wgpu::Renderer>("wgpu");
 }
 
+/// A coin of forty discs, and a cube's face with a thin border, are as turned and as bordered in
+/// a fine group as without it.
+fn fine_group_draws_what_is_in_it<R: Target + Headless>(renderer: &str) {
+    let around = scenes::rect(10.0, 5.0, 150.0, 98.0);
+    let bounds = scenes::rect(40.0, 9.0, 90.0, 90.0);
+    let turned = |by: f32| {
+        Matrix::rotate_3d(0.0, 1.0, 0.0, Degrees(60.0))
+            .around(bounds.center() + Vector::new(by, 0.0))
+            .into()
+    };
+    let hairline = Border {
+        color: Color::BLACK,
+        width: 1.0,
+        ..Border::default()
+    };
+    for scale in SCALES {
+        let both = |draw: &dyn Fn(&mut R)| {
+            [false, true].map(|fine| {
+                let group = Group {
+                    fine,
+                    ..Group::default()
+                };
+                paint::<R>(renderer, scale, |renderer| {
+                    renderer.with_css(|renderer| {
+                        renderer.with_group(around, &group, |renderer| draw(renderer));
+                    });
+                })
+            })
+        };
+
+        // A label keeps each disc from going straight through its matrix.
+        let [plain, fine] = both(&|renderer| {
+            for disc in 0..40 {
+                renderer.with_group(bounds, &turned(disc as f32 * 0.5), |renderer| {
+                    scenes::fill(renderer, bounds, scenes::hex(0x3478f6));
+                    let at = Point::new(50.0, 40.0);
+                    scenes::label(renderer, "Kopf", at, 24.0, Color::WHITE);
+                });
+            }
+        });
+        let off = differing(&plain, &fine, 96);
+        println!("{renderer}@{scale}: {off} of the coin differs");
+        assert!(off < 0.02, "@{scale}: {off}");
+
+        let [plain, fine] = both(&|renderer| {
+            renderer.with_group(bounds, &turned(0.0), |renderer| {
+                let quad = Quad {
+                    bounds,
+                    border: hairline,
+                    ..Quad::default()
+                };
+                renderer.fill_quad(quad, Color::TRANSPARENT);
+            });
+        });
+        let (plain, fine) = (covered(&plain), covered(&fine));
+        println!("{renderer}@{scale}: a border covers {plain}, {fine} in a fine group");
+        assert!((fine - plain).abs() < plain * 0.12, "@{scale}");
+    }
+}
+
+#[test]
+fn a_fine_group_draws_what_is_in_it() {
+    fine_group_draws_what_is_in_it::<iced_tiny_skia::Renderer>("tiny-skia");
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn a_fine_group_draws_what_is_in_it_on_a_gpu() {
+    fine_group_draws_what_is_in_it::<iced_wgpu::Renderer>("wgpu");
+}
+
 /// A clip along a picture's edge shows nothing past it, wherever a box around both was moved.
 fn clip_along_a_picture_shows_no_more<R: Target + Headless>(renderer: &str) {
-    use iced_graphics::core::image::{FilterMethod, Handle, Image};
-
     let (blue, red) = ([0, 0, 255, 255], [255, 0, 0, 255]);
     let pixels: Vec<u8> = (0..88 * 24)
         .flat_map(|i| if i % 88 < 44 { blue } else { red })
@@ -632,6 +707,88 @@ fn clip_along_a_picture_shows_no_more<R: Target + Headless>(renderer: &str) {
             );
         }
     }
+}
+
+/// Each of the pictures side by side on a sheet fills the box that shows it, and shows nothing
+/// of the ones next to it, also where the sheet starts left of the page and above it.
+fn sheet_shows_one_picture<R: Target + Headless>(renderer: &str) {
+    const SIDE: u32 = 44;
+    let colors = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
+    let length = SIDE * colors.len() as u32;
+    for down in [false, true] {
+        let of = |x: u32, y: u32| (if down { y } else { x } / SIDE) as usize;
+        let (width, height) = if down { (SIDE, length) } else { (length, SIDE) };
+        let pixels: Vec<u8> = (0..width * height)
+            .flat_map(|i| colors[of(i % width, i / width)])
+            .collect();
+        let raster = Image::new(Handle::from_rgba(width, height, pixels))
+            .filter_method(FilterMethod::Nearest);
+        let drawing: String = (0..3)
+            .map(|n| {
+                let at = n * SIDE;
+                let (x, y) = if down { (0, at) } else { (at, 0) };
+                let color = ["f00", "0f0", "00f"][n as usize];
+                format!("<path fill='#{color}' d='M{x} {y}h{SIDE}v{SIDE}h-{SIDE}z'/>")
+            })
+            .collect();
+        let drawing = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='{width}' height='{height}'>{drawing}</svg>"
+        );
+        let vector = Svg::new(svg::Handle::from_memory(drawing.into_bytes()));
+
+        for (scale, kind, x, shown) in SCALES.into_iter().flat_map(|scale| {
+            ["raster", "raster in a clip", "vector"]
+                .into_iter()
+                .flat_map(move |kind| {
+                    (0..12).map(move |step| (scale, kind, step as f32 * 0.5, step % 3))
+                })
+        }) {
+            let side = SIDE as f32;
+            let place = scenes::rect(x, x, side, side);
+            let back = shown as f32 * side;
+            let start = if down {
+                Point::new(x, x - back)
+            } else {
+                Point::new(x - back, x)
+            };
+            let sheet = Rectangle::new(start, Size::new(width as f32, height as f32));
+            let drawn = paint::<R>(renderer, scale, |renderer| {
+                renderer.with_css(|renderer| match kind {
+                    "raster" => renderer.draw_image(raster.clone(), sheet, place),
+                    "vector" => renderer.with_layer(place, |renderer| {
+                        renderer.draw_svg(vector.clone(), sheet, sheet);
+                    }),
+                    _ => renderer.with_layer(place, |renderer| {
+                        renderer.draw_image(raster.clone(), sheet, sheet);
+                    }),
+                });
+            });
+            let own = &colors[shown][..3];
+            let wrong = drawn
+                .chunks(4)
+                .filter(|pixel| pixel[..3] != [255; 3] && pixel[..3] != *own)
+                .count();
+            let found = drawn.chunks(4).filter(|p| p[..3] == *own).count();
+            let whole = |at: f32| (at * scale + 0.001).round();
+            let wanted = (whole(x + side) - whole(x)).powi(2) as usize;
+            assert_eq!(
+                (wrong, found),
+                (0, wanted),
+                "{kind}, {shown} of the sheet at {x} @{scale}, down: {down}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_sheet_shows_one_picture() {
+    sheet_shows_one_picture::<iced_tiny_skia::Renderer>("tiny-skia");
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn a_sheet_shows_one_picture_on_a_gpu() {
+    sheet_shows_one_picture::<iced_wgpu::Renderer>("wgpu");
 }
 
 #[test]

@@ -13,7 +13,7 @@ use crate::quad::{Lone, Warp, WarpClip};
 
 /// Whether a layer holds only what can be drawn through a map, `flat` or
 /// with perspective: quads and panels, and under perspective no shadow.
-fn drawable(layer: &Layer, flat: bool) -> bool {
+pub(crate) fn drawable(layer: &Layer, flat: bool) -> bool {
     layer.cached.is_none()
         && layer.triangles.is_empty()
         && layer.primitives.is_empty()
@@ -237,6 +237,7 @@ impl Renderer {
                     clips: Vec::new(),
                     layout: found.layout,
                     scale_factor,
+                    enlarged: picture.enlarged,
                     opacity: found.opacity,
                 };
                 // The layer's own bounds first, in its pixels, or under

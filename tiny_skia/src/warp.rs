@@ -22,6 +22,8 @@ pub struct Warp {
     /// From the picture's pixels to the lengths its boxes were laid out in,
     /// which `map` starts from.
     pub layout: Transformation,
+    /// How many times larger than on the frame the picture is drawn.
+    pub enlarged: f32,
 }
 
 impl Warp {
@@ -31,6 +33,7 @@ impl Warp {
     pub fn new(
         map: Homography,
         layout: Transformation,
+        enlarged: f32,
         clip: Rectangle,
         radius: Option<[f32; 4]>,
         outer: Option<&Warp>,
@@ -69,6 +72,7 @@ impl Warp {
             mask,
             bounds,
             layout,
+            enlarged,
         })
     }
 
@@ -262,7 +266,12 @@ pub fn draw_layer(
         .filter(|t| t.sx > 0.0 && t.sy > 0.0)
     {
         Some(t) => panel::draw(
-            direct::upright_panel(panel * layout, [t.sx, t.sy, t.tx, t.ty], scale_factor),
+            direct::upright_panel(
+                panel * layout,
+                [t.sx, t.sy, t.tx, t.ty],
+                scale_factor,
+                warp.enlarged,
+            ),
             snap,
             scale_factor,
             pixels,
@@ -270,7 +279,7 @@ pub fn draw_layer(
             bounds,
         ),
         None => panel::draw_through(
-            panel * layout,
+            direct::enlarged_panel(panel * layout, scale_factor, warp.enlarged),
             scale_factor,
             pixels,
             &mask,
@@ -279,6 +288,8 @@ pub fn draw_layer(
             &warp.back,
         ),
     };
+    // Borders are on whole pixels of the frame.
+    let of_frame = scale_factor / warp.enlarged;
     for (index, (quad, background)) in layer.quads.iter().enumerate() {
         let css = crate::core::css::Only::new(layer.is_css(index));
         while let Some((_, panel, snap)) = panels.next_if(|(quads, ..)| *quads <= index) {
@@ -297,6 +308,14 @@ pub fn draw_layer(
                 quad
             }
         };
+        let quad = &if flat.is_none() && warp.enlarged > 1.0 {
+            Quad {
+                border: direct::landed_border(quad.border, layout, of_frame, 1.0, 1.0),
+                ..*quad
+            }
+        } else {
+            *quad
+        };
         match flat {
             Some(flat) => {
                 let clip = mask.clone();
@@ -312,13 +331,7 @@ pub fn draw_layer(
                         .bounds
                             * layout.inverse(),
                         snap: false,
-                        border: direct::landed_border(
-                            quad.border,
-                            layout,
-                            scale_factor,
-                            t.sx,
-                            t.sy,
-                        ),
+                        border: direct::landed_border(quad.border, layout, of_frame, t.sx, t.sy),
                         ..*quad
                     },
                     // Under a rotation or skew a browser snaps nothing else,
@@ -332,13 +345,7 @@ pub fn draw_layer(
                         };
                         levelled(Quad {
                             snap: false,
-                            border: direct::landed_border(
-                                quad.border,
-                                layout,
-                                scale_factor,
-                                sx,
-                                sy,
-                            ),
+                            border: direct::landed_border(quad.border, layout, of_frame, sx, sy),
                             ..*quad
                         })
                     }

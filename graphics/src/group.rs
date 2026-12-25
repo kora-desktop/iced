@@ -25,6 +25,11 @@ const FINE: f32 = 2.0;
 /// one that covers 1024 by 1024 pixels of the frame.
 const MAX_FINE: f32 = 2048.0 * 2048.0;
 
+/// How many frames' worth of pixels the pictures of the [`fine`](Group::fine)
+/// groups of one frame may draw, of which each counts for at least a part.
+const MAX_FINE_FRAMES: f32 = 8.0;
+const LEAST_FINE_FRAME: f32 = 1.0 / 64.0;
+
 /// How far a group is enlarged before its pixels are stretched instead.
 const MAX_SCALE: f32 = 8.0;
 
@@ -63,6 +68,9 @@ pub struct Picture {
     pub to_grid: Vector,
     /// Whether it is drawn larger than it lands to smooth its edges.
     pub fine: bool,
+    /// How many times larger than on the frame it is drawn, for a
+    /// [`fine`](Group::fine) group it is or is in.
+    pub enlarged: f32,
 }
 
 /// The shape of glass: a rounded rectangle, in the lengths of its picture.
@@ -141,6 +149,11 @@ impl Picture {
             .unwrap_or(Rectangle::new(self.clip.position(), Size::ZERO))
     }
 
+    /// How many pixels of the frame it takes.
+    fn on_frame(&self) -> f32 {
+        self.size.width * self.size.height / (self.enlarged * self.enlarged)
+    }
+
     /// Whether the picture is put down as it is, so that its layers can be
     /// drawn straight through its matrix instead: nothing fades, filters,
     /// blends, masks or repeats it.
@@ -163,7 +176,6 @@ impl Picture {
             && self.blend == Blend::Normal
             && self.tile.is_none()
             && !self.full
-            && !self.fine
     }
 
     /// Whether every pixel of the picture lands on one pixel below, at the
@@ -212,14 +224,20 @@ pub struct Place {
     pub clip_radius: Option<border::Radius>,
     /// Whether it is in the picture of another group.
     pub in_picture: bool,
+    /// How many times larger than on the frame that picture is drawn.
+    pub enlarged: f32,
 }
 
-/// What the groups of one frame may still use.
+/// What the groups of one frame may still use, in pixels of the frame: what is in a
+/// [`fine`](Group::fine) group takes no more than it would outside.
 #[derive(Debug, Default)]
 pub struct Budget {
     groups: usize,
     drawn: f32,
     open: f32,
+    /// What the pictures of fine groups drew. It is apart, so that no other group goes without
+    /// a picture for them.
+    fine: f32,
 }
 
 impl Budget {
@@ -239,9 +257,32 @@ impl Budget {
         fits
     }
 
+    /// Takes what the picture of a fine group needs, if there is enough left.
+    fn take_fine(&mut self, area: f32, frame: f32) -> bool {
+        let drawn = area.max(frame * LEAST_FINE_FRAME);
+        let fits = self.fine + drawn <= frame * MAX_FINE_FRAMES;
+
+        if fits {
+            self.fine += drawn;
+        }
+
+        fits
+    }
+
     /// Gives back what an open picture held.
     pub fn close(&mut self, picture: &Picture) {
-        self.open = (self.open - picture.size.width * picture.size.height).max(0.0);
+        if !picture.fine {
+            self.open = (self.open - picture.on_frame()).max(0.0);
+        }
+    }
+
+    /// Gives back what a picture was to draw, as it is never drawn: its layers go straight
+    /// through its matrix.
+    pub fn refund(&mut self, picture: &Picture) {
+        if !picture.fine {
+            let drawn = picture.on_frame() * (1 + picture.filters.len()) as f32;
+            self.drawn = (self.drawn - drawn).max(0.0);
+        }
     }
 }
 
@@ -398,7 +439,7 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
         .map(|tile| stretch_tiles(tile, drawn, matrix, transformation, scale, &at));
 
     // Every filter draws the picture again.
-    let area = size.width * size.height;
+    let area = size.width * size.height / (at.enlarged * at.enlarged);
     if !budget.take(
         area,
         area * (1 + filters.len()) as f32,
@@ -451,6 +492,7 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
                 to_grid(bounds, &at) * transformation
             },
             fine: false,
+            enlarged: at.enlarged,
         },
         to_picture * transformation,
     )
@@ -458,20 +500,28 @@ pub fn place(group: &Group, bounds: Rectangle, at: Place, budget: &mut Budget) -
 
 /// The picture of a [`fine`](Group::fine) group that `transformation` takes to
 /// where it lands: larger by a whole number, so that each pixel below is the
-/// mean of the pixels that land in it. Nothing where that is too large.
+/// mean of the pixels that land in it. Nothing where that is too large, or in
+/// the picture of another.
+///
+/// All of its bounds count, also what is off the frame: it does not change
+/// from one to the other as it scrolls out.
 fn fine(
     transformation: Transformation,
     bounds: Rectangle,
     at: Place,
     budget: &mut Budget,
 ) -> Option<Placement> {
-    let region = region(bounds * transformation, 0.0, Matrix::IDENTITY, at);
+    let bounds = bounds * transformation;
+    let whole = bounds.size() * FINE;
+    let fits = whole.width <= at.frame.width
+        && whole.height <= at.frame.height
+        && whole.width * whole.height * at.scale_factor * at.scale_factor <= MAX_FINE;
+    if !fits || at.enlarged > 1.0 {
+        return None;
+    }
+    let region = region(bounds, 0.0, Matrix::IDENTITY, at);
     let size = region.size() * FINE;
-    let area = size.width * size.height;
-    let fits = size.width <= at.frame.width
-        && size.height <= at.frame.height
-        && area * at.scale_factor * at.scale_factor <= MAX_FINE;
-    if !fits || !budget.take(area, area, at.frame.area().max(1.0)) {
+    if !budget.take_fine(size.width * size.height, at.frame.area().max(1.0)) {
         return None;
     }
 
@@ -493,6 +543,7 @@ fn fine(
             unscale,
             to_grid: Vector::ZERO,
             fine: true,
+            enlarged: FINE,
         },
         Transformation::scale(FINE) * corner * transformation,
     ))
@@ -531,7 +582,7 @@ pub fn glass(
     let shown = Rectangle::new(Point::new(left, top), size) * pixel;
 
     // It is read once, and drawn once more for every filter.
-    let area = shown.area();
+    let area = shown.area() / (at.enlarged * at.enlarged);
     if !budget.take(
         area,
         area * (1 + filters.len()) as f32,
@@ -558,6 +609,7 @@ pub fn glass(
         unscale: Transformation::IDENTITY,
         to_grid: Vector::ZERO,
         fine: false,
+        enlarged: at.enlarged,
     })
 }
 
@@ -1113,7 +1165,13 @@ pub fn scaled_border(border: border::Border, scale: f32, scale_factor: f32) -> b
 }
 
 /// A panel moved and stretched by `[sx, sy, tx, ty]`, on whole pixels as a browser puts it.
-pub fn upright_panel(mut panel: Panel, [sx, sy, tx, ty]: [f32; 4], scale_factor: f32) -> Panel {
+/// Its sides are on whole pixels of the frame, where it is drawn `enlarged` times larger.
+pub fn upright_panel(
+    mut panel: Panel,
+    [sx, sy, tx, ty]: [f32; 4],
+    scale_factor: f32,
+    enlarged: f32,
+) -> Panel {
     let k = scale_factor;
     let b = panel.bounds;
     let (x, y) = (b.x * k * sx + tx, b.y * k * sy + ty);
@@ -1130,8 +1188,20 @@ pub fn upright_panel(mut panel: Panel, [sx, sy, tx, ty]: [f32; 4], scale_factor:
         let stretch = if index % 2 == 0 { sy } else { sx };
         if side.width > 0.0 {
             // Laid out on whole pixels, then stretched onto whole pixels.
-            let laid = (side.width * k + 1.0e-3).floor().max(1.0);
-            side.width = ((laid * stretch).round().max(1.0) + 1.0e-3) / k;
+            let laid = (side.width * k / enlarged + 1.0e-3).floor().max(1.0);
+            side.width = ((laid * stretch).round().max(1.0) * enlarged + 1.0e-3) / k;
+        }
+    }
+    panel
+}
+
+/// A panel drawn `enlarged` times larger than it lands on the frame, its sides laid out on
+/// whole pixels of the frame.
+pub fn enlarged_panel(mut panel: Panel, scale_factor: f32, enlarged: f32) -> Panel {
+    if enlarged > 1.0 {
+        let k = scale_factor / enlarged;
+        for side in panel.sides.iter_mut().filter(|side| side.width > 0.0) {
+            side.width = ((side.width * k + 1.0e-3).floor().max(1.0) + 1.0e-3) / k;
         }
     }
     panel
@@ -1172,6 +1242,7 @@ mod tests {
             clip: frame,
             clip_radius: None,
             in_picture: false,
+            enlarged: 1.0,
         }
     }
 
@@ -1386,10 +1457,24 @@ mod tests {
         budget.close(&picture);
         assert_eq!(budget.open, 0.0);
 
-        // Twice as large as this does not fit the frame.
-        let wide = Rectangle::new(Point::ORIGIN, Size::new(201.0, 10.0));
+        // Also where only a part of it shows, and never in another.
+        let away = small - Vector::new(130.0, 0.0);
+        assert!(matches!(
+            fine(away, at(), &mut budget),
+            Placement::Picture(..)
+        ));
+        let inside = Place {
+            enlarged: FINE,
+            ..at()
+        };
         let in_place = Placement::Direct(Transformation::IDENTITY);
+        assert_eq!(fine(small, inside, &mut budget), in_place);
+
+        // Twice as large as this does not fit the frame, wherever it is.
+        let wide = Rectangle::new(Point::ORIGIN, Size::new(201.0, 10.0));
         assert_eq!(fine(wide, at(), &mut budget), in_place);
+        let away = wide - Vector::new(150.0, 0.0);
+        assert_eq!(fine(away, at(), &mut budget), in_place);
 
         // Nor does it have too many pixels, however large the frame.
         let frame = Rectangle::with_size(Size::new(8000.0, 8000.0));
@@ -1406,7 +1491,87 @@ mod tests {
         assert_eq!(fine(more, large, &mut budget), in_place);
 
         // A frame that has drawn enough draws it as it is.
-        budget.drawn = f32::MAX;
+        budget.fine = f32::MAX;
         assert_eq!(fine(small, at(), &mut budget), in_place);
+    }
+
+    /// What is in a fine group finds the room it finds outside of one.
+    #[test]
+    fn a_fine_group_takes_no_room_from_what_is_in_it() {
+        let frame = Rectangle::with_size(Size::new(400.0, 400.0));
+        let at = Place {
+            frame,
+            clip: frame,
+            scale_factor: 1.0,
+            ..at()
+        };
+        let face = Rectangle::new(Point::new(5.0, 5.0), Size::new(190.0, 190.0));
+        let turned: Group = Matrix::rotate_3d(0.0, 1.0, 0.0, Degrees(40.0))
+            .around(face.center())
+            .into();
+        let isolated = Group {
+            isolated: true,
+            ..Group::default()
+        };
+        let mask = Group {
+            blend: Blend::Mask,
+            ..Group::default()
+        };
+
+        // A coin of forty discs, then eight rings that cross, whose halves are cut out.
+        let coin = vec![vec![&turned]; 40];
+        let rings = vec![vec![&isolated, &mask, &turned, &turned]; 16];
+        for (name, pieces) in [("the coin", coin), ("the rings", rings)] {
+            let [plain, fine] = [false, true].map(|fine| {
+                let group = Group {
+                    fine,
+                    ..Group::default()
+                };
+                let around = Rectangle::with_size(Size::new(200.0, 200.0));
+                let mut budget = Budget::default();
+                let mut at = at;
+                match place(&group, around, at, &mut budget) {
+                    Placement::Picture(picture, transformation) => {
+                        at.transformation = transformation;
+                        at.clip = Rectangle::with_size(picture.size);
+                        at.enlarged = picture.enlarged;
+                    }
+                    _ => assert!(!fine, "no picture"),
+                }
+                for piece in &pieces {
+                    let mut around = Vec::new();
+                    let mut at = at;
+                    for group in piece {
+                        let Placement::Picture(picture, transformation) =
+                            place(group, face, at, &mut budget)
+                        else {
+                            panic!("{name} ran out, fine: {fine}");
+                        };
+                        at.transformation = transformation;
+                        at.clip = Rectangle::with_size(picture.size);
+                        at.in_picture = true;
+                        around.push(picture);
+                    }
+                    around.iter().rev().for_each(|it| budget.close(it));
+                }
+                assert!(budget.open < 1.0, "{name}: {} held", budget.open);
+                budget.drawn
+            });
+            assert!(fine < plain * 1.05, "{name}: {fine} against {plain}");
+        }
+    }
+
+    #[test]
+    fn what_goes_straight_through_its_matrix_costs_nothing() {
+        let mut budget = Budget::default();
+        for _ in 0..MAX_GROUPS {
+            let Placement::Picture(picture, _) = place(&turned(), at().frame, at(), &mut budget)
+            else {
+                panic!("a picture");
+            };
+            budget.close(&picture);
+            budget.refund(&picture);
+        }
+        assert_eq!((budget.drawn, budget.open), (0.0, 0.0));
     }
 }

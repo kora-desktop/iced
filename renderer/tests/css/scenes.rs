@@ -9,7 +9,7 @@ use iced_graphics::core::renderer::{
 use iced_graphics::core::text::{self, LineHeight, Text};
 use iced_graphics::core::{
     Background, Color, Degrees, Font, Gradient, Matrix, Point, Radians, Rectangle, Size, Vector,
-    gradient,
+    gradient, svg,
 };
 
 pub const FONT: &[u8] = include_bytes!("../../../graphics/fonts/FiraSans-Regular.ttf");
@@ -24,12 +24,15 @@ pub struct Scene {
 
 /// What a scene can draw with.
 pub trait Target:
-    Renderer + text::Renderer<Font = Font> + image::Renderer<Handle = image::Handle>
+    Renderer + text::Renderer<Font = Font> + image::Renderer<Handle = image::Handle> + svg::Renderer
 {
 }
 
 impl<T> Target for T where
-    T: Renderer + text::Renderer<Font = Font> + image::Renderer<Handle = image::Handle>
+    T: Renderer
+        + text::Renderer<Font = Font>
+        + image::Renderer<Handle = image::Handle>
+        + svg::Renderer
 {
 }
 
