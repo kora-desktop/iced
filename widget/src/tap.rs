@@ -88,6 +88,13 @@ impl Tap {
         self.finger.is_some()
     }
 
+    /// When the finger will have been held for a long press, if that is still to come.
+    pub(crate) fn held_at(&self) -> Option<Instant> {
+        let at = self.finger?.at + LONG_PRESS;
+
+        (Instant::now() < at).then_some(at)
+    }
+
     /// Whether the finger has been held in place for a long press.
     ///
     /// The cursor is checked too, where a parent shows it: it may keep the finger's moves to itself.
