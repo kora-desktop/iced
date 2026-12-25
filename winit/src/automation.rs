@@ -47,7 +47,10 @@ pub fn serve<P, C>(
         && messages.is_empty()
         && window_manager.iter_mut().all(|(_, window)| {
             !iced_automation::frame_due(window.redraw_requested_at, window.redraw_at, now)
-        });
+        })
+        && popup_manager
+            .iter()
+            .all(|(_, popup)| !iced_automation::frame_due(popup.left_out_at, None, now));
 
     iced_automation::serve(|ask| match ask {
         Ask::Idle => Answer::Idle(idle),

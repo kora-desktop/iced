@@ -3,12 +3,14 @@
 //! This module provides infrastructure for rendering content to popup surfaces
 //! that can extend outside their parent window bounds.
 
+use crate::core::time::{Duration, Instant};
 use crate::core::{Event, Point, Size, mouse, theme, touch, window};
+use crate::graphics::compositor::SurfaceError;
 use crate::graphics::{Compositor, Viewport};
 use crate::program::Program;
 use crate::runtime::platform_specific::wayland::popup as runtime_popup;
 use crate::runtime::user_interface;
-use crate::window::Window;
+use crate::window::{SurfaceErrors, Window};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ptr::NonNull;
@@ -85,20 +87,20 @@ impl Pointer {
     }
 }
 
-/// Asks `window`, which draws a popup, for the frame the popup wants after it was `updated`. One
-/// that is due stays due.
-pub fn request_redraw<P, C>(window: &mut Window<P, C>, updated: &user_interface::State)
+/// Asks `window`, which draws a popup, for the frame the popup `wants`. One that is due stays due.
+pub fn request_redraw<P, C>(window: &mut Window<P, C>, wants: window::RedrawRequest)
 where
     P: Program,
     C: Compositor<Renderer = P::Renderer>,
     P::Theme: theme::Base,
 {
     let due = window.redraw_at;
-    window.request_redraw(wanted_frame(updated), "popup");
+    window.request_redraw(wants, "popup");
     window.redraw_at = due.into_iter().chain(window.redraw_at).min();
 }
 
-fn wanted_frame(updated: &user_interface::State) -> window::RedrawRequest {
+/// The frame a popup wants after it was `updated`.
+pub fn wanted_frame(updated: &user_interface::State) -> window::RedrawRequest {
     match updated {
         user_interface::State::Updated { redraw_request, .. } => *redraw_request,
         user_interface::State::Outdated { .. } => window::RedrawRequest::Wait,
@@ -208,8 +210,11 @@ where
     pub presented: bool,
     /// Tells whether the compositor has shown the last frame, once the popup is configured.
     pub frame_answers: Option<PopupFrames>,
-    /// Whether the last frame has another size than the popup, or failed.
-    pub outdated: bool,
+    /// The frames that failed, and when the surface was last configured anew for one.
+    surface_errors: SurfaceErrors,
+    /// Since when it waits for its last frame to be shown, for the automation door.
+    #[cfg(all(feature = "automation", target_os = "linux"))]
+    pub left_out_at: Option<Instant>,
     /// Where the compositor put the popup's surface, from its parent's
     /// surface origin, in logical pixels; `None` until configured.
     pub offset: Option<(i32, i32)>,
@@ -239,11 +244,49 @@ where
     /// Whether the popup can't be drawn before the compositor has shown its last frame.
     ///
     /// Presenting waits for that, and nothing shows a popup that is covered or was dismissed. Its
-    /// next frame is drawn once `Event::PopupShown` comes. One of a new size doesn't wait: the
-    /// compositor may have nothing to show until then, and Vulkan has a new swapchain for it.
-    /// OpenGL has not, and may wait.
-    pub fn must_wait(&self) -> bool {
-        !self.outdated && (self.frame_answers.as_ref()).is_some_and(PopupFrames::must_wait)
+    /// next frame is drawn once `Event::PopupShown` comes, also one of a new size: OpenGL keeps
+    /// the surface for it.
+    pub fn must_wait(&mut self) -> bool {
+        let waits = (self.frame_answers.as_ref()).is_some_and(PopupFrames::must_wait);
+        #[cfg(all(feature = "automation", target_os = "linux"))]
+        {
+            self.left_out_at = waits.then(|| self.left_out_at.unwrap_or_else(Instant::now));
+        }
+        waits
+    }
+
+    /// Follows up on a frame that was `presented`, or on one that failed, and returns when to
+    /// draw that again. `is_announced` is whether the compositor was asked to tell once it shows
+    /// the frame.
+    pub fn follow_up(
+        &mut self,
+        presented: Result<(), SurfaceError>,
+        is_announced: bool,
+        compositor: &mut C,
+    ) -> window::RedrawRequest {
+        let Err(error) = presented else {
+            // Mapped now, so it can parent a popup.
+            self.presented = true;
+            self.surface_errors.reset_outdated();
+            return window::RedrawRequest::Wait;
+        };
+
+        // Where memory ran out after that, the frame is on its way all the same.
+        if is_announced
+            && error != SurfaceError::OutOfMemory
+            && let Some(frames) = &self.frame_answers
+        {
+            frames.present_failed();
+        }
+
+        let again = retry(&mut self.surface_errors, &error, Instant::now());
+        if again == window::RedrawRequest::NextFrame
+            && let Some(surface) = self.surface.as_mut()
+        {
+            log::warn!("Error {error:?} when presenting a popup. Configuring it again.");
+            compositor.configure_surface(surface, self.size.width, self.size.height);
+        }
+        again
     }
 
     /// Resize the surface the popup renders to, to `logical` pixels.
@@ -253,7 +296,6 @@ where
         let physical_h = (logical.height as f32 * scale).ceil() as u32;
 
         self.logical_size = logical;
-        self.outdated |= self.size != Size::new(physical_w, physical_h);
         self.size = Size::new(physical_w, physical_h);
         self.viewport = Some(Viewport::with_physical_size(
             Size::new(physical_w, physical_h),
@@ -264,6 +306,16 @@ where
             compositor.configure_surface(surface, physical_w, physical_h);
         }
     }
+}
+
+/// When to draw a popup again whose frame failed with `error`: the next one is worth a surface
+/// configured anew, a later one is not.
+fn retry(errors: &mut SurfaceErrors, error: &SurfaceError, now: Instant) -> window::RedrawRequest {
+    window::RedrawRequest::At(match error {
+        SurfaceError::OutOfMemory | SurfaceError::Timeout => now + Duration::from_millis(100),
+        _ if errors.recover(error, now) => return window::RedrawRequest::NextFrame,
+        _ => now + SurfaceErrors::PAUSE,
+    })
 }
 
 /// The size a popup at `current` logical pixels takes for its view to draw
@@ -487,7 +539,9 @@ where
                 configured: false,
                 presented: false,
                 frame_answers: None,
-                outdated: false,
+                surface_errors: SurfaceErrors::default(),
+                #[cfg(all(feature = "automation", target_os = "linux"))]
+                left_out_at: None,
                 offset: None,
                 modifiers: ModifiersState::empty(),
             },
@@ -668,8 +722,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        KeyboardOptIns, ParentError, Pointer, PopupId, PopupParent, refit, resolve_parent,
-        subtree_leaf_first, track_modifiers, wanted_frame,
+        KeyboardOptIns, ParentError, Pointer, PopupId, PopupParent, SurfaceErrors, refit,
+        resolve_parent, retry, subtree_leaf_first, track_modifiers, wanted_frame,
     };
     use crate::core::time::{Duration, Instant};
     use crate::core::{Event, Point, Size, mouse, touch, window};
@@ -739,12 +793,31 @@ mod tests {
         assert_eq!(after(&down), mouse::Cursor::Levitating(at_finger));
         assert_eq!(after(&up), mouse::Cursor::Levitating(at_finger));
         assert_eq!(after(&moved), mouse::Cursor::Available(at_mouse));
-        for used in [clicked, turned] {
+        for used in [&clicked, &turned] {
             assert_eq!(after(&up), mouse::Cursor::Levitating(at_finger));
             let at_rest = mouse::Cursor::Available(at_mouse);
-            assert_eq!(after(&used), at_rest, "{used:?}");
+            assert_eq!(after(used), at_rest, "{used:?}");
         }
         assert_eq!(after(&left), mouse::Cursor::Unavailable);
+    }
+
+    #[test]
+    fn a_popup_whose_frame_failed_is_drawn_again_without_spinning() {
+        use crate::graphics::compositor::SurfaceError::{Lost, OutOfMemory, Outdated, Timeout};
+        use window::RedrawRequest::{At, NextFrame};
+
+        let now = Instant::now();
+        let soon = now + Duration::from_millis(100);
+        let mut errors = SurfaceErrors::default();
+        for error in [OutOfMemory, Timeout] {
+            assert_eq!(retry(&mut errors, &error, now), At(soon), "{error:?}");
+        }
+        assert_eq!(retry(&mut errors, &Outdated, now), NextFrame);
+        assert_eq!(retry(&mut errors, &Lost, now), NextFrame);
+        assert_eq!(
+            retry(&mut errors, &Lost, soon),
+            At(soon + SurfaceErrors::PAUSE)
+        );
     }
 
     #[test]
