@@ -3,9 +3,7 @@
 //! This module provides infrastructure for rendering content to popup surfaces
 //! that can extend outside their parent window bounds.
 
-use crate::core::Size;
-use crate::core::theme;
-use crate::core::window;
+use crate::core::{Event, Point, Size, mouse, theme, touch, window};
 use crate::graphics::{Compositor, Viewport};
 use crate::program::Program;
 use crate::runtime::platform_specific::wayland::popup as runtime_popup;
@@ -28,6 +26,57 @@ impl PopupId {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(1);
         Self(COUNTER.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// Where the mouse and the last finger are on a popup.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Pointer {
+    mouse: Option<Point>,
+    /// The finger stays here once it lifts, until the mouse is used.
+    finger: Option<Point>,
+}
+
+impl Pointer {
+    pub fn mouse(at: Point) -> Self {
+        Self {
+            mouse: Some(at),
+            finger: None,
+        }
+    }
+
+    pub fn update(&mut self, event: &Event) {
+        use mouse::Event::{ButtonPressed, ButtonReleased, CursorLeft, CursorMoved};
+        use touch::Event::{FingerLifted, FingerLost, FingerMoved, FingerPressed};
+
+        match event {
+            Event::Mouse(CursorMoved { position }) => *self = Self::mouse(*position),
+            Event::Mouse(CursorLeft) => self.mouse = None,
+            // A mouse at rest is used where it was.
+            Event::Mouse(ButtonPressed(_) | ButtonReleased(_)) if self.mouse.is_some() => {
+                self.finger = None;
+            }
+            Event::Touch(
+                FingerPressed { position, .. }
+                | FingerMoved { position, .. }
+                | FingerLifted { position, .. }
+                | FingerLost { position, .. },
+            ) => self.finger = Some(*position),
+            _ => {}
+        }
+    }
+
+    /// The cursor widgets see. A finger's levitates, as a window's does.
+    pub fn cursor(self) -> mouse::Cursor {
+        match (self.finger, self.mouse) {
+            (Some(at), _) => mouse::Cursor::Levitating(at),
+            (None, Some(at)) => mouse::Cursor::Available(at),
+            (None, None) => mouse::Cursor::Unavailable,
+        }
+    }
+
+    pub fn is_mouse_over(self) -> bool {
+        self.mouse.is_some()
     }
 }
 
@@ -575,10 +624,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        KeyboardOptIns, ParentError, PopupId, PopupParent, refit, resolve_parent,
+        KeyboardOptIns, ParentError, Pointer, PopupId, PopupParent, refit, resolve_parent,
         subtree_leaf_first, track_modifiers,
     };
-    use crate::core::{Size, window};
+    use crate::core::{Event, Point, Size, mouse, touch, window};
     use winit::event::WindowEvent;
     use winit::keyboard::ModifiersState;
 
@@ -587,6 +636,36 @@ mod tests {
     // (36px) shorter.
     const OPENED: Size<u32> = Size::new(280, 356);
     const SHRUNK: Size = Size::new(280.0, 320.0);
+
+    #[test]
+    fn the_mouse_hovers_on_a_popup_and_a_finger_does_not() {
+        let (at_mouse, at_finger) = (Point::new(10.0, 20.0), Point::new(30.0, 40.0));
+        let moved = Event::Mouse(mouse::Event::CursorMoved { position: at_mouse });
+        let left = Event::Mouse(mouse::Event::CursorLeft);
+        let clicked = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let id = touch::Finger(0);
+        let tapped =
+            |event: fn(touch::Finger, Point) -> touch::Event| Event::Touch(event(id, at_finger));
+        let down = tapped(|id, position| touch::Event::FingerPressed { id, position });
+        let up = tapped(|id, position| touch::Event::FingerLifted { id, position });
+
+        let mut pointer = Pointer::default();
+        let mut after = |event| {
+            pointer.update(event);
+            pointer.cursor()
+        };
+        assert_eq!(after(&down), mouse::Cursor::Levitating(at_finger));
+        assert_eq!(after(&up), mouse::Cursor::Levitating(at_finger));
+        assert_eq!(after(&moved), mouse::Cursor::Available(at_mouse));
+        assert_eq!(after(&up), mouse::Cursor::Levitating(at_finger));
+        let clicked = after(&clicked);
+        assert_eq!(
+            clicked,
+            mouse::Cursor::Available(at_mouse),
+            "a mouse at rest"
+        );
+        assert_eq!(after(&left), mouse::Cursor::Unavailable);
+    }
 
     #[test]
     fn a_fitted_popup_shrinks_to_a_view_that_lost_a_row() {
