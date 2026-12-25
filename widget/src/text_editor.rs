@@ -395,6 +395,8 @@ where
         let outcome = match *event {
             touch::Event::FingerPressed { id, position } => {
                 match touch_selection::Touch::aim(position, cursor, bounds) {
+                    // Another widget took it, such as an open list.
+                    touch_selection::Aim::Field(_) if shell.is_event_captured() => {}
                     touch_selection::Aim::Field(at) => {
                         let now = Instant::now();
                         state.touch.anchor(position, at);
@@ -1271,7 +1273,15 @@ where
             return;
         }
 
-        if let Some(update) = (!is_touch)
+        // A press that another widget took, such as an open list, is not for the editor.
+        let is_taken = shell.is_event_captured()
+            && matches!(
+                event,
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+            )
+            && cursor.is_over(layout.bounds());
+
+        if let Some(update) = (!is_touch && !is_taken)
             .then(|| {
                 Update::from_event(
                     event,
