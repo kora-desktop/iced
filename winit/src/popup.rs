@@ -312,7 +312,9 @@ where
 /// configured anew, a later one is not.
 fn retry(errors: &mut SurfaceErrors, error: &SurfaceError, now: Instant) -> window::RedrawRequest {
     window::RedrawRequest::At(match error {
-        SurfaceError::OutOfMemory | SurfaceError::Timeout => now + Duration::from_millis(100),
+        SurfaceError::OutOfMemory => now + Duration::from_millis(100),
+        // It held up everything for a second.
+        SurfaceError::Timeout => now + SurfaceErrors::PAUSE,
         _ if errors.recover(error, now) => return window::RedrawRequest::NextFrame,
         _ => now + SurfaceErrors::PAUSE,
     })
@@ -802,16 +804,16 @@ mod tests {
     }
 
     #[test]
-    fn a_popup_whose_frame_failed_is_drawn_again_without_spinning() {
+    fn when_a_popup_whose_frame_failed_is_tried_again() {
         use crate::graphics::compositor::SurfaceError::{Lost, OutOfMemory, Outdated, Timeout};
         use window::RedrawRequest::{At, NextFrame};
 
         let now = Instant::now();
         let soon = now + Duration::from_millis(100);
         let mut errors = SurfaceErrors::default();
-        for error in [OutOfMemory, Timeout] {
-            assert_eq!(retry(&mut errors, &error, now), At(soon), "{error:?}");
-        }
+        let later = now + SurfaceErrors::PAUSE;
+        assert_eq!(retry(&mut errors, &OutOfMemory, now), At(soon));
+        assert_eq!(retry(&mut errors, &Timeout, now), At(later));
         assert_eq!(retry(&mut errors, &Outdated, now), NextFrame);
         assert_eq!(retry(&mut errors, &Lost, now), NextFrame);
         assert_eq!(
