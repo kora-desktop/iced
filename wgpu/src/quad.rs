@@ -1,3 +1,5 @@
+#[cfg(not(target_arch = "wasm32"))]
+mod fade;
 mod gradient;
 mod panel;
 mod solid;
@@ -504,16 +506,25 @@ impl State {
                         solid_offset += count;
                     }
                     Kind::Gradient => {
-                        if let Some(gradients) = &shared.gradient
+                        if let Some(instances) = &shared.gradient
                             && let Some(pipeline) = pipeline.gradient()
                         {
-                            pipeline.render(
-                                render_pass,
-                                constants,
-                                gradients,
-                                layer.gradient + gradient_offset
-                                    ..(layer.gradient + gradient_offset + count),
-                            );
+                            let gradients =
+                                &quads.gradients[gradient_offset..gradient_offset + count];
+                            let fades = |gradient: &Gradient| layer.unclipped && gradient.is_fade();
+                            let mut start = layer.gradient + gradient_offset;
+
+                            for piece in gradients.chunk_by(|a, b| fades(a) == fades(b)) {
+                                let range = start..start + piece.len();
+                                start = range.end;
+
+                                #[cfg(not(target_arch = "wasm32"))]
+                                if fades(&piece[0]) {
+                                    pipeline.render_fades(render_pass, constants, instances, range);
+                                    continue;
+                                }
+                                pipeline.render(render_pass, constants, instances, range);
+                            }
                         }
 
                         gradient_offset += count;
@@ -613,12 +624,7 @@ impl Pipeline {
             || {
                 named(crate::pipeline_cache::QUAD_GRADIENT).then(|| {
                     crate::debug::trace::with("quad gradient pipeline", || {
-                        gradient::Pipeline::new(
-                            device,
-                            format,
-                            &constant_layout,
-                            crate::shader::QUAD_GRADIENT,
-                        )
+                        gradient::Pipeline::plain(device, format, &constant_layout)
                     })
                 })
             },
@@ -646,12 +652,7 @@ impl Pipeline {
                 let name = "quad gradient pipeline";
                 let pipeline = crate::debug::trace::with(name, || {
                     crate::engine::refusable(&self.device, name, || {
-                        gradient::Pipeline::new(
-                            &self.device,
-                            self.format,
-                            &self.constant_layout,
-                            crate::shader::QUAD_GRADIENT,
-                        )
+                        gradient::Pipeline::plain(&self.device, self.format, &self.constant_layout)
                     })
                 });
                 crate::pipeline_cache::built(&self.device);
@@ -1542,5 +1543,61 @@ mod tests {
             color.components(),
             color::pack(Color::from_rgb(0.3, 0.2, 0.1)).components()
         );
+    }
+
+    /// What the strips of a fade cannot draw stays with the general shader.
+    #[test]
+    fn only_a_straight_gradient_on_a_plain_box_is_a_fade() {
+        use crate::core::gradient::{Gradient, Linear, Radial};
+        use crate::core::renderer::Quad;
+        use crate::core::{Border, Point, Radians, Shadow, Size, Vector};
+        use std::f32::consts::{FRAC_PI_2, PI};
+
+        let plain = Quad {
+            bounds: Rectangle::new(Point::new(10.0, 20.0), Size::new(300.0, 100.0)),
+            ..Quad::default()
+        };
+        let linear = |angle: f32| {
+            Linear::new(Radians(angle))
+                .add_stop(0.2, Color::BLACK)
+                .add_stop(1.0, Color::TRANSPARENT)
+        };
+        let is_fade = |quad: Quad, gradient: Gradient| {
+            let mut layer = crate::layer::Layer::default();
+            layer.draw_quad(
+                quad,
+                Background::Gradient(gradient),
+                Transformation::IDENTITY,
+                css::Only::default(),
+            );
+            layer.quads.gradients[0].is_fade()
+        };
+
+        for angle in [0.0, FRAC_PI_2, PI, -FRAC_PI_2, 2.0 * PI] {
+            assert!(is_fade(plain, linear(angle).into()), "at {angle}");
+        }
+        assert!(!is_fade(plain, linear(0.3).into()), "slanted");
+        let round = Radial::new(Point::new(0.5, 0.5), 0.5).add_stop(0.0, Color::WHITE);
+        assert!(!is_fade(plain, round.into()), "round");
+
+        let rounded = Quad {
+            border: Border::default().rounded(4.0),
+            ..plain
+        };
+        let bordered = Quad {
+            border: Border::default().width(1.0).color(Color::WHITE),
+            ..plain
+        };
+        let shaded = Quad {
+            shadow: Shadow::new(Color::BLACK, Vector::ZERO, 8.0),
+            ..plain
+        };
+        let border_only = Quad {
+            border_only: true,
+            ..plain
+        };
+        for quad in [rounded, bordered, shaded, border_only] {
+            assert!(!is_fade(quad, linear(PI).into()), "{quad:?}");
+        }
     }
 }
