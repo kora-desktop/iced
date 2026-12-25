@@ -25,7 +25,10 @@ mod grids;
 mod scenes;
 
 use iced_graphics::core::renderer::{Group, Headless, Panel, Quad};
-use iced_graphics::core::{Color, Degrees, Font, Matrix, Pixels, Rectangle, Size, border};
+use iced_graphics::core::{
+    Background, Color, Degrees, Font, Gradient, Matrix, Pixels, Point, Radians, Rectangle, Size,
+    Vector, border, gradient,
+};
 use scenes::{Scene, Target};
 
 const SIZE: Size<u32> = Size::new(320, 200);
@@ -455,6 +458,191 @@ fn a_turned_panel_lands_like_a_quad() {
 #[ignore = "needs a GPU adapter"]
 fn a_turned_panel_lands_like_a_quad_on_a_gpu() {
     turned_panel_lands_like_a_quad::<iced_wgpu::Renderer>("wgpu");
+}
+
+/// How many whole pixels of black a picture on white holds, from the pixels it
+/// partly covers too.
+fn covered(pixels: &[u8]) -> f32 {
+    pixels
+        .chunks(4)
+        .map(|pixel| f32::from(255 - pixel[1]) / 255.0)
+        .sum()
+}
+
+/// A face of a cube seen almost from its edge covers as much as it is wide,
+/// even where that is a part of a pixel, whatever is drawn on it.
+fn thin_face_covers_its_width<R: Target + Headless>(renderer: &str) {
+    let bounds = scenes::rect(110.0, 50.0, 100.0, 100.0);
+    let black = Color::BLACK;
+    let gradient = Gradient::Linear(
+        gradient::Linear::new(Radians::from(Degrees(90.0)))
+            .add_stop(0.0, black)
+            .add_stop(1.0, black),
+    );
+    for scale in SCALES {
+        for degrees in [60.0, 80.0, 87.0, 88.5, 89.2, 89.6, 89.9] {
+            let map = (Matrix::perspective(400.0)
+                * Matrix::rotate_3d(0.0, 1.0, 0.0, Degrees(degrees)))
+            .around(bounds.center());
+            let corners = [
+                bounds.position(),
+                Point::new(bounds.x + bounds.width, bounds.y),
+                bounds.position() + Vector::new(bounds.width, bounds.height),
+                Point::new(bounds.x, bounds.y + bounds.height),
+            ]
+            .map(|corner| map.project(corner).expect("in front of the eye"));
+            let twice: f32 = (0..4)
+                .map(|i| {
+                    let (a, b) = (corners[i], corners[(i + 1) % 4]);
+                    a.x * b.y - b.x * a.y
+                })
+                .sum();
+            let area = twice.abs() / 2.0 * scale * scale;
+            let height = bounds.height * scale;
+            // tiny-skia fills a plain shape itself, by a few samples in each pixel.
+            let plain = (renderer != "tiny-skia").then_some(("a colour", black.into()));
+            for (kind, background) in plain
+                .into_iter()
+                .chain([("a gradient", Background::Gradient(gradient))])
+            {
+                let found = covered(&paint::<R>(renderer, scale, |renderer| {
+                    renderer.with_css(|renderer| {
+                        renderer.with_group(bounds, &map.into(), |renderer| {
+                            scenes::fill(renderer, bounds, background);
+                        });
+                    });
+                }));
+                println!("{renderer} {kind} {degrees}@{scale}: {found:.1} of {area:.1}");
+                assert!(
+                    (found - area).abs() <= area * 0.02 + height * 0.06,
+                    "{kind} at {degrees} degrees @{scale}: {found} pixels covered, {area} wanted"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_thin_face_covers_its_width() {
+    thin_face_covers_its_width::<iced_tiny_skia::Renderer>("tiny-skia");
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn a_thin_face_covers_its_width_on_a_gpu() {
+    thin_face_covers_its_width::<iced_wgpu::Renderer>("wgpu");
+}
+
+/// The outline that eight shapes share, drawn in a `fine` group, stays closer
+/// to the outline of one shape than without the group.
+fn shared_edges_stay_smooth<R: Target + Headless>(renderer: &str) {
+    let page = scenes::rect(0.0, 0.0, 320.0, 200.0);
+    let bounds = scenes::rect(130.0, 70.0, 50.0, 50.0);
+    // Twice this fits the page.
+    let around = bounds.expand(10.0);
+    let turn = |renderer: &mut R| {
+        renderer.with_group(bounds, &turned(bounds, 20.0), |renderer| {
+            scenes::fill(renderer, bounds, Color::BLACK);
+        });
+    };
+    for scale in SCALES {
+        let once = paint::<R>(renderer, scale, |renderer| turn(renderer));
+        let [plain, fine] = [false, true].map(|fine| {
+            let group = Group {
+                fine,
+                ..Group::default()
+            };
+            paint::<R>(renderer, scale, |renderer| {
+                renderer.with_group(around, &group, |renderer| {
+                    for _ in 0..8 {
+                        turn(renderer);
+                    }
+                });
+            })
+        });
+        let more = |pixels: &[u8]| covered(pixels) - covered(&once);
+        let (plain, fine) = (more(&plain), more(&fine));
+        println!("{renderer}@{scale}: {plain:.0} pixels more, {fine:.0} in a fine group");
+        assert!(plain > 60.0, "@{scale}: {plain}");
+        assert!(fine < plain * 0.6, "@{scale}: {fine} against {plain}");
+    }
+
+    // What lies on whole pixels is the same.
+    for scale in [1.0, 2.0] {
+        let [plain, fine] = [false, true].map(|fine| {
+            let group = Group {
+                fine,
+                ..Group::default()
+            };
+            paint::<R>(renderer, scale, |renderer| {
+                renderer.with_group(around, &group, |renderer| {
+                    scenes::fill(renderer, bounds, scenes::hex(0x3478f6));
+                });
+                // Too large to draw at twice the size: as it is.
+                renderer.with_group(page, &group, |renderer| {
+                    scenes::label(renderer, "Same", Point::new(20.0, 20.0), 16.0, Color::BLACK);
+                });
+            })
+        });
+        assert_eq!(differing(&plain, &fine, 0), 0.0, "@{scale}");
+    }
+}
+
+#[test]
+fn an_edge_shapes_share_stays_smooth() {
+    shared_edges_stay_smooth::<iced_tiny_skia::Renderer>("tiny-skia");
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn an_edge_shapes_share_stays_smooth_on_a_gpu() {
+    shared_edges_stay_smooth::<iced_wgpu::Renderer>("wgpu");
+}
+
+/// A clip along a picture's edge shows nothing past it, wherever a box around both was moved.
+fn clip_along_a_picture_shows_no_more<R: Target + Headless>(renderer: &str) {
+    use iced_graphics::core::image::{FilterMethod, Handle, Image};
+
+    let (blue, red) = ([0, 0, 255, 255], [255, 0, 0, 255]);
+    let pixels: Vec<u8> = (0..88 * 24)
+        .flat_map(|i| if i % 88 < 44 { blue } else { red })
+        .collect();
+    // Not blurred where it is drawn larger, which would mix the two.
+    let image = Image::new(Handle::from_rgba(88, 24, pixels)).filter_method(FilterMethod::Nearest);
+    for scale in SCALES {
+        for step in 0..10 {
+            let by = Vector::new(10.0 + 0.1 * step as f32, 20.33);
+            let drawn = paint::<R>(renderer, scale, |renderer| {
+                renderer.with_css(|renderer| {
+                    renderer.with_translation(by, |renderer| {
+                        renderer.with_layer(scenes::rect(0.0, 0.0, 44.0, 24.0), |renderer| {
+                            let bounds = scenes::rect(0.0, 0.0, 88.0, 24.0);
+                            renderer.draw_image(image.clone(), bounds, bounds);
+                        });
+                    });
+                });
+            });
+            let count = |is: fn(&[u8]) -> bool| drawn.chunks(4).filter(|pixel| is(pixel)).count();
+            let (blue, red) = (count(|p| p[0] < 200), count(|p| p[2] < 250));
+            assert_eq!(red, 0, "moved by {by:?} @{scale}");
+            let whole = (44.0 * 24.0 * scale * scale) as usize;
+            assert!(
+                blue.abs_diff(whole) <= whole / 10,
+                "{blue} of {whole} @{scale}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_clip_along_a_picture_shows_no_more() {
+    clip_along_a_picture_shows_no_more::<iced_tiny_skia::Renderer>("tiny-skia");
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn a_clip_along_a_picture_shows_no_more_on_a_gpu() {
+    clip_along_a_picture_shows_no_more::<iced_wgpu::Renderer>("wgpu");
 }
 
 /// Writes what both renderers draw of every scene at every scale.
