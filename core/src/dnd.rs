@@ -107,7 +107,8 @@ pub enum SourceEvent {
     /// (same-app) drags this is handled automatically by the runtime.
     SendRequested,
 
-    /// The drag was cancelled (e.g. user pressed Escape).
+    /// The drag was cancelled (e.g. user pressed Escape), or could not start: with no button or
+    /// finger held on the window, say.
     Cancelled,
 
     /// The drop was performed by the destination.
