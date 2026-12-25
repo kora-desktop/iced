@@ -889,6 +889,8 @@ where
         let outcome = match *event {
             touch::Event::FingerPressed { id, position } => {
                 match touch_selection::Touch::aim(position, cursor, layout.bounds()) {
+                    // Another widget took it, such as an open list.
+                    touch_selection::Aim::Field(_) if shell.is_event_captured() => {}
                     touch_selection::Aim::Field(at) => {
                         let now = Instant::now();
                         state.touch.anchor(position, at);
@@ -1404,7 +1406,10 @@ where
             Event::Touch(event) => {
                 self.update_touch(tree, event, layout, cursor, shell);
             }
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+            // One that another widget took, such as an open list, is not for the field.
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+                if !(shell.is_event_captured() && cursor.is_over(layout.bounds())) =>
+            {
                 let state = state::<Renderer>(tree);
                 let cursor_before = state.cursor;
 
