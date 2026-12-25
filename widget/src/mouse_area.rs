@@ -8,7 +8,7 @@ use crate::core::touch;
 use crate::core::widget::{Operation, Tree, tree};
 use crate::core::window;
 use crate::core::{Element, Event, Layout, Length, Point, Rectangle, Shell, Size, Vector, Widget};
-use crate::tap::{LONG_PRESS, Tap};
+use crate::tap::{LONG_PRESS, SLOP, Tap};
 
 /// Emit messages on mouse events.
 pub struct MouseArea<'a, Message, Theme = crate::Theme, Renderer = crate::Renderer> {
@@ -29,7 +29,8 @@ pub struct MouseArea<'a, Message, Theme = crate::Theme, Renderer = crate::Render
 }
 
 impl<'a, Message, Theme, Renderer> MouseArea<'a, Message, Theme, Renderer> {
-    /// The message to emit when a drag is initiated (mouse moves >1px after press).
+    /// The message to emit when a drag begins: the mouse moves by more than a pixel while the left
+    /// button is held, or the finger that pressed by more than a tap does.
     #[must_use]
     pub fn on_drag(mut self, message: Message) -> Self {
         self.on_drag = Some(message);
@@ -138,10 +139,54 @@ struct State {
     bounds: Rectangle,
     cursor_position: Option<Point>,
     previous_click: Option<mouse::Click>,
-    drag_initiated: Option<Point>,
+    press: Option<Press>,
     tap: Tap,
     /// A finger came down that fires `on_right_press` if it stays: a touch screen's right click.
     is_holding: bool,
+}
+
+/// A press that a drag may come of.
+#[derive(Clone, Copy)]
+struct Press {
+    /// The finger, or none of a mouse.
+    finger: Option<touch::Finger>,
+    at: Point,
+}
+
+impl State {
+    /// Forgets the press once it is over. Heard before the content, which may take what ends it: a
+    /// button leaves a finger's press to others and keeps its lift.
+    fn end_press(&mut self, event: &Event) {
+        use mouse::Event::{ButtonPressed, ButtonReleased, CursorEntered};
+        use touch::Event::{FingerLifted, FingerLost, FingerPressed};
+
+        let _ = self.press.take_if(|press| match event {
+            // Something else may have taken the release: the pointer enters again after it.
+            Event::Mouse(
+                ButtonPressed(mouse::Button::Left)
+                | ButtonReleased(mouse::Button::Left)
+                | CursorEntered,
+            ) => press.finger.is_none(),
+            Event::Touch(
+                FingerPressed { id, .. } | FingerLifted { id, .. } | FingerLost { id, .. },
+            ) => press.finger == Some(*id),
+            _ => false,
+        });
+    }
+
+    /// Whether what pressed has moved far enough to drag.
+    fn is_dragged(&self, event: &Event, cursor: mouse::Cursor) -> bool {
+        let (finger, slop) = match event {
+            Event::Mouse(mouse::Event::CursorMoved { .. }) => (None, 1.0),
+            Event::Touch(touch::Event::FingerMoved { id, .. }) => (Some(*id), SLOP),
+            _ => return false,
+        };
+
+        self.press
+            .filter(|press| press.finger == finger)
+            .zip(cursor.position())
+            .is_some_and(|(press, position)| position.distance(press.at) > slop)
+    }
 }
 
 impl<'a, Message, Theme, Renderer> MouseArea<'a, Message, Theme, Renderer> {
@@ -230,6 +275,7 @@ where
         // Before the content, which may capture the event.
         state.tap.update(event, layout.bounds(), cursor, viewport);
         state.is_holding &= state.tap.is_down();
+        state.end_press(event);
 
         let around = shell.take_reach();
 
@@ -451,6 +497,14 @@ fn update<Message: Clone, Theme, Renderer>(
         }
     }
 
+    if let Some(message) = widget.on_drag.as_ref()
+        && state.is_dragged(event, cursor)
+    {
+        state.press = None;
+        shell.publish(message.clone());
+        shell.capture_event();
+    }
+
     if !cursor.is_over(layout.bounds()) {
         return;
     }
@@ -486,11 +540,15 @@ fn update<Message: Clone, Theme, Renderer>(
                 shell.capture_event();
             }
 
-            // Record press position for on_drag detection. Never on a repeat
+            // Record the press for on_drag detection. Never on a repeat
             // click: holding and moving after a double click would otherwise
             // turn the gesture into a drag on top of the action it just fired.
-            if state.drag_initiated.is_none() && widget.on_drag.is_some() && !is_repeat_click {
-                state.drag_initiated = cursor_position;
+            if state.press.is_none() && widget.on_drag.is_some() && !is_repeat_click {
+                let finger = match event {
+                    Event::Touch(event) => Some(event.finger()),
+                    _ => None,
+                };
+                state.press = cursor_position.map(|at| Press { finger, at });
             }
 
             // Arm a long-press (touch only) as the touch analog of a
@@ -504,7 +562,6 @@ fn update<Message: Clone, Theme, Renderer>(
         }
         Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
         | Event::Touch(touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. }) => {
-            state.drag_initiated = None;
             if let Some(message) = widget.on_release.as_ref() {
                 shell.publish(message.clone());
             }
@@ -538,16 +595,6 @@ fn update<Message: Clone, Theme, Renderer>(
             }
         }
         _ => {}
-    }
-
-    // Drag detection: fire on_drag when cursor moves >1px from press point
-    if let Some((message, drag_source)) = widget.on_drag.as_ref().zip(state.drag_initiated)
-        && let Some(position) = cursor.position()
-        && position.distance(drag_source) > 1.0
-    {
-        state.drag_initiated = None;
-        shell.publish(message.clone());
-        shell.capture_event();
     }
 }
 
@@ -597,6 +644,7 @@ mod tests {
 
             let mut shell = Shell::new(&mut messages);
 
+            tree.state.downcast_mut::<State>().end_press(event);
             update(
                 &mut area,
                 &mut tree,
