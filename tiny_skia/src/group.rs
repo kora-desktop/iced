@@ -338,11 +338,13 @@ impl Outline {
     }
 
     /// How much of a pixel centred at `(x, y)` is inside, smoothed over a
-    /// pixel across each line.
+    /// pixel across each line. Between two opposite lines less than a pixel
+    /// apart, that is no more than they are apart.
     pub fn coverage(&self, x: f32, y: f32) -> f32 {
-        self.0
-            .iter()
-            .map(|[a, b, c]| (0.5 - (a * x + b * y + c)).clamp(0.0, 1.0))
-            .product()
+        let [top, right, bottom, left] = self
+            .0
+            .map(|[a, b, c]| (0.5 - (a * x + b * y + c)).clamp(0.0, 1.0));
+        let between = |one: f32, other: f32| (one.min(other) - (1.0 - one.max(other))).max(0.0);
+        between(top, bottom) * between(left, right)
     }
 }

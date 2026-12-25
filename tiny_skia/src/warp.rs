@@ -229,23 +229,30 @@ pub fn draw_layer(
     else {
         return;
     };
-    let mut mask = warp.mask.clone();
+    let within = || {
+        let mut mask = warp.mask.clone();
+        if let Some(damage) =
+            tiny_skia::Rect::from_xywh(damage.x, damage.y, damage.width, damage.height)
+        {
+            mask.intersect_path(
+                &tiny_skia::PathBuilder::from_rect(damage),
+                tiny_skia::FillRule::Winding,
+                false,
+                identity(),
+            );
+        }
+        mask
+    };
+    let mut mask = within();
     mask.intersect_path(
         &crate::curve::fine(&path, identity()),
         tiny_skia::FillRule::Winding,
         true,
         identity(),
     );
-    if let Some(damage) =
-        tiny_skia::Rect::from_xywh(damage.x, damage.y, damage.width, damage.height)
-    {
-        mask.intersect_path(
-            &tiny_skia::PathBuilder::from_rect(damage),
-            tiny_skia::FillRule::Winding,
-            false,
-            identity(),
-        );
-    }
+    // The outline ends at the layer's edge already: a mask would smooth that edge once more,
+    // which a face seen almost from its side has little to spare for.
+    let outlined = std::cell::OnceCell::new();
 
     let flat = warp.flat();
     // A browser puts a box that is only moved and stretched on whole pixels.
@@ -459,7 +466,10 @@ pub fn draw_layer(
                         outline.as_ref(),
                         &corner_pieces(quad, transformation),
                         pixels,
-                        &mask,
+                        match &outline {
+                            Some(_) => outlined.get_or_init(within),
+                            None => &mask,
+                        },
                         bounds,
                         warp,
                     );

@@ -84,9 +84,13 @@ fn picture(input: VertexOutput) -> vec4<f32> {
     if (u.outlined.x > 0.5) {
         uv = max(min(uv, u.inside.zw), u.inside.xy);
         let at = input.position.xy;
-        for (var i = 0; i < 4; i++) {
-            let side = u.sides[i];
-            cover *= clamp(0.5 - (side.x * at.x + side.y * at.y + side.z), 0.0, 1.0);
+        for (var i = 0; i < 2; i++) {
+            // Two opposite sides less than a pixel apart cover no more than that.
+            let one = u.sides[i];
+            let other = u.sides[i + 2];
+            let first = clamp(0.5 - (one.x * at.x + one.y * at.y + one.z), 0.0, 1.0);
+            let last = clamp(0.5 - (other.x * at.x + other.y * at.y + other.z), 0.0, 1.0);
+            cover *= max(min(first, last) - (1.0 - max(first, last)), 0.0);
         }
     }
     let color = textureSampleLevel(u_texture, u_sampler, uv, 0.0);
