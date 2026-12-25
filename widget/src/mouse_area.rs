@@ -430,6 +430,14 @@ fn update<Message: Clone, Theme, Renderer>(
         shell.publish(on_move(position));
     }
 
+    // A frame that came before the deadline may have been given another one since.
+    if let Event::Window(window::Event::RedrawRequested(_)) = event
+        && state.is_holding
+        && let Some(at) = state.tap.held_at()
+    {
+        shell.request_redraw_at(at);
+    }
+
     // Fire the context menu once the finger has been held still long enough.
     if let Event::Window(window::Event::RedrawRequested(_)) = event
         && state.is_holding
