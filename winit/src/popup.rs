@@ -238,7 +238,8 @@ where
     ///
     /// Presenting waits for that, and nothing shows a popup that is covered or was dismissed. Its
     /// next frame is drawn once `Event::PopupShown` comes. One of a new size doesn't wait: the
-    /// compositor may have nothing to show until then.
+    /// compositor may have nothing to show until then, and Vulkan has a new swapchain for it.
+    /// OpenGL has not, and may wait.
     pub fn must_wait(&self) -> bool {
         !self.outdated && (self.frame_answers.as_ref()).is_some_and(PopupFrames::must_wait)
     }
