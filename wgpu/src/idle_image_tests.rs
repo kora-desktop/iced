@@ -221,6 +221,53 @@ fn an_allocated_image_stays() {
     assert_eq!(held(&renderer), 0);
 }
 
+/// Halving a large image takes longer than a frame has, so the thread that draws leaves it to the
+/// one that uploads.
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "draws on a GPU"]
+fn a_frame_does_not_wait_for_an_image_to_be_halved() {
+    /// The processor time this thread has used.
+    fn worked() -> Duration {
+        let stat = std::fs::read_to_string("/proc/thread-self/schedstat").expect("the time");
+        let nanos = stat.split(' ').next().and_then(|time| time.parse().ok());
+        Duration::from_nanos(nanos.expect("a number"))
+    }
+
+    let mut renderer = renderer();
+    // What only the first frames take.
+    let first = picture(20);
+    show(&mut renderer, &[&first]);
+
+    let side = 4 * SIDE;
+    let pixels = Bytes::from(vec![70; 16 * BYTES as usize]);
+    let start = worked();
+    let image = crate::graphics::image::Buffer::from_raw(side, side, pixels.clone());
+    let _ = crate::graphics::image::reduce(&image.expect("an image"), 1);
+    let halving = worked() - start;
+
+    let image = Handle::from_rgba(side, side, pixels);
+    let half = Rectangle::with_size(Size::new(2.0 * SIDE as f32, 2.0 * SIDE as f32));
+    let mut longest = Duration::ZERO;
+    for _ in 0..500 {
+        let start = worked();
+        let _ = frame(&mut renderer, 1.0, |renderer| {
+            renderer.draw_image(Image::new(first.clone()), whole(), whole());
+            renderer.draw_image(Image::new(image.clone()), half, half);
+        });
+        longest = longest.max(worked() - start);
+        if held(&renderer) == 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(held(&renderer), 2, "it is there in the end");
+    assert!(
+        longest < halving / 2,
+        "a frame took {longest:?}, halving the image {halving:?}"
+    );
+}
+
 /// One drawn small is there halved, and lands anew once it is drawn large.
 #[test]
 #[ignore = "draws on a GPU"]
