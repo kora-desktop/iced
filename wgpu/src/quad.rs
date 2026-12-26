@@ -55,6 +55,8 @@ pub struct Warp {
     pub layout: Transformation,
     /// The scale factor.
     pub scale_factor: f32,
+    /// How many times larger than on the frame the layer is drawn.
+    pub enlarged: f32,
     /// The opacity of the groups folded into what it draws.
     pub opacity: f32,
 }
@@ -170,8 +172,10 @@ impl Warp {
             }
             None => (1.0, 1.0),
         };
+        // On whole pixels of the frame.
         quad.border_widths =
-            group::landed_border(core.border, layout, scale_factor, sx, sy).widths();
+            group::landed_border(core.border, layout, scale_factor / self.enlarged, sx, sy)
+                .widths();
         // Its corners land on whole pixels of the target in the shaders.
         if let Some(t) = upright {
             let bounds = group::upright_quad(group::laid(core, layout), t, scale_factor).bounds
@@ -232,7 +236,7 @@ impl Warp {
             Some(t) => {
                 // On whole pixels of the target, then back in the layer's.
                 let shape = graphics::panel::Shape::placed(
-                    group::upright_panel(panel * self.layout, t, s),
+                    group::upright_panel(panel * self.layout, t, s, self.enlarged),
                     s,
                     snap,
                 )?;
@@ -245,8 +249,8 @@ impl Warp {
             // layer's.
             None => {
                 let (k, at) = (self.layout.scale_factor(), self.layout.translation());
-                let shape = graphics::panel::Shape::unsnapped(panel * self.layout, s)?
-                    .levelled(self.map.rows());
+                let panel = group::enlarged_panel(panel * self.layout, s, self.enlarged);
+                let shape = graphics::panel::Shape::unsnapped(panel, s)?.levelled(self.map.rows());
                 Some(shape.map([1.0 / k, 1.0 / k], [-at.x * s / k, -at.y * s / k]))
             }
         }

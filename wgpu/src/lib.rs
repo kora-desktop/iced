@@ -353,6 +353,18 @@ fn stored(color: graphics::color::Packed) -> graphics::color::Packed {
 }
 
 impl Renderer {
+    /// Where a picture is drawn: one in a CSS box lands on whole pixels, as the box does,
+    /// so that a clip along its edge hides all it should.
+    #[cfg(any(feature = "image", feature = "svg"))]
+    fn picture_bounds(&self, bounds: Rectangle) -> Rectangle {
+        let in_css_box = self.css.get().is_some_and(|depth| *depth > 0);
+        if !in_css_box || self.groups.in_turned_picture() {
+            return bounds;
+        }
+        self.layers
+            .picture_on_whole_pixels(bounds, self.scale_factor.unwrap_or(1.0))
+    }
+
     pub fn new(engine: Engine, default_font: Font, default_text_size: Pixels) -> Self {
         Self {
             #[cfg(feature = "profile")]
@@ -4707,7 +4719,13 @@ impl core::Renderer for Renderer {
             && !self.groups.holds_others(&region);
         if alone && self.draw_in_place(region.start..region.end, &picture, scale_factor) {
             self.groups.forget_last();
+            return;
         }
+        let layers = self.layers.as_slice();
+        self.groups.refund(&region, || {
+            let mut layers = layers[region.start..region.end].iter();
+            layers.all(|layer| direct::drawable(layer, false))
+        });
     }
 
     fn start_stretch(&mut self, bounds: Rectangle, intensity: Vector) {
@@ -5262,6 +5280,7 @@ impl core::image::Renderer for Renderer {
     }
 
     fn draw_image(&mut self, image: core::Image, bounds: Rectangle, clip_bounds: Rectangle) {
+        let bounds = self.picture_bounds(bounds);
         let (layer, transformation) = self.layers.current_mut();
         layer.draw_raster(image, bounds, clip_bounds, transformation);
     }
@@ -5274,6 +5293,7 @@ impl core::svg::Renderer for Renderer {
     }
 
     fn draw_svg(&mut self, svg: core::Svg, bounds: Rectangle, clip_bounds: Rectangle) {
+        let bounds = self.picture_bounds(bounds);
         let (layer, transformation) = self.layers.current_mut();
         layer.draw_svg(svg, bounds, clip_bounds, transformation);
     }

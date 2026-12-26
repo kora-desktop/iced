@@ -81,6 +81,34 @@ fn clip_away(clip: WarpClip, at: vec2<f32>) -> f32 {
     return rounded_box_sdf(-(at - middle) * 2.0, clip.bounds.zw, clip.radius * 2.0) / 2.0;
 }
 
+// How far the point `on` of the target is inside the line `line` of what the
+// map `back` takes the target to.
+fn within_line(line: vec3<f32>, back: mat3x3<f32>, on: vec2<f32>) -> f32 {
+    let there = line * back;
+    return dot(there, vec3(on, 1.0)) / max(length(there.xy), 1.0e-12);
+}
+
+// How much of the pixel of the target at `on` a clip covers where it lands
+// less than two pixels wide or tall, or a negative number where it does not.
+// There both its edges reach a pixel, and cover no more than they are apart.
+fn sliver(clip: WarpClip, on: vec2<f32>) -> f32 {
+    let lo = clip.bounds.xy;
+    let hi = clip.bounds.xy + clip.bounds.zw;
+    let start = vec2(
+        within_line(vec3(1.0, 0.0, -lo.x), clip.back, on),
+        within_line(vec3(0.0, 1.0, -lo.y), clip.back, on),
+    );
+    let end = vec2(
+        within_line(vec3(-1.0, 0.0, hi.x), clip.back, on),
+        within_line(vec3(0.0, -1.0, hi.y), clip.back, on),
+    );
+    if all(start + end >= vec2(2.0)) {
+        return -1.0;
+    }
+    let covered = clamp(start + 0.5, vec2(0.0), vec2(1.0)) + clamp(end + 0.5, vec2(0.0), vec2(1.0)) - 1.0;
+    return max(covered.x, 0.0) * max(covered.y, 0.0);
+}
+
 // Where a pixel of the target takes its colour from in the layer's own
 // pixels: under perspective, a pixel the picture's outline only partly
 // covers takes the colour just inside it.
@@ -573,7 +601,12 @@ fn layer_clip_alpha(frag_pos: vec2<f32>) -> f32 {
                     clip_away(clip, at + vec2(0.0, 0.25)) - clip_away(clip, at - vec2(0.0, 0.25)),
                 ) * 2.0);
             }
-            alpha *= clamp(0.5 - away, 0.0, 1.0);
+            var covered = clamp(0.5 - away, 0.0, 1.0);
+            if i == 0u && projective() {
+                let thin = sliver(clip, target_pos);
+                covered = select(covered, thin, thin >= 0.0);
+            }
+            alpha *= covered;
         }
     }
     // css:end

@@ -12,6 +12,7 @@ impl Warp {
     pub fn new(
         _map: Homography,
         _layout: Transformation,
+        _enlarged: f32,
         _clip: Rectangle,
         _radius: Option<[f32; 4]>,
         _outer: Option<&Warp>,

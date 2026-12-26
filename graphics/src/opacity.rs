@@ -317,6 +317,7 @@ impl Groups {
     ) {
         let at = Place {
             in_picture: self.in_picture(),
+            enlarged: self.enlarged(),
             ..layers.place(scale_factor)
         };
         let Some(pictures) = self.pictures.get_mut() else {
@@ -363,7 +364,10 @@ impl Groups {
         filters: &[Filter],
         scale_factor: f32,
     ) -> Option<(Region, &Picture)> {
-        let at = layers.place(scale_factor);
+        let at = Place {
+            enlarged: self.enlarged(),
+            ..layers.place(scale_factor)
+        };
         let Pictures { all, budget } = self.pictures.get_mut()?;
         let picture = group::glass(bounds, radii, filters, &at, budget)?;
         budget.close(&picture);
@@ -452,6 +456,24 @@ impl Groups {
             .any(|other| other.start >= region.start)
     }
 
+    /// Gives the frame back what `region`, the last group to end, took of it, when it goes
+    /// straight through its matrix whatever is around it. `drawable` tells whether its layers
+    /// can.
+    pub fn refund(&mut self, region: &Region, drawable: impl FnOnce() -> bool) {
+        let direct = |picture: &Picture| {
+            picture.plain()
+                && (picture.clip_radius).is_none_or(|radius| radius == Radius::default())
+        };
+        if let Some(at) = region.picture()
+            && direct(&self.pictures()[at])
+            && !self.holds_others(region)
+            && drawable()
+            && let Some(Pictures { all, budget }) = self.pictures.get_mut()
+        {
+            budget.refund(&all[at]);
+        }
+    }
+
     /// Forgets the last group to end: its layers are drawn in place instead.
     pub fn forget_last(&mut self) {
         let picture = self.regions.pop().and_then(|region| region.picture());
@@ -508,6 +530,17 @@ impl Groups {
                 .open
                 .iter()
                 .any(|open| matches!(open, Open::Picture { .. }))
+    }
+
+    /// How many times larger than on the frame what is drawn now is drawn.
+    fn enlarged(&self) -> f32 {
+        let picture = self.open.iter().rev().find_map(|open| match open {
+            Open::Picture { picture, .. } => Some(*picture),
+            _ => None,
+        });
+        picture
+            .and_then(|picture| self.pictures().get(picture))
+            .map_or(1.0, |picture| picture.enlarged)
     }
 
     /// Whether what is drawn now lands turned or slanted, so that a browser

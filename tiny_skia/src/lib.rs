@@ -84,6 +84,19 @@ pub struct Renderer {
 }
 
 impl Renderer {
+    /// Where a picture is drawn: one in a CSS box lands on whole pixels, as the box does,
+    /// so that a clip along its edge hides all it should.
+    #[cfg(any(feature = "image", feature = "svg"))]
+    fn picture_bounds(&self, bounds: Rectangle) -> Rectangle {
+        #[cfg(feature = "css")]
+        if self.css.get().is_some_and(|depth| *depth > 0) && !self.groups.in_turned_picture() {
+            return self
+                .layers
+                .picture_on_whole_pixels(bounds, self.scale_factor.unwrap_or(1.0));
+        }
+        bounds
+    }
+
     pub fn new(default_font: Font, default_text_size: Pixels) -> Self {
         Self {
             default_font,
@@ -365,6 +378,7 @@ fn draw_layers(
                     let warp = warp::Warp::new(
                         graphics::group::Homography::new(found.matrix, scale_factor),
                         found.layout,
+                        picture.enlarged,
                         picture.clip * laid * scale_factor,
                         picture.clip_radius.map(|radius| {
                             <[f32; 4]>::from(radius * laid.scale_factor() * scale_factor)
@@ -1371,6 +1385,11 @@ impl core::Renderer for Renderer {
     fn end_group(&mut self) {
         if let Some((region, picture)) = self.groups.end_group(&mut self.layers) {
             keep_picture(self.layers.as_mut_slice(), region, picture);
+            let layers = self.layers.as_slice();
+            self.groups.refund(&region, || {
+                let mut layers = layers[region.start..region.end].iter();
+                layers.all(|layer| warp::drawable(layer, false))
+            });
         }
     }
 
@@ -1639,6 +1658,7 @@ impl core::image::Renderer for Renderer {
     }
 
     fn draw_image(&mut self, image: core::Image, bounds: Rectangle, clip_bounds: Rectangle) {
+        let bounds = self.picture_bounds(bounds);
         let (layer, transformation) = self.layers.current_mut();
         layer.draw_raster(image, bounds, clip_bounds, transformation);
     }
@@ -1651,6 +1671,7 @@ impl core::svg::Renderer for Renderer {
     }
 
     fn draw_svg(&mut self, svg: core::Svg, bounds: Rectangle, clip_bounds: Rectangle) {
+        let bounds = self.picture_bounds(bounds);
         let (layer, transformation) = self.layers.current_mut();
         layer.draw_svg(svg, bounds, clip_bounds, transformation);
     }

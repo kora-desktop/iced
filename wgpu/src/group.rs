@@ -870,6 +870,9 @@ struct Uniforms {
     /// Where the texture is sampled within the outline: left, top, right and
     /// bottom.
     inside: [f32; 4],
+    /// The box around a smoothed outline and the pixels it partly covers, in
+    /// clip space: left, top, right and bottom.
+    around: [f32; 4],
     /// x: 1 when the outline is smoothed.
     outlined: [f32; 4],
 }
@@ -1063,12 +1066,15 @@ impl Pipeline {
         let outline = outline
             .filter(|_| picture.tile.is_none() && picture.blend != Blend::Mask && !map.is_flat())
             .map(|outline| outline * scale_factor)
-            .and_then(|outline| Some((outline, map.sides(outline)?)));
-        let (sides, inside, smooth) = match outline {
-            Some((outline, sides)) => {
+            .and_then(|outline| Some((outline, map.sides(outline)?, map.bounds(outline)?)));
+        let (sides, inside, around, smooth) = match outline {
+            Some((outline, sides, lands)) => {
                 let (width, height) = (source.size.width as f32, source.size.height as f32);
                 let first = |start: f32| group::inside(f32::MIN, start, 0.0, 0.0);
                 let last = |start: f32, length: f32| group::inside(f32::MAX, start, length, 0.0);
+                let lands = lands.expand(1.0);
+                let to_x = |at: f32| 2.0 * at / frame.width.max(1) as f32 - 1.0;
+                let to_y = |at: f32| 1.0 - 2.0 * at / frame.height.max(1) as f32;
                 (
                     sides.map(|[a, b, c]| [a, b, c, 0.0]),
                     [
@@ -1077,10 +1083,16 @@ impl Pipeline {
                         last(outline.x, outline.width).max(first(outline.x)) / width,
                         last(outline.y, outline.height).max(first(outline.y)) / height,
                     ],
+                    [
+                        to_x(lands.x),
+                        to_y(lands.y),
+                        to_x(lands.x + lands.width),
+                        to_y(lands.y + lands.height),
+                    ],
                     1.0,
                 )
             }
-            None => ([[0.0; 4]; 4], [0.0; 4], 0.0),
+            None => ([[0.0; 4]; 4], [0.0; 4], [0.0; 4], 0.0),
         };
 
         let uniforms = compositor
@@ -1112,6 +1124,7 @@ impl Pipeline {
                     ],
                     sides,
                     inside,
+                    around,
                     outlined: [smooth, 0.0, 0.0, 0.0],
                 }),
                 usage: wgpu::BufferUsages::UNIFORM,

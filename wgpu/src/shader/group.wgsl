@@ -22,6 +22,9 @@ struct Uniforms {
     // Where the texture is sampled within the outline: left, top, right and
     // bottom.
     inside: vec4<f32>,
+    // The box around a smoothed outline and the pixels it partly covers, in
+    // clip space: left, top, right and bottom.
+    around: vec4<f32>,
     // x: 1 when the outline is smoothed.
     outlined: vec4<f32>,
 }
@@ -49,6 +52,13 @@ fn vs_main(@builtin(vertex_index) index: u32) -> VertexOutput {
     let corner = corners[index];
 
     var out: VertexOutput;
+    if (u.outlined.x > 0.5) {
+        // The picture's own corners leave out pixels it partly covers: seen
+        // almost from its edge, its margin lands on less than a pixel.
+        out.position = vec4<f32>(mix(u.around.xy, u.around.zw, corner), 0.0, 1.0);
+        out.uv = corner;
+        return out;
+    }
     out.position = u.matrix * vec4<f32>(corner, 0.0, 1.0);
     out.uv = corner * u.params.xy;
     return out;
@@ -82,12 +92,24 @@ fn picture(input: VertexOutput) -> vec4<f32> {
     var uv = input.uv;
     var cover = 1.0;
     if (u.outlined.x > 0.5) {
-        uv = max(min(uv, u.inside.zw), u.inside.xy);
         let at = input.position.xy;
+        var within = at;
+        for (var i = 0; i < 2; i++) {
+            // Two opposite sides less than a pixel apart cover no more than that.
+            let one = u.sides[i];
+            let other = u.sides[i + 2];
+            let first = clamp(0.5 - (one.x * at.x + one.y * at.y + one.z), 0.0, 1.0);
+            let last = clamp(0.5 - (other.x * at.x + other.y * at.y + other.z), 0.0, 1.0);
+            cover *= max(min(first, last) - (1.0 - max(first, last)), 0.0);
+        }
+        // Past the outline the plane can lie behind the eye: such a pixel
+        // takes its colour from the nearest point within.
         for (var i = 0; i < 4; i++) {
             let side = u.sides[i];
-            cover *= clamp(0.5 - (side.x * at.x + side.y * at.y + side.z), 0.0, 1.0);
+            within -= side.xy * max(side.x * within.x + side.y * within.y + side.z, 0.0);
         }
+        let there = u.inverse * vec4<f32>(within, 0.0, 1.0);
+        uv = max(min(there.xy / there.w * u.params.xy, u.inside.zw), u.inside.xy);
     }
     let color = textureSampleLevel(u_texture, u_sampler, uv, 0.0);
     return color * u.params.z * inside_clip(input.position.xy) * cover;
