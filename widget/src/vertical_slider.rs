@@ -346,6 +346,7 @@ where
             T::from_f64(new_value)
         };
 
+        let is_captured = shell.is_event_captured();
         let change = |new_value: T| {
             if (self.value.into() - new_value.into()).abs() > f64::EPSILON {
                 shell.publish((self.on_change)(new_value));
@@ -357,7 +358,8 @@ where
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
             | Event::Touch(touch::Event::FingerPressed { .. }) => {
-                if let Some(cursor_position) = cursor.position_over(layout.bounds()) {
+                if !is_captured && let Some(cursor_position) = cursor.position_over(layout.bounds())
+                {
                     if state.keyboard_modifiers.control() || state.keyboard_modifiers.command() {
                         let _ = self.default.map(change);
                         state.is_dragging = false;
