@@ -130,6 +130,21 @@ impl Content {
         Self::default()
     }
 
+    /// Creates a new empty [`Content`] in which a single line break starts a
+    /// new line, as people expect it of a chat message, instead of joining
+    /// both lines with a space.
+    ///
+    /// The new line stays in the paragraph, heading, quote, or bullet it is in.
+    pub fn with_line_breaks() -> Self {
+        Self {
+            state: State {
+                line_breaks: true,
+                ..State::default()
+            },
+            ..Self::default()
+        }
+    }
+
     /// Creates some new [`Content`] by parsing the given Markdown.
     pub fn parse(markdown: &str) -> Self {
         let mut content = Self::new();
@@ -578,6 +593,7 @@ impl Content {
                     references: self.state.references.clone(),
                     references_staged: HashSet::new(),
                     images: HashSet::new(),
+                    line_breaks: self.state.line_breaks,
                     #[cfg(feature = "highlighter")]
                     highlighter: None,
                 };
@@ -914,6 +930,9 @@ struct State {
     /// until the line is terminated.
     references_staged: HashSet<String>,
     images: HashSet<Uri>,
+    /// Whether a soft break starts a new line; see
+    /// [`Content::with_line_breaks`].
+    line_breaks: bool,
     #[cfg(feature = "highlighter")]
     highlighter: Option<Highlighter>,
 }
@@ -1089,6 +1108,26 @@ fn parse_with<'a>(
     let mut image = None;
     let mut paragraph_start = None;
     let mut stack = Vec::new();
+
+    let line_breaks = state.borrow().line_breaks;
+
+    // Whether a soft break ended the line of the last span. The new line only
+    // starts with the next text, since an image on a line of its own is not
+    // part of the text.
+    let mut line_ended = false;
+
+    let start_line = move |spans: &mut Vec<Span>, line_ended: &mut bool| {
+        if mem::take(line_ended) && !spans.is_empty() {
+            spans.push(Span::Standard {
+                text: String::from("\n"),
+                strikethrough: false,
+                strong: false,
+                emphasis: false,
+                link: None,
+                code: false,
+            });
+        }
+    };
 
     #[cfg(feature = "highlighter")]
     let mut highlighter = None;
@@ -1542,6 +1581,10 @@ fn parse_with<'a>(
                 return None;
             }
 
+            if image.is_none() {
+                start_line(&mut spans, &mut line_ended);
+            }
+
             let span = Span::Standard {
                 text: text.into_string(),
                 strong,
@@ -1567,6 +1610,10 @@ fn parse_with<'a>(
                 math::to_unicode(&tex)
             };
 
+            if image.is_none() {
+                start_line(&mut spans, &mut line_ended);
+            }
+
             spans.push(Span::Standard {
                 text,
                 strong,
@@ -1578,6 +1625,10 @@ fn parse_with<'a>(
             None
         }
         pulldown_cmark::Event::Code(code) if !metadata => {
+            if image.is_none() {
+                start_line(&mut spans, &mut line_ended);
+            }
+
             let span = Span::Standard {
                 text: code.into_string(),
                 strong,
@@ -1588,6 +1639,10 @@ fn parse_with<'a>(
             };
 
             spans.push(span);
+            None
+        }
+        pulldown_cmark::Event::SoftBreak if line_breaks && !metadata && image.is_none() => {
+            line_ended = true;
             None
         }
         pulldown_cmark::Event::SoftBreak if !metadata => {
