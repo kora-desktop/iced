@@ -107,6 +107,8 @@ x11rb = { version = "0.13", features = [
 
 [dev-dependencies]
 futures = { workspace = true, features = ["executor"] }
+# Encodes the pictures that tests load.
+image = { workspace = true, features = ["png"] }
 # The controls whose looks ease.
 iced_widget.workspace = true
 # The noop backend gives tests a device without a GPU.
