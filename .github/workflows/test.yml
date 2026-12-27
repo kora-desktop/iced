@@ -1,5 +1,8 @@
 name: Test
 on: [push, pull_request]
+env:
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+
 jobs:
   renderers:
     runs-on: ubuntu-latest
@@ -16,6 +19,10 @@ jobs:
       with:
         rust-version: 1.95.0
     - uses: actions/checkout@master
+    - uses: kora-desktop/ci-actions/git-auth@v1
+      with:
+        client-id: ${{ vars.CI_APP_CLIENT_ID }}
+        private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
     - name: Install dependencies
       run: |
         export DEBIAN_FRONTED=noninteractive
@@ -69,6 +76,10 @@ jobs:
       with:
         rust-version: 1.95.0
     - uses: actions/checkout@master
+    - uses: kora-desktop/ci-actions/git-auth@v1
+      with:
+        client-id: ${{ vars.CI_APP_CLIENT_ID }}
+        private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
     - name: Test the frame-trace markers
       run: >-
         cargo test -p iced_core -p iced_debug --lib
