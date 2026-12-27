@@ -209,6 +209,16 @@ impl<T: Layer> Stack<T> {
         .into()
     }
 
+    /// What the clips held in the current picture leave visible; `None` when none is held.
+    pub fn held_bounds(&self) -> Option<Rectangle> {
+        let held = self.held.iter().rev().map_while(Option::as_ref);
+        held.map(|(clip, _)| *clip).reduce(|bounds, clip| {
+            bounds
+                .intersection(&clip)
+                .unwrap_or(Rectangle::new(bounds.position(), Size::ZERO))
+        })
+    }
+
     /// `bounds` cut to the clips held in the current picture, and the corners it shares
     /// with them, rounded as theirs are.
     fn cut_to_held(&self, mut bounds: Rectangle) -> (Rectangle, Option<Radius>) {
@@ -494,8 +504,9 @@ impl<T: Layer> Stack<T> {
 
 /// The corners of `clip` that `bounds`, inside it, ends on, rounded as `radius` rounds them.
 fn shared_corners(bounds: Rectangle, clip: Rectangle, radius: Radius) -> Radius {
-    // Sums for the same edge in different lengths can round apart by this much.
-    const EDGE: f32 = 0.01;
+    // Within half a pixel two edges are one: content laid out in fractions of a pixel would
+    // else stand square in a corner it fills.
+    const EDGE: f32 = 0.5;
     let on = |a: f32, b: f32| (a - b).abs() <= EDGE;
     let left = on(bounds.x, clip.x);
     let top = on(bounds.y, clip.y);
@@ -665,6 +676,18 @@ mod tests {
             })
         );
         stack.pop_clip();
+
+        // A column that starts a fraction of a pixel in fills the corner too; one that starts
+        // beside it does not.
+        for (left, corner) in [(10.2, 8.0), (11.0, 0.0)] {
+            stack.push_clip(Rectangle::new(
+                Point::new(left, 10.0),
+                Size::new(30.0, 60.0),
+            ));
+            let radius = stack.current_mut().0.radius;
+            assert_eq!(radius.unwrap_or_default().bottom_left, corner, "{left}");
+            stack.pop_clip();
+        }
 
         // A picture is cut where it is put down, not inside.
         let _ = stack.push_picture(Size::new(200.0, 200.0), Transformation::IDENTITY);
