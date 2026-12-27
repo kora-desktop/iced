@@ -192,6 +192,23 @@ impl<T: Layer> Stack<T> {
         let _ = self.held.pop();
     }
 
+    /// The corners of what is drawn beside the layers in `bounds`, such as a blur: each at
+    /// least as round as that of a held clip it stands on.
+    pub fn held_corners(&self, bounds: Rectangle, radii: [f32; 4]) -> [f32; 4] {
+        let [top_left, top_right, bottom_right, bottom_left] = radii;
+        let own = Radius {
+            top_left,
+            top_right,
+            bottom_right,
+            bottom_left,
+        };
+        let held = self.held.iter().rev().map_while(Option::as_ref);
+        held.fold(own, |corners, (clip, radius)| {
+            largest(corners, shared_corners(bounds, *clip, *radius))
+        })
+        .into()
+    }
+
     /// `bounds` cut to the clips held in the current picture, and the corners it shares
     /// with them, rounded as theirs are.
     fn cut_to_held(&self, mut bounds: Rectangle) -> (Rectangle, Option<Radius>) {
@@ -657,7 +674,15 @@ mod tests {
         stack.pop_clip();
         let _ = stack.pop_picture();
 
+        // What is drawn beside the layers, along its foot.
+        let foot = Rectangle::new(Point::new(10.0, 50.0), Size::new(100.0, 20.0));
+        assert_eq!(
+            stack.held_corners(foot, [0.0, 2.0, 2.0, 0.0]),
+            [0.0, 2.0, 8.0, 8.0]
+        );
+
         stack.release_clip();
+        assert_eq!(stack.held_corners(foot, [0.0; 4]), [0.0; 4]);
         stack.push_clip(Rectangle::new(Point::ORIGIN, Size::new(150.0, 150.0)));
         assert_eq!(stack.current_mut().0.bounds.width, 150.0, "released");
     }
