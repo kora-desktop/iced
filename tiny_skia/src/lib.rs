@@ -1075,14 +1075,11 @@ impl core::Renderer for Renderer {
         let transformation = self.layers.transformation();
         let scale = transformation.scale_factor();
         filter.bounds = filter.bounds * transformation;
-        filter.radius *= scale;
-        filter.border_radius = self.layers.held_corners(
-            filter.bounds,
-            filter.border_radius.map(|radius| radius * scale),
-        );
         if filter.snap {
             filter.bounds = graphics::snap_to_pixels(filter.bounds);
         }
+        filter.radius *= scale;
+        filter.border_radius = filter.border_radius.map(|radius| radius * scale);
         self.split_layer();
         self.layers.current_mut().0.backdrop = Some((filter, 1.0));
         self.split_layer();
@@ -1131,10 +1128,7 @@ impl core::Renderer for Renderer {
         let filter = renderer::BackdropFilter {
             bounds: graphics::snap_to_pixels(bounds * transformation),
             radius: 0.0,
-            border_radius: self.layers.held_corners(
-                bounds * transformation,
-                border_radius.map(|radius| radius * scale),
-            ),
+            border_radius: border_radius.map(|radius| radius * scale),
             fade_direction: 0,
             fade_start: 1.0,
             fade_end: 1.0,
