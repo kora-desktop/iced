@@ -5103,7 +5103,8 @@ impl core::Renderer for Renderer {
             fade_start,
             fade_end,
             saturation,
-        );
+        )
+        .within(self.layers.held_bounds());
         self.blur_state.add_region(blur, layer_count);
 
         log::trace!(

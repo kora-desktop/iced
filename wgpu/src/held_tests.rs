@@ -92,3 +92,53 @@ fn a_held_layer_rounds_the_layers_and_the_blur_in_it() {
     }
     assert!(inside > 4_000, "{inside}");
 }
+
+/// The lightest pixel of a blurred band across a black card that stands on a white page.
+fn lightest_in_a_band(renderer: &mut Renderer, radius: f32) -> u8 {
+    let page = Size::new(400.0, 300.0);
+    let card = Rectangle::new(Point::new(101.0, 30.0), Size::new(198.0, 240.0));
+    let band = Rectangle {
+        y: 130.0,
+        height: 40.0,
+        ..card
+    };
+    renderer.reset(Rectangle::with_size(page));
+    quad(renderer, Rectangle::with_size(page), Color::WHITE);
+    renderer.with_held_layer_rounded(card, 8.0.into(), |renderer| {
+        renderer.with_layer(card, |renderer| quad(renderer, card, Color::BLACK));
+        renderer.draw_backdrop_blur(band, radius, [0.0; 4], 1.0, 1.0);
+        renderer.with_post_blur_layer(band, |renderer| {
+            quad(renderer, band, Color::TRANSPARENT);
+        });
+    });
+    let shot = renderer.screenshot(
+        &Viewport::with_physical_size(Size::new(400, 300), 1.0),
+        Color::WHITE,
+    );
+    let rows = shot.chunks(4 * 400).skip(130).take(40);
+    rows.flat_map(|row| &row[4 * 101..4 * 299])
+        .copied()
+        .enumerate()
+        .filter_map(|(index, value)| (index % 4 != 3).then_some(value))
+        .max()
+        .expect("a band")
+}
+
+#[test]
+#[ignore = "draws on a GPU"]
+fn a_blur_in_a_held_layer_shows_nothing_beside_it() {
+    let mut renderer = futures::executor::block_on(<Renderer as Headless>::new(
+        Font::DEFAULT,
+        Pixels(16.0),
+        None,
+    ))
+    .expect("a GPU adapter");
+    // The second is blurred on a halved copy where that is done.
+    for radius in [6.0, 20.0] {
+        assert_eq!(
+            lightest_in_a_band(&mut renderer, radius),
+            0,
+            "radius {radius}"
+        );
+    }
+}
