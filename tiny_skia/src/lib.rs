@@ -1302,6 +1302,14 @@ impl core::Renderer for Renderer {
         self.layers.pop_clip();
     }
 
+    fn hold_layer(&mut self) {
+        self.layers.hold_clip();
+    }
+
+    fn release_layer(&mut self) {
+        self.layers.release_clip();
+    }
+
     fn start_transformation(&mut self, transformation: Transformation) {
         self.layers.push_transformation(transformation);
     }
@@ -1704,6 +1712,10 @@ mod rounded_group_tests;
 #[cfg(test)]
 #[path = "headless_damage_tests.rs"]
 mod headless_damage_tests;
+
+#[cfg(test)]
+#[path = "held_tests.rs"]
+mod held_tests;
 
 #[cfg(test)]
 #[path = "easing_damage_tests.rs"]

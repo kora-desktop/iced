@@ -93,6 +93,8 @@ mod glass_tests;
 mod ground_tests;
 #[cfg(test)]
 mod health_tests;
+#[cfg(test)]
+mod held_tests;
 #[cfg(all(test, feature = "image"))]
 mod idle_image_tests;
 #[cfg(all(test, feature = "image"))]
@@ -4470,6 +4472,14 @@ impl core::Renderer for Renderer {
         self.layers.pop_clip();
     }
 
+    fn hold_layer(&mut self) {
+        self.layers.hold_clip();
+    }
+
+    fn release_layer(&mut self) {
+        self.layers.release_clip();
+    }
+
     fn start_transformation(&mut self, transformation: Transformation) {
         self.layers.push_transformation(transformation);
     }
@@ -5081,6 +5091,8 @@ impl core::Renderer for Renderer {
         // Flush current layer to ensure all prior content is committed
         self.layers.flush();
         let layer_count = self.layers.active_count();
+
+        let border_radius = self.layers.held_corners(screen_bounds, border_radius);
 
         // Record this blur region with the current layer index (using screen-space bounds)
         let blur = blur::BackdropBlur::with_border_radius_and_fade(
