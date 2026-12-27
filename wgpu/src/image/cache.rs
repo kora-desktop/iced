@@ -208,7 +208,7 @@ impl Cache {
         handle: &core::image::Handle,
         drawn: Size<f32>,
     ) -> Option<(&atlas::Entry, &Arc<wgpu::BindGroup>)> {
-        use crate::graphics::image::{LARGE, reduction};
+        use crate::graphics::image::{LARGE, reduced, reduction};
         use crate::image::raster::Memory;
 
         self.receive();
@@ -249,10 +249,12 @@ impl Cache {
             }
         };
 
-        let image = halve(source, levels);
+        let uploaded = reduced(size, levels);
+        let bytes = uploaded.width as usize * uploaded.height as usize * 4;
 
         // TODO: Concurrent Wasm support
-        if image.len() < LARGE || cfg!(target_arch = "wasm32") {
+        if bytes < LARGE || cfg!(target_arch = "wasm32") {
+            let image = halve(source, levels);
             let entry =
                 self.atlas
                     .upload(device, encoder, belt, image.width(), image.height(), &image)?;
@@ -286,7 +288,7 @@ impl Cache {
         let _ = self.raster.pending.insert(handle.id(), Vec::new());
 
         #[cfg(not(target_arch = "wasm32"))]
-        self.worker.upload(handle, image, size, levels);
+        self.worker.upload(handle, source, levels);
 
         drawable(memory, &self.atlas)
     }
@@ -710,21 +712,11 @@ mod worker {
             });
         }
 
-        /// Uploads `image`, which is the image of `handle` halved `levels`
-        /// times from its own `size`.
-        pub fn upload(
-            &self,
-            handle: &image::Handle,
-            image: raster::Image,
-            size: Size<u32>,
-            levels: u32,
-        ) {
+        /// Uploads `image`, the image of `handle`, halved `levels` times.
+        pub fn upload(&self, handle: &image::Handle, image: raster::Image, levels: u32) {
             let _ = self.jobs.send(Job::Upload {
                 handle: handle.clone(),
-                width: image.width(),
-                height: image.height(),
-                rgba: image.into_raw(),
-                size,
+                image,
                 levels,
             });
         }
@@ -771,10 +763,7 @@ mod worker {
         },
         Upload {
             handle: image::Handle,
-            rgba: Bytes,
-            width: u32,
-            height: u32,
-            size: Size<u32>,
+            image: raster::Image,
             levels: u32,
         },
         Drop(Arc<wgpu::BindGroup>),
@@ -855,16 +844,18 @@ mod worker {
                     },
                     Job::Upload {
                         handle,
-                        rgba,
-                        width,
-                        height,
-                        size,
+                        image,
                         levels,
                     } => {
+                        let size = Size::new(image.width(), image.height());
+                        let image = crate::debug::trace::with("image halve", || {
+                            super::halve(image, levels)
+                        });
+
                         self.upload(
                             handle,
-                            Size::new(width, height),
-                            rgba,
+                            Size::new(image.width(), image.height()),
+                            image.into_raw(),
                             size,
                             levels,
                             Shell::request_redraw,
