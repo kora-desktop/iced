@@ -23,6 +23,9 @@ on:
   push:
     branches:
       - "feat/ios-*"
+env:
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+
 jobs:
   simulator:
     name: Demo in the iOS simulator
@@ -30,6 +33,10 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      - uses: kora-desktop/ci-actions/git-auth@v1
+        with:
+          client-id: ${{ vars.CI_APP_CLIENT_ID }}
+          private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
       - name: Install Rust
         run: |
           rustup toolchain install 1.95.0 --profile minimal --target aarch64-apple-ios-sim
