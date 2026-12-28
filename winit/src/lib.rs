@@ -420,6 +420,11 @@ where
             window_id: winit::window::WindowId,
             event: winit::event::WindowEvent,
         ) {
+            // What was typed at a popup before the window has the keyboard back comes first.
+            if matches!(event, winit::event::WindowEvent::Focused(true)) {
+                self.forward_popup_events(event_loop);
+            }
+
             #[cfg(target_os = "windows")]
             let is_move_or_resize = matches!(
                 event,
@@ -490,6 +495,30 @@ where
         fn about_to_wait(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
             // Poll popup events from winit BEFORE processing AboutToWait,
             // so they're in the event channel when AboutToWait dispatches events.
+            self.forward_popup_events(event_loop);
+
+            self.process_event(
+                event_loop,
+                Event::EventLoopAwakened(winit::event::Event::AboutToWait),
+            );
+
+            // Off-thread mode: the worker emits `Control` requests (e.g. window
+            // creation) asynchronously and cannot wake the winit loop directly,
+            // so keep the main thread ticking to drain them promptly. (A
+            // production version would wake via the event-loop proxy instead of
+            // this small fixed-interval poll.)
+            #[cfg(feature = "off-thread-render")]
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
+                std::time::Instant::now() + std::time::Duration::from_millis(4),
+            ));
+        }
+    }
+
+    impl<Message, F> Runner<Message, F>
+    where
+        F: Future<Output = ()>,
+    {
+        fn forward_popup_events(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
             #[cfg(all(
                 unix,
                 not(any(target_os = "macos", target_os = "ios", target_os = "android"))
@@ -599,28 +628,13 @@ where
                     }
                 }
             }
-
-            self.process_event(
-                event_loop,
-                Event::EventLoopAwakened(winit::event::Event::AboutToWait),
-            );
-
-            // Off-thread mode: the worker emits `Control` requests (e.g. window
-            // creation) asynchronously and cannot wake the winit loop directly,
-            // so keep the main thread ticking to drain them promptly. (A
-            // production version would wake via the event-loop proxy instead of
-            // this small fixed-interval poll.)
-            #[cfg(feature = "off-thread-render")]
-            event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
-                std::time::Instant::now() + std::time::Duration::from_millis(4),
-            ));
+            #[cfg(not(all(
+                unix,
+                not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+            )))]
+            let _ = event_loop;
         }
-    }
 
-    impl<Message, F> Runner<Message, F>
-    where
-        F: Future<Output = ()>,
-    {
         fn next_control(&mut self) -> Option<Control> {
             if self.resumed && !self.deferred.is_empty() {
                 return Some(self.deferred.remove(0));
