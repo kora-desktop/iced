@@ -169,6 +169,26 @@ fn a_clip_that_starts_off_its_group_cuts_shared_blurs() {
     }
 }
 
+/// A card that holds its clip rounds what is cut to it, blurs on shared textures too.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn a_held_card_cuts_shared_blurs() {
+    let card = at(60.0, 40.0, 240.0, 180.0);
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        let scene = |renderer: &mut Renderer| {
+            renderer.with_held_layer_rounded(card, 40.0.into(), |renderer| {
+                cut(renderer, card);
+                cut(renderer, at(120.0, 80.0, 90.0, 60.0));
+            });
+        };
+        let pixels = as_alone(&scene, scale);
+        assert_eq!(spilled(&pixels, card, scale), 0, "at {scale}");
+        let corner = [card.x, card.y].map(|edge| ((edge + 3.0) * scale) as usize);
+        let place = (corner[1] * (WIDTH * scale) as usize + corner[0]) * 4;
+        assert_eq!(pixels[place..place + 3], GROUND.into_rgba8()[..3]);
+    }
+}
+
 /// Between two pictures on a texture there is room for what each one's blur spreads and reads, at
 /// every size it is halved to. A blur leaves little that far out, so no pixel would show it.
 /// A blur over a few pixels is made at a smaller size, where the edge of a texture shows.
