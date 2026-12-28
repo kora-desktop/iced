@@ -1828,6 +1828,7 @@ impl Renderer {
                         &self.text_viewport,
                         text_layer,
                         &layer.text,
+                        layer.bounds,
                         scissor,
                         &mut pass,
                     );
@@ -2653,6 +2654,7 @@ impl Renderer {
                         &self.text_viewport,
                         text_layer,
                         &layer.text,
+                        layer.bounds,
                         *scissor_rect,
                         &mut render_pass,
                     );
@@ -3547,6 +3549,7 @@ impl Renderer {
                     &self.text_viewport,
                     text_layer,
                     &layer.text,
+                    layer.bounds,
                     scissor_rect,
                     &mut render_pass,
                 );
@@ -3862,6 +3865,7 @@ impl Renderer {
                         &self.text_viewport,
                         text_layer,
                         &layer.text,
+                        layer.bounds,
                         scissor_rect,
                         &mut render_pass,
                     );
@@ -4135,6 +4139,7 @@ impl Renderer {
                         &self.text_viewport,
                         text_layer,
                         &layer.text,
+                        layer.bounds,
                         scissor_rect,
                         &mut render_pass,
                     );
@@ -4433,6 +4438,7 @@ impl Renderer {
                     &self.text_viewport,
                     text_layer,
                     &layer.text,
+                    layer.bounds,
                     scissor,
                     &mut render_pass,
                 );

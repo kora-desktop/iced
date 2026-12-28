@@ -7,17 +7,17 @@ use std::hash::Hash;
 /// The places this frame draws each kept thing at. One that is captured apart from the frame is
 /// drawn there too.
 #[derive(Debug)]
-pub struct Places<Id>(FxHashMap<Id, Vec<Transformation>>);
+pub struct Places<Id, At = Transformation>(FxHashMap<Id, Vec<At>>);
 
-impl<Id> Default for Places<Id> {
+impl<Id, At> Default for Places<Id, At> {
     fn default() -> Self {
         Self(FxHashMap::default())
     }
 }
 
-impl<Id: Copy + Eq + Hash> Places<Id> {
+impl<Id: Copy + Eq + Hash, At: PartialEq> Places<Id, At> {
     /// Which place of `id` the one `at` is.
-    pub fn add(&mut self, id: Id, at: Transformation) -> usize {
+    pub fn add(&mut self, id: Id, at: At) -> usize {
         let places = self.0.entry(id).or_default();
 
         places.iter().position(|it| *it == at).unwrap_or_else(|| {
@@ -26,7 +26,7 @@ impl<Id: Copy + Eq + Hash> Places<Id> {
         })
     }
 
-    pub fn find(&self, id: Id, at: Transformation) -> Option<usize> {
+    pub fn find(&self, id: Id, at: At) -> Option<usize> {
         self.0.get(&id)?.iter().position(|it| *it == at)
     }
 

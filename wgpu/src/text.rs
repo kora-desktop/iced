@@ -110,6 +110,8 @@ struct Upload {
     renderer: cryoglyph::TextRenderer,
     buffer_cache: BufferCache,
     transformation: Transformation,
+    /// What of the frame it was prepared for, in physical pixels: glyphs past it are left out.
+    seen: Rectangle,
     version: usize,
     group_version: usize,
     text: sync::Weak<[Text]>,
@@ -121,7 +123,8 @@ pub struct Storage {
     groups: FxHashMap<cache::Group, Group>,
     /// By the texts and which of their places it is for: each needs vertices of its own.
     uploads: FxHashMap<(Id, usize), Upload>,
-    places: Places<Id>,
+    /// By the transformation of the texts and the bounds of their layer.
+    places: Places<Id, (Transformation, Rectangle)>,
 }
 
 struct Group {
@@ -132,7 +135,11 @@ struct Group {
 }
 
 impl Storage {
-    fn get(&self, cache: &Cache, at: Transformation) -> Option<(&cryoglyph::TextAtlas, &Upload)> {
+    fn get(
+        &self,
+        cache: &Cache,
+        at: (Transformation, Rectangle),
+    ) -> Option<(&cryoglyph::TextAtlas, &Upload)> {
         if cache.text.is_empty() {
             return None;
         }
@@ -153,11 +160,14 @@ impl Storage {
         format: wgpu::TextureFormat,
         state: &cryoglyph::Cache,
         cache: &Cache,
-        at: Transformation,
+        at: (Transformation, Rectangle),
         new_transformation: Transformation,
         bounds: Rectangle,
     ) -> Result<(), cryoglyph::PrepareError> {
         let place = self.places.add(cache.id, at);
+        let frame = viewport.resolution();
+        let frame = Rectangle::with_size(Size::new(frame.width as f32, frame.height as f32));
+        let seen = bounds.intersection(&frame).unwrap_or_default();
         let group_count = self.groups.len();
         let mut result = Ok(());
 
@@ -185,6 +195,7 @@ impl Storage {
                 if upload.version != cache.version
                     || upload.group_version != group.version
                     || upload.transformation != new_transformation
+                    || !seen.is_within(&upload.seen)
                 {
                     if !cache.text.is_empty() {
                         result = prepare(
@@ -210,6 +221,7 @@ impl Storage {
                     upload.version = cache.version;
                     upload.group_version = group.version;
                     upload.transformation = new_transformation;
+                    upload.seen = seen;
 
                     upload.buffer_cache.trim();
                 }
@@ -245,6 +257,7 @@ impl Storage {
                     renderer,
                     buffer_cache,
                     transformation: new_transformation,
+                    seen,
                     version: cache.version,
                     group_version: group.version,
                     text: Arc::downgrade(&cache.text),
@@ -460,7 +473,7 @@ impl State {
                         pipeline.format,
                         &pipeline.cache,
                         cache,
-                        *transformation,
+                        (*transformation, layer_bounds),
                         layer_transformation * *transformation,
                         layer_bounds * layer_transformation,
                     );
@@ -545,6 +558,7 @@ impl State {
         viewport: &'a Viewport,
         start: usize,
         batch: &'a Batch,
+        layer_bounds: Rectangle,
         bounds: Rectangle<u32>,
         render_pass: &mut wgpu::RenderPass<'a>,
     ) -> usize {
@@ -578,7 +592,8 @@ impl State {
                     cache,
                     transformation,
                 } => {
-                    if let Some((atlas, upload)) = self.storage.get(cache, *transformation) {
+                    let at = (*transformation, layer_bounds);
+                    if let Some((atlas, upload)) = self.storage.get(cache, at) {
                         upload
                             .renderer
                             .render(atlas, &viewport.0, render_pass)

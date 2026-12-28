@@ -2,7 +2,8 @@
 //! drawn as one made anew. They draw on a GPU, so they are ignored by default; run them with
 //! `cargo test -p iced_wgpu -- --ignored kept_tests` on a machine with one.
 use crate::cached_tests::{assert_same, frame, page, renderer};
-use crate::core::{Color, Pixels, Rectangle, Renderer as _, Transformation};
+use crate::core::{Color, Pixels, Rectangle, Renderer as _, Size, Transformation};
+use crate::graphics::Viewport;
 use crate::graphics::cache::{Cache, Cached as _};
 use crate::graphics::geometry::frame::Backend as _;
 use crate::graphics::geometry::{Path, Renderer as _, Text};
@@ -109,7 +110,7 @@ fn changed_words_are_captured_where_they_are_shown() {
     let before = words().cache(group, None);
     let changed = words().cache(group, Some(before));
     let corner = page().position();
-    let window = Rectangle::with_size(crate::core::Size::new(400.0, 320.0));
+    let window = Rectangle::with_size(Size::new(400.0, 320.0));
 
     let pixels = frame(&mut renderer(), 1.0, |renderer| {
         renderer.with_layer_rounded(window, 12.0.into(), |renderer| {
@@ -123,4 +124,62 @@ fn changed_words_are_captured_where_they_are_shown() {
     });
 
     assert!(pixels.iter().any(|level| *level < 100), "no words");
+}
+
+/// Draws `draw` on a window of this size, on white.
+fn window(
+    renderer: &mut Renderer,
+    size: Size,
+    scale: f32,
+    draw: impl FnOnce(&mut Renderer),
+) -> Vec<u8> {
+    let physical = Size::new((size.width * scale) as u32, (size.height * scale) as u32);
+    renderer.reset(Rectangle::with_size(size));
+    renderer.hint(scale);
+    draw(renderer);
+    renderer.screenshot(&Viewport::with_physical_size(physical, scale), Color::WHITE)
+}
+
+/// Words that the edge of the window, or of a box in it, cuts are whole once it moves away.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn kept_words_are_whole_once_the_edge_that_cut_them_moves() {
+    let (small, large) = (Size::new(44.0, 34.0), Size::new(200.0, 100.0));
+
+    for scale in [1.0, 1.5] {
+        for boxed in [false, true] {
+            let cache = words().cache(Cache::<()>::new().group(), None);
+            let (mut kept, mut anew) = (renderer(), renderer());
+
+            // Cut by the edge, whole, cut again, and whole.
+            for (step, size) in [small, large, small, large].into_iter().enumerate() {
+                let show = |renderer: &mut Renderer, draw: &dyn Fn(&mut Renderer)| {
+                    if boxed {
+                        window(renderer, large, scale, |renderer| {
+                            renderer.with_layer(Rectangle::with_size(size), draw);
+                        })
+                    } else {
+                        window(renderer, size, scale, draw)
+                    }
+                };
+                let a = show(&mut kept, &|renderer| {
+                    renderer.draw_geometry(Geometry::load(&cache));
+                });
+                let b = show(&mut anew, &|renderer| renderer.draw_geometry(words()));
+
+                assert_same(&a, &b, &format!("step {step} at {scale}, boxed: {boxed}"));
+            }
+        }
+    }
+}
+
+/// One drawing twice at one place, first through a small box and then through a large one.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn kept_words_are_drawn_through_two_boxes() {
+    assert_kept_as_anew(words, |renderer, _, draw| {
+        for width in [44.0, 200.0] {
+            renderer.with_layer(Rectangle::with_size(Size::new(width, 100.0)), draw);
+        }
+    });
 }
