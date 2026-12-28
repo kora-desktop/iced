@@ -98,9 +98,8 @@ fn a_primitive_that_records_passes_takes_room_for_them() {
 #[test]
 fn the_ring_has_room_for_any_eight_parts() {
     const RING: usize = 8191;
-    /// Command buffers wgpu adds to a submission: two for what was written to the queue, and one
-    /// each to change what textures are used for before and after.
-    const OWN: usize = 4;
+    /// Command buffers wgpu and the driver add to a submission: seven were seen on an Adreno.
+    const ADDED: usize = 10;
 
     let mut waiting: Vec<_> = [(4035, false), (1500, true), (100, false), (66, true)]
         .into_iter()
@@ -110,7 +109,7 @@ fn the_ring_has_room_for_any_eight_parts() {
 
     let words: usize = waiting[..8]
         .iter()
-        .map(|buffers| 124 + 4 * (buffers + OWN))
+        .map(|buffers| 124 + 4 * (buffers + ADDED))
         .sum();
     assert!(words <= RING, "{words} words of {RING}");
 }
@@ -183,32 +182,37 @@ mod drawn {
             .ok()
             .and_then(|seeds| seeds.parse().ok())
             .unwrap_or(4);
-        let (mut shared, mut alone) = (renderer(), renderer());
-        alone.keep_blurs = true;
+        // The two of a pair draw the same scenes in the same order: on some GPUs the first drawing
+        // of a scene differs from the next by a rounding, whatever the parts.
+        let mut pairs = [false, true].map(|alone| {
+            [(); 2].map(|()| {
+                let mut renderer = renderer();
+                renderer.keep_blurs = alone;
+                renderer
+            })
+        });
         let mut differ = 0;
 
         for seed in 0..seeds {
             let (scene, scale) = (random::scene(seed), random::scale(seed));
-            let width = (random::WIDTH * scale) as u32;
-            for renderer in [&mut shared, &mut alone] {
-                let mut draw = |most| in_parts(most, || random::draw(renderer, &scene, scale)).0;
-                let expected = draw(200);
+            let draw = |renderer: &mut Renderer, most| {
+                in_parts(most, || random::draw(renderer, &scene, scale)).0
+            };
+            for [renderer, other] in &mut pairs {
                 for most in [2, 14, 130] {
-                    let pixels = draw(most);
+                    let (expected, pixels) = (draw(renderer, 200), draw(other, most));
                     if pixels != expected {
                         differ += 1;
                         println!(
-                            "seed {seed} in parts of {most} (pixels, by up to, first): {:?}; in \
-                             the same parts as at first: {:?}",
-                            apart(&pixels, &expected, 0, width),
-                            apart(&draw(200), &expected, 0, width),
+                            "seed {seed} in parts of {most} (pixels, by up to, first): {:?}",
+                            apart(&pixels, &expected, 0, (random::WIDTH * scale) as u32),
                         );
                     }
                 }
             }
         }
         assert_eq!(differ, 0, "drawings differ in other parts");
-        for renderer in [shared, alone] {
+        for renderer in pairs.iter().flatten() {
             assert_eq!(renderer.engine.health().error_count(), 0);
         }
     }

@@ -5,10 +5,11 @@
 /// The most command buffers counted into one submission.
 ///
 /// Adreno's kernel driver writes at most 8 submissions at once into a ring of 8191 words, each of
-/// 124 words and 4 for a command buffer. 8 submissions of 224 fit, and ours have at most 205 with
-/// what wgpu adds, so none waits for room in the ring, which has hung the GPU, however many frames,
-/// windows and programs draw. Not covered is what others submit: another program's large
-/// submission, or one a primitive makes on the queue itself, such as a page's WebGPU canvas.
+/// 124 words and 4 for a command buffer. 8 submissions of 224 fit, and ours had at most 207 with
+/// what wgpu and the driver add, so none waits for room in the ring, which has hung the GPU,
+/// however many frames, windows and programs draw. Not covered is what others submit: another
+/// program's large submission, or one a primitive makes on the queue itself, such as a page's
+/// WebGPU canvas.
 const MOST_BUFFERS: usize = 200;
 
 /// wgpu's command buffers for a render pass, and for what is copied between two.
