@@ -506,7 +506,9 @@ impl State {
         if moves {
             covered.sort_by_key(|(.., extent)| std::cmp::Reverse(extent.height));
         }
-        let mut shelves = Shelves::new(frame, 0, MAX_EXTRA);
+        // Some drivers let a sample of a shape past the scissor that cuts it, which must not land on
+        // its neighbour.
+        let mut shelves = Shelves::new(frame, 1, MAX_EXTRA);
         let mut in_place: [Vec<Rectangle<u32>>; MAX_EXTRA] = Default::default();
         let mut plans = vec![plan];
         for (start, batch, bounds, extent) in covered {
