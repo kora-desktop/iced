@@ -411,6 +411,13 @@ where
         );
 
         if shell.is_event_captured() {
+            // Something in the button, such as a link, took the lift.
+            if let Event::Touch(touch::Event::FingerLifted { id, .. }) = event {
+                let state = tree.state.downcast_mut::<State>();
+
+                state.is_pressed &= state.finger != Some(*id);
+            }
+
             return;
         }
 

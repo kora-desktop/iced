@@ -81,6 +81,7 @@ use crate::core::{
 use crate::overlay::menu::{self, Menu};
 
 use std::borrow::Borrow;
+use std::cell::Cell;
 use std::f32;
 
 /// The default gap between an icon and text in a [`PickList`] item.
@@ -170,6 +171,8 @@ where
     width: Length,
     padding: Padding,
     menu_padding: Padding,
+    menu_around: Padding,
+    option_padding: Option<Padding>,
     menu_edge_margin: f32,
     text_size: Option<Pixels>,
     letter_spacing: Option<Pixels>,
@@ -220,6 +223,8 @@ where
             width: Length::Shrink,
             padding: crate::button::DEFAULT_PADDING,
             menu_padding: Padding::ZERO,
+            menu_around: Padding::ZERO,
+            option_padding: None,
             menu_edge_margin: 0.0,
             text_size: None,
             letter_spacing: None,
@@ -347,6 +352,20 @@ where
     /// between the menu border and the option list.
     pub fn menu_padding<P: Into<Padding>>(mut self, padding: P) -> Self {
         self.menu_padding = padding.into();
+        self
+    }
+
+    /// Sets the box around the [`PickList`] that its menu opens beside and is as
+    /// wide as, for one that fills a larger box drawn by its parent.
+    pub fn menu_around<P: Into<Padding>>(mut self, around: P) -> Self {
+        self.menu_around = around.into();
+        self
+    }
+
+    /// Sets the [`Padding`] of each option in the [`PickList`]'s menu, which is
+    /// the padding of the [`PickList`] itself by default.
+    pub fn option_padding<P: Into<Padding>>(mut self, padding: P) -> Self {
+        self.option_padding = Some(padding.into());
         self
     }
 
@@ -710,11 +729,11 @@ where
                 if self.on_select.is_some() =>
             {
                 if state.is_open {
-                    // Event wasn't processed by overlay, so cursor was clicked either outside its
-                    // bounds or on the drop-down, either way we close the overlay.
+                    // The menu takes a press beside it, so this one is on what picks nothing,
+                    // such as its border.
                     self.close(state, shell);
                     shell.capture_event();
-                } else if cursor.is_over(layout.bounds()) {
+                } else if cursor.is_over(layout.bounds()) && !shell.is_event_captured() {
                     self.open(state, shell);
                     shell.capture_event();
                 }
@@ -817,7 +836,7 @@ where
                 // dialog — the menu moves and the widget does not, so the two
                 // halves of one shape squared opposite edges.
                 let opens_upward = state.menu.opens_upward().unwrap_or_else(|| {
-                    let bounds = layout.bounds();
+                    let bounds = layout.bounds().expand(self.menu_around);
                     let margin = self.menu_edge_margin;
                     let space_below =
                         (viewport.y + viewport.height - margin) - (bounds.y + bounds.height);
@@ -1109,7 +1128,9 @@ where
         let font = self.font.unwrap_or_else(|| renderer.default_font());
 
         if state.is_open {
-            let bounds = layout.bounds();
+            let bounds = layout.bounds().expand(self.menu_around);
+            let is_open = Cell::from_mut(&mut state.is_open);
+            let on_close = self.on_close.as_ref();
 
             let mut menu = Menu::new(
                 &mut state.menu,
@@ -1117,7 +1138,7 @@ where
                 &mut state.hovered_option,
                 &self.to_string,
                 |option| {
-                    state.is_open = false;
+                    is_open.set(false);
 
                     (on_select)(option)
                 },
@@ -1125,14 +1146,19 @@ where
                 &self.menu_class,
             )
             .width(bounds.width)
-            .padding(self.padding)
+            .padding(self.option_padding.unwrap_or(self.padding))
             .container_padding(self.menu_padding)
             .edge_margin(self.menu_edge_margin)
             .font(font)
             .ellipsis(self.ellipsis)
             .shaping(self.shaping)
             .keyboard(true)
-            .headers(self.headers);
+            .headers(self.headers)
+            .on_press_beside(move || {
+                is_open.set(false);
+
+                on_close.cloned()
+            });
 
             if let Some(header_font) = self.header_font {
                 menu = menu.header_font(header_font);
@@ -1151,7 +1177,7 @@ where
             }
 
             Some(menu.overlay(
-                layout.position() + translation,
+                bounds.position() + translation,
                 *viewport,
                 bounds.height,
                 self.menu_height,

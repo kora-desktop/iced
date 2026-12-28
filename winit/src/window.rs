@@ -121,6 +121,11 @@ where
                 drawn: None,
                 surface_version,
                 surface_errors: SurfaceErrors::default(),
+                #[cfg(all(
+                    unix,
+                    not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+                ))]
+                presented: false,
                 safe_area: crate::core::Padding::ZERO,
                 occluded: false,
                 renderer,
@@ -237,6 +242,12 @@ where
     drawn: Option<(Size<u32>, Color)>,
     pub surface_version: u64,
     pub surface_errors: SurfaceErrors,
+    /// Whether a frame has been presented, which maps the window.
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+    ))]
+    pub presented: bool,
     /// The last safe area the program was told about, in logical pixels.
     pub safe_area: crate::core::Padding,
     /// Whether the window is hidden; iOS stops an app that draws then.
@@ -523,9 +534,10 @@ where
         }
 
         if self.ime_state != Some((cursor, purpose)) {
+            let area = cursor * self.state.application_scale_factor();
             self.raw.set_ime_cursor_area(
-                LogicalPosition::new(cursor.x, cursor.y),
-                LogicalSize::new(cursor.width, cursor.height),
+                LogicalPosition::new(area.x, area.y),
+                LogicalSize::new(area.width, area.height),
             );
             self.raw.set_ime_purpose(conversion::ime_purpose(purpose));
 

@@ -41,7 +41,7 @@ fn a_look_that_eases_is_drawn_again_in_full_and_nothing_else_is() {
                 let damage = damage::diff(
                     &last,
                     &layers,
-                    |layer| vec![layer.drawn_area()],
+                    |layer| layer.drawn_area().into_iter().collect(),
                     Layer::damage,
                 );
                 assert!(

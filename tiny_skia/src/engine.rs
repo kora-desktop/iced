@@ -67,14 +67,18 @@ impl Engine {
         // Only `css` draws a box through a warp; without it the code goes.
         #[cfg(not(feature = "css"))]
         let warp: Option<tiny_skia::Transform> = warp.and(None);
-        let placed = quad.bounds;
-        let snapped;
-        let quad = if quad.snap {
-            snapped = Quad {
-                bounds: snap(quad.bounds, transformation),
-                ..*quad
+        let Some(placed) = within_reach(quad.bounds) else {
+            return;
+        };
+        let moved;
+        let quad = if quad.snap || placed != quad.bounds {
+            let bounds = if quad.snap {
+                snap(placed, transformation)
+            } else {
+                placed
             };
-            &snapped
+            moved = Quad { bounds, ..*quad };
+            &moved
         } else {
             quad
         };
@@ -89,7 +93,8 @@ impl Engine {
             return;
         };
         let shadow_bounds = local_shadow.and_then(landed);
-        let fill_damaged = clip_bounds.intersects(&physical_bounds);
+        let is_flat = quad.bounds.width <= 0.0 || quad.bounds.height <= 0.0;
+        let fill_damaged = !is_flat && clip_bounds.intersects(&physical_bounds);
 
         // A shadow reaches past its quad, so damage on the shadow alone must still
         // repaint it; the damaged area was cleared to the background.
@@ -171,6 +176,47 @@ impl Engine {
         }
         let elliptical = corner_radii.iter().any(|(h, v)| h != v);
 
+        let shadow = |pixels: &mut tiny_skia::PixmapMut<'_>, mask: &tiny_skia::Mask| {
+            let Some(bounds) = local_shadow else {
+                return;
+            };
+            if let Some(warp) = warp {
+                let warped =
+                    shadow::warped(quad, fill_border_radius, transformation, clip_bounds, warp);
+                if let Some((pixmap, place)) = warped {
+                    pixels.draw_pixmap(
+                        0,
+                        0,
+                        pixmap.as_ref(),
+                        &tiny_skia::PixmapPaint {
+                            quality: tiny_skia::FilterQuality::Bilinear,
+                            ..tiny_skia::PixmapPaint::default()
+                        },
+                        place,
+                        Some(mask),
+                    );
+                }
+            } else if let Some((x, y, pixmap)) = shadow::pixmap(
+                quad,
+                bounds,
+                fill_border_radius,
+                transformation,
+                clip_bounds,
+            ) {
+                draw_translated(pixels, x, y, &pixmap, mask);
+            }
+        };
+
+        // An outset shadow goes under the quad, an inset one over its background
+        // and under its border.
+        if !quad.shadow.inset {
+            shadow(pixels, clip_mask);
+        }
+
+        if !fill_damaged {
+            return;
+        }
+
         let path = if elliptical {
             elliptical_rectangle(quad.bounds, corner_radii)
         } else {
@@ -191,43 +237,6 @@ impl Engine {
                 )
             })
             .flatten();
-
-        let shadow = |pixels: &mut tiny_skia::PixmapMut<'_>, mask: &tiny_skia::Mask| {
-            if let Some(bounds) = local_shadow
-                && let Some((x, y, pixmap)) = shadow::pixmap(
-                    quad,
-                    bounds,
-                    fill_border_radius,
-                    transformation,
-                    if warp.is_some() { bounds } else { clip_bounds },
-                )
-            {
-                match warp {
-                    Some(warp) => pixels.draw_pixmap(
-                        x,
-                        y,
-                        pixmap.as_ref(),
-                        &tiny_skia::PixmapPaint {
-                            quality: tiny_skia::FilterQuality::Bilinear,
-                            ..tiny_skia::PixmapPaint::default()
-                        },
-                        warp,
-                        Some(mask),
-                    ),
-                    None => draw_translated(pixels, x, y, &pixmap, mask),
-                }
-            }
-        };
-
-        // An outset shadow goes under the quad, an inset one over its background
-        // and under its border.
-        if !quad.shadow.inset {
-            shadow(pixels, clip_mask);
-        }
-
-        if !fill_damaged {
-            return;
-        }
 
         let mask: &tiny_skia::Mask = clip_mask;
         let is_cut = !physical_bounds.is_within(&clip_bounds);
@@ -976,6 +985,34 @@ fn snap(bounds: Rectangle, transformation: Transformation) -> Rectangle {
     }
 }
 
+/// Farther than any window reaches. A path has to hold the width of a box as a number.
+const FAR: f32 = 8_388_608.0;
+
+/// `bounds`, with the edges past [`FAR`] on it. None is a box without a place, or one less than
+/// empty.
+fn within_reach(bounds: Rectangle) -> Option<Rectangle> {
+    let side = |from: f32, length: f32| {
+        let to = from + length;
+        if to.is_nan() || length < 0.0 {
+            None
+        } else if from.abs() <= FAR && to.abs() <= FAR {
+            Some((from, length))
+        } else {
+            let from = from.clamp(-FAR, FAR);
+            Some((from, to.clamp(-FAR, FAR) - from))
+        }
+    };
+    let (x, width) = side(bounds.x, bounds.width)?;
+    let (y, height) = side(bounds.y, bounds.height)?;
+
+    Some(Rectangle {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
 /// `bounds` in physical pixels with each edge on a whole pixel, for quads and images alike.
 fn on_pixels(bounds: Rectangle) -> Rectangle {
     let edge = |v: f32| (v + 0.001).round();
@@ -1684,6 +1721,154 @@ mod tests {
         }
         let outside = Rectangle { x: 900.0, ..strip };
         assert!(shadow::pixmap(&quad, bounds, radii, transformation, outside).is_none());
+    }
+
+    /// A box of any size and place draws what of it is in the window, or nothing.
+    #[test]
+    fn a_box_of_any_size_is_drawn() {
+        let mask = {
+            let mut mask = tiny_skia::Mask::new(100, 100).unwrap();
+            mask.invert();
+            mask
+        };
+        let window = Rectangle::with_size(Size::new(100.0, 100.0));
+        let draw = |quad: &Quad, background: &Background, warp| {
+            let mut pixmap = tiny_skia::Pixmap::new(100, 100).unwrap();
+            Engine::new().draw_quad(
+                quad,
+                background,
+                Transformation::scale(2.0),
+                &mut pixmap.as_mut(),
+                &mask,
+                window,
+                false,
+                warp,
+                crate::core::css::Only::new(true),
+                None,
+            );
+            pixmap
+        };
+        let sizes = [
+            0.0,
+            -1.0,
+            1.0e-30,
+            0.2,
+            30.0,
+            1.0e9,
+            f32::MAX,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        let red = Background::Color(Color::from_rgb(1.0, 0.0, 0.0));
+        let fade = Background::Gradient(Gradient::Linear(
+            crate::core::gradient::Linear::new(0.0)
+                .add_stop(0.0, Color::WHITE)
+                .add_stop(1.0, Color::BLACK),
+        ));
+        let turned = crate::core::css::ENABLED.then(|| tiny_skia::Transform::from_rotate(30.0));
+        for x in [10.0, f32::NEG_INFINITY, f32::NAN] {
+            for (width, height) in sizes
+                .iter()
+                .flat_map(|width| sizes.iter().map(move |height| (*width, *height)))
+            {
+                for (radius, sides, inset) in [
+                    (0.0, None, false),
+                    (6.0, Some([2.0; 4]), false),
+                    (1.0e9, Some([3.0, 1.0, 2.0, 0.0]), true),
+                ] {
+                    let quad = Quad {
+                        bounds: Rectangle {
+                            x,
+                            y: 10.0,
+                            width,
+                            height,
+                        },
+                        border: Border {
+                            radius: radius.into(),
+                            color: Color::BLACK,
+                            width: 2.0,
+                            sides,
+                            ..Border::default()
+                        },
+                        shadow: Shadow {
+                            color: Color::BLACK,
+                            blur_radius: 9.0,
+                            inset,
+                            ..Shadow::default()
+                        },
+                        ..Quad::default()
+                    };
+                    let _ = draw(&quad, &red, None);
+                    let _ = draw(&Quad { snap: true, ..quad }, &fade, None);
+                    let _ = draw(
+                        &Quad {
+                            snap: false,
+                            ..quad
+                        },
+                        &red,
+                        turned,
+                    );
+                }
+            }
+        }
+
+        let endless = Quad {
+            bounds: Rectangle {
+                x: 10.0,
+                y: 10.0,
+                width: 20.0,
+                height: f32::INFINITY,
+            },
+            ..Quad::default()
+        };
+        let drawn = draw(&endless, &red, None);
+        let is_drawn = |x, y| drawn.pixel(x, y).unwrap().alpha() == 255;
+        assert!(is_drawn(30, 20) && is_drawn(30, 99), "it goes on below");
+        assert!(!is_drawn(30, 19) && !is_drawn(19, 50) && !is_drawn(60, 50));
+
+        // What is far larger than the window before it is made small takes no picture that large.
+        let vast = Quad {
+            bounds: Rectangle {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0e7,
+                height: 1.0e7,
+            },
+            shadow: Shadow {
+                color: Color::BLACK,
+                spread_radius: 1.0e6,
+                ..Shadow::default()
+            },
+            ..Quad::default()
+        };
+        if crate::core::css::ENABLED {
+            let small = tiny_skia::Transform::from_scale(2.0e-6, 2.0e-6);
+            let nothing = Background::Color(Color::TRANSPARENT);
+            let drawn = draw(&vast, &nothing, Some(small.post_translate(20.0, 20.0)));
+            let alpha = |x, y| drawn.pixel(x, y).unwrap().alpha();
+            assert!(alpha(40, 18) > 200 && alpha(18, 40) > 200, "around the box");
+            assert!(alpha(40, 40) == 0 && alpha(40, 10) == 0, "and only there");
+        }
+
+        // An empty box still has a shadow, as in a browser.
+        let empty = Quad {
+            bounds: Rectangle {
+                x: 25.0,
+                y: 25.0,
+                width: 0.0,
+                height: 0.0,
+            },
+            shadow: Shadow {
+                color: Color::BLACK,
+                spread_radius: 5.0,
+                ..Shadow::default()
+            },
+            ..Quad::default()
+        };
+        let drawn = draw(&empty, &red, None);
+        assert_eq!(drawn.pixel(45, 45).unwrap().alpha(), 255);
+        assert_eq!(drawn.pixel(70, 45).unwrap().alpha(), 0);
     }
 
     /// Filling only what the damage sees must paint exactly what filling the whole

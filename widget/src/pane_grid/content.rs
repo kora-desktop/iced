@@ -172,7 +172,10 @@ where
                 renderer,
                 &layout::Limits::new(
                     Size::ZERO,
-                    Size::new(max_size.width, max_size.height - title_bar_size.height),
+                    Size::new(
+                        max_size.width,
+                        (max_size.height - title_bar_size.height).max(0.0),
+                    ),
                 ),
             );
 

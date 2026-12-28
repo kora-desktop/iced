@@ -60,6 +60,14 @@ where
         delegate!(self, renderer, renderer.end_layer());
     }
 
+    fn hold_layer(&mut self) {
+        delegate!(self, renderer, renderer.hold_layer());
+    }
+
+    fn release_layer(&mut self) {
+        delegate!(self, renderer, renderer.release_layer());
+    }
+
     fn push_label(&mut self, label: core::profile::Label) {
         delegate!(self, renderer, renderer.push_label(label));
     }

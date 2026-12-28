@@ -204,6 +204,10 @@ where
         let mut needs_update_before_draw = false;
         let viewport = Rectangle::with_size(self.bounds);
 
+        let held = operation::focusable::held_buttons();
+        events.iter().for_each(operation::focusable::note_event);
+        held.restore();
+
         let mut maybe_overlay = self
             .root
             .as_widget_mut()
@@ -226,12 +230,14 @@ where
             let mut event_statuses = Vec::new();
 
             for event in events {
+                operation::focusable::note_buttons(event);
+
                 let mut shell = Shell::new(messages);
 
                 overlay.update(
                     event,
                     Layout::new(&layout),
-                    finger_cursor(event, cursor),
+                    event_cursor(event, cursor),
                     renderer,
                     &mut shell,
                 );
@@ -239,7 +245,7 @@ where
                 if let Some(reach) = shell.take_reach()
                     && is_free(overlay.mouse_interaction(
                         Layout::new(&layout),
-                        finger_cursor(event, cursor),
+                        event_cursor(event, cursor),
                         renderer,
                     ))
                 {
@@ -347,6 +353,7 @@ where
         };
 
         drop(maybe_overlay);
+        held.restore();
 
         // The latest drag to apply, kept apart from `self.selection.drag` so a
         // release in the same batch as the last move doesn't drop it.
@@ -359,23 +366,25 @@ where
             .zip(overlay_statuses)
             .zip(covered)
             .map(|((event, overlay_status), covered)| {
+                operation::focusable::note_buttons(event);
+
                 if matches!(overlay_status, event::Status::Captured) {
                     return overlay_status;
                 }
 
                 let mut shell = Shell::new(messages);
 
-                let event_cursor = if covered {
+                let cursor = if covered {
                     mouse::Cursor::Unavailable
                 } else {
-                    finger_cursor(event, base_cursor)
+                    event_cursor(event, base_cursor)
                 };
 
                 self.root.as_widget_mut().update(
                     &mut self.state,
                     event,
                     Layout::new(&self.base),
-                    event_cursor,
+                    cursor,
                     renderer,
                     &mut shell,
                     &viewport,
@@ -385,7 +394,7 @@ where
                     && is_free(self.root.as_widget().mouse_interaction(
                         &self.state,
                         Layout::new(&self.base),
-                        event_cursor,
+                        cursor,
                         &viewport,
                         renderer,
                     ))
@@ -1000,8 +1009,7 @@ impl State {
 /// Where a finger came down or left, for the cursor of that event.
 ///
 /// One batch can hold several fingers, and the batch's cursor is where the last
-/// one was, so a press or a lift is judged at its own finger. A move keeps the
-/// batch's cursor: a widget that follows one finger reads that finger's own moves.
+/// one was, so a press or a lift is judged at its own finger.
 fn finger_position(event: &Event) -> Option<Point> {
     match event {
         Event::Touch(
@@ -1025,11 +1033,21 @@ fn is_free(interaction: mouse::Interaction) -> bool {
 ///
 /// A finger's cursor levitates, so nothing hovers under it. It lands for the finger's
 /// own events, which widgets hit-test with it.
-fn finger_cursor(event: &Event, cursor: mouse::Cursor) -> mouse::Cursor {
-    match finger_position(event) {
-        Some(position) => mouse::Cursor::Available(position),
-        None if matches!(event, Event::Touch(_)) => cursor.land(),
-        None => cursor,
+///
+/// A move has its own place, not the batch's: what scrolls or moves its content passes
+/// only the cursor on in the content's place, so a widget in it can't read the event's.
+fn event_cursor(event: &Event, cursor: mouse::Cursor) -> mouse::Cursor {
+    if let Some(position) = finger_position(event) {
+        return mouse::Cursor::Available(position);
+    }
+
+    match (event, cursor) {
+        (_, mouse::Cursor::Unavailable) => cursor,
+        (Event::Touch(finger), _) => mouse::Cursor::Available(finger.position()),
+        (Event::Mouse(mouse::Event::CursorMoved { position }), mouse::Cursor::Available(_)) => {
+            mouse::Cursor::Available(*position)
+        }
+        _ => cursor,
     }
 }
 
@@ -1141,6 +1159,10 @@ mod tests {
                 *self.overlay_visible = false;
                 shell.invalidate_layout();
             }
+
+            if matches!(event, Event::Keyboard(_)) {
+                shell.capture_event();
+            }
         }
     }
 
@@ -1175,6 +1197,172 @@ mod tests {
 
         assert_eq!(statuses.len(), 2);
         assert_eq!(messages.len(), 1);
+    }
+
+    /// The widgets beneath never see it, and one of them may be focused next.
+    #[test]
+    fn a_key_an_overlay_captures_is_the_last_act() {
+        use crate::core::keyboard::{self, key};
+        use crate::core::widget::operation::focusable::{LastAct, last_act};
+
+        let mut user_interface = UserInterface::build(
+            Element::new(Root {
+                overlay_visible: true,
+            }),
+            window::Settings::default().size,
+            Cache::default(),
+            &mut (),
+        );
+
+        let press = |named| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(named),
+                modified_key: keyboard::Key::Named(named),
+                physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            })
+        };
+
+        for (key, act) in [
+            (key::Named::Tab, LastAct::Moved),
+            (key::Named::Shift, LastAct::Moved),
+            (key::Named::Enter, LastAct::Used),
+        ] {
+            let (_state, statuses) = user_interface.update(
+                &[press(key)],
+                core::mouse::Cursor::Unavailable,
+                &mut (),
+                &mut Vec::new(),
+            );
+
+            assert_eq!(statuses, [core::event::Status::Captured]);
+            assert_eq!(last_act(), act);
+        }
+    }
+
+    /// Tells for each event whether a mouse button was held at it, as its overlay does.
+    struct Holding {
+        has_overlay: bool,
+    }
+
+    impl widget::Widget<bool, core::Theme, ()> for Holding {
+        fn size(&self) -> Size<Length> {
+            Size::new(Length::Fill, Length::Fill)
+        }
+
+        fn layout(
+            &mut self,
+            _tree: &mut widget::Tree,
+            _renderer: &(),
+            limits: &layout::Limits,
+        ) -> layout::Node {
+            layout::Node::new(limits.max())
+        }
+
+        fn update(
+            &mut self,
+            _tree: &mut widget::Tree,
+            _event: &Event,
+            _layout: layout::Layout<'_>,
+            _cursor: core::mouse::Cursor,
+            _renderer: &(),
+            shell: &mut Shell<'_, bool>,
+            _viewport: &Rectangle,
+        ) {
+            shell.publish(widget::operation::focusable::is_pointer_held());
+        }
+
+        fn draw(
+            &self,
+            _tree: &widget::Tree,
+            _renderer: &mut (),
+            _theme: &core::Theme,
+            _style: &renderer::Style,
+            _layout: layout::Layout<'_>,
+            _cursor: core::mouse::Cursor,
+            _viewport: &Rectangle,
+        ) {
+        }
+
+        fn overlay<'a>(
+            &'a mut self,
+            _tree: &'a mut widget::Tree,
+            _layout: layout::Layout<'a>,
+            _renderer: &(),
+            _viewport: &Rectangle,
+            _translation: core::Vector,
+        ) -> Option<overlay::Element<'a, bool, core::Theme, ()>> {
+            self.has_overlay
+                .then(|| overlay::Element::new(Box::new(HoldingOverlay)))
+        }
+    }
+
+    struct HoldingOverlay;
+
+    impl overlay::Overlay<bool, core::Theme, ()> for HoldingOverlay {
+        fn layout(&mut self, _renderer: &(), _bounds: Size) -> layout::Node {
+            layout::Node::new(Size::new(1.0, 1.0))
+        }
+
+        fn draw(
+            &self,
+            _renderer: &mut (),
+            _theme: &core::Theme,
+            _style: &renderer::Style,
+            _layout: layout::Layout<'_>,
+            _cursor: core::mouse::Cursor,
+        ) {
+        }
+
+        fn update(
+            &mut self,
+            _event: &Event,
+            _layout: layout::Layout<'_>,
+            _cursor: core::mouse::Cursor,
+            _renderer: &(),
+            shell: &mut Shell<'_, bool>,
+        ) {
+            shell.publish(widget::operation::focusable::is_pointer_held());
+        }
+    }
+
+    #[test]
+    fn a_button_released_later_in_a_batch_is_held_until_then() {
+        use crate::core::mouse::{Button, Cursor, Event::ButtonPressed, Event::ButtonReleased};
+
+        let moved = Event::Mouse(core::mouse::Event::CursorMoved {
+            position: core::Point::new(10.0, 10.0),
+        });
+
+        for has_overlay in [false, true] {
+            let mut user_interface = UserInterface::build(
+                Element::new(Holding { has_overlay }),
+                window::Settings::default().size,
+                Cache::default(),
+                &mut (),
+            );
+            let mut send = |events: &[Event]| {
+                let mut held = Vec::new();
+                let _ = user_interface.update(events, Cursor::Unavailable, &mut (), &mut held);
+                held
+            };
+
+            let _ = send(&[Event::Mouse(ButtonPressed(Button::Left))]);
+            let held = send(&[
+                moved.clone(),
+                Event::Mouse(ButtonReleased(Button::Left)),
+                moved.clone(),
+            ]);
+
+            // The overlay handles the whole batch, then the widget does.
+            for held in held.chunks(3) {
+                assert_eq!(held, [true, false, false], "with an overlay: {has_overlay}");
+            }
+            assert_eq!(held.len(), if has_overlay { 6 } else { 3 });
+        }
     }
 
     /// Publishes one message per redraw, after the draw or before it, and holds the keyboard.
@@ -1302,5 +1490,85 @@ mod tests {
 
         assert_eq!(redraw(mapped(true)), (1, false));
         assert_eq!(redraw(mapped(false)), (1, true));
+    }
+
+    /// Says where the cursor was for each pointer event.
+    struct Places;
+
+    impl widget::Widget<core::mouse::Cursor, core::Theme, Renderer> for Places {
+        fn size(&self) -> Size<Length> {
+            Size::new(Length::Fill, Length::Fill)
+        }
+
+        fn layout(
+            &mut self,
+            _tree: &mut widget::Tree,
+            _renderer: &Renderer,
+            limits: &layout::Limits,
+        ) -> layout::Node {
+            layout::Node::new(limits.max())
+        }
+
+        fn draw(
+            &self,
+            _tree: &widget::Tree,
+            _renderer: &mut Renderer,
+            _theme: &core::Theme,
+            _style: &renderer::Style,
+            _layout: layout::Layout<'_>,
+            _cursor: core::mouse::Cursor,
+            _viewport: &Rectangle,
+        ) {
+        }
+
+        fn update(
+            &mut self,
+            _tree: &mut widget::Tree,
+            _event: &Event,
+            _layout: layout::Layout<'_>,
+            cursor: core::mouse::Cursor,
+            _renderer: &Renderer,
+            shell: &mut Shell<'_, core::mouse::Cursor>,
+            _viewport: &Rectangle,
+        ) {
+            shell.publish(cursor);
+        }
+    }
+
+    fn places(events: &[Event], cursor: core::mouse::Cursor) -> Vec<core::mouse::Cursor> {
+        let mut renderer = ();
+        let mut messages = Vec::new();
+        let mut user_interface = UserInterface::build(
+            Element::new(Places),
+            window::Settings::default().size,
+            Cache::default(),
+            &mut renderer,
+        );
+        let _ = user_interface.update(events, cursor, &mut renderer, &mut messages);
+        messages
+    }
+
+    #[test]
+    fn each_move_in_a_batch_has_its_own_cursor() {
+        use core::mouse::Cursor::{Available, Levitating, Unavailable};
+        use core::{Point, touch};
+
+        let (a, b) = (Point::new(10.0, 20.0), Point::new(30.0, 40.0));
+        let mouse =
+            [a, b].map(|position| Event::Mouse(core::mouse::Event::CursorMoved { position }));
+        assert_eq!(places(&mouse, Available(b)), [Available(a), Available(b)]);
+        // The pointer is on something above, such as an open menu.
+        assert_eq!(places(&mouse, Unavailable), [Unavailable, Unavailable]);
+
+        let fingers = [(1, a), (2, b)].map(|(id, position)| {
+            Event::Touch(touch::Event::FingerMoved {
+                id: touch::Finger(id),
+                position,
+            })
+        });
+        assert_eq!(
+            places(&fingers, Levitating(b)),
+            [Available(a), Available(b)]
+        );
     }
 }

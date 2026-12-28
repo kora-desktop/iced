@@ -27,11 +27,25 @@ const SHADERS: &[(&str, &[&str])] = &[
         &["color.wgsl", "quad.wgsl", "vertex.wgsl", "quad/solid.wgsl"],
     ),
     (
+        "QUAD_SHADOW",
+        &["color.wgsl", "quad.wgsl", "vertex.wgsl", "quad/shadow.wgsl"],
+    ),
+    (
         "QUAD_GRADIENT",
         &[
             "quad.wgsl",
             "vertex.wgsl",
             "quad/gradient.wgsl",
+            "color.wgsl",
+            "color/linear_rgb.wgsl",
+        ],
+    ),
+    (
+        "QUAD_FADE",
+        &[
+            "quad.wgsl",
+            "vertex.wgsl",
+            "quad/fade.wgsl",
             "color.wgsl",
             "color/linear_rgb.wgsl",
         ],
