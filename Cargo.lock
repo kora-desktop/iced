@@ -1629,7 +1629,7 @@ dependencies = [
 [[package]]
 name = "dpi"
 version = "0.1.1"
-source = "git+https://github.com/kora-desktop/winit.git?rev=2fbaacbc4295e7e61f28df40ecdbb19016b2391a#2fbaacbc4295e7e61f28df40ecdbb19016b2391a"
+source = "git+https://github.com/kora-desktop/winit.git?rev=a83187c1dc670014f2fe51370b8dce73221c56cc#a83187c1dc670014f2fe51370b8dce73221c56cc"
 
 [[package]]
 name = "dtor"
@@ -8415,7 +8415,7 @@ checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
 [[package]]
 name = "winit"
 version = "0.30.13"
-source = "git+https://github.com/kora-desktop/winit.git?rev=2fbaacbc4295e7e61f28df40ecdbb19016b2391a#2fbaacbc4295e7e61f28df40ecdbb19016b2391a"
+source = "git+https://github.com/kora-desktop/winit.git?rev=a83187c1dc670014f2fe51370b8dce73221c56cc#a83187c1dc670014f2fe51370b8dce73221c56cc"
 dependencies = [
  "ahash",
  "android-activity",

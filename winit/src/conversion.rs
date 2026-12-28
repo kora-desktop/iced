@@ -2,6 +2,7 @@
 //!
 //! [`winit`]: https://github.com/rust-windowing/winit
 //! [`iced_runtime`]: https://github.com/iced-rs/iced/tree/master/runtime
+use crate::core::dismiss;
 use crate::core::input_method;
 use crate::core::keyboard;
 use crate::core::mouse;
@@ -403,6 +404,7 @@ pub fn window_event(
         WindowEvent::IdentityChanged(identity) => Some(Event::Window(
             window::Event::IdentityChanged(identity.map(window_identity)),
         )),
+        WindowEvent::PressedAway => Some(Event::Dismiss(dismiss::Event::Requested)),
         WindowEvent::AppCommand(request) => {
             Some(Event::Window(window::Event::AppCommand(match request {
                 winit::window::AppCommandRequest::Invoke(id) => {
@@ -1400,6 +1402,21 @@ mod identity_tests {
                 Some(Event::Window(window::Event::IdentityChanged(expected))),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod press_away_tests {
+    use super::*;
+
+    #[test]
+    fn a_press_on_the_title_bar_or_the_desktop_reaches_the_widgets() {
+        let converted = window_event(
+            winit::event::WindowEvent::PressedAway,
+            1.0,
+            winit::keyboard::ModifiersState::empty(),
+        );
+        assert_eq!(converted, Some(Event::Dismiss(dismiss::Event::Requested)));
     }
 }
 
