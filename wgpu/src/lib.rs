@@ -1828,6 +1828,7 @@ impl Renderer {
                         &self.text_viewport,
                         text_layer,
                         &layer.text,
+                        layer.bounds,
                         scissor,
                         &mut pass,
                     );
@@ -2653,6 +2654,7 @@ impl Renderer {
                         &self.text_viewport,
                         text_layer,
                         &layer.text,
+                        layer.bounds,
                         *scissor_rect,
                         &mut render_pass,
                     );
@@ -3547,6 +3549,7 @@ impl Renderer {
                     &self.text_viewport,
                     text_layer,
                     &layer.text,
+                    layer.bounds,
                     scissor_rect,
                     &mut render_pass,
                 );
@@ -3862,6 +3865,7 @@ impl Renderer {
                         &self.text_viewport,
                         text_layer,
                         &layer.text,
+                        layer.bounds,
                         scissor_rect,
                         &mut render_pass,
                     );
@@ -4135,6 +4139,7 @@ impl Renderer {
                         &self.text_viewport,
                         text_layer,
                         &layer.text,
+                        layer.bounds,
                         scissor_rect,
                         &mut render_pass,
                     );
@@ -4433,6 +4438,7 @@ impl Renderer {
                     &self.text_viewport,
                     text_layer,
                     &layer.text,
+                    layer.bounds,
                     scissor,
                     &mut render_pass,
                 );
@@ -5025,14 +5031,14 @@ impl core::Renderer for Renderer {
 
         match take {
             // Layers of its own, cut like what is around them: the capture leaves out what
-            // reaches outside the bounds, but the frame shows it.
-            Take::Placed => self.layers.push_own(),
+            // reaches outside the bounds, but the frame shows it. Live too: it goes over what
+            // came before, and under what follows, as it does once it is one picture.
+            Take::Placed | Take::Live => self.layers.push_own(),
             Take::Apart(apart) => {
                 let held = area.expand(1.0);
                 let size = Size::new(held.x + held.width, held.y + held.height);
                 let _ = self.layers.push_picture(size, apart);
             }
-            Take::Live => {}
         }
         let start_layer = self.layers.active_count() - 1;
 
@@ -5056,7 +5062,10 @@ impl core::Renderer for Renderer {
         match open.take {
             Take::Placed => self.layers.pop_own(),
             Take::Apart(_) => self.layers.pop_apart(),
-            Take::Live => return drawn,
+            Take::Live => {
+                self.layers.pop_own();
+                return drawn;
+            }
         }
         self.layers.flush();
         self.cached_draw_state.keep(&open, end);

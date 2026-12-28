@@ -1220,3 +1220,36 @@ fn captures_and_fades_keep_the_order() {
         (red, blue)
     );
 }
+
+/// A page that is captured is over what came before it and under what follows in every frame: in
+/// the one that captures it, also where the window cuts it, and in those that draw the capture.
+#[test]
+fn a_captured_page_has_its_place_in_the_order_in_every_frame() {
+    let before = rectangle(80.0, 60.0, 10.0, 10.0);
+    let cover = rectangle(55.0, 35.0, 10.0, 10.0);
+
+    for x in [0.0, -30.0] {
+        let mut cached = renderer();
+        for step in 0..3_u8 {
+            let x = x + f32::from(step);
+            let pixels = frame(&mut cached, 1.0, |r| {
+                r.with_translation(Vector::new(x, 0.0), |r| {
+                    r.with_layer(before, |r| fill(r, before, 0.0, Color::BLACK));
+                    if r.is_cached(KEY) {
+                        r.draw_cached(KEY, page(), 1.0);
+                    } else {
+                        r.with_cached_draw(KEY, page(), |r| {
+                            r.with_layer(page(), |r| {
+                                fill(r, page(), 0.0, Color::from_rgb(1.0, 0.0, 0.0));
+                            });
+                        });
+                    }
+                    fill(r, cover, 0.0, Color::BLACK);
+                });
+            });
+            let at = |left: f32, y| pixel(&pixels, (left + x) as u32, y);
+            assert_eq!(at(85.0, 65), [255, 0, 0, 255], "before the page, at {x}");
+            assert_eq!(at(60.0, 40), [0, 0, 0, 255], "after the page, at {x}");
+        }
+    }
+}

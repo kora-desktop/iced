@@ -1211,7 +1211,11 @@ impl core::Renderer for Renderer {
                     },
                 }
             }
-            Take::Live => cached::Record::Live,
+            // Over what came before, and under what follows, as it is once it is one picture.
+            Take::Live => {
+                self.layers.split_in_place();
+                cached::Record::Live
+            }
         };
         self.cached.start(cached::Open {
             key,
@@ -1253,7 +1257,7 @@ impl core::Renderer for Renderer {
                 self.cached
                     .keep(key, area, layers.as_slice().to_vec(), groups);
             }
-            cached::Record::Live => {}
+            cached::Record::Live => self.layers.split_in_place(),
         }
 
         drawn
