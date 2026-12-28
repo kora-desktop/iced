@@ -6,6 +6,7 @@ mod backdrop;
 mod blend;
 mod cached;
 mod clip;
+mod cover;
 mod curve;
 mod engine;
 mod filter;
@@ -279,6 +280,7 @@ fn draw_layers(
                     .all(|layer| warp::drawable(layer, flat))
             },
             |_| false,
+            |_| true,
             false,
         );
         let mut direct = vec![None; pictures.len()];
@@ -338,6 +340,16 @@ fn draw_layers(
                     .picture()
                     .and_then(|picture| direct.get(picture).copied().flatten())
                 {
+                    // A hidden picture has no warp, which would pass for one with a canvas below.
+                    if !shown {
+                        open.push(OpenGroup {
+                            region: *region,
+                            area: None,
+                            damage: below,
+                            warp: None,
+                        });
+                        continue;
+                    }
                     let picture = &pictures[region.picture().unwrap_or_default()];
                     let outer = open.last().and_then(|group| group.warp.as_ref());
                     let target = open.iter().rposition(|group| group.warp.is_none());
@@ -1199,7 +1211,11 @@ impl core::Renderer for Renderer {
                     },
                 }
             }
-            Take::Live => cached::Record::Live,
+            // Over what came before, and under what follows, as it is once it is one picture.
+            Take::Live => {
+                self.layers.split_in_place();
+                cached::Record::Live
+            }
         };
         self.cached.start(cached::Open {
             key,
@@ -1241,7 +1257,7 @@ impl core::Renderer for Renderer {
                 self.cached
                     .keep(key, area, layers.as_slice().to_vec(), groups);
             }
-            cached::Record::Live => {}
+            cached::Record::Live => self.layers.split_in_place(),
         }
 
         drawn
@@ -1278,17 +1294,32 @@ impl core::Renderer for Renderer {
 
     fn start_layer_rounded(&mut self, bounds: Rectangle, radius: crate::core::border::Radius) {
         // A browser clips a rounded box on whole pixels, unless it lands turned.
-        let bounds = if crate::core::css::ENABLED && !self.groups.in_turned_picture() {
+        let whole = crate::core::css::ENABLED && !self.groups.in_turned_picture();
+        let bounds = if whole {
             self.layers
                 .on_whole_pixels(bounds, self.scale_factor.unwrap_or(1.0))
         } else {
             bounds
         };
-        self.layers.push_clip_rounded(bounds, radius);
+        // Square corners on whole pixels cut nothing a plain clip does not, and every quad
+        // in a rounded clip reads its mask.
+        if whole && <[f32; 4]>::from(radius).iter().all(|radius| *radius <= 0.0) {
+            self.layers.push_clip(bounds);
+        } else {
+            self.layers.push_clip_rounded(bounds, radius);
+        }
     }
 
     fn end_layer(&mut self) {
         self.layers.pop_clip();
+    }
+
+    fn hold_layer(&mut self) {
+        self.layers.hold_clip();
+    }
+
+    fn release_layer(&mut self) {
+        self.layers.release_clip();
     }
 
     fn start_transformation(&mut self, transformation: Transformation) {
@@ -1693,6 +1724,10 @@ mod rounded_group_tests;
 #[cfg(test)]
 #[path = "headless_damage_tests.rs"]
 mod headless_damage_tests;
+
+#[cfg(test)]
+#[path = "held_tests.rs"]
+mod held_tests;
 
 #[cfg(test)]
 #[path = "easing_damage_tests.rs"]

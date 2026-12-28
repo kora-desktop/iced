@@ -1,9 +1,12 @@
 //! Operate on widgets that can be focused.
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
+use crate::keyboard::{self, key::Named};
+use crate::mouse;
+use crate::touch;
 use crate::widget::Id;
 use crate::widget::operation::{self, Operation, Outcome, Scrollable};
-use crate::{Rectangle, Vector};
+use crate::{Event, Rectangle, Vector};
 
 thread_local! {
     /// Center of the widget that was focused before the last directional
@@ -28,6 +31,141 @@ thread_local! {
 
     /// Counts the times an operation gave a widget focus.
     static FOCUS_GENERATION: Cell<u64> = const { Cell::new(0) };
+
+    static LAST_ACT: Cell<LastAct> = const { Cell::new(LastAct::Other) };
+
+    /// Whether the last act was a move in a direction that no event told of. A focus given after
+    /// it is the app's.
+    static STEERED: Cell<bool> = const { Cell::new(false) };
+
+    static HELD: RefCell<Vec<mouse::Button>> = const { RefCell::new(Vec::new()) };
+}
+
+/// How a person last acted, in any window of this thread.
+///
+/// A focus that moves says nothing about who moved it: a key, or an app that gives it back once
+/// a dialog closes. What the person did last tells them apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LastAct {
+    /// Nothing yet, or a key not named below, a shortcut included.
+    #[default]
+    Other,
+    /// Moved by Tab or an arrow, or in a direction by something that sends no event, such as a
+    /// game controller.
+    Moved,
+    /// Used or left something by key: Enter, Space, Escape or a phone's Back; or pressed the
+    /// focused widget with something that sends no event, such as a game controller.
+    Used,
+    /// Pressed a mouse button or touched the screen.
+    Pointer,
+    /// Moved the focus with a screen reader.
+    Reader,
+}
+
+/// Returns how the person last acted.
+#[must_use]
+pub fn last_act() -> LastAct {
+    LAST_ACT.get()
+}
+
+/// Returns whether a mouse button is held, as in a drag, in any window of this thread.
+#[must_use]
+pub fn is_pointer_held() -> bool {
+    HELD.with_borrow(|held| !held.is_empty())
+}
+
+/// Forgets the mouse buttons that are held.
+///
+/// The runtime calls it once the system takes the pointer for a drag: it may keep the release.
+pub fn release_pointer() {
+    HELD.with_borrow_mut(Vec::clear);
+}
+
+/// The mouse buttons held at one moment. See [`held_buttons`].
+#[derive(Debug, Clone, Default)]
+pub struct HeldButtons(Vec<mouse::Button>);
+
+impl HeldButtons {
+    /// Makes these the buttons that are held, before the events since are noted again.
+    pub fn restore(&self) {
+        HELD.with_borrow_mut(|held| held.clone_from(&self.0));
+    }
+}
+
+/// Returns the mouse buttons that are held.
+///
+/// The runtime goes back to them to give each widget the ones held at the event it handles,
+/// rather than at the last of those that came together.
+#[must_use]
+pub fn held_buttons() -> HeldButtons {
+    HeldButtons(HELD.with_borrow(Clone::clone))
+}
+
+/// Records the mouse button that `event` presses or releases.
+pub fn note_buttons(event: &Event) {
+    match event {
+        Event::Mouse(mouse::Event::ButtonPressed(button)) => HELD.with_borrow_mut(|held| {
+            if !held.contains(button) {
+                held.push(*button);
+            }
+        }),
+        Event::Mouse(mouse::Event::ButtonReleased(button)) => {
+            HELD.with_borrow_mut(|held| held.retain(|other| other != button));
+        }
+        // A system drag, or a window that closes, takes the release; the pointer enters again
+        // after it. A window that loses the focus says nothing: a drag goes on in another.
+        Event::Mouse(mouse::Event::CursorEntered) => release_pointer(),
+        _ => {}
+    }
+}
+
+/// Records `event` as the last act, if it is one, and the mouse button it presses or releases.
+///
+/// The runtime calls it for every event, those that an overlay captures included.
+pub fn note_event(event: &Event) {
+    note_buttons(event);
+
+    let act = match event {
+        Event::Mouse(mouse::Event::ButtonPressed(_))
+        | Event::Touch(touch::Event::FingerPressed { .. }) => LastAct::Pointer,
+        Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => match key {
+            keyboard::Key::Named(
+                Named::Tab
+                | Named::ArrowUp
+                | Named::ArrowDown
+                | Named::ArrowLeft
+                | Named::ArrowRight,
+            ) if (*modifiers - keyboard::Modifiers::SHIFT).is_empty() => LastAct::Moved,
+            keyboard::Key::Named(
+                Named::Enter | Named::Space | Named::Escape | Named::BrowserBack,
+            ) => LastAct::Used,
+            // On its way to a combination.
+            keyboard::Key::Named(
+                Named::Shift
+                | Named::Control
+                | Named::Alt
+                | Named::AltGraph
+                | Named::Super
+                | Named::Meta
+                | Named::Hyper
+                | Named::Fn,
+            ) => return,
+            _ => LastAct::Other,
+        },
+        _ => return,
+    };
+
+    note_act(act);
+}
+
+fn note_act(act: LastAct) {
+    LAST_ACT.set(act);
+    STEERED.set(false);
+}
+
+/// Records that a screen reader is about to move the focus.
+pub fn note_reader() {
+    note_act(LastAct::Reader);
 }
 
 /// Marks that a focus change occurred during an operation.
@@ -49,8 +187,28 @@ pub fn take_focus_dirty() -> bool {
 /// Marks that an operation gave a widget focus: bumps [`focus_generation`]
 /// and marks focus dirty.
 ///
-/// Call it after [`Focusable::focus()`] in an operation that moves focus.
+/// Call it after [`Focusable::focus()`] in an operation that moves focus; or
+/// [`mark_focus_moved`], if the person moved it there.
 pub fn mark_focus_gained() {
+    // A controller's Back sends nothing either: the app only gives the focus back.
+    if STEERED.get() {
+        note_act(LastAct::Used);
+    }
+
+    count_focus_gained();
+}
+
+/// Like [`mark_focus_gained`], for a focus the person moved by keyboard or controller.
+///
+/// An app that moves the focus itself for them, by its own [`Operation`], calls it so that the
+/// move counts as [`LastAct::Moved`], and a tooltip opens there.
+pub fn mark_focus_moved() {
+    note_act(LastAct::Moved);
+    STEERED.set(true);
+    count_focus_gained();
+}
+
+fn count_focus_gained() {
     FOCUS_GENERATION.set(FOCUS_GENERATION.get().wrapping_add(1));
     mark_focus_dirty();
 }
@@ -374,6 +532,8 @@ where
     impl<T> Operation<T> for PressFocused {
         fn focusable(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn Focusable) {
             if state.is_focused() {
+                // A controller sends no event that says so.
+                note_act(LastAct::Used);
                 let _ = state.press();
             }
         }
@@ -409,6 +569,15 @@ pub struct FocusGroup {
     /// Defaults to `false`: Up/Down prefer what is straight above or below, as
     /// in a grid. A conversation, whose messages alternate sides, wants `true`.
     pub vertical_visits_rows: bool,
+
+    /// Whether a move ranks what lies ahead by centres alone: the distance
+    /// ahead plus three times the distance across, and a penalty for anything
+    /// further across than the focused widget is wide (tall, for Left/Right).
+    /// This is the ranking of a web page's spatial navigation, as consoles use.
+    ///
+    /// Defaults to `false`: edges, beam overlap and focus order rank, as in a
+    /// grid. The other fields still filter which widgets are candidates.
+    pub ranks_by_centre: bool,
 }
 
 /// A focusable widget seen during a scan, in tree order.
@@ -617,7 +786,7 @@ where
                 // Focus the target widget.
                 if self.current == target {
                     state.focus();
-                    mark_focus_gained();
+                    mark_focus_moved();
                 }
             }
             self.current += 1;
@@ -629,6 +798,10 @@ where
     }
 
     fn apply_directional(scan: SpatialScan) -> FocusDirectional {
+        // A controller sends no event that says so.
+        note_act(LastAct::Moved);
+        STEERED.set(true);
+
         // If the focused widget consumed the direction (e.g. scrolled),
         // don't move focus at all.
         if scan.direction_consumed {
@@ -801,6 +974,8 @@ fn nearest(
     // Best candidate: (index, in_beam, primary_edge_dist, beam_overlap,
     //                  cross_edge_dist, history_dist, focus_order).
     let mut best: Option<(usize, bool, f32, f32, f32, f32, u32)> = None;
+    // With `ranks_by_centre`: (index, score), lower wins and the first of equals stays.
+    let mut by_centre: Option<(usize, f32)> = None;
 
     for spot in &scan.widgets {
         if spot.index == here.index || !scan.is_reachable(here, spot) || !is_candidate(spot) {
@@ -838,6 +1013,15 @@ fn nearest(
 
         // What is beside it is neither above nor below it.
         if visits_rows && shares_band(focused_bounds, bounds) {
+            continue;
+        }
+
+        if group.ranks_by_centre {
+            if let Some(score) = centre_score(focused_bounds, bounds, direction)
+                && by_centre.is_none_or(|(_, best)| score < best)
+            {
+                by_centre = Some((idx, score));
+            }
             continue;
         }
 
@@ -942,7 +1126,28 @@ fn nearest(
         }
     }
 
+    if group.ranks_by_centre {
+        return by_centre.map(|(idx, _)| idx);
+    }
+
     best.map(|(idx, ..)| idx)
+}
+
+/// How far `to` is from `from` for a move `direction`, by
+/// [`FocusGroup::ranks_by_centre`]; `None` when its centre is not at least
+/// 8 pixels ahead.
+fn centre_score(from: Rectangle, to: Rectangle, direction: FocusDirection) -> Option<f32> {
+    let (here, there) = (from.center(), to.center());
+    let (dx, dy) = (there.x - here.x, there.y - here.y);
+    let (ahead, across, side) = match direction {
+        FocusDirection::Up => (-dy, dx.abs(), from.width),
+        FocusDirection::Down => (dy, dx.abs(), from.width),
+        FocusDirection::Left => (-dx, dy.abs(), from.height),
+        FocusDirection::Right => (dx, dy.abs(), from.height),
+    };
+    let off_line = if across > side { 1000.0 } else { 0.0 };
+
+    (ahead > 8.0).then_some(ahead + across * 3.0 + off_line)
 }
 
 /// Whether two rectangles sit on the same row: one's vertical centre line
@@ -1075,12 +1280,14 @@ mod tests {
     const ROW_LOCKED: FocusGroup = FocusGroup {
         horizontal_leaves_row: false,
         vertical_visits_rows: false,
+        ranks_by_centre: false,
     };
 
     /// A panel that places its controls at differing heights on purpose.
     const FREE: FocusGroup = FocusGroup {
         horizontal_leaves_row: true,
         vertical_visits_rows: false,
+        ranks_by_centre: false,
     };
 
     fn rect(x: f32, y: f32, width: f32, height: f32) -> Rectangle {
@@ -1222,6 +1429,101 @@ mod tests {
 
         // The same geometry stays put under the default.
         assert_eq!(go(&panel, 0, FocusDirection::Right), None);
+    }
+
+    /// A reply's Copy at the right end of its row, above a composer whose
+    /// text box spans the first row and whose Send sits under Copy.
+    const CHAT: [Rectangle; 3] = [
+        Rectangle {
+            x: 840.0,
+            y: 500.0,
+            width: 40.0,
+            height: 40.0,
+        }, // Copy
+        Rectangle {
+            x: 20.0,
+            y: 600.0,
+            width: 880.0,
+            height: 40.0,
+        }, // text box
+        Rectangle {
+            x: 850.0,
+            y: 660.0,
+            width: 40.0,
+            height: 40.0,
+        }, // Send
+    ];
+
+    const BY_CENTRE: FocusGroup = FocusGroup {
+        ranks_by_centre: true,
+        ..ROW_LOCKED
+    };
+
+    /// The text box is nearer by edges, but Send is in line with Copy: by
+    /// centres it scores 190 against the text box's 2300.
+    #[test]
+    fn a_group_ranking_by_centre_prefers_what_is_in_line() {
+        let down =
+            |group| find_directional_target(&scan(&CHAT, 0, group), FocusDirection::Down, false);
+        assert_eq!(down(ROW_LOCKED), Some(1), "edges rank the text box first");
+        assert_eq!(down(BY_CENTRE), Some(2), "centres rank Send first");
+        // Without Send, the only thing below is the text box, however far across.
+        assert_eq!(
+            find_directional_target(&scan(&CHAT[..2], 0, BY_CENTRE), FocusDirection::Down, false),
+            Some(1)
+        );
+        // Up from either comes back to Copy.
+        let up = |from| {
+            find_directional_target(&scan(&CHAT, from, BY_CENTRE), FocusDirection::Up, false)
+        };
+        assert_eq!(up(2), Some(0), "Send is in line with Copy");
+        assert_eq!(up(1), Some(0));
+    }
+
+    /// What is less than 8 pixels ahead is beside, not ahead.
+    #[test]
+    fn a_group_ranking_by_centre_skips_what_is_barely_ahead() {
+        let row = [
+            rect(0.0, 0.0, 100.0, 40.0),
+            rect(0.0, 46.0, 100.0, 40.0),  // 46 below, ahead
+            rect(120.0, 6.0, 100.0, 40.0), // 6 below, beside
+        ];
+        let down = find_directional_target(&scan(&row, 0, BY_CENTRE), FocusDirection::Down, false);
+        assert_eq!(down, Some(1));
+        let beside = [row[0], row[2]];
+        let short =
+            find_directional_target(&scan(&beside, 0, BY_CENTRE), FocusDirection::Down, false);
+        assert_eq!(short, None);
+    }
+
+    /// Across counts three times: a step 100 ahead and 60 across (280) loses to one 200 ahead
+    /// and 10 across (230), though it wins at any weight under 2.
+    #[test]
+    fn a_group_ranking_by_centre_weighs_across_three_times() {
+        let page = [
+            rect(0.0, 0.0, 200.0, 40.0),
+            rect(140.0, 100.0, 40.0, 40.0), // 100 ahead, 60 across
+            rect(90.0, 200.0, 40.0, 40.0),  // 200 ahead, 10 across
+        ];
+        assert_eq!(
+            find_directional_target(&scan(&page, 0, BY_CENTRE), FocusDirection::Down, false),
+            Some(2)
+        );
+    }
+
+    /// Past the focused widget's width across, a candidate pays 1000: a long
+    /// step straight down beats a short one far to the side.
+    #[test]
+    fn a_group_ranking_by_centre_penalises_what_is_far_across() {
+        let page = [
+            rect(0.0, 0.0, 40.0, 40.0),
+            rect(60.0, 60.0, 40.0, 40.0), // 60 ahead, 60 across: 240 + 1000
+            rect(0.0, 900.0, 40.0, 40.0), // 900 ahead, in line: 900
+        ];
+        assert_eq!(
+            find_directional_target(&scan(&page, 0, BY_CENTRE), FocusDirection::Down, false),
+            Some(2)
+        );
     }
 
     /// The nesting Flutter relies on: a shelf keeps its own rules inside a
@@ -1447,6 +1749,92 @@ mod tests {
                 assert_ne!(focus_generation(), seen, "focus moved to {focused}");
                 seen = focus_generation();
             }
+        }
+
+        /// As a controller's stick does, after a click.
+        #[test]
+        fn a_move_in_a_direction_is_a_move() {
+            use super::super::{LastAct, focus_directional_no_wrap, last_act, note_event};
+            use crate::{Event, mouse};
+
+            let mut fields: Vec<Field> = (0..2).map(|_| Field::default()).collect();
+            note_event(&Event::Mouse(mouse::Event::ButtonPressed(
+                mouse::Button::Left,
+            )));
+            assert_eq!(last_act(), LastAct::Pointer);
+            run(&mut fields, focus(Id::new("last")));
+            assert_eq!(last_act(), LastAct::Pointer, "an app's own focus is no act");
+            run(
+                &mut fields,
+                focus_directional_no_wrap(super::FocusDirection::Down),
+            );
+            assert_eq!(last_act(), LastAct::Moved);
+        }
+
+        /// A controller's Confirm and Back send no event.
+        #[test]
+        fn a_focus_the_app_gives_after_a_move_in_a_direction_is_no_move() {
+            use super::super::{LastAct, focus_directional_no_wrap, last_act, press_focused};
+
+            let mut fields: Vec<Field> = (0..2).map(|_| Field::default()).collect();
+            let down = || focus_directional_no_wrap(super::FocusDirection::Down);
+
+            run(&mut fields, down());
+            assert_eq!(last_act(), LastAct::Moved);
+            run(&mut fields, press_focused());
+            assert_eq!(last_act(), LastAct::Used, "Confirm");
+
+            run(&mut fields, down());
+            assert_eq!(last_act(), LastAct::Moved);
+            run(&mut fields, unfocus());
+            run(&mut fields, focus(Id::new("last")));
+            assert_eq!(last_act(), LastAct::Used, "Back closed something");
+        }
+
+        /// As an app that moves the focus itself for a controller does.
+        #[test]
+        fn a_focus_marked_as_moved_is_a_move() {
+            use super::super::{
+                LastAct, last_act, mark_focus_gained, mark_focus_moved, press_focused,
+            };
+
+            let mut fields = [Field(true), Field(false)];
+            run(&mut fields, press_focused());
+            assert_eq!(last_act(), LastAct::Used);
+
+            for step in ["the first", "the next"] {
+                mark_focus_moved();
+                assert_eq!(last_act(), LastAct::Moved, "{step}");
+            }
+            mark_focus_gained();
+            assert_eq!(last_act(), LastAct::Used, "the app's own, after it");
+        }
+
+        #[test]
+        fn a_button_is_held_until_its_own_release() {
+            use super::super::{is_pointer_held, note_event, release_pointer};
+            use crate::mouse::{Button, Event as Mouse};
+            use crate::{Event, window};
+
+            let press = |button| note_event(&Event::Mouse(Mouse::ButtonPressed(button)));
+            let release = |button| note_event(&Event::Mouse(Mouse::ButtonReleased(button)));
+
+            press(Button::Left);
+            press(Button::Right);
+            release(Button::Right);
+            assert!(is_pointer_held());
+            release(Button::Left);
+            assert!(!is_pointer_held());
+
+            press(Button::Left);
+            release_pointer();
+            assert!(!is_pointer_held(), "the system took the pointer");
+
+            press(Button::Left);
+            note_event(&Event::Window(window::Event::Unfocused));
+            assert!(is_pointer_held(), "a drag outlives a window's focus");
+            note_event(&Event::Mouse(Mouse::CursorEntered));
+            assert!(!is_pointer_held(), "the release was lost");
         }
 
         #[test]

@@ -2,6 +2,7 @@ use crate::Buffer;
 use crate::core::Rectangle;
 use crate::engine::both;
 use crate::graphics::{Shell, color};
+use crate::quad::shadow;
 use crate::quad::{self, Quad};
 
 use bytemuck::{Pod, Zeroable};
@@ -45,6 +46,10 @@ impl Instances {
         self.pending.len()
     }
 
+    pub fn slice(&self) -> wgpu::BufferSlice<'_> {
+        self.buffer.slice(..)
+    }
+
     pub fn extend(&mut self, more: impl Iterator<Item = Solid>) {
         self.pending.extend(more);
     }
@@ -84,10 +89,16 @@ pub struct Pipeline {
     fill_blended: wgpu::RenderPipeline,
     /// The edge cells of split quads.
     edges: wgpu::RenderPipeline,
-    full: Arc<OnceLock<wgpu::RenderPipeline>>,
+    full: Arc<OnceLock<Option<wgpu::RenderPipeline>>>,
+    /// Draws quads with a shadow that is kept (see [`shadow`]).
+    shadow: Arc<OnceLock<Option<shadow::Pipeline>>>,
+    constants_layout: wgpu::BindGroupLayout,
     /// Whether a thread was started to build `full`.
     #[cfg(target_os = "android")]
     building: Arc<AtomicBool>,
+    /// Whether a thread was started to build `shadow`.
+    #[cfg(target_os = "android")]
+    building_shadow: Arc<AtomicBool>,
     #[cfg(target_os = "android")]
     shell: Shell,
     device: wgpu::Device,
@@ -156,9 +167,16 @@ impl Pipeline {
             fill,
             fill_blended,
             edges,
-            full: Arc::new(full.map(OnceLock::from).unwrap_or_default()),
+            full: Arc::new(
+                full.map(|full| OnceLock::from(Some(full)))
+                    .unwrap_or_default(),
+            ),
+            shadow: Arc::default(),
+            constants_layout: constants_layout.clone(),
             #[cfg(target_os = "android")]
             building: Arc::default(),
+            #[cfg(target_os = "android")]
+            building_shadow: Arc::default(),
             #[cfg(target_os = "android")]
             shell,
             device: device.clone(),
@@ -168,21 +186,67 @@ impl Pipeline {
         }
     }
 
-    pub fn full(&self) -> &wgpu::RenderPipeline {
+    pub fn full(&self) -> Option<&wgpu::RenderPipeline> {
         crate::pipeline_cache::used(crate::pipeline_cache::QUAD_FULL);
-        self.full.get_or_init(|| {
-            let pipeline = crate::debug::trace::with("quad full pipeline", || {
-                build(
-                    &self.device,
-                    self.format,
-                    &self.layout,
-                    &self.shader,
-                    "solid_fs_main",
-                )
-            });
-            crate::pipeline_cache::built(&self.device);
-            pipeline
-        })
+        self.full
+            .get_or_init(|| {
+                let name = "quad full pipeline";
+                let pipeline = crate::debug::trace::with(name, || {
+                    crate::engine::refusable(&self.device, name, || {
+                        build(
+                            &self.device,
+                            self.format,
+                            &self.layout,
+                            &self.shader,
+                            "solid_fs_main",
+                        )
+                    })
+                });
+                crate::pipeline_cache::built(&self.device);
+                pipeline
+            })
+            .as_ref()
+    }
+
+    /// The pipeline of kept shadows, if the driver takes it.
+    pub fn shadow(&self) -> Option<&shadow::Pipeline> {
+        crate::pipeline_cache::used(crate::pipeline_cache::QUAD_SHADOW);
+        self.shadow
+            .get_or_init(|| {
+                let name = "quad shadow pipeline";
+                let pipeline = crate::debug::trace::with(name, || {
+                    crate::engine::refusable(&self.device, name, || {
+                        shadow::Pipeline::new(&self.device, self.format, &self.constants_layout)
+                    })
+                });
+                crate::pipeline_cache::built(&self.device);
+                pipeline
+            })
+            .as_ref()
+    }
+
+    pub fn built_shadow(&self) -> Option<&shadow::Pipeline> {
+        self.shadow.get().and_then(Option::as_ref)
+    }
+
+    /// The pipeline of kept shadows, for a shadow to keep. A phone builds it on another thread,
+    /// as it does the one of [`effects`](Self::effects), and draws shadows blurred until then.
+    pub fn kept(&self) -> Option<&shadow::Pipeline> {
+        #[cfg(target_os = "android")]
+        if self.shadow.get().is_none() {
+            if !self.building_shadow.swap(true, Ordering::AcqRel) {
+                let pipeline = self.clone();
+                let _ = std::thread::Builder::new()
+                    .name(String::from("iced_wgpu quad shadow"))
+                    .spawn(move || {
+                        let _ = pipeline.shadow();
+                        pipeline.shell.request_redraw();
+                    });
+            }
+            return None;
+        }
+
+        self.shadow()
     }
 
     /// The pipeline that draws quads with a shadow or a dashed border.
@@ -194,7 +258,7 @@ impl Pipeline {
     pub fn effects(&self) -> &wgpu::RenderPipeline {
         crate::pipeline_cache::used(crate::pipeline_cache::QUAD_FULL);
         if let Some(full) = self.full.get() {
-            return full;
+            return full.as_ref().unwrap_or(&self.plain);
         }
         if !self.building.swap(true, Ordering::AcqRel) {
             let pipeline = self.clone();
@@ -208,10 +272,11 @@ impl Pipeline {
         &self.plain
     }
 
-    /// The pipeline for quads with a shadow or a dashed border.
+    /// The pipeline for quads with a shadow or a dashed border. Where the driver refused it,
+    /// they draw with the plain one, without their effect, as a phone does until it is built.
     #[cfg(not(target_os = "android"))]
     pub fn effects(&self) -> &wgpu::RenderPipeline {
-        self.full()
+        self.full().unwrap_or(&self.plain)
     }
 
     pub fn render<'a>(
@@ -227,7 +292,10 @@ impl Pipeline {
         let pipeline = if effects {
             self.effects()
         } else {
-            self.full.get().unwrap_or(&self.plain)
+            self.full
+                .get()
+                .and_then(Option::as_ref)
+                .unwrap_or(&self.plain)
         };
         render_pass.set_pipeline(pipeline);
         render_pass.set_bind_group(0, constants, &[offset]);
@@ -318,6 +386,46 @@ fn contains(outer: [f32; 4], inner: [f32; 4]) -> bool {
 }
 
 impl Solid {
+    /// How its shaders read an instance.
+    pub fn layout() -> wgpu::VertexBufferLayout<'static> {
+        const ATTRIBUTES: &[wgpu::VertexAttribute] = &wgpu::vertex_attr_array!(
+            // Color
+            0 => Float32x4,
+            // Position
+            1 => Float32x2,
+            // Size
+            2 => Float32x2,
+            // Border color
+            3 => Float32x4,
+            // Border radius
+            4 => Float32x4,
+            // Border widths [top, right, bottom, left]
+            5 => Float32x4,
+            // Shadow color
+            6 => Float32x4,
+            // Shadow offset
+            7 => Float32x2,
+            // Shadow blur radius
+            8 => Float32,
+            // Shadow inset
+            9 => Uint32,
+            // Shadow spread radius
+            10 => Float32,
+            // Snap
+            11 => Uint32,
+            // Border only (where a kept shadow fits its mask; else unused)
+            12 => Uint32,
+            // Border dash [on, off]
+            13 => Float32x2,
+        );
+
+        wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Self>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: ATTRIBUTES,
+        }
+    }
+
     /// Whether the quad has a shadow or a dashed border, which only the full shader draws.
     pub fn has_effects(&self) -> bool {
         self.quad.shadow_color.components()[3] > 0.0 || self.quad.border_dash[0] > 0.0
@@ -425,40 +533,7 @@ fn build_with(
             vertex: wgpu::VertexState {
                 module: shader,
                 entry_point: Some(vertex),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Solid>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array!(
-                        // Color
-                        0 => Float32x4,
-                        // Position
-                        1 => Float32x2,
-                        // Size
-                        2 => Float32x2,
-                        // Border color
-                        3 => Float32x4,
-                        // Border radius
-                        4 => Float32x4,
-                        // Border widths [top, right, bottom, left]
-                        5 => Float32x4,
-                        // Shadow color
-                        6 => Float32x4,
-                        // Shadow offset
-                        7 => Float32x2,
-                        // Shadow blur radius
-                        8 => Float32,
-                        // Shadow inset
-                        9 => Uint32,
-                        // Shadow spread radius
-                        10 => Float32,
-                        // Snap
-                        11 => Uint32,
-                        // Border only (unused by the solid pipeline)
-                        12 => Uint32,
-                        // Border dash [on, off]
-                        13 => Float32x2,
-                    ),
-                })],
+                buffers: &[Some(Solid::layout())],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {

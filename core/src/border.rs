@@ -83,7 +83,9 @@ impl Dash {
     /// box of `size` with corner `radius` [tl, tr, br, bl], which is where
     /// Chromium strokes it.
     pub fn around(self, size: Size, radius: [f32; 4], width: f32) -> Self {
-        let (w, h) = (size.width - width, size.height - width);
+        // A box smaller than its border has no line left across it
+        let w = (size.width - width).max(0.0);
+        let h = (size.height - width).max(0.0);
         let arcs: f32 = radius
             .iter()
             .map(|r| (r - width / 2.0).clamp(0.0, w.min(h) / 2.0))
@@ -272,6 +274,22 @@ mod dash_tests {
         assert_eq!(Dash { on: 3.0, off: 2.0 }.fitted(26.0).off, 2.2);
         // An outline shorter than a period still gets a dash.
         assert_eq!(Dash { on: 3.0, off: 2.0 }.fitted(4.0).off, 1.0);
+    }
+
+    #[test]
+    fn a_dash_goes_round_a_box_smaller_than_its_border() {
+        for width in 0..=20 {
+            for height in 0..=20 {
+                let size = Size::new(width as f32, height as f32);
+                let dash = Dash::css(8.0).around(size, [6.0; 4], 8.0);
+                assert!(dash.off >= 0.0 && dash.off.is_finite(), "{size:?} {dash:?}");
+            }
+        }
+        // Eight high under a border of eight: the line runs 12 there and 12 back
+        let flat = Dash { on: 3.0, off: 2.0 }.around(Size::new(20.0, 8.0), [6.0; 4], 8.0);
+        assert_eq!(flat.off, 9.0 / 5.0);
+        let lower = Dash { on: 3.0, off: 2.0 }.around(Size::new(20.0, 2.0), [6.0; 4], 8.0);
+        assert_eq!(lower, flat);
     }
 
     #[test]

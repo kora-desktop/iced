@@ -13,6 +13,7 @@
 //! 4. During rendering, layers in the region are rendered to an offscreen texture
 //!    then composited back as a scaled quad with bilinear filtering
 
+use crate::commands::Commands;
 use crate::core::{Rectangle, Size};
 use crate::graphics::Viewport;
 use wgpu::util::DeviceExt;
@@ -224,7 +225,7 @@ impl Pipeline {
     pub fn render(
         &self,
         device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
         source_texture: &wgpu::TextureView,
         intermediate_texture: Option<&wgpu::TextureView>,
         target: &wgpu::TextureView,
@@ -349,7 +350,7 @@ impl Pipeline {
     fn draw(
         &self,
         device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
         source_texture: &wgpu::TextureView,
         target: &wgpu::TextureView,
         uniforms: &CachedScaleUniforms,
@@ -494,6 +495,12 @@ impl State {
             offscreen_texture: None,
             blur_intermediate: None,
         }
+    }
+
+    /// How many effects it recorded this frame.
+    #[cfg(feature = "css")]
+    pub(crate) fn recorded(&self) -> usize {
+        self.completed_regions.len()
     }
 
     /// Whether this state is holding on to any layer indices.

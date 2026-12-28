@@ -57,6 +57,11 @@ pub trait Layer: Default {
     fn clip_radius(&self) -> Option<crate::core::border::Radius> {
         None
     }
+
+    /// The rectangle whose corners this layer's clip rounds, where that is not its bounds.
+    fn rounded_bounds(&self) -> Option<Rectangle> {
+        None
+    }
 }
 
 /// A stack of layers used for drawing.
@@ -185,6 +190,33 @@ impl<T: Layer> Stack<T> {
     /// Ends what [`hold_clip`](Self::hold_clip) started.
     pub fn release_clip(&mut self) {
         let _ = self.held.pop();
+    }
+
+    /// The corners of what is drawn beside the layers in `bounds`, such as a blur: each at
+    /// least as round as that of a held clip it stands on.
+    pub fn held_corners(&self, bounds: Rectangle, radii: [f32; 4]) -> [f32; 4] {
+        let [top_left, top_right, bottom_right, bottom_left] = radii;
+        let own = Radius {
+            top_left,
+            top_right,
+            bottom_right,
+            bottom_left,
+        };
+        let held = self.held.iter().rev().map_while(Option::as_ref);
+        held.fold(own, |corners, (clip, radius)| {
+            largest(corners, shared_corners(bounds, *clip, *radius))
+        })
+        .into()
+    }
+
+    /// What the clips held in the current picture leave visible; `None` when none is held.
+    pub fn held_bounds(&self) -> Option<Rectangle> {
+        let held = self.held.iter().rev().map_while(Option::as_ref);
+        held.map(|(clip, _)| *clip).reduce(|bounds, clip| {
+            bounds
+                .intersection(&clip)
+                .unwrap_or(Rectangle::new(bounds.position(), Size::ZERO))
+        })
     }
 
     /// `bounds` cut to the clips held in the current picture, and the corners it shares
@@ -419,6 +451,7 @@ impl<T: Layer> Stack<T> {
                 if end > target_start
                     || candidate.bounds() != target.bounds()
                     || candidate.clip_radius() != target.clip_radius()
+                    || candidate.rounded_bounds() != target.rounded_bounds()
                 {
                     // It is the topmost layer of the next block
                     current += 1;
@@ -471,8 +504,9 @@ impl<T: Layer> Stack<T> {
 
 /// The corners of `clip` that `bounds`, inside it, ends on, rounded as `radius` rounds them.
 fn shared_corners(bounds: Rectangle, clip: Rectangle, radius: Radius) -> Radius {
-    // Sums for the same edge in different lengths can round apart by this much.
-    const EDGE: f32 = 0.01;
+    // Within half a pixel two edges are one: content laid out in fractions of a pixel would
+    // else stand square in a corner it fills.
+    const EDGE: f32 = 0.5;
     let on = |a: f32, b: f32| (a - b).abs() <= EDGE;
     let left = on(bounds.x, clip.x);
     let top = on(bounds.y, clip.y);
@@ -643,6 +677,18 @@ mod tests {
         );
         stack.pop_clip();
 
+        // A column that starts a fraction of a pixel in fills the corner too; one that starts
+        // beside it does not.
+        for (left, corner) in [(10.2, 8.0), (11.0, 0.0)] {
+            stack.push_clip(Rectangle::new(
+                Point::new(left, 10.0),
+                Size::new(30.0, 60.0),
+            ));
+            let radius = stack.current_mut().0.radius;
+            assert_eq!(radius.unwrap_or_default().bottom_left, corner, "{left}");
+            stack.pop_clip();
+        }
+
         // A picture is cut where it is put down, not inside.
         let _ = stack.push_picture(Size::new(200.0, 200.0), Transformation::IDENTITY);
         stack.push_clip(Rectangle::new(Point::ORIGIN, Size::new(150.0, 150.0)));
@@ -651,7 +697,15 @@ mod tests {
         stack.pop_clip();
         let _ = stack.pop_picture();
 
+        // What is drawn beside the layers, along its foot.
+        let foot = Rectangle::new(Point::new(10.0, 50.0), Size::new(100.0, 20.0));
+        assert_eq!(
+            stack.held_corners(foot, [0.0, 2.0, 2.0, 0.0]),
+            [0.0, 2.0, 8.0, 8.0]
+        );
+
         stack.release_clip();
+        assert_eq!(stack.held_corners(foot, [0.0; 4]), [0.0; 4]);
         stack.push_clip(Rectangle::new(Point::ORIGIN, Size::new(150.0, 150.0)));
         assert_eq!(stack.current_mut().0.bounds.width, 150.0, "released");
     }

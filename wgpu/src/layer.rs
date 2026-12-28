@@ -1,4 +1,6 @@
 use crate::cached_draw::Cached;
+#[cfg(feature = "css")]
+use crate::core::Vector;
 use crate::core::{self, Background, Color, Point, Rectangle, Svg, Transformation, renderer};
 use crate::graphics;
 use crate::graphics::Mesh;
@@ -17,10 +19,9 @@ pub type Stack = layer::Stack<Layer>;
 #[derive(Debug)]
 pub struct Layer {
     pub bounds: Rectangle,
-    /// When `Some`, this layer's quads are clipped to a *rounded* rectangle
-    /// (these radii, in the layer's own logical-pixel space) on top of the
-    /// rectangular scissor.
-    pub bounds_radius: Option<core::border::Radius>,
+    /// When `Some`, this layer's quads are clipped to this *rounded* rectangle
+    /// (in the layer's own logical-pixel space) on top of the rectangular scissor.
+    pub rounded: Option<(Rectangle, core::border::Radius)>,
     pub quads: quad::Batch,
     pub triangles: triangle::Batch,
     pub primitives: primitive::Batch,
@@ -31,6 +32,9 @@ pub struct Layer {
     pub overlay_quads: quad::Batch,
     /// Captured content, in a layer of its own.
     pub cached: Option<Cached>,
+    /// Whether it holds shapes of a drawing. Nothing merges into those: shapes that meet on an
+    /// edge each soften it, as in a browser, which one antialiased pass for both does not.
+    holds_drawing: bool,
     pending_meshes: Vec<Mesh>,
     pending_text: Vec<Text>,
     /// What started this layer, for the frame profiler.
@@ -95,6 +99,57 @@ impl Layer {
             .chain(meshes)
             .filter_map(|bounds| bounds.intersection(&self.bounds))
             .reduce(|a, b| a.union(&b))
+    }
+
+    /// Its rounded clip in physical pixels, if it has one.
+    #[cfg(feature = "css")]
+    pub(crate) fn rounded_clip(&self, scale_factor: f32) -> Option<crate::in_place::Clip> {
+        self.rounded.map(|(bounds, radius)| {
+            crate::in_place::Clip::new(bounds * scale_factor, Some((radius * scale_factor).into()))
+        })
+    }
+
+    /// Moves it, with all it holds but its primitives.
+    #[cfg(feature = "css")]
+    pub(crate) fn shift(&mut self, pixels: Vector, pixel: f32) {
+        let by = pixels * pixel;
+        let transformation = Transformation::translate(by.x, by.y);
+        self.bounds = self.bounds + by;
+        self.rounded = self.rounded.map(|(bounds, radius)| (bounds + by, radius));
+        self.quads.shift(pixels, pixel);
+        self.overlay_quads.shift(pixels, pixel);
+        for item in &mut self.triangles {
+            let (triangle::Item::Group {
+                transformation: at, ..
+            }
+            | triangle::Item::Cached {
+                transformation: at, ..
+            }) = item;
+            *at = transformation * *at;
+        }
+        for item in &mut self.text {
+            let (text::Item::Group {
+                transformation: at, ..
+            }
+            | text::Item::Cached {
+                transformation: at, ..
+            }) = item;
+            *at = transformation * *at;
+        }
+        for image in &mut self.images {
+            let (Image::Raster {
+                bounds,
+                clip_bounds,
+                ..
+            }
+            | Image::Vector {
+                bounds,
+                clip_bounds,
+                ..
+            }) = image;
+            *bounds = *bounds + by;
+            *clip_bounds = *clip_bounds + by;
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -403,8 +458,14 @@ impl Layer {
     pub fn draw_mesh_group(&mut self, meshes: Vec<Mesh>, transformation: Transformation) {
         self.flush_meshes();
 
+        // A drawing of text alone.
+        if meshes.is_empty() {
+            return;
+        }
+
+        self.holds_drawing = true;
         self.triangles.push(triangle::Item::Group {
-            meshes,
+            meshes: meshes.into(),
             transformation,
         });
     }
@@ -420,6 +481,11 @@ impl Layer {
 
     pub fn draw_text_group(&mut self, text: Vec<Text>, transformation: Transformation) {
         self.flush_text();
+
+        // A drawing of shapes alone.
+        if text.is_empty() {
+            return;
+        }
 
         self.text.push(text::Item::Group {
             text,
@@ -448,11 +514,54 @@ impl Layer {
             .push(primitive::Instance::new(bounds, primitive));
     }
 
+    /// Whether it holds meshes or nothing.
+    pub fn holds_meshes_alone(&self) -> bool {
+        use graphics::Layer as _;
+
+        let (first, last) = (self.start(), self.last());
+        first > last || (first, last) == (2, 2)
+    }
+
+    /// The highest level it holds anything on, or 0.
+    fn last(&self) -> usize {
+        if self.cached.is_some() {
+            return usize::MAX;
+        }
+
+        if !self.overlay_quads.is_empty() {
+            return 7;
+        }
+
+        if !self.text.is_empty() {
+            return 6;
+        }
+
+        if !self.images.is_empty() {
+            return 5;
+        }
+
+        // A layer draws the primitives that need their own pass after its other ones,
+        // so two layers with primitives never merge: the lower could end up on top.
+        if !self.primitives.is_empty() {
+            return 4;
+        }
+
+        if !self.triangles.is_empty() {
+            return 2;
+        }
+
+        if !self.quads.is_empty() {
+            return 1;
+        }
+
+        0
+    }
+
     fn flush_meshes(&mut self) {
         if !self.pending_meshes.is_empty() {
             self.triangles.push(triangle::Item::Group {
                 transformation: Transformation::IDENTITY,
-                meshes: std::mem::take(&mut self.pending_meshes),
+                meshes: std::mem::take(&mut self.pending_meshes).into(),
             });
         }
     }
@@ -486,12 +595,12 @@ impl graphics::Layer for Layer {
 
     fn resize(&mut self, bounds: Rectangle) {
         self.bounds = bounds;
-        self.bounds_radius = None;
+        self.rounded = None;
     }
 
     fn reset(&mut self) {
         self.bounds = Rectangle::INFINITE;
-        self.bounds_radius = None;
+        self.rounded = None;
 
         self.quads.clear();
         self.triangles.clear();
@@ -500,6 +609,7 @@ impl graphics::Layer for Layer {
         self.images.clear();
         self.overlay_quads.clear();
         self.cached = None;
+        self.holds_drawing = false;
         self.pending_meshes.clear();
         self.pending_text.clear();
         #[cfg(feature = "profile")]
@@ -509,11 +619,15 @@ impl graphics::Layer for Layer {
     }
 
     fn set_clip_radius(&mut self, radius: core::border::Radius) {
-        self.bounds_radius = Some(radius);
+        self.rounded = Some((self.bounds, radius));
     }
 
     fn clip_radius(&self) -> Option<core::border::Radius> {
-        self.bounds_radius
+        self.rounded.map(|(_, radius)| radius)
+    }
+
+    fn rounded_bounds(&self) -> Option<Rectangle> {
+        self.rounded.map(|(bounds, _)| bounds)
     }
 
     fn start(&self) -> usize {
@@ -550,37 +664,10 @@ impl graphics::Layer for Layer {
     }
 
     fn end(&self) -> usize {
-        if self.cached.is_some() {
-            return usize::MAX;
-        }
+        // As if text followed the shapes: only text and what goes over it merges in.
+        let least = if self.holds_drawing { 6 } else { 0 };
 
-        if !self.overlay_quads.is_empty() {
-            return 7;
-        }
-
-        if !self.text.is_empty() {
-            return 6;
-        }
-
-        if !self.images.is_empty() {
-            return 5;
-        }
-
-        // A layer draws the primitives that need their own pass after its other ones,
-        // so two layers with primitives never merge: the lower could end up on top.
-        if !self.primitives.is_empty() {
-            return 4;
-        }
-
-        if !self.triangles.is_empty() {
-            return 2;
-        }
-
-        if !self.quads.is_empty() {
-            return 1;
-        }
-
-        0
+        self.last().max(least)
     }
 
     fn merge(&mut self, layer: &mut Self) {
@@ -590,6 +677,7 @@ impl graphics::Layer for Layer {
         self.images.append(&mut layer.images);
         self.text.append(&mut layer.text);
         self.overlay_quads.append(&mut layer.overlay_quads);
+        self.holds_drawing |= layer.holds_drawing;
     }
 }
 
@@ -598,7 +686,7 @@ impl Default for Layer {
     fn default() -> Self {
         Self {
             bounds: Rectangle::INFINITE,
-            bounds_radius: None,
+            rounded: None,
             quads: quad::Batch::default(),
             triangles: triangle::Batch::default(),
             primitives: primitive::Batch::default(),
@@ -606,6 +694,7 @@ impl Default for Layer {
             images: image::Batch::default(),
             overlay_quads: quad::Batch::default(),
             cached: None,
+            holds_drawing: false,
             pending_meshes: Vec::new(),
             pending_text: Vec::new(),
             #[cfg(feature = "profile")]
@@ -666,7 +755,36 @@ mod tests {
         stack.split();
         let split = stack.as_slice().last().expect("a layer");
         assert_eq!(split.bounds, card());
-        assert_eq!(split.bounds_radius, Some(12.0.into()));
+        assert_eq!(split.rounded, Some((card(), 12.0.into())));
+    }
+
+    /// Blurred shapes share a picture only in layers that hold nothing else.
+    #[test]
+    fn drawings_stay_apart_and_hold_meshes_alone() {
+        let mesh = || Mesh::Solid {
+            buffers: graphics::mesh::Indexed {
+                vertices: Vec::new(),
+                indices: Vec::new(),
+            },
+            transformation: Transformation::IDENTITY,
+            clip_bounds: card(),
+        };
+        let mut stack = Stack::new();
+        for _ in 0..2 {
+            stack.push_clip(card());
+            let (layer, transformation) = stack.current_mut();
+            layer.draw_mesh_group(vec![mesh()], transformation);
+            layer.draw_text_group(Vec::new(), transformation);
+            stack.pop_clip();
+        }
+        stack.merge();
+
+        let drawings: Vec<_> = stack
+            .iter()
+            .filter(|layer| !layer.triangles.is_empty())
+            .collect();
+        assert_eq!(drawings.len(), 2);
+        assert!(drawings.iter().all(|layer| layer.holds_meshes_alone()));
     }
 
     #[derive(Debug)]

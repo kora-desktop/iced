@@ -274,6 +274,87 @@ fn too_many_groups_still_draw_on_a_gpu() {
     assert_eq!(pixels[..4], [0, 0, 255, 255]);
 }
 
+fn turned(bounds: Rectangle, degrees: f32) -> Group {
+    Group::from(Matrix::rotate(Degrees(degrees)).around(bounds.center()))
+}
+
+/// A red box in a turned picture in another.
+fn turned_twice(renderer: &mut impl Target, bounds: Rectangle) {
+    renderer.start_group(bounds, &turned(bounds, 10.0));
+    renderer.start_group(bounds, &turned(bounds, 10.0));
+    scenes::fill(renderer, bounds, scenes::hex(0xff0000));
+    renderer.end_group();
+    renderer.end_group();
+}
+
+/// Turned pictures inside one that shows nothing: squeezed to a line, or past
+/// the clip around it, on the page or in a faded picture. Only what comes
+/// after them draws.
+fn hidden(renderer: &mut impl Target, squeezed: bool, faded: bool) {
+    if faded {
+        let page = scenes::rect(0.0, 0.0, 320.0, 200.0);
+        let fade = Group {
+            opacity: 0.5,
+            ..Group::default()
+        };
+        renderer.start_group(page, &fade);
+        scenes::fill(renderer, page, Color::WHITE);
+    }
+    if squeezed {
+        let bounds = scenes::rect(100.0, 50.0, 80.0, 80.0);
+        let line = Group::from(Matrix::scale(0.0, 1.0).around(bounds.center()));
+        renderer.start_group(bounds, &line);
+        turned_twice(renderer, bounds);
+        renderer.end_group();
+    } else {
+        // A corner of the turned square lands above the clip.
+        let clip = scenes::rect(1.0, 30.0, 100.0, 100.0);
+        let square = scenes::rect(-149.0, -120.0, 400.0, 400.0);
+        renderer.start_layer(clip);
+        renderer.start_group(square, &turned(square, 20.0));
+        let corner = scenes::rect(-13.0, 16.0, 16.0, 16.0);
+        renderer.start_layer(corner);
+        turned_twice(renderer, corner);
+        renderer.end_layer();
+        renderer.end_group();
+        renderer.end_layer();
+    }
+    if faded {
+        renderer.end_group();
+    }
+    scenes::fill(
+        renderer,
+        scenes::rect(200.0, 100.0, 10.0, 10.0),
+        scenes::hex(0x0000ff),
+    );
+}
+
+fn pictures_in_a_hidden_one_draw_nothing<R: Target + Headless>(renderer: &str) {
+    for (squeezed, faded) in [(true, false), (false, false), (true, true), (false, true)] {
+        for scale in SCALES {
+            let pixels = paint::<R>(renderer, scale, |renderer| {
+                hidden(renderer, squeezed, faded);
+            });
+            let case = format!("squeezed: {squeezed}, faded: {faded}, at {scale}");
+            let red = pixels.chunks(4).filter(|pixel| pixel[2] < 200);
+            assert_eq!(red.count(), 0, "{case}");
+            let blue = pixels.chunks(4).filter(|pixel| pixel[..3] == [0, 0, 255]);
+            assert!(blue.count() > 0, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_picture_in_a_hidden_one_draws_nothing() {
+    pictures_in_a_hidden_one_draw_nothing::<iced_tiny_skia::Renderer>("tiny-skia");
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn a_picture_in_a_hidden_one_draws_nothing_on_a_gpu() {
+    pictures_in_a_hidden_one_draw_nothing::<iced_wgpu::Renderer>("wgpu");
+}
+
 /// Text turns a box with perspective into a picture; its far edge stays as
 /// smooth as the box's without text, which a browser draws the same way.
 fn text_keeps_the_outline<R: Target + Headless>(renderer: &str) {

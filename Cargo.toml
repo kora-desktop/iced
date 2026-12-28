@@ -219,7 +219,7 @@ bytemuck = { version = "1.0", features = ["derive"] }
 bytes = "1.6"
 cargo-hot = { version = "0.1", package = "cargo-hot-protocol" }
 cosmic-text = { git = "https://github.com/kora-desktop/cosmic-text.git", rev = "23229737e3501e7a9d9f1f100250ecffafd404f3", features = ["shape-run-cache", "kern-fast-path"] }
-cryoglyph = { git = "https://github.com/kora-desktop/cryoglyph.git", rev = "680539b3004dca18836ba517bdafbedfbd0fda3e" }
+cryoglyph = { git = "https://github.com/kora-desktop/cryoglyph.git", rev = "13643fabc251d77805c9c55df5417cedfaa350c9" }
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 glam = "0.25"
 guillotiere = "0.6"
@@ -230,7 +230,7 @@ kamadak-exif = "0.6"
 kurbo = "0.10"
 lilt = "0.8"
 log = "0.4"
-naga = { git = "https://github.com/kora-desktop/wgpu.git", rev = "ea00735bb0a8a79cb9ea030a9a306ee8483c2c1e", features = ["serialize", "deserialize"] }
+naga = { git = "https://github.com/kora-desktop/wgpu.git", rev = "8bc659b8fb322ca5e628609c6c1463aefe4b8ebf", features = ["serialize", "deserialize"] }
 lyon = "1.0"
 lyon_path = "1.0"
 mundy = { version = "0.2", default-features = false }
@@ -267,9 +267,9 @@ wasm-bindgen-futures = "0.4"
 wasmtimer = "0.4.2"
 web-sys = "0.3.69"
 web-time = "1.1"
-wgpu = { git = "https://github.com/kora-desktop/wgpu.git", rev = "ea00735bb0a8a79cb9ea030a9a306ee8483c2c1e", default-features = false, features = ["std", "wgsl"] }
+wgpu = { git = "https://github.com/kora-desktop/wgpu.git", rev = "8bc659b8fb322ca5e628609c6c1463aefe4b8ebf", default-features = false, features = ["std", "wgsl"] }
 #winit = { path = "../winit", default-features = false, features = ["rwh_06"] }
-winit = { git = "https://github.com/kora-desktop/winit.git", rev = "7e274a0bf8c23beb9333a3769e8b80bebb14a7ee", default-features = false, features = ["rwh_06"] }
+winit = { git = "https://github.com/kora-desktop/winit.git", rev = "2fbaacbc4295e7e61f28df40ecdbb19016b2391a", default-features = false, features = ["rwh_06"] }
 wl-clipboard-rs = "0.9"
 
 [workspace.lints.rust]

@@ -4,7 +4,85 @@
 //!
 //! [`Content::push_str`]: iced_widget::markdown::Content::push_str
 //! [`Content::parse`]: iced_widget::markdown::Content::parse
-use iced_widget::markdown::Content;
+use iced_widget::core::Theme;
+use iced_widget::markdown::{Bullet, Content, Item, Style};
+
+/// A single line break joins its lines in a document, and starts a new line
+/// in a [`Content`] with line breaks; there it stays in the item it is in.
+#[test]
+fn line_breaks() {
+    let long = "a long line that the width wraps ".repeat(9);
+
+    for (markdown, joined, broken) in [
+        (
+            "Rain on the *roof*\nsays **little\nand** stays\nlate.\n\nBest,\nMe\n",
+            "Rain on the roof says little and stays late.|Best, Me",
+            "Rain on the roof\nsays little\nand stays\nlate.|Best,\nMe",
+        ),
+        ("- a\n  b\nc\n- d\n", "a b c|d", "a\nb\nc|d"),
+        ("> a\n> b\n", "a b", "a\nb"),
+        ("a\nb\n===\n", "a b", "a\nb"),
+        ("[a\nb](https://c.com)\n`d`\n$e$", "a b d e", "a\nb\nd\ne"),
+        ("a  \nb\\\nc", "a\nb\nc", "a\nb\nc"),
+        // An image is no part of the text, and leaves no line of its own.
+        (
+            "a\n![i\nj](k.png)\nb\n![l](m.png)\n\n![n](o.png)\nc",
+            "i j|l|a  b |n| c",
+            "i j|l|a\nb|n|c",
+        ),
+        (long.trim(), long.trim(), long.trim()),
+    ] {
+        assert_eq!(words(&Content::parse(markdown)), joined, "{markdown:?}");
+
+        let mut content = Content::with_line_breaks();
+        content.push_str(markdown);
+
+        assert_eq!(words(&content), broken, "{markdown:?}");
+        assert_eq!(content.raw(), markdown);
+    }
+
+    for markdown in [
+        "```\na\n  b\n```\n",
+        "    a\n    b\n",
+        "| a | b |\n|---|---|\n| c | d |\n",
+    ] {
+        let mut content = Content::with_line_breaks();
+        content.push_str(markdown);
+
+        assert_eq!(
+            format!("{:?}", content.items()),
+            format!("{:?}", Content::parse(markdown).items()),
+        );
+    }
+}
+
+/// The text of each item, and of the items in it.
+fn words(content: &Content) -> String {
+    fn of(items: &[Item], words: &mut Vec<String>) {
+        for item in items {
+            match item {
+                Item::Heading(_, text) | Item::Paragraph(text) | Item::Image { alt: text, .. } => {
+                    let style = Style::from(&Theme::Light);
+                    let spans = text.spans(style);
+
+                    words.push(spans.iter().map(|span| span.text.as_ref()).collect());
+                }
+                Item::Quote(items) => of(items, words),
+                Item::List { bullets, .. } => {
+                    for bullet in bullets {
+                        let (Bullet::Point { items } | Bullet::Task { items, .. }) = bullet;
+                        of(items, words);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut words = Vec::new();
+    of(content.items(), &mut words);
+    words.join("|")
+}
 
 /// A long list of bullets.
 #[test]
@@ -539,8 +617,8 @@ fn fuzz() {
 /// Asserts that parsing `full` incrementally, with different chunking
 /// schemes, converges to the one-shot parse.
 fn assert_converges(full: &str, label: &str) {
-    let word_by_word = full.split_inclusive(' ').map(str::to_owned).collect();
-    let char_by_char = full.chars().map(|c| c.to_string()).collect();
+    let word_by_word: Vec<_> = full.split_inclusive(' ').map(str::to_owned).collect();
+    let char_by_char: Vec<_> = full.chars().map(|c| c.to_string()).collect();
 
     let three_char_chunks: Vec<_> = {
         let mut i = 0;
@@ -564,26 +642,29 @@ fn assert_converges(full: &str, label: &str) {
         (char_by_char, "char-by-char"),
         (three_char_chunks, "3-char chunks"),
     ] {
-        let mut stream = Content::new();
+        for empty in [Content::new, Content::with_line_breaks] {
+            let mut stream = empty();
 
-        for chunk in chunks {
-            stream.push_str(&chunk);
+            for chunk in &chunks {
+                stream.push_str(chunk);
 
-            let one_shot = Content::parse(stream.raw());
+                let mut one_shot = empty();
+                one_shot.push_str(stream.raw());
 
-            assert_eq!(
-                format!("{:?}", stream.items()),
-                format!("{:?}", one_shot.items()),
-                "{label}: incremental ({name}) should converge to one-shot\n\n{raw}",
-                raw = stream.raw(),
-            );
+                assert_eq!(
+                    format!("{:?}", stream.items()),
+                    format!("{:?}", one_shot.items()),
+                    "{label}: incremental ({name}) should converge to one-shot\n\n{raw}",
+                    raw = stream.raw(),
+                );
 
-            assert_eq!(
-                stream.images(),
-                one_shot.images(),
-                "{label}: images should converge ({name})\n\n{raw}",
-                raw = stream.raw(),
-            );
+                assert_eq!(
+                    stream.images(),
+                    one_shot.images(),
+                    "{label}: images should converge ({name})\n\n{raw}",
+                    raw = stream.raw(),
+                );
+            }
         }
     }
 }

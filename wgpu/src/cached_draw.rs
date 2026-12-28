@@ -7,6 +7,7 @@
 //! A placed capture is in a [`Layer`](crate::Layer), so it is cut, ordered and compared with
 //! the last frame like everything else there.
 
+use crate::commands::Commands;
 #[cfg(feature = "image")]
 use crate::core::image;
 use crate::core::{Rectangle, Size, Transformation, Vector};
@@ -54,6 +55,9 @@ pub struct Content {
     /// The images it was drawn without, or with a coarser copy of.
     #[cfg(feature = "image")]
     awaited: Mutex<Vec<image::Id>>,
+    /// The images in it.
+    #[cfg(feature = "image")]
+    images: Mutex<Vec<image::Id>>,
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +89,11 @@ impl Content {
     #[cfg(feature = "image")]
     pub fn awaited(&self) -> std::sync::MutexGuard<'_, Vec<image::Id>> {
         self.awaited.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(feature = "image")]
+    pub fn images(&self) -> std::sync::MutexGuard<'_, Vec<image::Id>> {
+        self.images.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -279,7 +288,7 @@ impl Pipeline {
     pub fn render_stretched(
         &self,
         device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
         source_texture: &wgpu::TextureView,
         target: &wgpu::TextureView,
         bounds: Rectangle,
@@ -588,6 +597,12 @@ struct Starved {
 }
 
 impl State {
+    /// How many effects it recorded this frame.
+    #[cfg(feature = "css")]
+    pub(crate) fn recorded(&self) -> usize {
+        self.captures.len() + self.open.len()
+    }
+
     /// Whether this state is holding on to any layer indices, which merging layers would
     /// change. What [`Cached`] places needs none.
     pub fn tracks_layers(&self) -> bool {
@@ -753,6 +768,8 @@ impl State {
             picture: Mutex::new(picture),
             #[cfg(feature = "image")]
             awaited: Mutex::default(),
+            #[cfg(feature = "image")]
+            images: Mutex::default(),
         });
         self.captures.push(Capture {
             key: open.key,
@@ -847,6 +864,17 @@ impl State {
         self.kept
             .values()
             .any(|kept| !kept.stale && !kept.content.awaited().is_empty())
+    }
+
+    /// The images in the captures this frame used: they are on the screen, and drawn again as
+    /// soon as the content is not cached any more.
+    #[cfg(feature = "image")]
+    pub fn images(&self) -> Vec<image::Id> {
+        self.kept
+            .values()
+            .filter(|kept| kept.used)
+            .flat_map(|kept| kept.content.images().clone())
+            .collect()
     }
 
     /// Marks the captures that lack an image which is no longer `pending` to be taken again.

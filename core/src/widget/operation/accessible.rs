@@ -197,4 +197,7 @@ pub struct Accessible<'a> {
     /// Whether the widget reads as one node, standing for the text and static
     /// nodes inside it. The controls inside are read after it.
     pub merged: bool,
+    /// Whether the widget hides what is typed in it, as a password field does. Assistive
+    /// technology then hears a password field instead of a text field.
+    pub protected: bool,
 }

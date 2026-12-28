@@ -139,6 +139,33 @@ fn text_inside_its_clip_is_drawn_whole() {
     );
 }
 
+/// A clip that lies off the window shows nothing, also of a letter that reaches from it onto the
+/// window, as on a page that slides out.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn text_whose_clip_is_off_the_window_is_not_drawn() {
+    let corner = Point::new(-95.0, -95.0);
+    let page = Rectangle::new(corner, Size::new(200.0, 160.0));
+
+    // Both clips end five pixels before the window.
+    for (position, clip) in [
+        (Point::new(-15.0, 24.0), Size::new(90.0, 200.0)),
+        (Point::new(24.0, -17.0), Size::new(200.0, 90.0)),
+    ] {
+        let clip = Rectangle::new(corner, clip);
+        let draw = |clip_bounds: Rectangle| {
+            let mut renderer = renderer();
+            renderer.with_layer(page, |renderer| {
+                text(renderer, "W", position, 24.0, clip_bounds);
+            });
+            render(&mut renderer)
+        };
+
+        assert!(inked(&draw(Rectangle::INFINITE), 0, WIDTH), "{position:?}");
+        assert!(!inked(&draw(clip), 0, WIDTH), "{position:?} in {clip:?}");
+    }
+}
+
 /// A line of letters that reach below it, as a label in a box that clips to its line. The
 /// clip cuts the line where it runs out of the box, never the letters below it. The twin of
 /// tiny-skia's test of the same name.

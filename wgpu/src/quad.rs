@@ -1,12 +1,17 @@
+#[cfg(not(target_arch = "wasm32"))]
+mod fade;
 mod gradient;
 mod panel;
+mod shadow;
 mod solid;
 
 use gradient::Gradient;
 use renderer::Panel;
+use shadow::{Shadow, Shadows, Shape};
 use solid::Solid;
 
 use crate::Buffer;
+use crate::commands::Commands;
 use crate::core::css;
 use crate::core::renderer;
 use crate::core::{Background, Color, Rectangle, Transformation};
@@ -211,7 +216,12 @@ impl Warp {
             .solids
             .iter()
             .map(|solid| bounds(solid.quad))
-            .chain(quads.gradients.iter().map(|gradient| bounds(gradient.quad)))
+            .chain(
+                quads
+                    .gradients
+                    .iter()
+                    .map(|gradient| bounds(gradient.settled().quad)),
+            )
             .reduce(|a, b| a.union(&b))
     }
 
@@ -303,9 +313,9 @@ pub struct Pipeline {
     solid: solid::Pipeline,
     /// Built when a gradient is first drawn: its shader is the costliest to compile, and most
     /// first frames have none.
-    gradient: Arc<OnceLock<gradient::Pipeline>>,
-    css_gradient: css::Only<Arc<OnceLock<gradient::Pipeline>>>,
-    panel: css::Only<Arc<OnceLock<panel::Pipeline>>>,
+    gradient: Arc<OnceLock<Option<gradient::Pipeline>>>,
+    css_gradient: css::Only<Arc<OnceLock<Option<gradient::Pipeline>>>>,
+    panel: css::Only<Arc<OnceLock<Option<panel::Pipeline>>>>,
     constant_layout: wgpu::BindGroupLayout,
     device: wgpu::Device,
     format: wgpu::TextureFormat,
@@ -355,14 +365,35 @@ impl State {
             solid: solid::Instances::new(device),
             gradient: None,
             panel: css::Only::default(),
+            shadows: Shadows::default(),
         });
+        let unclipped =
+            warp.is_none() && clip.bounds == Clip::NONE.bounds && clip.radius == Clip::NONE.radius;
 
         let solid = shared.solid.len();
+        let mut kept = Vec::new();
         match warp {
             Some(warp) => shared.solid.extend(quads.solids.iter().map(|solid| Solid {
                 quad: warp.quad(solid.quad),
                 ..*solid
             })),
+            None if unclipped && quads.effects => {
+                let shadows = &mut shared.shadows;
+                shared
+                    .solid
+                    .extend(quads.solids.iter().enumerate().map(|(index, solid)| {
+                        let shadow = Shadow::of(solid, scale).filter(|shadow| {
+                            shadows.keeps(device, || pipeline.solid.kept(), shadow.shape)
+                        });
+                        match shadow {
+                            Some(shadow) => {
+                                kept.push((index, shadow.shape));
+                                shadow.place(solid)
+                            }
+                            None => *solid,
+                        }
+                    }));
+            }
             None => shared.solid.extend(quads.solids.iter().copied()),
         }
 
@@ -373,12 +404,10 @@ impl State {
                 .get_or_insert_with(|| gradient::Instances::new(device));
             gradient = gradients.len();
             match warp {
-                Some(warp) => gradients.extend(
-                    quads
-                        .gradients
-                        .iter()
-                        .map(|gradient| Gradient::new(gradient.gradient, warp.quad(gradient.quad))),
-                ),
+                Some(warp) => gradients.extend(quads.gradients.iter().map(|gradient| {
+                    let gradient = gradient.settled();
+                    Gradient::new(gradient.gradient, warp.quad(gradient.quad))
+                })),
                 None => gradients.extend(quads.gradients.iter().copied()),
             }
         }
@@ -398,10 +427,9 @@ impl State {
                 .constants
                 .push(&Uniforms::new(transformation, scale, clip, warp)),
             scale,
-            unclipped: warp.is_none()
-                && clip.bounds == Clip::NONE.bounds
-                && clip.radius == Clip::NONE.radius,
+            unclipped,
             solid,
+            kept,
             gradient,
             panel,
         });
@@ -410,8 +438,9 @@ impl State {
     /// Sends what the layers prepared to the GPU, once for all of them.
     pub fn upload(
         &mut self,
+        pipeline: &Pipeline,
         device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
         belt: &mut wgpu::util::StagingBelt,
     ) {
         let Some(shared) = &mut self.shared else {
@@ -419,6 +448,9 @@ impl State {
         };
         shared.constants.upload(device, encoder, belt);
         shared.solid.upload(device, encoder, belt);
+        if let Some(shadow) = pipeline.solid.built_shadow() {
+            shared.shadows.draw(device, encoder, shadow);
+        }
         if let Some(gradient) = &mut shared.gradient {
             gradient.upload(device, encoder, belt);
         }
@@ -463,10 +495,29 @@ impl State {
                         let solids = &quads.solids[solid_offset..solid_offset + count];
                         let mut start = 0;
 
-                        // Quads with a shadow or a dash keep the full shader, in order.
-                        for piece in solids.chunk_by(|a, b| a.has_effects() == b.has_effects()) {
+                        // Quads with a shadow or a dash keep the full shader, in order, but for
+                        // the shadows that are kept.
+                        let mask = |index: usize| {
+                            let at = layer.kept.binary_search_by_key(&index, |kept| kept.0);
+                            shared.shadows.bind_group(&layer.kept[at.ok()?].1)
+                        };
+                        for piece in solids.chunk_by(|a, b| {
+                            !a.has_effects() && !b.has_effects()
+                                || layer.kept.is_empty() && a.has_effects() == b.has_effects()
+                        }) {
                             let offset = solid_offset + start;
-                            if piece[0].has_effects() {
+                            if let Some(mask) = mask(offset)
+                                && let Some(shadow) = pipeline.solid.built_shadow()
+                            {
+                                shadow.render(
+                                    render_pass,
+                                    constants,
+                                    mask,
+                                    &shared.solid,
+                                    layer.solid + offset,
+                                    &piece[0],
+                                );
+                            } else if piece[0].has_effects() {
                                 pipeline.solid.render(
                                     render_pass,
                                     constants,
@@ -501,14 +552,25 @@ impl State {
                         solid_offset += count;
                     }
                     Kind::Gradient => {
-                        if let Some(gradients) = &shared.gradient {
-                            pipeline.gradient().render(
-                                render_pass,
-                                constants,
-                                gradients,
-                                layer.gradient + gradient_offset
-                                    ..(layer.gradient + gradient_offset + count),
-                            );
+                        if let Some(instances) = &shared.gradient
+                            && let Some(pipeline) = pipeline.gradient()
+                        {
+                            let gradients =
+                                &quads.gradients[gradient_offset..gradient_offset + count];
+                            let fades = |gradient: &Gradient| layer.unclipped && gradient.is_fade();
+                            let mut start = layer.gradient + gradient_offset;
+
+                            for piece in gradients.chunk_by(|a, b| fades(a) == fades(b)) {
+                                let range = start..start + piece.len();
+                                start = range.end;
+
+                                #[cfg(not(target_arch = "wasm32"))]
+                                if fades(&piece[0]) {
+                                    pipeline.render_fades(render_pass, constants, instances, range);
+                                    continue;
+                                }
+                                pipeline.render(render_pass, constants, instances, range);
+                            }
                         }
 
                         gradient_offset += count;
@@ -552,6 +614,7 @@ impl State {
             let panel = shared.panel.get().and_then(Option::as_ref);
             shared.constants.buffer.size()
                 + shared.solid.bytes()
+                + shared.shadows.bytes()
                 + shared
                     .gradient
                     .as_ref()
@@ -560,11 +623,19 @@ impl State {
         })
     }
 
+    /// Frees the shadows it keeps.
+    pub fn release_memory(&mut self) {
+        if let Some(shared) = &mut self.shared {
+            shared.shadows = Shadows::default();
+        }
+    }
+
     pub fn trim(&mut self) {
         self.layers.clear();
         if let Some(shared) = &mut self.shared {
             shared.constants.bytes.clear();
             shared.solid.clear();
+            shared.shadows.trim();
             if let Some(gradient) = &mut shared.gradient {
                 gradient.clear();
             }
@@ -608,12 +679,7 @@ impl Pipeline {
             || {
                 named(crate::pipeline_cache::QUAD_GRADIENT).then(|| {
                     crate::debug::trace::with("quad gradient pipeline", || {
-                        gradient::Pipeline::new(
-                            device,
-                            format,
-                            &constant_layout,
-                            crate::shader::QUAD_GRADIENT,
-                        )
+                        gradient::Pipeline::plain(device, format, &constant_layout)
                     })
                 })
             },
@@ -621,7 +687,11 @@ impl Pipeline {
 
         Self {
             solid,
-            gradient: Arc::new(gradient.map(OnceLock::from).unwrap_or_default()),
+            gradient: Arc::new(
+                gradient
+                    .map(|gradient| OnceLock::from(Some(gradient)))
+                    .unwrap_or_default(),
+            ),
             css_gradient: css::Only::default(),
             panel: css::Only::default(),
             constant_layout,
@@ -630,49 +700,61 @@ impl Pipeline {
         }
     }
 
-    pub(crate) fn gradient(&self) -> &gradient::Pipeline {
+    pub(crate) fn gradient(&self) -> Option<&gradient::Pipeline> {
         crate::pipeline_cache::used(crate::pipeline_cache::QUAD_GRADIENT);
-        self.gradient.get_or_init(|| {
-            let pipeline = crate::debug::trace::with("quad gradient pipeline", || {
-                gradient::Pipeline::new(
-                    &self.device,
-                    self.format,
-                    &self.constant_layout,
-                    crate::shader::QUAD_GRADIENT,
-                )
-            });
-            crate::pipeline_cache::built(&self.device);
-            pipeline
-        })
+        self.gradient
+            .get_or_init(|| {
+                let name = "quad gradient pipeline";
+                let pipeline = crate::debug::trace::with(name, || {
+                    crate::engine::refusable(&self.device, name, || {
+                        gradient::Pipeline::plain(&self.device, self.format, &self.constant_layout)
+                    })
+                });
+                crate::pipeline_cache::built(&self.device);
+                pipeline
+            })
+            .as_ref()
+    }
+
+    pub(crate) fn shadow(&self) -> Option<&shadow::Pipeline> {
+        self.solid.shadow()
     }
 
     pub(crate) fn css_gradient(&self) -> Option<&gradient::Pipeline> {
         let pipeline = self.css_gradient.get()?;
         crate::pipeline_cache::used(crate::pipeline_cache::QUAD_GRADIENT_CSS);
-        Some(pipeline.get_or_init(|| {
-            let pipeline = crate::debug::trace::with("quad CSS gradient pipeline", || {
-                gradient::Pipeline::new(
-                    &self.device,
-                    self.format,
-                    &self.constant_layout,
-                    crate::shader::QUAD_GRADIENT_CSS,
-                )
-            });
-            crate::pipeline_cache::built(&self.device);
-            pipeline
-        }))
+        pipeline
+            .get_or_init(|| {
+                let name = "quad CSS gradient pipeline";
+                let pipeline = crate::debug::trace::with(name, || {
+                    crate::engine::refusable(&self.device, name, || {
+                        gradient::Pipeline::new(
+                            &self.device,
+                            self.format,
+                            &self.constant_layout,
+                            crate::shader::QUAD_GRADIENT_CSS,
+                        )
+                    })
+                });
+                crate::pipeline_cache::built(&self.device);
+                pipeline
+            })
+            .as_ref()
     }
 
-    fn panel(&self) -> Option<&panel::Pipeline> {
-        Some(
-            self.panel.get()?.get_or_init(|| {
-                panel::Pipeline::new(&self.device, self.format, &self.constant_layout)
-            }),
-        )
+    pub(crate) fn panel(&self) -> Option<&panel::Pipeline> {
+        self.panel
+            .get()?
+            .get_or_init(|| {
+                crate::engine::refusable(&self.device, "quad panel pipeline", || {
+                    panel::Pipeline::new(&self.device, self.format, &self.constant_layout)
+                })
+            })
+            .as_ref()
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn full(&self) -> &wgpu::RenderPipeline {
+    pub(crate) fn full(&self) -> Option<&wgpu::RenderPipeline> {
         self.solid.full()
     }
 }
@@ -687,6 +769,8 @@ struct Layer {
     /// Whether the layer has no rounded clip, so its quads can draw split.
     unclipped: bool,
     solid: usize,
+    /// Its solid quads whose shadow is kept, by their place among them.
+    kept: Vec<(usize, Shape)>,
     gradient: usize,
     panel: usize,
 }
@@ -778,6 +862,7 @@ struct Shared {
     solid: solid::Instances,
     gradient: Option<gradient::Instances>,
     panel: css::Only<Option<panel::Instances>>,
+    shadows: Shadows,
 }
 
 /// What a [`Batch`] draws, for folding a group's opacity into it.
@@ -835,7 +920,7 @@ impl Drawn<'_> {
     fn area(&self) -> Rectangle {
         match self {
             Self::Solid(solid) => area(&solid.quad),
-            Self::Gradient(_, gradient) => area(&gradient.quad),
+            Self::Gradient(_, gradient) => area(&gradient.settled().quad),
             Self::Panel((panel, _)) => panel.bounds.expand(1.0),
         }
     }
@@ -894,6 +979,25 @@ impl Batch {
         }
     }
 
+    /// Moves every quad by whole pixels, each `pixel` long.
+    #[cfg(feature = "css")]
+    pub fn shift(&mut self, pixels: crate::core::Vector, pixel: f32) {
+        let by = pixels * pixel;
+        let moved = |quad: &mut Quad| {
+            quad.position[0] += by.x;
+            quad.position[1] += by.y;
+        };
+        for solid in &mut self.solids {
+            moved(&mut solid.quad);
+        }
+        for gradient in &mut self.gradients {
+            gradient.gradient.shift([pixels.x, pixels.y], pixel);
+        }
+        for (panel, _) in self.panels.get_mut().into_iter().flatten() {
+            *panel = *panel * Transformation::translate(by.x, by.y);
+        }
+    }
+
     /// Whether every quad can be drawn through a map with perspective: none
     /// has a shadow, which reaches past it.
     pub fn projectable(&self) -> bool {
@@ -945,10 +1049,8 @@ impl Batch {
             .iter()
             .map(|solid| bounds(&solid.quad, solid.quad.shadow_color.components()[3] > 0.0))
             .chain(self.gradients.iter().map(|gradient| {
-                bounds(
-                    &gradient.quad,
-                    gradient.quad.shadow_color.components()[3] > 0.0,
-                )
+                let quad = gradient.settled().quad;
+                bounds(&quad, quad.shadow_color.components()[3] > 0.0)
             }))
             .chain(
                 self.panels
@@ -1035,7 +1137,11 @@ impl Batch {
         self.solids
             .iter()
             .map(|solid| area(&solid.quad))
-            .chain(self.gradients.iter().map(|gradient| area(&gradient.quad)))
+            .chain(
+                self.gradients
+                    .iter()
+                    .map(|gradient| area(&gradient.settled().quad)),
+            )
             .chain(
                 self.panels
                     .get()
@@ -1043,6 +1149,12 @@ impl Batch {
                     .flatten()
                     .map(|(panel, _)| panel.bounds.expand(1.0)),
             )
+    }
+
+    /// Its gradients.
+    #[cfg(feature = "css")]
+    pub fn gradients(&self) -> &[Gradient] {
+        &self.gradients
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1089,9 +1201,12 @@ impl Batch {
 
         self.solids
             .iter()
-            .map(|solid| &solid.quad)
-            .chain(self.gradients.iter().map(|gradient| &gradient.quad))
-            .map(boxed)
+            .map(|solid| boxed(&solid.quad))
+            .chain(
+                self.gradients
+                    .iter()
+                    .map(|gradient| boxed(&gradient.settled().quad)),
+            )
             .reduce(|all, quad| Some(all?.union(&quad?)))
             .flatten()
     }
@@ -1490,5 +1605,61 @@ mod tests {
             color.components(),
             color::pack(Color::from_rgb(0.3, 0.2, 0.1)).components()
         );
+    }
+
+    /// What the strips of a fade cannot draw stays with the general shader.
+    #[test]
+    fn only_a_straight_gradient_on_a_plain_box_is_a_fade() {
+        use crate::core::gradient::{Gradient, Linear, Radial};
+        use crate::core::renderer::Quad;
+        use crate::core::{Border, Point, Radians, Shadow, Size, Vector};
+        use std::f32::consts::{FRAC_PI_2, PI};
+
+        let plain = Quad {
+            bounds: Rectangle::new(Point::new(10.0, 20.0), Size::new(300.0, 100.0)),
+            ..Quad::default()
+        };
+        let linear = |angle: f32| {
+            Linear::new(Radians(angle))
+                .add_stop(0.2, Color::BLACK)
+                .add_stop(1.0, Color::TRANSPARENT)
+        };
+        let is_fade = |quad: Quad, gradient: Gradient| {
+            let mut layer = crate::layer::Layer::default();
+            layer.draw_quad(
+                quad,
+                Background::Gradient(gradient),
+                Transformation::IDENTITY,
+                css::Only::default(),
+            );
+            layer.quads.gradients[0].is_fade()
+        };
+
+        for angle in [0.0, FRAC_PI_2, PI, -FRAC_PI_2, 2.0 * PI] {
+            assert!(is_fade(plain, linear(angle).into()), "at {angle}");
+        }
+        assert!(!is_fade(plain, linear(0.3).into()), "slanted");
+        let round = Radial::new(Point::new(0.5, 0.5), 0.5).add_stop(0.0, Color::WHITE);
+        assert!(!is_fade(plain, round.into()), "round");
+
+        let rounded = Quad {
+            border: Border::default().rounded(4.0),
+            ..plain
+        };
+        let bordered = Quad {
+            border: Border::default().width(1.0).color(Color::WHITE),
+            ..plain
+        };
+        let shaded = Quad {
+            shadow: Shadow::new(Color::BLACK, Vector::ZERO, 8.0),
+            ..plain
+        };
+        let border_only = Quad {
+            border_only: true,
+            ..plain
+        };
+        for quad in [rounded, bordered, shaded, border_only] {
+            assert!(!is_fade(quad, linear(PI).into()), "{quad:?}");
+        }
     }
 }

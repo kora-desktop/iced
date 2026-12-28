@@ -668,6 +668,55 @@ impl Item {
     }
 }
 
+/// A part may end anywhere: inside a group, between the steps of a blur, before a fade.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn random_scenes_look_the_same_in_parts() {
+    use crate::commands::parts;
+
+    let seeds: u64 = std::env::var("DAMAGE_SEEDS")
+        .ok()
+        .and_then(|seeds| seeds.parse().ok())
+        .unwrap_or(24);
+    let (mut renderer, mut whole) = (renderer(), renderer());
+    let mut cut = 0;
+
+    for seed in 1..=seeds {
+        let mut dice = Dice(seed);
+        let scale = dice.pick([1.0, 1.25, 1.5, 2.0]);
+        let mut scene: Vec<Item> = (0..5 + dice.below(14))
+            .map(|_| Item::random(&mut dice, 0))
+            .collect();
+        for _ in 0..4 {
+            let at = dice.below(scene.len());
+            scene.insert(at, Item::effect(&mut dice));
+        }
+        let size = Size::new((W as f32 * scale) as u32, (H as f32 * scale) as u32);
+        let viewport = Viewport::with_physical_size(size, scale);
+        let draw = |r: &mut Renderer, most| {
+            parts::set_most(Some(most));
+            r.reset(all());
+            scene.iter().for_each(|item| item.draw(r));
+            let pixels = r.screenshot(&viewport, Color::from_rgb(0.2, 0.21, 0.25));
+            parts::set_most(None);
+            pixels
+        };
+
+        let expected = draw(&mut whole, usize::MAX);
+        for most in [1, 7] {
+            let _ = parts::take();
+            let pixels = draw(&mut renderer, most);
+            cut += usize::from(parts::take().len() > 1);
+
+            assert!(pixels == expected, "seed {seed} in parts of {most}");
+        }
+    }
+
+    println!("{cut} frames in parts");
+    assert!(cut as u64 > seeds, "too few frames in parts");
+    assert_eq!(renderer.engine.health().error_count(), 0);
+}
+
 #[test]
 #[ignore = "needs a GPU adapter"]
 fn random_changes_drawn_again_in_part_match_frames_drawn_whole() {

@@ -4,6 +4,7 @@
 //! and composited at its opacity, or through its stretch. A group with a
 //! [`Picture`] (see [`crate::graphics::group`]) is drawn in the corner of a
 //! texture no larger than the picture, and composited through its matrix.
+use crate::commands::Commands;
 use crate::core::renderer::{Blend, Tile};
 use crate::core::{Matrix, Rectangle, Size, Transformation};
 use crate::filter::Filters;
@@ -14,8 +15,14 @@ use crate::graphics::opacity::{Region, Walk};
 
 use wgpu::util::DeviceExt;
 
-/// How many frames' worth of pixels the textures may hold together.
+/// How many frames' worth of pixels the textures may hold together before groups take larger ones
+/// than they need, to share them. Past [`MOST_HELD_FRAMES`], a group is left out.
 const MAX_HELD_FRAMES: u64 = 8;
+
+/// How many the textures ever hold together. The groups open at once take no more than a few
+/// frames (see [`crate::graphics::group`]), so with what a frame holds until its end there is
+/// always one left for the next.
+const MOST_HELD_FRAMES: u64 = 24;
 
 /// How many frames a texture outlives its last use.
 const GRACE: u32 = 2;
@@ -100,8 +107,8 @@ impl Pool {
         self.free.iter().map(Target::area).sum()
     }
 
-    /// A texture that holds at least `size`, and not much more. One pixel of
-    /// it, if it is a `picture` there is no room for.
+    /// A texture that holds at least `size`, and not much more while there is
+    /// room. One pixel of it, if it is a `picture` there is no room for at all.
     pub fn acquire(
         &mut self,
         compositor: Compositor<'_>,
@@ -109,6 +116,39 @@ impl Pool {
         exact: bool,
         picture: bool,
     ) -> Target {
+        let mut target = match self.find(compositor, size, exact, picture) {
+            Ok(index) => self.free.swap_remove(index),
+            Err(wanted) => Target::new(compositor.device, compositor.format, wanted),
+        };
+
+        target.unused = 0;
+        self.in_use += target.area();
+        target
+    }
+
+    /// Whether `picture` can have a texture this frame. The driver may refuse a new one, as it
+    /// may a pipeline, and drawing on it would void the frame; one it makes waits in the pool.
+    #[cfg(feature = "css")]
+    pub fn reserve(&mut self, compositor: Compositor<'_>, picture: &Picture) -> bool {
+        let (size, exact) = wants(Some(picture), compositor);
+        match self.find(compositor, size, exact, true) {
+            Ok(_) => true,
+            Err(wanted) => crate::engine::refusable(compositor.device, "group texture", || {
+                Target::new(compositor.device, compositor.format, wanted)
+            })
+            .map(|target| self.free.push(target))
+            .is_some(),
+        }
+    }
+
+    /// The free texture that fits `size`, or the size of a new one, after making room for it.
+    fn find(
+        &mut self,
+        compositor: Compositor<'_>,
+        size: Size<u32>,
+        exact: bool,
+        picture: bool,
+    ) -> Result<usize, Size<u32>> {
         let frame = compositor.viewport.physical_size();
         let size = Size::new(size.width.max(1), size.height.max(1));
         let wanted = if exact {
@@ -138,30 +178,52 @@ impl Pool {
             .filter(|(_, target)| fits(target))
             .min_by_key(|(_, target)| target.area())
             .map(|(index, _)| index);
+        if let Some(index) = best {
+            return Ok(index);
+        }
 
-        let mut target = match best {
-            Some(index) => self.free.swap_remove(index),
-            None => {
-                let limit = MAX_HELD_FRAMES * area(frame).max(area(wanted));
-                let held = |pool: &Self| {
-                    pool.in_use + pool.free.iter().map(Target::area).sum::<u64>() + area(wanted)
-                };
-                // The textures of earlier frames make room for this one's.
-                if held(self) > limit {
-                    self.free.retain(|target| target.unused == 0);
-                }
-                let wanted = if picture && held(self) > limit {
-                    Size::new(1, 1)
-                } else {
-                    wanted
-                };
-                Target::new(compositor.device, compositor.format, wanted)
-            }
+        let whole = area(frame).max(area(wanted));
+        let limit = MAX_HELD_FRAMES * whole;
+        let most = MOST_HELD_FRAMES * whole;
+        let held = |pool: &Self, wanted: Size<u32>| {
+            pool.in_use + pool.free.iter().map(Target::area).sum::<u64>() + area(wanted)
         };
+        // The textures of earlier frames make room for this one's.
+        if held(self, wanted) > limit {
+            self.free.retain(|target| target.unused == 0);
+        }
+        if !picture || held(self, wanted) <= limit {
+            return Err(wanted);
+        }
+        if exact {
+            return Err(if held(self, wanted) > most {
+                Size::new(1, 1)
+            } else {
+                wanted
+            });
+        }
 
-        target.unused = 0;
-        self.in_use += target.area();
-        target
+        // One this frame is done with, however large, or one that every later group fits on: only
+        // the groups inside one another take more than one of those.
+        let holds =
+            |target: &Target| target.size.width >= size.width && target.size.height >= size.height;
+        if let Some((index, _)) = self
+            .free
+            .iter()
+            .enumerate()
+            .filter(|(_, target)| holds(target))
+            .min_by_key(|(_, target)| target.area())
+        {
+            return Ok(index);
+        }
+        let shared = Size::new(
+            wanted.width.max(frame.width),
+            wanted.height.max(frame.height),
+        );
+        Err([shared, wanted]
+            .into_iter()
+            .find(|size| held(self, *size) <= most)
+            .unwrap_or(Size::new(1, 1)))
     }
 
     /// Gives back a texture nothing draws on anymore.
@@ -303,7 +365,7 @@ impl Pass {
         layer: usize,
         pool: &mut Pool,
         compositor: Compositor<'_>,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
     ) {
         if !self.looks_at(layer) {
             return;
@@ -343,10 +405,9 @@ impl Pass {
                     None if self.sampled => (&self.base, self.frame),
                     None => continue,
                 };
-                compositor
-                    .engine
-                    .glass_pipeline()
-                    .look(compositor, &mut pass, view, held, seen);
+                if let Some(pipeline) = compositor.engine.glass_pipeline() {
+                    pipeline.look(compositor, &mut pass, view, held, seen);
+                }
             }
             drop(pass);
 
@@ -354,6 +415,7 @@ impl Pass {
                 pool,
                 compositor,
                 encoder,
+                parts: None,
                 repeats: true,
             }
             .run(target, size, &picture.filters, None);
@@ -392,8 +454,8 @@ impl Pass {
                 .filter(|scissor| scissor.width > 0 && scissor.height > 0);
             if due.layer == layer
                 && let (Some(source), Some(scissor)) = (source, scissor)
+                && let Some(pipeline) = compositor.engine.glass_pipeline()
             {
-                let pipeline = compositor.engine.glass_pipeline();
                 pipeline.put(compositor, pass, &source.view, picture, plan, scissor);
             }
             if let Filtered::Now(target) = due.filtered {
@@ -512,7 +574,7 @@ impl Pass {
     }
 
     /// Begins a render pass on the target that keeps what is already there.
-    pub fn begin<'a>(&mut self, encoder: &'a mut wgpu::CommandEncoder) -> wgpu::RenderPass<'a> {
+    pub fn begin<'a>(&mut self, encoder: &'a mut Commands) -> wgpu::RenderPass<'a> {
         #[cfg(test)]
         crate::pass_tests::resumed();
         let fresh = self
@@ -527,6 +589,19 @@ impl Pass {
         } else {
             wgpu::LoadOp::Load
         };
+        self.pass(encoder, load)
+    }
+
+    /// Goes on with the target after a pass on another one.
+    pub fn resume<'a>(&self, encoder: &'a mut Commands) -> wgpu::RenderPass<'a> {
+        self.pass(encoder, wgpu::LoadOp::Load)
+    }
+
+    fn pass<'a>(
+        &self,
+        encoder: &'a mut Commands,
+        load: wgpu::LoadOp<wgpu::Color>,
+    ) -> wgpu::RenderPass<'a> {
         let mut pass = begin_pass(encoder, self.target(), load);
 
         // Every pipeline draws as if on the whole frame. A smaller texture is
@@ -554,7 +629,7 @@ impl Pass {
         layer: usize,
         pool: &mut Pool,
         compositor: Compositor<'_>,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
     ) {
         while self.closes_at(layer) {
             let Some(Open {
@@ -601,6 +676,7 @@ impl Pass {
                         pool,
                         compositor,
                         encoder,
+                        parts: None,
                         repeats: false,
                     }
                     .run(
@@ -621,16 +697,18 @@ impl Pass {
                 {
                     drop(self.begin(encoder));
                 }
-                compositor.engine.cached_draw_pipeline().render_stretched(
-                    compositor.device,
-                    encoder,
-                    &target.view,
-                    self.target(),
-                    Rectangle::with_size(compositor.viewport.logical_size()),
-                    region.opacity,
-                    region.stretch,
-                    compositor.viewport,
-                );
+                if let Some(pipeline) = compositor.engine.cached_draw_pipeline() {
+                    pipeline.render_stretched(
+                        compositor.device,
+                        encoder,
+                        &target.view,
+                        self.target(),
+                        Rectangle::with_size(compositor.viewport.logical_size()),
+                        region.opacity,
+                        region.stretch,
+                        compositor.viewport,
+                    );
+                }
             }
             pool.release(target);
         }
@@ -644,7 +722,7 @@ impl Pass {
         source: &Target,
         pool: &mut Pool,
         compositor: Compositor<'_>,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
     ) {
         let scale_factor = compositor.viewport.scale_factor();
         let frame = Rectangle::<f32>::from(Rectangle::with_size(self.frame));
@@ -660,6 +738,11 @@ impl Pass {
             return;
         };
 
+        // Without its pipeline the picture is left out.
+        let Some(pipeline) = compositor.engine.group_pipeline() else {
+            return;
+        };
+
         let sampled = self.sampled || self.texture().is_some();
         let below = (group::blends(picture.blend) && sampled).then(|| {
             let size = self.texture().map_or(self.frame, |target| target.size);
@@ -668,12 +751,12 @@ impl Pass {
                 pool,
                 compositor,
                 encoder,
+                parts: None,
                 repeats: false,
             }
             .copy(&view, size)
         });
 
-        let pipeline = compositor.engine.group_pipeline();
         let bindings = pipeline.bind(compositor, picture, outline, source, below.as_ref());
         let mut pass = self.begin(encoder);
 
@@ -706,7 +789,7 @@ impl Pass {
         layer: usize,
         pool: &mut Pool,
         compositor: Compositor<'_>,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
     ) {
         self.open_groups(layer, pool, compositor);
         self.look(layer, pool, compositor, encoder);
@@ -732,22 +815,9 @@ impl Pass {
             }
             let picture = region
                 .picture()
-                .map(|picture| &compositor.pictures[picture])
-                .filter(|picture| !picture.full);
-            let target = match picture {
-                Some(picture) => pool.acquire(
-                    compositor,
-                    physical_size(picture, compositor.viewport.scale_factor()),
-                    false,
-                    true,
-                ),
-                None => pool.acquire(
-                    compositor,
-                    compositor.viewport.physical_size(),
-                    true,
-                    region.picture().is_some(),
-                ),
-            };
+                .map(|picture| &compositor.pictures[picture]);
+            let (size, exact) = wants(picture, compositor);
+            let target = pool.acquire(compositor, size, exact, picture.is_some());
             self.open.push(Open {
                 region: *region,
                 target: Some(target),
@@ -763,25 +833,20 @@ impl Pass {
         layer: usize,
         pool: &mut Pool,
         compositor: Compositor<'_>,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
     ) {
         self.close(layer, pool, compositor, encoder);
         self.open(layer, pool, compositor, encoder);
     }
 
     /// Composites every group still open.
-    pub fn finish(
-        &mut self,
-        pool: &mut Pool,
-        compositor: Compositor<'_>,
-        encoder: &mut wgpu::CommandEncoder,
-    ) {
+    pub fn finish(&mut self, pool: &mut Pool, compositor: Compositor<'_>, encoder: &mut Commands) {
         self.close(usize::MAX, pool, compositor, encoder);
     }
 }
 
 pub(crate) fn begin_pass<'a>(
-    encoder: &'a mut wgpu::CommandEncoder,
+    encoder: &'a mut Commands,
     view: &wgpu::TextureView,
     load: wgpu::LoadOp<wgpu::Color>,
 ) -> wgpu::RenderPass<'a> {
@@ -809,6 +874,18 @@ pub(crate) fn begin_pass<'a>(
 }
 
 /// The size of a picture in whole pixels.
+/// The size of the texture a group draws on, and whether it must be exactly that: a picture
+/// draws in its corner, anything else on a texture the size of the frame.
+fn wants(picture: Option<&Picture>, compositor: Compositor<'_>) -> (Size<u32>, bool) {
+    match picture.filter(|picture| !picture.full) {
+        Some(picture) => (
+            physical_size(picture, compositor.viewport.scale_factor()),
+            false,
+        ),
+        None => (compositor.viewport.physical_size(), true),
+    }
+}
+
 pub fn physical_size(picture: &Picture, scale_factor: f32) -> Size<u32> {
     // The size is a whole number of pixels already, but for rounding.
     let pixels = |length: f32| (length * scale_factor - 1.0e-2).ceil().max(1.0) as u32;

@@ -87,6 +87,29 @@ pub trait Renderer {
         self.end_layer();
     }
 
+    /// Cuts what is drawn from now on, until [`Self::release_layer`], to the current layer and
+    /// its rounded corners, in layers of its own too. A layer is otherwise cut only by its own
+    /// bounds.
+    fn hold_layer(&mut self) {}
+
+    /// Ends what [`Self::hold_layer`] started.
+    fn release_layer(&mut self) {}
+
+    /// Like [`Self::with_layer_rounded`], for content that starts layers of its own, such as a
+    /// list or a blur: `bounds` and its corners cut those too.
+    fn with_held_layer_rounded(
+        &mut self,
+        bounds: Rectangle,
+        radius: crate::border::Radius,
+        f: impl FnOnce(&mut Self),
+    ) {
+        self.with_layer_rounded(bounds, radius, |renderer| {
+            renderer.hold_layer();
+            f(renderer);
+            renderer.release_layer();
+        });
+    }
+
     /// Starts recording with a new [`Transformation`].
     fn start_transformation(&mut self, transformation: Transformation);
 

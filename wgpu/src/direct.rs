@@ -7,6 +7,7 @@ use crate::core::{Point, Rectangle, Size, Transformation, css};
 use crate::graphics::group::{Homography, Picture};
 use crate::graphics::opacity::Region;
 use crate::graphics::{self, Viewport};
+use crate::group;
 use crate::layer::Layer;
 use crate::quad::{Lone, Warp, WarpClip};
 
@@ -135,6 +136,18 @@ impl Renderer {
 
         // Tests that compare composite every group.
         let keeps = self.keeps_groups();
+        let engine = &self.engine;
+        let pool = &mut self.group_pool;
+        let compositor = group::Compositor {
+            device: &engine.device,
+            format: engine.format,
+            engine,
+            pictures,
+            direct: &self.direct,
+            outlines: &self.outlines,
+            glass: &self.glass,
+            viewport,
+        };
         let found = self.groups.direct(
             |range, flat| {
                 layers
@@ -142,6 +155,9 @@ impl Renderer {
                     .is_some_and(|layers| layers.iter().all(|layer| drawable(layer, flat)))
             },
             |range| !keeps && layers.get(range).is_some_and(folds),
+            // Without its pipeline or a texture, a picture is drawn directly: its corners may
+            // show what is under each thing in it, but all of it draws.
+            |at| engine.group_pipeline().is_some() && pool.reserve(compositor, &pictures[at]),
             !keeps,
         );
 
@@ -196,14 +212,20 @@ impl Renderer {
                 .inverse()
                 .and_then(|forward| forward.bounds(clip))
                 .unwrap_or(whole);
+            let map = Homography::new(found.matrix, scale_factor);
             let Some(scissor) = landed.intersection(&below) else {
-                // Nothing of it shows; draw it nowhere.
+                // Nothing of it shows, nor of what is inside it; draw it nowhere.
                 self.direct[regions[index].picture().unwrap_or_default()] =
                     Some(Rectangle::default());
+                placed[index] = Some(Placed {
+                    map,
+                    layout: found.layout,
+                    clips,
+                    scissor: Rectangle::default(),
+                });
                 continue;
             };
 
-            let map = Homography::new(found.matrix, scale_factor);
             for (layer, warp) in layers
                 .iter()
                 .zip(warps.iter_mut())
@@ -221,16 +243,18 @@ impl Renderer {
                 // perspective the outline of what it draws.
                 let back = warp_.forward().inverse().unwrap_or(IDENTITY);
                 let outline = layer
-                    .bounds_radius
+                    .rounded
                     .is_none()
                     .then(|| warp_.outline(&layer.quads))
                     .flatten()
                     .and_then(|outline| outline.intersection(&layer.bounds));
+                let (bounds, radius) = match layer.rounded {
+                    Some((bounds, radius)) => (bounds, Some(radius)),
+                    None => (outline.unwrap_or(layer.bounds), None),
+                };
                 warp_.clips.push(rounded(
-                    outline.unwrap_or(layer.bounds) * scale_factor,
-                    layer
-                        .bounds_radius
-                        .map(|radius| <[f32; 4]>::from(radius * scale_factor)),
+                    bounds * scale_factor,
+                    radius.map(|radius| <[f32; 4]>::from(radius * scale_factor)),
                     back,
                 ));
                 warp_.clips.extend(clips.iter().copied());

@@ -714,6 +714,16 @@ fn raster_scale(matrix: Matrix, region: Rectangle, composited: bool) -> f32 {
 
 /// The closest to a group's transform that needs no picture: its center lands
 /// in the right place.
+/// Where a group is drawn when it cannot have a picture: in place, without what a picture
+/// does, and nowhere when it erases what is below or is too faded to see.
+pub fn without_picture(group: &Group, bounds: Rectangle) -> Placement {
+    if group.blend.erases() || group.opacity < 0.5 / 255.0 {
+        Placement::Direct(nowhere())
+    } else {
+        Placement::Held(approximate(group, bounds))
+    }
+}
+
 fn approximate(group: &Group, bounds: Rectangle) -> Transformation {
     let center = bounds.center();
 
@@ -1069,12 +1079,14 @@ pub fn upright_panel(mut panel: Panel, [sx, sy, tx, ty]: [f32; 4], scale_factor:
 }
 
 /// A quad moved and stretched by `[sx, sy, tx, ty]` onto whole pixels, back in its own
-/// lengths.
+/// lengths. Edges land by the rule snapped quads and images land by, so that a quad and an
+/// image of the same bounds share their edges here too.
 pub fn upright_quad(mut quad: Quad, [sx, sy, tx, ty]: [f32; 4], scale_factor: f32) -> Quad {
     let k = scale_factor;
     let b = quad.bounds * k;
-    let land =
-        |value: f32, scale: f32, shift: f32| ((value * scale + shift).round() - shift) / scale / k;
+    let land = |value: f32, scale: f32, shift: f32| {
+        ((value * scale + shift + 0.001).round() - shift) / scale / k
+    };
     let (x0, y0) = (land(b.x, sx, tx), land(b.y, sy, ty));
     let (x1, y1) = (land(b.x + b.width, sx, tx), land(b.y + b.height, sy, ty));
     quad.bounds = Rectangle {

@@ -5,6 +5,7 @@ use crate::graphics::text::cache::{self as text_cache, Cache as BufferCache};
 use crate::graphics::text::{
     Editor, Paragraph, Version, anchored, font_system, opened, placed, to_color,
 };
+use crate::places::Places;
 
 use rustc_hash::FxHashMap;
 use std::collections::hash_map;
@@ -109,6 +110,8 @@ struct Upload {
     renderer: cryoglyph::TextRenderer,
     buffer_cache: BufferCache,
     transformation: Transformation,
+    /// What of the frame it was prepared for, in physical pixels: glyphs past it are left out.
+    seen: Rectangle,
     version: usize,
     group_version: usize,
     text: sync::Weak<[Text]>,
@@ -118,7 +121,10 @@ struct Upload {
 #[derive(Default)]
 pub struct Storage {
     groups: FxHashMap<cache::Group, Group>,
-    uploads: FxHashMap<Id, Upload>,
+    /// By the texts and which of their places it is for: each needs vertices of its own.
+    uploads: FxHashMap<(Id, usize), Upload>,
+    /// By the transformation of the texts and the bounds of their layer.
+    places: Places<Id, (Transformation, Rectangle)>,
 }
 
 struct Group {
@@ -129,15 +135,20 @@ struct Group {
 }
 
 impl Storage {
-    fn get(&self, cache: &Cache) -> Option<(&cryoglyph::TextAtlas, &Upload)> {
+    fn get(
+        &self,
+        cache: &Cache,
+        at: (Transformation, Rectangle),
+    ) -> Option<(&cryoglyph::TextAtlas, &Upload)> {
         if cache.text.is_empty() {
             return None;
         }
 
+        let place = self.places.find(cache.id, at)?;
         self.groups
             .get(&cache.group)
             .map(|group| &group.atlas)
-            .zip(self.uploads.get(&cache.id))
+            .zip(self.uploads.get(&(cache.id, place)))
     }
 
     fn prepare(
@@ -149,9 +160,14 @@ impl Storage {
         format: wgpu::TextureFormat,
         state: &cryoglyph::Cache,
         cache: &Cache,
+        at: (Transformation, Rectangle),
         new_transformation: Transformation,
         bounds: Rectangle,
     ) -> Result<(), cryoglyph::PrepareError> {
+        let place = self.places.add(cache.id, at);
+        let frame = viewport.resolution();
+        let frame = Rectangle::with_size(Size::new(frame.width as f32, frame.height as f32));
+        let seen = bounds.intersection(&frame).unwrap_or_default();
         let group_count = self.groups.len();
         let mut result = Ok(());
 
@@ -172,13 +188,14 @@ impl Storage {
             }
         });
 
-        match self.uploads.entry(cache.id) {
+        match self.uploads.entry((cache.id, place)) {
             hash_map::Entry::Occupied(entry) => {
                 let upload = entry.into_mut();
 
                 if upload.version != cache.version
                     || upload.group_version != group.version
                     || upload.transformation != new_transformation
+                    || !seen.is_within(&upload.seen)
                 {
                     if !cache.text.is_empty() {
                         result = prepare(
@@ -193,6 +210,7 @@ impl Storage {
                             bounds,
                             new_transformation,
                             None,
+                            None,
                         );
                     }
 
@@ -203,6 +221,7 @@ impl Storage {
                     upload.version = cache.version;
                     upload.group_version = group.version;
                     upload.transformation = new_transformation;
+                    upload.seen = seen;
 
                     upload.buffer_cache.trim();
                 }
@@ -230,6 +249,7 @@ impl Storage {
                         bounds,
                         new_transformation,
                         None,
+                        None,
                     );
                 }
 
@@ -237,7 +257,8 @@ impl Storage {
                     renderer,
                     buffer_cache,
                     transformation: new_transformation,
-                    version: 0,
+                    seen,
+                    version: cache.version,
                     group_version: group.version,
                     text: Arc::downgrade(&cache.text),
                     _atlas: Arc::downgrade(&group.handle),
@@ -257,8 +278,10 @@ impl Storage {
     }
 
     pub fn trim(&mut self) {
-        self.uploads
-            .retain(|_id, upload| upload.text.strong_count() > 0);
+        self.uploads.retain(|(id, place), upload| {
+            upload.text.strong_count() > 0 && self.places.keeps(*id, *place)
+        });
+        self.places.clear();
 
         self.groups.retain(|id, group| {
             let active_uploads = Arc::weak_count(&group.handle);
@@ -278,7 +301,7 @@ impl Storage {
                 // We only need to worry about glyph fighting
                 // when the atlas may be shared by multiple
                 // uploads.
-                if !id.is_singleton() {
+                if !id.is_singleton() || active_uploads > 1 {
                     log::debug!(
                         "Invalidating text atlas: {id:?} \
                         (uploads: {active_uploads})"
@@ -392,6 +415,7 @@ impl State {
         layer_bounds: Rectangle,
         layer_transformation: Transformation,
         region: Option<Rectangle>,
+        rounded: Option<cryoglyph::RoundedBounds>,
     ) {
         let mut atlas = pipeline.atlas.write().expect("Write to text atlas");
 
@@ -423,6 +447,7 @@ impl State {
                         layer_bounds * layer_transformation,
                         layer_transformation * *transformation,
                         region,
+                        rounded,
                     );
 
                     if let Err(cryoglyph::PrepareError::AtlasFull) = result {
@@ -448,6 +473,7 @@ impl State {
                         pipeline.format,
                         &pipeline.cache,
                         cache,
+                        (*transformation, layer_bounds),
                         layer_transformation * *transformation,
                         layer_bounds * layer_transformation,
                     );
@@ -468,7 +494,7 @@ impl State {
         let (transformation, texts) = item.texts();
         let transformation = Transformation::scale(scale_factor) * transformation;
         let uploaded = match item {
-            Item::Cached { cache, .. } => self.storage.uploads.get_mut(&cache.id),
+            Item::Cached { cache, .. } => self.storage.uploads.get_mut(&(cache.id, 0)),
             Item::Group { .. } => None,
         }
         .map(|upload| &mut upload.buffer_cache);
@@ -494,12 +520,45 @@ impl State {
         inks
     }
 
+    /// Whether `cut` says yes to something a text of `item` draws at `scale_factor`, in
+    /// physical pixels: asked of each text, then of its lines, and of the glyphs of a line it
+    /// says yes to.
+    #[cfg(feature = "css")]
+    pub fn reaches(
+        &mut self,
+        item: &Item,
+        scale_factor: f32,
+        mut cut: impl FnMut(Rectangle) -> bool,
+    ) -> bool {
+        let (transformation, texts) = item.texts();
+        let transformation = Transformation::scale(scale_factor) * transformation;
+        let uploaded = match item {
+            Item::Cached { cache, .. } => self.storage.uploads.get_mut(&(cache.id, 0)),
+            Item::Group { .. } => None,
+        }
+        .map(|upload| &mut upload.buffer_cache);
+        let trims = uploaded.is_some();
+        let buffers = uploaded.unwrap_or(&mut self.cache);
+
+        let reaches = texts
+            .iter()
+            .any(|text| text.reaches(buffers, transformation, &mut cut));
+
+        // As in `inks`.
+        if trims {
+            buffers.trim();
+        }
+
+        reaches
+    }
+
     pub fn render<'a>(
         &'a self,
         pipeline: &'a Pipeline,
         viewport: &'a Viewport,
         start: usize,
         batch: &'a Batch,
+        layer_bounds: Rectangle,
         bounds: Rectangle<u32>,
         render_pass: &mut wgpu::RenderPass<'a>,
     ) -> usize {
@@ -529,8 +588,12 @@ impl State {
 
                     layer_count += 1;
                 }
-                Item::Cached { cache, .. } => {
-                    if let Some((atlas, upload)) = self.storage.get(cache) {
+                Item::Cached {
+                    cache,
+                    transformation,
+                } => {
+                    let at = (*transformation, layer_bounds);
+                    if let Some((atlas, upload)) = self.storage.get(cache, at) {
                         upload
                             .renderer
                             .render(atlas, &viewport.0, render_pass)
@@ -563,6 +626,7 @@ fn prepare(
     layer_bounds: Rectangle,
     layer_transformation: Transformation,
     region: Option<Rectangle>,
+    rounded: Option<cryoglyph::RoundedBounds>,
 ) -> Result<(), cryoglyph::PrepareError> {
     // A text that draws in `region` is prepared as for the whole frame: the atlas leaves out
     // lines by their box, and a glyph can reach into the region from a line outside of it.
@@ -741,21 +805,22 @@ fn prepare(
                 transformation,
                 layer_transformation,
             );
+            let clip_bounds = crate::on_pixels(clip_bounds);
             let bounds = cryoglyph::TextBounds {
-                left: clip_bounds.x.round() as i32,
-                top: clip_bounds.y.round() as i32,
-                right: (clip_bounds.x + clip_bounds.width).round() as i32,
-                bottom: (clip_bounds.y + clip_bounds.height).round() as i32,
+                left: clip_bounds.x as i32,
+                top: clip_bounds.y as i32,
+                right: (clip_bounds.x + clip_bounds.width) as i32,
+                bottom: (clip_bounds.y + clip_bounds.height) as i32,
             };
 
             Some(cryoglyph::TextArea {
                 text: buffer.layout_runs(),
-                left: position.x,
-                top: position.y,
+                left: crate::on_grid(position.x),
+                top: crate::on_grid(position.y),
                 scale,
                 bounds,
                 default_color: to_color(color),
-                rounded: None,
+                rounded,
             })
         });
 

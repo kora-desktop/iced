@@ -1050,7 +1050,7 @@ fn present_and_tell(
                 let record_start = crate::core::time::Instant::now();
 
                 if raster.running() {
-                    let commands = {
+                    let recorded = {
                         let _encode = crate::debug::trace::frame::section("encode");
                         renderer.encode(Some(background_color), view, &frame.texture, viewport)
                     };
@@ -1065,7 +1065,7 @@ fn present_and_tell(
 
                     let frame = crate::raster::Frame {
                         queue: renderer.engine.queue.clone(),
-                        commands,
+                        recorded,
                         texture: frame,
                         health: std::sync::Arc::clone(&health),
                         queued,

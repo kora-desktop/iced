@@ -659,6 +659,59 @@ mod meshes {
         });
     }
 
+    /// The middle of a wedge in `bounds` in the frame's `pixels`.
+    fn middle(pixels: &[u8], bounds: Rectangle) -> [u8; 3] {
+        let (x, y) = (bounds.center_x() as u32, bounds.center_y() as u32);
+        let at = ((y * WIDTH + x) * 4) as usize;
+        [pixels[at], pixels[at + 1], pixels[at + 2]]
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn a_shape_with_an_endless_clip_is_drawn() {
+        let bounds = Rectangle::new([10.0, 10.0].into(), Size::new(30.0, 30.0));
+        for behind in [false, true] {
+            let mut renderer = renderer(false);
+            renderer.triangle.behind = behind;
+            quad(&mut renderer, screen(), 0.0, Color::BLACK);
+            wedge(&mut renderer, bounds, Color::WHITE);
+
+            let (_, pixels) = frame(&mut renderer, 1);
+            assert_eq!(middle(&pixels, bounds), [255; 3]);
+        }
+    }
+
+    /// The third shape needs a second page of its own, and the fourth goes back to the first.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn a_shape_on_an_earlier_page_leaves_the_later_ones() {
+        let size = Size::new(24.0, 24.0);
+        let places = [[16.0, 4.0], [28.0, 8.0], [22.0, 14.0], [2.0, 4.0]];
+        let scene = |behind: bool| {
+            let mut renderer = super::renderer(false);
+            renderer.triangle.behind = behind;
+            quad(&mut renderer, screen(), 0.0, Color::BLACK);
+            for (index, at) in places.into_iter().enumerate() {
+                renderer.with_layer(screen(), |renderer| {
+                    let corner = Rectangle::with_size(Size::new(1.0, 1.0));
+                    quad(renderer, corner, 0.0, Color::BLACK);
+                    wedge(renderer, Rectangle::new(at.into(), size), shade(index));
+                });
+            }
+            frame(&mut renderer, 1).1
+        };
+        let ahead = scene(false);
+
+        assert_eq!(ahead, scene(true));
+        for at in places {
+            assert_ne!(
+                middle(&ahead, Rectangle::new(at.into(), size)),
+                [0; 3],
+                "{at:?}"
+            );
+        }
+    }
+
     /// Cards with a chart each, one chart drawn over another, and quads above and below.
     fn charts(renderer: &mut Renderer) {
         quad(renderer, screen(), 0.0, Color::from_rgb(0.1, 0.1, 0.12));
@@ -755,5 +808,282 @@ mod meshes {
         // across two cards takes one of its own.
         assert_eq!(pixels(false, 2).0, 2);
         assert_eq!(pixels(true, 2).0, 5);
+    }
+
+    /// A canvas with many shapes over one another, each on a layer of its own.
+    fn pile(renderer: &mut Renderer) {
+        quad(renderer, screen(), 0.0, Color::from_rgb(0.1, 0.1, 0.12));
+        for index in 0..24 {
+            let bounds = Rectangle::new(
+                [
+                    2.0 + (index % 6) as f32 * 7.0,
+                    4.0 + (index / 6) as f32 * 9.0,
+                ]
+                .into(),
+                Size::new(20.0, 24.0),
+            );
+            // The clip is the whole canvas, as a canvas leaves it.
+            renderer.with_layer(screen(), |renderer| {
+                // Under the shape and over the one before, so the layers stay apart.
+                quad(
+                    renderer,
+                    Rectangle::new(bounds.center(), Size::new(3.0, 3.0)),
+                    0.0,
+                    Color::WHITE,
+                );
+                wedge(renderer, bounds, shade(index));
+            });
+        }
+    }
+
+    /// A frame with a blur in it is never drawn in part, so its shapes may move on the pages.
+    fn blurred_corner(renderer: &mut Renderer) {
+        let corner = Rectangle::with_size(Size::new(8.0, 8.0));
+        #[cfg(feature = "css")]
+        {
+            use crate::core::renderer::{Filter, Group};
+
+            let group = Group {
+                filters: vec![Filter::Blur(0.5)],
+                ..Group::default()
+            };
+            renderer.with_group(corner, &group, |renderer| {
+                quad(renderer, corner, 0.0, Color::WHITE);
+            });
+        }
+        #[cfg(not(feature = "css"))]
+        quad(renderer, corner, 0.0, Color::WHITE);
+    }
+
+    fn shade(index: usize) -> Color {
+        Color::from_rgba(
+            0.2 + (index % 4) as f32 * 0.25,
+            0.9 - (index % 5) as f32 * 0.15,
+            0.3 + (index % 3) as f32 * 0.3,
+            0.6,
+        )
+    }
+
+    /// A browser softens an edge once for each shape that ends on it, so two that meet there
+    /// cover three quarters of a pixel they each half cover.
+    #[cfg(feature = "geometry")]
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn drawings_that_meet_each_soften_the_edge() {
+        use crate::geometry::Frame;
+        use crate::graphics::geometry::Renderer as _;
+        use crate::graphics::geometry::frame::Backend as _;
+
+        let mut renderer = renderer(false);
+        quad(&mut renderer, screen(), 0.0, Color::BLACK);
+        for _ in 0..2 {
+            let mut drawing = Frame::new(screen());
+            drawing.fill_rectangle(Point::new(10.0, 10.0), Size::new(20.5, 20.0), Color::WHITE);
+            renderer.with_layer(screen(), |renderer| {
+                renderer.draw_geometry(drawing.into_geometry());
+            });
+        }
+        let (_, pixels) = frame(&mut renderer, 1);
+
+        let edge = pixels[((20 * WIDTH + 30) * 4) as usize];
+        assert!((185..=197).contains(&edge), "{edge}");
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn shapes_over_one_another_share_msaa_pages() {
+        for (group, most) in [(false, 14), (cfg!(feature = "css"), 5)] {
+            let most = if group { most } else { 14 };
+            for scale in [1, 2] {
+                let draw = |behind| {
+                    let mut renderer = renderer(false);
+                    renderer.triangle.behind = behind;
+                    renderer.triangle.passes = 0;
+                    pile(&mut renderer);
+                    if group {
+                        blurred_corner(&mut renderer);
+                    }
+                    let (_, pixels) = frame(&mut renderer, scale);
+                    (renderer.triangle.passes, pixels)
+                };
+                let (passes, ahead) = draw(false);
+                let (each, behind) = draw(true);
+
+                assert!(passes <= most, "{passes} passes at {scale}");
+                assert_eq!(each, 24);
+                assert_eq!(ahead, behind, "scale {scale}");
+            }
+        }
+    }
+
+    /// An edge may round another way once moved, so a shape that stays put would change where a
+    /// frame drawn in part finds other room for it.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn a_frame_that_may_be_drawn_in_part_moves_no_shape() {
+        for group in [false, cfg!(feature = "css")] {
+            let mut renderer = renderer(false);
+            pile(&mut renderer);
+            if group {
+                blurred_corner(&mut renderer);
+            }
+            let _ = frame(&mut renderer, 1);
+
+            assert_eq!(renderer.triangle.moved > 0, group);
+        }
+
+        // Beside a faded group that stays as it is, a frame is drawn in part too.
+        let mut renderer = renderer(false);
+        pile(&mut renderer);
+        let corner = Rectangle::with_size(Size::new(8.0, 8.0));
+        renderer.with_opacity(corner, 0.5, |renderer| {
+            // Two over each other, which cannot just be faded each.
+            quad(renderer, corner, 0.0, Color::WHITE);
+            quad(renderer, corner, 2.0, Color::BLACK);
+        });
+        let _ = frame(&mut renderer, 1);
+        assert_eq!(renderer.triangle.moved, 0);
+    }
+
+    /// The rasterizer puts corners on a grid, and a shape drawn elsewhere on a page must not round
+    /// to another step of it than in its place.
+    #[cfg(feature = "css")]
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn a_shape_moved_on_its_page_covers_the_same_samples() {
+        let size = Size::new(1600, 900);
+        let whole = Rectangle::with_size(Size::new(1600.0, 900.0));
+        let scene = |moves: bool| {
+            let mut renderer = renderer(false);
+            renderer.reset(whole);
+            quad(&mut renderer, whole, 0.0, Color::BLACK);
+            // Two over each other in each cell, anywhere between the pixels.
+            for index in 0..2400_u16 {
+                let (column, row) = (index / 2 % 40, index / 80);
+                let part = |step: f32| (f32::from(index) * step).fract();
+                let bounds = Rectangle::new(
+                    [
+                        f32::from(column) * 40.0 + 8.0 * part(0.618),
+                        f32::from(row) * 30.0 + 6.0 * part(0.414),
+                    ]
+                    .into(),
+                    Size::new(24.0 + 6.0 * part(0.732), 18.0 + 4.0 * part(0.236)),
+                );
+                renderer.with_layer(whole, |renderer| {
+                    let dot = Rectangle::new(bounds.center(), Size::new(1.0, 1.0));
+                    quad(renderer, dot, 0.0, Color::WHITE);
+                    wedge(renderer, bounds, shade(index.into()));
+                });
+            }
+            if moves {
+                blurred_corner(&mut renderer);
+            }
+            let viewport = Viewport::with_physical_size(size, 1.0);
+            let pixels = renderer.screenshot(&viewport, Color::WHITE);
+            assert_eq!(renderer.triangle.moved > 1000, moves);
+            pixels
+        };
+        let (stays, moved) = (scene(false), scene(true));
+
+        // Past the rows the blur reaches.
+        let first = 16 * size.width as usize * 4;
+        let apart = stays[first..]
+            .chunks_exact(4)
+            .zip(moved[first..].chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(apart, 0, "pixels differ");
+    }
+
+    /// The pile again, every shape blurred on its own, as a canvas's filter does.
+    #[cfg(feature = "css")]
+    fn blurred_pile(renderer: &mut Renderer) {
+        blurs(renderer, [1.0, 0.5]);
+    }
+
+    #[cfg(feature = "css")]
+    fn blurs(renderer: &mut Renderer, sigmas: [f32; 2]) {
+        use crate::core::renderer::{Filter, Group};
+
+        quad(renderer, screen(), 0.0, Color::from_rgb(0.1, 0.1, 0.12));
+        for index in 0..24 {
+            let bounds = Rectangle::new(
+                [
+                    2.0 + (index % 6) as f32 * 7.0,
+                    4.0 + (index / 6) as f32 * 9.0,
+                ]
+                .into(),
+                Size::new(12.0, 12.0),
+            );
+            let group = Group {
+                filters: vec![Filter::Blur(sigmas[index % 2])],
+                ..Group::default()
+            };
+            renderer.with_group(bounds, &group, |renderer| {
+                wedge(renderer, bounds, shade(index));
+            });
+            // Between them, a shape that is not blurred keeps its place.
+            if index == 12 {
+                renderer.with_layer(screen(), |renderer| {
+                    wedge(renderer, bounds, Color::WHITE);
+                });
+            }
+        }
+    }
+
+    #[cfg(feature = "css")]
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn blurred_shapes_are_blurred_together() {
+        for scale in [1, 2] {
+            let (passes, apart) = against_kept(blurred_pile, scale);
+
+            // The frame, and for each of the two blurs its shapes and the two ways it spreads.
+            assert!(passes <= 13, "{passes} passes at {scale}");
+            assert!(apart <= 1, "{apart} apart at {scale}");
+        }
+    }
+
+    /// Blurs halved first share a texture too, each on the pixels it is halved on alone.
+    #[cfg(feature = "css")]
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn wide_blurs_are_blurred_together() {
+        for (sigmas, scale) in [([1.5, 1.1], 3), ([1.1, 1.4], 4)] {
+            let scene = |renderer: &mut Renderer| blurs(renderer, sigmas);
+            let (passes, apart) = against_kept(scene, scale);
+            let (alone, _) = {
+                let mut renderer = renderer(true);
+                renderer.reset(screen());
+                scene(&mut renderer);
+                frame(&mut renderer, scale)
+            };
+
+            assert!(passes * 2 < alone, "{passes} passes of {alone} at {scale}");
+            assert!(apart <= 1, "{apart} apart for {sigmas:?} at {scale}");
+        }
+    }
+
+    #[cfg(feature = "css")]
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn blurred_shapes_in_a_group_stay_in_it() {
+        use crate::core::renderer::{Blend, Group};
+
+        let scene = |renderer: &mut Renderer| {
+            quad(renderer, screen(), 0.0, Color::from_rgb(0.2, 0.5, 0.4));
+            let bounds = Rectangle::new([3.0, 5.0].into(), Size::new(50.0, 60.0));
+            let group = Group {
+                opacity: 0.5,
+                blend: Blend::Multiply,
+                ..Group::default()
+            };
+            renderer.with_group(bounds, &group, blurred_pile);
+        };
+        for scale in [1, 2] {
+            let (_, apart) = against_kept(scene, scale);
+
+            assert!(apart <= 1, "{apart} apart at {scale}");
+        }
     }
 }

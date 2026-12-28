@@ -77,6 +77,13 @@ pub fn reduction(size: crate::core::Size<u32>, drawn: crate::core::Size<f32>) ->
     ratio.log2().floor() as u32
 }
 
+/// How large an image of `size` is once it is halved `levels` times.
+pub fn reduced(size: crate::core::Size<u32>, levels: u32) -> crate::core::Size<u32> {
+    let block = 1u32 << levels.min(31);
+
+    crate::core::Size::new(size.width.div_ceil(block), size.height.div_ceil(block))
+}
+
 /// Halves `image` `levels` times. Each pixel averages a square of the
 /// source, weighted by alpha so transparent pixels do not darken the edges.
 #[cfg(feature = "image")]
@@ -84,7 +91,10 @@ pub fn reduce(image: &Buffer, levels: u32) -> Buffer {
     let (width, height) = image.dimensions();
     let shift = levels.min(31);
     let block = 1u32 << shift;
-    let (out_width, out_height) = (width.div_ceil(block), height.div_ceil(block));
+    let crate::core::Size {
+        width: out_width,
+        height: out_height,
+    } = reduced(crate::core::Size::new(width, height), levels);
     let source = image.as_raw();
     let stride = width as usize * 4;
 

@@ -172,7 +172,7 @@ fn snapped_direction(
 /// Where a pixel is in the first tile, if it is in any: the tile is packed as a
 /// shadow, which a tiled gradient does not have (see `Batch::add`).
 fn in_tile(input: GradientVertexOutput) -> vec3<f32> {
-    let at = to_local(input.position.xy);
+    let at = on_picture(input);
     if (!is_tiled(input.gradient_type)) {
         return vec3<f32>(at, 1.0);
     }
@@ -313,6 +313,5 @@ fn gradient_flagged(
         }
     }
 
-    let noise_granularity: f32 = 0.3/255.0;
-    return color + mix(-noise_granularity, noise_granularity, random(raw_position));
+    return dithered(color, raw_position);
 }

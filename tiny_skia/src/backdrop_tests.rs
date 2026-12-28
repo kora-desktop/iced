@@ -412,7 +412,7 @@ fn removing_the_last_filter_also_redraws_changed_content_outside_its_bounds() {
     let damage = crate::graphics::damage::diff(
         &previous,
         tested.layers(),
-        |layer| vec![layer.drawn_area()],
+        |layer| layer.drawn_area().into_iter().collect(),
         crate::Layer::damage,
     );
     let damage = crate::graphics::damage::group(damage, screen);
@@ -568,7 +568,7 @@ fn a_partial_redraw_of_glass_is_the_whole_one() {
         let damage = crate::graphics::damage::diff(
             &previous,
             tested.layers(),
-            |layer| vec![layer.drawn_area()],
+            |layer| layer.drawn_area().into_iter().collect(),
             crate::Layer::damage,
         );
         let damage = crate::graphics::damage::group(damage, screen);

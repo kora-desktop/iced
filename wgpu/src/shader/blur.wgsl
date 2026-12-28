@@ -18,8 +18,10 @@ struct Uniforms {
     // filter_params.x = CSS saturate() amount (1.0 = identity)
     // filter_params.y = 1.0 when the render target format is *Srgb
     // filter_params.z = fade direction (same 0–5 values as gradient_fade.wgsl)
-    // filter_params.w = reserved
+    // filter_params.w = 1.0 when read_bounds limits what the pass samples
     filter_params: vec4<f32>,
+    // read_bounds = (left, top, right, bottom) in normalized screen coords
+    read_bounds: vec4<f32>,
 }
 
 @group(0) @binding(1)
@@ -154,6 +156,21 @@ fn css_saturate(premul: vec4<f32>, amount: f32, is_linear: f32) -> vec4<f32> {
     rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
     rgb = blur_srgb_to_linear(rgb);
     return vec4<f32>(rgb * a, a);
+}
+
+// What is behind at `uv`. Past read_bounds that is its mirror image, texel by texel, so
+// nothing beside it is ever part of a sample.
+fn backdrop(uv: vec2<f32>) -> vec4<f32> {
+    if (u_uniforms.filter_params.w < 0.5) {
+        return textureSampleLevel(u_texture, u_sampler, uv, 0.0);
+    }
+    let size = vec2<f32>(textureDimensions(u_texture));
+    // On a halved backdrop an edge can fall inside a texel, which then stays out.
+    let low = ceil(u_uniforms.read_bounds.xy * size - 0.01);
+    let high = max(floor(u_uniforms.read_bounds.zw * size + 0.01), low + 1.0);
+    var at = low + abs(uv * size - low);
+    at = high - abs(high - at);
+    return textureSampleLevel(u_texture, u_sampler, clamp(at, low + 0.5, high - 0.5) / size, 0.0);
 }
 
 // Compute Gaussian weight for a given offset and sigma
@@ -293,7 +310,7 @@ fn fs_main(
     var total_weight: f32 = 0.0;
 
     // Center sample
-    color += textureSample(u_texture, u_sampler, uv);
+    color += backdrop(uv);
     total_weight += 1.0;
 
     // Bilinear-optimized box blur: pair adjacent texels via hardware
@@ -306,8 +323,8 @@ fn fs_main(
         if (i + 1 > half) { break; }
         let tap_offset = f32(i) + 0.5;
         let step = dir * pixel_size * tap_offset;
-        color += (textureSample(u_texture, u_sampler, uv + step)
-                + textureSample(u_texture, u_sampler, uv - step)) * 2.0;
+        color += (backdrop(uv + step)
+                + backdrop(uv - step)) * 2.0;
         total_weight += 4.0;
         i += 2;
     }
@@ -315,8 +332,8 @@ fn fs_main(
     // Unpaired edge sample when per-side count is odd
     if (i <= half) {
         let step = dir * pixel_size * f32(i);
-        color += textureSample(u_texture, u_sampler, uv + step)
-               + textureSample(u_texture, u_sampler, uv - step);
+        color += backdrop(uv + step)
+               + backdrop(uv - step);
         total_weight += 2.0;
     }
 
