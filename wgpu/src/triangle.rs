@@ -5,6 +5,7 @@ use crate::Buffer;
 use crate::core::{Point, Rectangle, Size, Transformation, Vector};
 use crate::graphics::Antialiasing;
 use crate::graphics::mesh::{self, Mesh};
+use crate::places::Places;
 
 use rustc_hash::FxHashMap;
 use std::collections::hash_map;
@@ -37,7 +38,9 @@ struct Upload {
 
 #[derive(Debug, Default)]
 pub struct Storage {
-    uploads: FxHashMap<mesh::Id, Upload>,
+    /// By the drawing and which of its places it is for: each needs vertices of its own.
+    uploads: FxHashMap<(mesh::Id, usize), Upload>,
+    places: Places<mesh::Id>,
 }
 
 impl Storage {
@@ -45,12 +48,13 @@ impl Storage {
         Self::default()
     }
 
-    fn get(&self, cache: &mesh::Cache) -> Option<&Upload> {
+    fn get(&self, cache: &mesh::Cache, at: Transformation) -> Option<&Upload> {
         if cache.is_empty() {
             return None;
         }
 
-        self.uploads.get(&cache.id())
+        let place = self.places.find(cache.id(), at)?;
+        self.uploads.get(&(cache.id(), place))
     }
 
     fn prepare(
@@ -61,9 +65,12 @@ impl Storage {
         solid: &solid::Pipeline,
         gradient: &gradient::Pipeline,
         cache: &mesh::Cache,
+        at: Transformation,
         new_transformation: Transformation,
     ) {
-        match self.uploads.entry(cache.id()) {
+        let place = self.places.add(cache.id(), at);
+
+        match self.uploads.entry((cache.id(), place)) {
             hash_map::Entry::Occupied(entry) => {
                 let upload = entry.into_mut();
 
@@ -102,7 +109,7 @@ impl Storage {
                 let _ = entry.insert(Upload {
                     layer,
                     transformation: new_transformation,
-                    version: 0,
+                    version: cache.version(),
                     batch: cache.downgrade(),
                 });
 
@@ -116,8 +123,10 @@ impl Storage {
     }
 
     pub fn trim(&mut self) {
-        self.uploads
-            .retain(|_id, upload| upload.batch.strong_count() > 0);
+        self.uploads.retain(|(id, place), upload| {
+            upload.batch.strong_count() > 0 && self.places.keeps(*id, *place)
+        });
+        self.places.clear();
     }
 }
 
@@ -223,6 +232,7 @@ impl State {
                         &pipeline.solid,
                         &pipeline.gradient,
                         cache,
+                        *transformation,
                         projection * *transformation,
                     );
                 }
@@ -447,7 +457,7 @@ impl State {
                 transformation,
                 cache,
             } => {
-                let upload = self.storage.get(cache)?;
+                let upload = self.storage.get(cache, *transformation)?;
 
                 Some((
                     &upload.layer,

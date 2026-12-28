@@ -5,6 +5,7 @@ use crate::graphics::text::cache::{self as text_cache, Cache as BufferCache};
 use crate::graphics::text::{
     Editor, Paragraph, Version, anchored, font_system, opened, placed, to_color,
 };
+use crate::places::Places;
 
 use rustc_hash::FxHashMap;
 use std::collections::hash_map;
@@ -118,7 +119,9 @@ struct Upload {
 #[derive(Default)]
 pub struct Storage {
     groups: FxHashMap<cache::Group, Group>,
-    uploads: FxHashMap<Id, Upload>,
+    /// By the texts and which of their places it is for: each needs vertices of its own.
+    uploads: FxHashMap<(Id, usize), Upload>,
+    places: Places<Id>,
 }
 
 struct Group {
@@ -129,15 +132,16 @@ struct Group {
 }
 
 impl Storage {
-    fn get(&self, cache: &Cache) -> Option<(&cryoglyph::TextAtlas, &Upload)> {
+    fn get(&self, cache: &Cache, at: Transformation) -> Option<(&cryoglyph::TextAtlas, &Upload)> {
         if cache.text.is_empty() {
             return None;
         }
 
+        let place = self.places.find(cache.id, at)?;
         self.groups
             .get(&cache.group)
             .map(|group| &group.atlas)
-            .zip(self.uploads.get(&cache.id))
+            .zip(self.uploads.get(&(cache.id, place)))
     }
 
     fn prepare(
@@ -149,9 +153,11 @@ impl Storage {
         format: wgpu::TextureFormat,
         state: &cryoglyph::Cache,
         cache: &Cache,
+        at: Transformation,
         new_transformation: Transformation,
         bounds: Rectangle,
     ) -> Result<(), cryoglyph::PrepareError> {
+        let place = self.places.add(cache.id, at);
         let group_count = self.groups.len();
         let mut result = Ok(());
 
@@ -172,7 +178,7 @@ impl Storage {
             }
         });
 
-        match self.uploads.entry(cache.id) {
+        match self.uploads.entry((cache.id, place)) {
             hash_map::Entry::Occupied(entry) => {
                 let upload = entry.into_mut();
 
@@ -239,7 +245,7 @@ impl Storage {
                     renderer,
                     buffer_cache,
                     transformation: new_transformation,
-                    version: 0,
+                    version: cache.version,
                     group_version: group.version,
                     text: Arc::downgrade(&cache.text),
                     _atlas: Arc::downgrade(&group.handle),
@@ -259,8 +265,10 @@ impl Storage {
     }
 
     pub fn trim(&mut self) {
-        self.uploads
-            .retain(|_id, upload| upload.text.strong_count() > 0);
+        self.uploads.retain(|(id, place), upload| {
+            upload.text.strong_count() > 0 && self.places.keeps(*id, *place)
+        });
+        self.places.clear();
 
         self.groups.retain(|id, group| {
             let active_uploads = Arc::weak_count(&group.handle);
@@ -280,7 +288,7 @@ impl Storage {
                 // We only need to worry about glyph fighting
                 // when the atlas may be shared by multiple
                 // uploads.
-                if !id.is_singleton() {
+                if !id.is_singleton() || active_uploads > 1 {
                     log::debug!(
                         "Invalidating text atlas: {id:?} \
                         (uploads: {active_uploads})"
@@ -452,6 +460,7 @@ impl State {
                         pipeline.format,
                         &pipeline.cache,
                         cache,
+                        *transformation,
                         layer_transformation * *transformation,
                         layer_bounds * layer_transformation,
                     );
@@ -472,7 +481,7 @@ impl State {
         let (transformation, texts) = item.texts();
         let transformation = Transformation::scale(scale_factor) * transformation;
         let uploaded = match item {
-            Item::Cached { cache, .. } => self.storage.uploads.get_mut(&cache.id),
+            Item::Cached { cache, .. } => self.storage.uploads.get_mut(&(cache.id, 0)),
             Item::Group { .. } => None,
         }
         .map(|upload| &mut upload.buffer_cache);
@@ -511,7 +520,7 @@ impl State {
         let (transformation, texts) = item.texts();
         let transformation = Transformation::scale(scale_factor) * transformation;
         let uploaded = match item {
-            Item::Cached { cache, .. } => self.storage.uploads.get_mut(&cache.id),
+            Item::Cached { cache, .. } => self.storage.uploads.get_mut(&(cache.id, 0)),
             Item::Group { .. } => None,
         }
         .map(|upload| &mut upload.buffer_cache);
@@ -565,8 +574,11 @@ impl State {
 
                     layer_count += 1;
                 }
-                Item::Cached { cache, .. } => {
-                    if let Some((atlas, upload)) = self.storage.get(cache) {
+                Item::Cached {
+                    cache,
+                    transformation,
+                } => {
+                    if let Some((atlas, upload)) = self.storage.get(cache, *transformation) {
                         upload
                             .renderer
                             .render(atlas, &viewport.0, render_pass)
