@@ -7,8 +7,8 @@
 //! A placed capture is in a [`Layer`](crate::Layer), so it is cut, ordered and compared with
 //! the last frame like everything else there.
 
-#[cfg(feature = "image")]
 use crate::commands::Commands;
+#[cfg(feature = "image")]
 use crate::core::image;
 use crate::core::{Rectangle, Size, Transformation, Vector};
 use crate::graphics::Viewport;
