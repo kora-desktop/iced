@@ -336,7 +336,12 @@ fn solid_vs_split(input: SolidVertexInput) -> SolidVertexOutput {
     out.border_color = premultiply(input.border_color);
     out.pos = pos;
     out.scale = size;
-    out.border_radius = border_radius;
+    // css:begin
+    // The corners `solid_vs_main` gives them.
+    let landed = select(vec4(0.0), input.border_color, (input.snap & 2u) != 0u);
+    out.border_radius = corner_radii(border_radius, border_widths, landed, vec2(0.0));
+    // css:end
+    // css:off     out.border_radius = border_radius;
     out.border_widths = border_widths;
 
     return out;

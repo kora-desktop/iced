@@ -41,13 +41,27 @@ fn boxes(dice: &mut Dice) -> Vec<(Quad, Color)> {
         .collect()
 }
 
-fn draw(renderer: &mut Renderer, boxes: &[(Quad, Color)], scale: f32, whole: bool) -> Vec<u8> {
+fn draw(
+    renderer: &mut Renderer,
+    boxes: &[(Quad, Color)],
+    scale: f32,
+    whole: bool,
+    _css: bool,
+) -> Vec<u8> {
     renderer.reset(Rectangle::with_size(SCREEN));
     renderer.hint(scale);
     let far = Rectangle::with_size(SCREEN).expand(500.0);
     let fill = |renderer: &mut Renderer| {
+        #[cfg(feature = "css")]
+        if _css {
+            renderer.start_css();
+        }
         for (quad, color) in boxes {
             renderer.fill_quad(*quad, *color);
+        }
+        #[cfg(feature = "css")]
+        if _css {
+            renderer.end_css();
         }
     };
     // A layer with round corners draws every box whole. These are far outside the window.
@@ -81,12 +95,14 @@ fn boxes_look_the_same_whole_and_in_pieces() {
     for scene in 0..48 {
         // Once a shadow was drawn, its pipeline draws every whole box.
         if scene == 24 {
-            let _ = draw(&mut renderer, &[(shadow, Color::WHITE)], 1.0, true);
+            let _ = draw(&mut renderer, &[(shadow, Color::WHITE)], 1.0, true, false);
         }
         let boxes = boxes(&mut dice);
         for scale in [1.0, 1.25, 2.0] {
-            let whole = draw(&mut renderer, &boxes, scale, true);
-            let mixed = draw(&mut renderer, &boxes, scale, false);
+            // Every other scene as CSS boxes, whose bordered corners are on whole pixels.
+            let css = scene % 2 == 1;
+            let whole = draw(&mut renderer, &boxes, scale, true, css);
+            let mixed = draw(&mut renderer, &boxes, scale, false, css);
             let differ = whole
                 .chunks(4)
                 .zip(mixed.chunks(4))
