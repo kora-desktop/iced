@@ -220,6 +220,8 @@ where
     pub offset: Option<(i32, i32)>,
     /// Modifiers held while the popup has keyboard focus, if it takes keyboard input.
     pub modifiers: ModifiersState,
+    /// Whether it has keyboard focus, if it takes keyboard input.
+    has_keyboard: bool,
 }
 
 impl<C> Popup<C>
@@ -239,6 +241,14 @@ where
     /// whose popup is closing.
     pub fn refit(&self, content: Size) -> Option<Size<u32>> {
         refit(self.fit_within.is_some(), self.logical_size, content)
+    }
+
+    /// Keeps the popup's keyboard focus and the modifiers held meanwhile.
+    pub fn track_keyboard(&mut self, event: &WindowEvent) {
+        self.modifiers = track_modifiers(self.modifiers, event);
+        if let WindowEvent::Focused(focused) = event {
+            self.has_keyboard = *focused;
+        }
     }
 
     /// Whether the popup can't be drawn before the compositor has shown its last frame.
@@ -332,7 +342,7 @@ fn refit(fitted: bool, current: Size<u32>, content: Size) -> Option<Size<u32>> {
 }
 
 /// The modifiers a keyboard popup holds after `event`: losing focus drops them, as for a window.
-pub fn track_modifiers(held: ModifiersState, event: &WindowEvent) -> ModifiersState {
+fn track_modifiers(held: ModifiersState, event: &WindowEvent) -> ModifiersState {
     match event {
         WindowEvent::ModifiersChanged(modifiers) => modifiers.state(),
         WindowEvent::Focused(false) => ModifiersState::empty(),
@@ -361,6 +371,31 @@ impl KeyboardOptIns {
 
     fn forget(&mut self, iced_id: window::Id) {
         let _ = self.0.remove(&iced_id);
+    }
+}
+
+/// A popup that went while it had the keyboard.
+///
+/// What is typed before the compositor gives the keyboard to another surface still comes for the
+/// popup, which hears nothing anymore, and is meant for the window under it.
+#[derive(Debug, Clone, Copy)]
+struct Gone {
+    id: PopupId,
+    root_window: window::Id,
+    parent_popup: Option<PopupId>,
+    modifiers: ModifiersState,
+}
+
+impl Gone {
+    /// The popup `id` that went, if it is `last`, with the modifiers held after `event`. Its leave
+    /// ends it.
+    fn hear(last: &mut Option<Self>, id: PopupId, event: &WindowEvent) -> Option<Self> {
+        let gone = last.as_mut().filter(|gone| gone.id == id)?;
+        gone.modifiers = track_modifiers(gone.modifiers, event);
+        if matches!(event, WindowEvent::Focused(false)) {
+            return last.take();
+        }
+        Some(*gone)
     }
 }
 
@@ -450,6 +485,7 @@ where
     /// What each requested popup fitted to its content is laid out within.
     fits: BTreeMap<window::Id, Size>,
     keyboard: KeyboardOptIns,
+    gone: Option<Gone>,
     _marker: std::marker::PhantomData<P>,
 }
 
@@ -466,6 +502,7 @@ where
             requested: BTreeSet::new(),
             fits: BTreeMap::new(),
             keyboard: KeyboardOptIns::default(),
+            gone: None,
             _marker: std::marker::PhantomData,
         }
     }
@@ -509,6 +546,20 @@ where
             .filter(|popup| keyboard.enabled(popup.iced_id))
     }
 
+    /// The window a key is typed into that comes for the popup `id` after it went, and the
+    /// modifiers held. None while the popup it hung from is open, which has the keyboard next, and
+    /// for the repeats of the key that closed it.
+    pub fn window_after(
+        &mut self,
+        id: PopupId,
+        event: &WindowEvent,
+    ) -> Option<(window::Id, ModifiersState)> {
+        let gone = Gone::hear(&mut self.gone, id, event)?;
+        let is_key = matches!(event, WindowEvent::KeyboardInput { event, .. } if !event.repeat);
+        let parent = gone.parent_popup.and_then(|id| self.entries.get(&id));
+        (is_key && parent.is_none()).then_some((gone.root_window, gone.modifiers))
+    }
+
     /// Insert a new popup (before it's configured).
     pub fn insert(
         &mut self,
@@ -546,6 +597,7 @@ where
                 left_out_at: None,
                 offset: None,
                 modifiers: ModifiersState::empty(),
+                has_keyboard: false,
             },
         );
     }
@@ -620,6 +672,14 @@ where
     /// Remove a popup.
     pub fn remove(&mut self, id: PopupId) -> Option<Popup<C>> {
         let removed = self.entries.remove(&id)?;
+        if removed.has_keyboard {
+            self.gone = Some(Gone {
+                id,
+                root_window: removed.root_window,
+                parent_popup: removed.parent_popup,
+                modifiers: removed.modifiers,
+            });
+        }
         self.keyboard.forget(removed.iced_id);
         runtime_popup::forget_keyboard_input(removed.iced_id);
         runtime_popup::forget_blur_style(removed.iced_id);
@@ -724,7 +784,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        KeyboardOptIns, ParentError, Pointer, PopupId, PopupParent, SurfaceErrors, refit,
+        Gone, KeyboardOptIns, ParentError, Pointer, PopupId, PopupParent, SurfaceErrors, refit,
         resolve_parent, retry, subtree_leaf_first, track_modifiers, wanted_frame,
     };
     use crate::core::time::{Duration, Instant};
@@ -880,6 +940,26 @@ mod tests {
         assert!(opt_ins.set(id, true, true));
         opt_ins.forget(id);
         assert!(!opt_ins.enabled(id), "a closed or failed popup forgets it");
+    }
+
+    #[test]
+    fn a_popup_that_went_with_the_keyboard_is_known_until_its_leave() {
+        let (id, root_window) = (PopupId(7), window::Id::unique());
+        let mut last = Some(Gone {
+            id,
+            root_window,
+            parent_popup: None,
+            modifiers: ModifiersState::empty(),
+        });
+        let shift = WindowEvent::ModifiersChanged(ModifiersState::SHIFT.into());
+        assert!(Gone::hear(&mut last, PopupId(8), &shift).is_none());
+        for event in [shift, WindowEvent::CloseRequested] {
+            let gone = Gone::hear(&mut last, id, &event).expect("it has the keyboard");
+            assert_eq!(gone.root_window, root_window);
+            assert_eq!(gone.modifiers, ModifiersState::SHIFT);
+        }
+        let _ = Gone::hear(&mut last, id, &WindowEvent::Focused(false));
+        assert!(Gone::hear(&mut last, id, &WindowEvent::CloseRequested).is_none());
     }
 
     #[test]
