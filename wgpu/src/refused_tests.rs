@@ -3,6 +3,7 @@
 //! These draw on a GPU, so they are ignored by default; run them with
 //! `cargo test -p iced_wgpu -- --ignored refused_tests` on a machine with one.
 use crate::Renderer;
+use crate::commands::Commands;
 use crate::core::renderer::{Headless, Quad};
 use crate::core::{
     Color, Font, Pixels, Point, Rectangle, Renderer as _, Shadow, Size, Transformation, Vector,
@@ -354,7 +355,7 @@ fn a_screenshot_reads_as_it_is_when_its_color_pipeline_is_refused() {
         view_formats: &[],
         texture_binding_view_dimension: None,
     });
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    let mut encoder = Commands::new(device);
 
     refuse::set(Some("screenshot color pipeline"));
     let (texture, swapped) = crate::color::convert(
@@ -364,7 +365,7 @@ fn a_screenshot_reads_as_it_is_when_its_color_pipeline_is_refused() {
         wgpu::TextureFormat::Rgba8UnormSrgb,
     );
     refuse::set(None);
-    let _ = renderer.engine.queue.submit([encoder.finish()]);
+    let _ = encoder.finish().submit(&renderer.engine.queue);
     let _ = device.poll(wgpu::PollType::wait_indefinitely());
 
     assert_eq!(renderer.engine.health().error_count(), 0);

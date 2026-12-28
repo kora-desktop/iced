@@ -380,13 +380,13 @@ impl Window {
         let texture = self.chain[self.next % self.chain.len()].clone();
         self.next += 1;
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let commands = r.encode(Some(background), &view, &texture, v);
+        let recorded = r.encode(Some(background), &view, &texture, v);
         if dropped {
-            drop(commands);
+            drop(recorded);
             r.release_memory();
             return None;
         }
-        let _ = r.engine.queue.submit([commands]);
+        let _ = recorded.submit(&r.engine.queue);
         Some(read(r, &texture))
     }
 }

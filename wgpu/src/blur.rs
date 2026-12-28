@@ -6,6 +6,7 @@
 //! The implementation uses a two-pass Gaussian blur (horizontal + vertical)
 //! for efficient O(n) blur instead of O(n²).
 
+use crate::commands::Commands;
 use crate::core::{Rectangle, Size};
 use crate::graphics::Viewport;
 use wgpu::util::DeviceExt;
@@ -541,10 +542,7 @@ pub fn reads(blur: &BackdropBlur, levels: usize, viewport: &Viewport) -> Option<
         .snap()
 }
 
-fn begin_pass<'a>(
-    encoder: &'a mut wgpu::CommandEncoder,
-    target: &wgpu::TextureView,
-) -> wgpu::RenderPass<'a> {
+fn begin_pass<'a>(encoder: &'a mut Commands, target: &wgpu::TextureView) -> wgpu::RenderPass<'a> {
     #[cfg(test)]
     crate::pass_tests::began();
     encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -799,7 +797,7 @@ impl Pipeline {
     /// Performs a single blur pass (horizontal or vertical).
     fn blur_pass(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
         constant_bind_group: &wgpu::BindGroup,
         dynamic_offset: u32,
         source_bind_group: &wgpu::BindGroup,
@@ -918,7 +916,7 @@ impl Pipeline {
     pub fn render(
         &self,
         device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
         source_texture: &wgpu::TextureView,
         scratch: Scratch<'_>,
         target: &wgpu::TextureView,
@@ -1071,7 +1069,7 @@ impl Pipeline {
     fn render_levels(
         &self,
         device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
         source_texture: &wgpu::TextureView,
         levels: &[&Level],
         target: &wgpu::TextureView,
@@ -1091,7 +1089,7 @@ impl Pipeline {
     pub fn blur_levels(
         &self,
         device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
         source: &wgpu::TextureView,
         levels: &[&Level],
         blurs: &[&BackdropBlur],
@@ -1209,7 +1207,7 @@ impl Pipeline {
     pub fn blit(
         &self,
         device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
         source_texture: &wgpu::TextureView,
         target: &wgpu::TextureView,
         viewport: &Viewport,
@@ -1223,7 +1221,7 @@ impl Pipeline {
     pub fn blit_full(
         &self,
         device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
         source_texture: &wgpu::TextureView,
         target: &wgpu::TextureView,
         physical_size: Size<u32>,
@@ -1267,7 +1265,7 @@ impl Pipeline {
     pub fn blit_region(
         &self,
         device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
         source_texture: &wgpu::TextureView,
         target: &wgpu::TextureView,
         bounds: &Rectangle,

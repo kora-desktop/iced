@@ -1,10 +1,12 @@
+use crate::commands::Commands;
+
 use wgpu::util::DeviceExt;
 
 /// Converts `source` to `format`. Returns the texture and whether its red and blue are
 /// swapped: when the driver refuses the pipeline that converts, the source is read as it is.
 pub fn convert(
     device: &wgpu::Device,
-    encoder: &mut wgpu::CommandEncoder,
+    encoder: &mut Commands,
     source: wgpu::Texture,
     format: wgpu::TextureFormat,
 ) -> (wgpu::Texture, bool) {

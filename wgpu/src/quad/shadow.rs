@@ -11,6 +11,7 @@
 //! Every frame draws with the mask, the first one too: a frame drawn again in part matches one
 //! drawn whole to the last bit.
 use crate::buffer::CALM;
+use crate::commands::Commands;
 use crate::quad::Quad;
 use crate::quad::solid::{Instances, Solid};
 
@@ -187,12 +188,7 @@ impl Shadows {
     }
 
     /// Draws the masks this frame is the first to need.
-    pub fn draw(
-        &mut self,
-        device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-        pipeline: &Pipeline,
-    ) {
+    pub fn draw(&mut self, device: &wgpu::Device, encoder: &mut Commands, pipeline: &Pipeline) {
         for (shape, mask) in self.masks.iter_mut().filter(|(_, mask)| !mask.drawn) {
             pipeline.draw_mask(device, encoder, shape, &mask.view);
             mask.drawn = true;
@@ -414,7 +410,7 @@ impl Pipeline {
     fn draw_mask(
         &self,
         device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
         shape: &Shape,
         view: &wgpu::TextureView,
     ) {
