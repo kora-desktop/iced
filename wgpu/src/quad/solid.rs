@@ -310,7 +310,7 @@ impl Pipeline {
     /// anti-aliased cells around it, so most pixels skip the rounded-box math.
     ///
     /// The middles of a run draw before its edges, so a run ends where an edge of one quad
-    /// would land on the middle of a later one.
+    /// would land on the middle of a later one. Runs of small quads draw whole, in one call.
     pub fn render_split<'a>(
         &'a self,
         render_pass: &mut wgpu::RenderPass<'a>,
@@ -320,27 +320,48 @@ impl Pipeline {
         offset: usize,
         scale: f32,
     ) {
-        render_pass.set_bind_group(0, constants, &[at]);
-        render_pass.set_vertex_buffer(0, shared.buffer.slice(..));
-
         let mut start = 0;
+        let mut whole = 0;
         while start < solids.len() {
-            let end = start + split_run(&solids[start..], scale);
-            let instances = (offset + start) as u32..(offset + end) as u32;
+            let (count, pays) = split_run(&solids[start..], scale);
+            let end = start + count;
 
-            let fill = if solids[start].is_opaque() {
-                &self.fill
-            } else {
-                &self.fill_blended
-            };
-            render_pass.set_pipeline(fill);
-            crate::profile::draw_call();
-            render_pass.draw(48..54, instances.clone());
-            render_pass.set_pipeline(&self.edges);
-            crate::profile::draw_call();
-            render_pass.draw(0..48, instances);
+            if pays {
+                self.render_whole(render_pass, (constants, at), shared, offset, whole..start);
+                whole = end;
+
+                let instances = (offset + start) as u32..(offset + end) as u32;
+                let fill = if solids[start].is_opaque() {
+                    &self.fill
+                } else {
+                    &self.fill_blended
+                };
+                render_pass.set_bind_group(0, constants, &[at]);
+                render_pass.set_vertex_buffer(0, shared.buffer.slice(..));
+                render_pass.set_pipeline(fill);
+                crate::profile::draw_call();
+                render_pass.draw(48..54, instances.clone());
+                render_pass.set_pipeline(&self.edges);
+                crate::profile::draw_call();
+                render_pass.draw(0..48, instances);
+            }
 
             start = end;
+        }
+        self.render_whole(render_pass, (constants, at), shared, offset, whole..start);
+    }
+
+    fn render_whole<'a>(
+        &'a self,
+        render_pass: &mut wgpu::RenderPass<'a>,
+        constants: (&'a wgpu::BindGroup, u32),
+        shared: &'a Instances,
+        offset: usize,
+        range: Range<usize>,
+    ) {
+        if !range.is_empty() {
+            let range = offset + range.start..offset + range.end;
+            self.render(render_pass, constants, shared, range, false);
         }
     }
 }
@@ -348,9 +369,14 @@ impl Pipeline {
 /// Most quads one run of [`Pipeline::render_split`] takes, which bounds its overlap checks.
 const SPLIT_RUN: usize = 64;
 
+/// How many pixels the middles of a run cover for each of its quads before drawing them flat
+/// saves more than the eight cells around each middle cost.
+const MIDDLE_PAYS: f32 = 128.0 * 128.0;
+
 /// How many of `solids`, from the first, draw their middles before their edges unchanged:
-/// all with the same opacity, and no edge cell on a later middle.
-fn split_run(solids: &[Solid], scale: f32) -> usize {
+/// all with the same opacity, and no edge cell on a later middle. And whether their middles
+/// are large enough to draw them so.
+fn split_run(solids: &[Solid], scale: f32) -> (usize, bool) {
     let opaque = solids[0].is_opaque();
     let cells: Vec<_> = solids
         .iter()
@@ -358,18 +384,22 @@ fn split_run(solids: &[Solid], scale: f32) -> usize {
         .map(|solid| solid.cells(scale))
         .collect();
 
-    for (next, (_, middle)) in cells.iter().enumerate().skip(1) {
-        let middle = grow(*middle, 1.0);
-        let hidden = solids[next].is_opaque() != opaque
+    let hidden = |next: usize| {
+        let middle = grow(cells[next].1, 1.0);
+        solids[next].is_opaque() != opaque
             || cells[..next].iter().any(|(outer, inner)| {
                 overlaps(middle, grow(*outer, 1.0)) && !contains(grow(*inner, -1.0), middle)
-            });
-        if hidden {
-            return next;
-        }
-    }
+            })
+    };
+    let count = (1..cells.len())
+        .find(|next| hidden(*next))
+        .unwrap_or(cells.len());
+    let middles: f32 = cells[..count]
+        .iter()
+        .map(|(_, [x0, y0, x1, y1])| (x1 - x0) * (y1 - y0))
+        .sum();
 
-    cells.len()
+    (count, middles >= MIDDLE_PAYS * count as f32)
 }
 
 /// `[x0, y0, x1, y1]` grown by `amount` on every side.
@@ -557,4 +587,34 @@ fn build_with(
             cache: crate::pipeline_cache::get(device).as_ref(),
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn boxes(count: usize, side: f32) -> Vec<Solid> {
+        let place = |index: usize| {
+            let mut solid = Solid::zeroed();
+            solid.color = color::pack(crate::core::Color::BLACK);
+            solid.quad.position = [index as f32 * (side + 4.0), 0.0];
+            solid.quad.size = [side; 2];
+            solid.quad.border_radius = [side.min(24.0) / 2.0; 4];
+            solid
+        };
+        (0..count).map(place).collect()
+    }
+
+    /// In pieces, a page of a thousand small boxes takes two to three times as long to draw.
+    #[test]
+    fn only_large_boxes_draw_in_pieces() {
+        for side in [12.0, 24.0, 64.0] {
+            assert_eq!(split_run(&boxes(9, side), 1.0), (9, false), "{side}");
+        }
+        assert_eq!(split_run(&boxes(9, 200.0), 1.0), (9, true));
+        assert_eq!(split_run(&boxes(9, 100.0), 2.0), (9, true), "at 2x");
+
+        let card = [boxes(1, 600.0), boxes(8, 24.0)].concat();
+        assert!(split_run(&card, 1.0).1, "small boxes after a large one");
+    }
 }
