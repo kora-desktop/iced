@@ -245,7 +245,7 @@ impl Storage {
                     renderer,
                     buffer_cache,
                     transformation: new_transformation,
-                    version: 0,
+                    version: cache.version,
                     group_version: group.version,
                     text: Arc::downgrade(&cache.text),
                     _atlas: Arc::downgrade(&group.handle),

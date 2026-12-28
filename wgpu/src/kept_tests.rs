@@ -2,7 +2,7 @@
 //! drawn as one made anew. They draw on a GPU, so they are ignored by default; run them with
 //! `cargo test -p iced_wgpu -- --ignored kept_tests` on a machine with one.
 use crate::cached_tests::{assert_same, frame, page, renderer};
-use crate::core::{Color, Pixels, Renderer as _, Transformation};
+use crate::core::{Color, Pixels, Rectangle, Renderer as _, Transformation};
 use crate::graphics::cache::{Cache, Cached as _};
 use crate::graphics::geometry::frame::Backend as _;
 use crate::graphics::geometry::{Path, Renderer as _, Text};
@@ -98,4 +98,29 @@ fn kept_shapes_are_drawn_twice() {
 #[ignore = "needs a GPU adapter"]
 fn kept_words_are_drawn_twice() {
     assert_kept_as_anew(words, doubled);
+}
+
+/// A page in the corner of a rounded window is captured where it is shown. Its words changed
+/// before they were first drawn.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn changed_words_are_captured_where_they_are_shown() {
+    let group = Cache::<()>::new().group();
+    let before = words().cache(group, None);
+    let changed = words().cache(group, Some(before));
+    let corner = page().position();
+    let window = Rectangle::with_size(crate::core::Size::new(400.0, 320.0));
+
+    let pixels = frame(&mut renderer(), 1.0, |renderer| {
+        renderer.with_layer_rounded(window, 12.0.into(), |renderer| {
+            let to = Transformation::translate(-corner.x, -corner.y);
+            renderer.with_transformation(to, |renderer| {
+                renderer.with_cached_draw(KEY, page(), |renderer| {
+                    renderer.draw_geometry(Geometry::load(&changed));
+                });
+            });
+        });
+    });
+
+    assert!(pixels.iter().any(|level| *level < 100), "no words");
 }

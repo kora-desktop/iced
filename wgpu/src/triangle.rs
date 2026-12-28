@@ -109,7 +109,7 @@ impl Storage {
                 let _ = entry.insert(Upload {
                     layer,
                     transformation: new_transformation,
-                    version: 0,
+                    version: cache.version(),
                     batch: cache.downgrade(),
                 });
 
