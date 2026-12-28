@@ -1,4 +1,5 @@
 //! The filters of a group (see [`crate::graphics::filter`]).
+use crate::commands::Commands;
 use crate::core::{Rectangle, Size};
 use crate::graphics::filter::Step;
 use crate::graphics::{self, color};
@@ -152,7 +153,7 @@ impl Pipeline {
 pub struct Filters<'a, 'b> {
     pub pool: &'a mut Pool,
     pub compositor: Compositor<'b>,
-    pub encoder: &'a mut wgpu::CommandEncoder,
+    pub encoder: &'a mut Commands,
     /// Where the blurred picture holds anything, when that is known. The rest is left empty.
     pub parts: Option<&'a [Part]>,
     /// Whether the edge pixels repeat past the source, rather than nothing.

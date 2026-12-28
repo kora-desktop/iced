@@ -5,6 +5,7 @@
 //! ([`Raster::wait`]), so a frame's queue writes can never be flushed by the previous frame's
 //! submit, a GL surface's single texture is never acquired twice, and input never waits
 //! behind more than one frame.
+use crate::commands::Recorded;
 use crate::health::Health;
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -12,7 +13,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 /// A window frame encoded on the program's thread.
 pub(crate) struct Frame {
     pub queue: wgpu::Queue,
-    pub commands: wgpu::CommandBuffer,
+    pub recorded: Recorded,
     pub texture: wgpu::SurfaceTexture,
     pub health: Arc<Health>,
     /// Called once the frame is queued for the display.
@@ -201,7 +202,7 @@ pub(crate) fn queue_then_tell(
 pub(crate) fn present(frame: Frame) -> Option<Failure> {
     let Frame {
         queue,
-        commands,
+        recorded,
         texture,
         health,
         queued,
@@ -211,7 +212,7 @@ pub(crate) fn present(frame: Frame) -> Option<Failure> {
     let start = crate::core::time::Instant::now();
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        let _ = crate::debug::trace::frame::with_section("submit", || queue.submit([commands]));
+        let _ = crate::debug::trace::frame::with_section("submit", || recorded.submit(&queue));
 
         // Dropping the frame unpresented keeps the last good one on screen.
         if health.out_of_memory_count() != out_of_memory {

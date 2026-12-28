@@ -39,6 +39,7 @@ pub mod geometry;
 mod blend;
 mod buffer;
 mod color;
+mod commands;
 #[cfg(feature = "css")]
 mod direct;
 #[cfg(not(feature = "css"))]
@@ -89,6 +90,8 @@ mod cached_tests;
 #[cfg(test)]
 mod capture_tests;
 #[cfg(test)]
+mod commands_tests;
+#[cfg(test)]
 mod damage_tests;
 #[cfg(test)]
 mod fade_tests;
@@ -134,6 +137,7 @@ mod text_clip_tests;
 mod warm_tests;
 
 use buffer::Buffer;
+use commands::{Commands, Recorded};
 
 use iced_debug as debug;
 pub use iced_graphics as graphics;
@@ -541,7 +545,7 @@ impl Renderer {
         target: &wgpu::TextureView,
         target_texture: Option<&wgpu::Texture>,
         viewport: &Viewport,
-    ) -> wgpu::CommandEncoder {
+    ) -> Commands {
         // Writes to the queue now would go out with the frame in flight.
         self.engine.raster.wait();
         self.group_pool.trim(self.glass.held());
@@ -551,12 +555,7 @@ impl Renderer {
             self.staging_belt.recall();
         }
 
-        let mut encoder =
-            self.engine
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("iced_wgpu encoder"),
-                });
+        let mut encoder = Commands::new(&self.engine.device);
         profile::begin(&self.engine.device, &self.engine.queue);
 
         let keep = self.keep.take();
@@ -743,7 +742,7 @@ impl Renderer {
         let encoder = self.draw(clear_color, frame, None, viewport);
 
         self.staging_belt.finish();
-        let submission = self.engine.queue.submit([encoder.finish()]);
+        let submission = encoder.finish().submit(&self.engine.queue);
         self.staging_belt.recall();
         submission
     }
@@ -759,10 +758,10 @@ impl Renderer {
         frame_texture: &wgpu::Texture,
         viewport: &Viewport,
     ) -> Option<wgpu::SubmissionIndex> {
-        let commands = self.encode(clear_color, frame, frame_texture, viewport);
+        let recorded = self.encode(clear_color, frame, frame_texture, viewport);
 
         let submission =
-            debug::trace::frame::with_section("submit", || self.engine.queue.submit([commands]));
+            debug::trace::frame::with_section("submit", || recorded.submit(&self.engine.queue));
         self.staging_belt.recall();
         self.recall_belt = false;
         submission
@@ -776,7 +775,7 @@ impl Renderer {
         frame: &wgpu::TextureView,
         frame_texture: &wgpu::Texture,
         viewport: &Viewport,
-    ) -> wgpu::CommandBuffer {
+    ) -> Recorded {
         // A window frame is drawn apart when it can be copied onto the window's.
         if !cfg!(target_arch = "wasm32")
             && frame_texture
@@ -855,7 +854,7 @@ impl Renderer {
         let encoder = self.draw(Some(background_color), &view, Some(&texture), viewport);
 
         self.staging_belt.finish();
-        let index = self.engine.queue.submit([encoder.finish()]);
+        let index = encoder.finish().submit(&self.engine.queue);
         self.staging_belt.recall();
 
         self.in_flight = index;
@@ -1012,7 +1011,7 @@ impl Renderer {
         );
 
         self.staging_belt.finish();
-        let index = self.engine.queue.submit([encoder.finish()]);
+        let index = encoder.finish().submit(&self.engine.queue);
         self.staging_belt.recall();
 
         let slice = output_buffer.slice(..);
@@ -1044,7 +1043,7 @@ impl Renderer {
 
     fn prepare(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
         viewport: &Viewport,
         keep: Option<damage::Target>,
         background: Option<Color>,
@@ -1599,7 +1598,7 @@ impl Renderer {
     /// tiled GPU every pass stores the whole frame and the next loads it again.
     fn lift(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
         viewport: &Viewport,
     ) -> (
         Vec<Lifted>,
@@ -1869,7 +1868,7 @@ impl Renderer {
     /// to the walk over the layers.
     fn sheets(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
         viewport: &Viewport,
         mut regions: Vec<graphics::opacity::Region>,
     ) -> (
@@ -2022,7 +2021,7 @@ impl Renderer {
 
     fn render(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
         frame: &wgpu::TextureView,
         clear_color: Option<Color>,
         viewport: &Viewport,
@@ -2613,7 +2612,7 @@ impl Renderer {
                     for (instance, clip_bounds) in need_render {
                         instance.primitive.render(
                             &primitive_storage,
-                            encoder,
+                            encoder.for_primitive(),
                             &current,
                             &clip_bounds,
                         );
@@ -2739,7 +2738,7 @@ impl Renderer {
 
     fn render_single_backdrop_blur(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
         target: &wgpu::TextureView,
         viewport: &Viewport,
         region: &blur::BlurRegion,
@@ -2784,7 +2783,7 @@ impl Renderer {
     /// already blurred backdrop and foreground of every earlier surface.
     fn render_stacked_backdrop_blurs(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
         target: &wgpu::TextureView,
         viewport: &Viewport,
         regions: &[blur::BlurRegion],
@@ -2945,7 +2944,7 @@ impl Renderer {
     /// then drawn to the swapchain.
     fn draw_with_offscreen_blur(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
         target: &wgpu::TextureView,
         clear_color: Option<Color>,
         viewport: &Viewport,
@@ -3021,7 +3020,7 @@ impl Renderer {
     #[cfg(not(target_arch = "wasm32"))]
     fn apply_backdrop_blurs(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
         target: &wgpu::TextureView,
         target_texture: Option<&wgpu::Texture>,
         viewport: &Viewport,
@@ -3238,7 +3237,7 @@ impl Renderer {
     /// Render layers that were skipped because they're post-blur content.
     fn render_post_blur_layers(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
         frame: &wgpu::TextureView,
         viewport: &Viewport,
         post_blur_content: &[blur::PostBlurContent],
@@ -3532,7 +3531,7 @@ impl Renderer {
                     for (instance, clip_bounds) in need_render {
                         instance.primitive.render(
                             &primitive_storage,
-                            encoder,
+                            encoder.for_primitive(),
                             &target,
                             &clip_bounds,
                         );
@@ -3612,7 +3611,7 @@ impl Renderer {
     #[cfg(target_arch = "wasm32")]
     fn apply_gradient_fades(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
         target: &wgpu::TextureView,
         viewport: &Viewport,
     ) {
@@ -3628,7 +3627,7 @@ impl Renderer {
     /// the result back to the main target.
     fn apply_gradient_fade_region(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
         target: &wgpu::TextureView,
         region: &gradient_fade::GradientFadeRegion,
         viewport: &Viewport,
@@ -3897,7 +3896,7 @@ impl Renderer {
     /// offscreen texture at 1x, then compositing as a scaled quad.
     fn apply_cached_scale_region(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
         target: &wgpu::TextureView,
         region: &cached_scale::CachedScaleRegion,
         viewport: &Viewport,
@@ -4206,7 +4205,7 @@ impl Renderer {
     /// Draws the layers of a capture, and the effects in them, into its texture.
     fn render_capture(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
         capture: &cached_draw::Capture,
         fades: &[gradient_fade::GradientFadeRegion],
         scales: &[cached_scale::CachedScaleRegion],
@@ -4413,9 +4412,12 @@ impl Renderer {
                 if !own_pass.is_empty() {
                     let _ = ManuallyDrop::into_inner(render_pass);
                     for (instance, clip) in own_pass {
-                        instance
-                            .primitive
-                            .render(&storage, encoder, &current, &clip);
+                        instance.primitive.render(
+                            &storage,
+                            encoder.for_primitive(),
+                            &current,
+                            &clip,
+                        );
                     }
                     render_pass = ManuallyDrop::new(groups.resume(encoder));
                 }

@@ -4,6 +4,7 @@
 //! and composited at its opacity, or through its stretch. A group with a
 //! [`Picture`] (see [`crate::graphics::group`]) is drawn in the corner of a
 //! texture no larger than the picture, and composited through its matrix.
+use crate::commands::Commands;
 use crate::core::renderer::{Blend, Tile};
 use crate::core::{Matrix, Rectangle, Size, Transformation};
 use crate::filter::Filters;
@@ -364,7 +365,7 @@ impl Pass {
         layer: usize,
         pool: &mut Pool,
         compositor: Compositor<'_>,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
     ) {
         if !self.looks_at(layer) {
             return;
@@ -573,7 +574,7 @@ impl Pass {
     }
 
     /// Begins a render pass on the target that keeps what is already there.
-    pub fn begin<'a>(&mut self, encoder: &'a mut wgpu::CommandEncoder) -> wgpu::RenderPass<'a> {
+    pub fn begin<'a>(&mut self, encoder: &'a mut Commands) -> wgpu::RenderPass<'a> {
         #[cfg(test)]
         crate::pass_tests::resumed();
         let fresh = self
@@ -592,13 +593,13 @@ impl Pass {
     }
 
     /// Goes on with the target after a pass on another one.
-    pub fn resume<'a>(&self, encoder: &'a mut wgpu::CommandEncoder) -> wgpu::RenderPass<'a> {
+    pub fn resume<'a>(&self, encoder: &'a mut Commands) -> wgpu::RenderPass<'a> {
         self.pass(encoder, wgpu::LoadOp::Load)
     }
 
     fn pass<'a>(
         &self,
-        encoder: &'a mut wgpu::CommandEncoder,
+        encoder: &'a mut Commands,
         load: wgpu::LoadOp<wgpu::Color>,
     ) -> wgpu::RenderPass<'a> {
         let mut pass = begin_pass(encoder, self.target(), load);
@@ -628,7 +629,7 @@ impl Pass {
         layer: usize,
         pool: &mut Pool,
         compositor: Compositor<'_>,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
     ) {
         while self.closes_at(layer) {
             let Some(Open {
@@ -721,7 +722,7 @@ impl Pass {
         source: &Target,
         pool: &mut Pool,
         compositor: Compositor<'_>,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
     ) {
         let scale_factor = compositor.viewport.scale_factor();
         let frame = Rectangle::<f32>::from(Rectangle::with_size(self.frame));
@@ -788,7 +789,7 @@ impl Pass {
         layer: usize,
         pool: &mut Pool,
         compositor: Compositor<'_>,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
     ) {
         self.open_groups(layer, pool, compositor);
         self.look(layer, pool, compositor, encoder);
@@ -832,25 +833,20 @@ impl Pass {
         layer: usize,
         pool: &mut Pool,
         compositor: Compositor<'_>,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
     ) {
         self.close(layer, pool, compositor, encoder);
         self.open(layer, pool, compositor, encoder);
     }
 
     /// Composites every group still open.
-    pub fn finish(
-        &mut self,
-        pool: &mut Pool,
-        compositor: Compositor<'_>,
-        encoder: &mut wgpu::CommandEncoder,
-    ) {
+    pub fn finish(&mut self, pool: &mut Pool, compositor: Compositor<'_>, encoder: &mut Commands) {
         self.close(usize::MAX, pool, compositor, encoder);
     }
 }
 
 pub(crate) fn begin_pass<'a>(
-    encoder: &'a mut wgpu::CommandEncoder,
+    encoder: &'a mut Commands,
     view: &wgpu::TextureView,
     load: wgpu::LoadOp<wgpu::Color>,
 ) -> wgpu::RenderPass<'a> {

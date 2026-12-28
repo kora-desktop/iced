@@ -10,6 +10,7 @@
 //! 4. During rendering, layers within gradient fade regions are rendered to an offscreen
 //!    texture, then composited back with gradient alpha
 
+use crate::commands::Commands;
 use crate::core::{Rectangle, Size};
 use crate::graphics::Viewport;
 use wgpu::util::DeviceExt;
@@ -218,7 +219,7 @@ impl Pipeline {
     pub fn render(
         &self,
         device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
         source_texture: &wgpu::TextureView,
         target: &wgpu::TextureView,
         fade: &GradientFade,

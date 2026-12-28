@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 const SIDE: u32 = 8;
 
-fn noop_engine() -> Engine {
+pub fn noop_engine() -> Engine {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::NOOP,
         backend_options: wgpu::BackendOptions {

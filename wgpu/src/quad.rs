@@ -11,6 +11,7 @@ use shadow::{Shadow, Shadows, Shape};
 use solid::Solid;
 
 use crate::Buffer;
+use crate::commands::Commands;
 use crate::core::css;
 use crate::core::renderer;
 use crate::core::{Background, Color, Rectangle, Transformation};
@@ -439,7 +440,7 @@ impl State {
         &mut self,
         pipeline: &Pipeline,
         device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
         belt: &mut wgpu::util::StagingBelt,
     ) {
         let Some(shared) = &mut self.shared else {

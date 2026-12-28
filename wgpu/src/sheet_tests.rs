@@ -2,7 +2,7 @@
 //! own, cut as it is there, whatever else the frame draws. They draw on a GPU, so they are ignored
 //! by default; run them with `cargo test -p iced_wgpu -- --ignored sheet_tests` on a machine with
 //! one.
-mod random;
+pub mod random;
 
 use crate::Renderer;
 use crate::core::renderer::{Blend, Filter, Group, Quad};
@@ -34,7 +34,13 @@ fn fill(renderer: &mut Renderer, bounds: Rectangle, color: Color) {
 }
 
 /// `shape` filled in a group on `bounds` that blurs it.
-fn blurred(renderer: &mut Renderer, bounds: Rectangle, shape: Rectangle, sigma: f32, color: Color) {
+pub fn blurred(
+    renderer: &mut Renderer,
+    bounds: Rectangle,
+    shape: Rectangle,
+    sigma: f32,
+    color: Color,
+) {
     let group = Group {
         filters: vec![Filter::Blur(sigma)],
         ..Group::default()
@@ -42,7 +48,7 @@ fn blurred(renderer: &mut Renderer, bounds: Rectangle, shape: Rectangle, sigma: 
     renderer.with_group(bounds, &group, |renderer| fill(renderer, shape, color));
 }
 
-fn draw(renderer: &mut Renderer, scene: &dyn Fn(&mut Renderer), scale: f32) -> Vec<u8> {
+pub fn draw(renderer: &mut Renderer, scene: &dyn Fn(&mut Renderer), scale: f32) -> Vec<u8> {
     renderer.reset(frame());
     renderer.hint(scale);
     renderer.fill_quad(
