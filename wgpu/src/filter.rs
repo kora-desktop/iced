@@ -313,7 +313,11 @@ impl Filters<'_, '_> {
         mut uniforms: Uniforms,
     ) -> Target {
         let device = self.compositor.device;
-        let target = self.pool.acquire(self.compositor, size, false, true);
+        // A halved picture is enlarged again, which reads half a pixel past its edge. It finds nothing
+        // there only while its texture is larger than it.
+        let room = u32::from(halvings > 0);
+        let wanted = Size::new(size.width + room, size.height + room);
+        let target = self.pool.acquire(self.compositor, wanted, false, true);
         let Some(pipeline) = self.compositor.engine.filter_pipeline() else {
             return target;
         };

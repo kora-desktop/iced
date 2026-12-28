@@ -188,6 +188,33 @@ fn shapes_that_leave_their_group_blur_as_on_their_own() {
     }
 }
 
+/// A wide blur is made on a smaller copy and enlarged. What lies past the edge of that copy is not up
+/// to the texture an earlier frame left for it.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn a_wide_blur_looks_the_same_after_any_frame() {
+    let (mut first, mut later) = (renderer(), renderer());
+    let ground = |_: &mut Renderer| {};
+    for height in 80..92 {
+        let group = at(120.0, 90.0, 160.0, height as f32);
+        let scene = |renderer: &mut Renderer| {
+            blurred(renderer, group, group.expand(60.0), 7.0, Color::WHITE);
+        };
+        let larger = |renderer: &mut Renderer| {
+            let group = group.expand(30.0);
+            blurred(renderer, group, group, 7.0, Color::WHITE);
+        };
+        // Long enough for every other texture to go.
+        for _ in 0..4 {
+            let _ = draw(&mut first, &ground, 1.0);
+            let _ = draw(&mut later, &larger, 1.0);
+        }
+        let (a, b) = (draw(&mut first, &scene, 1.0), draw(&mut later, &scene, 1.0));
+        let (pixels, most, place) = apart(&a, &b, 1, WIDTH as u32);
+        assert_eq!(pixels, 0, "{height} high, by {most}, from {place:?}");
+    }
+}
+
 /// A group draws nothing outside of its bounds, also when it is drawn in place.
 #[test]
 #[ignore = "needs a GPU adapter"]
