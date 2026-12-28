@@ -365,7 +365,7 @@ const SPLIT_RUN: usize = 64;
 
 /// How many pixels the middles of a run cover for each of its quads before drawing them flat
 /// saves more than the eight cells around each middle cost.
-const MIDDLE_PAYS: f32 = 160.0 * 160.0;
+const MIDDLE_PAYS: f32 = 64.0 * 64.0;
 
 /// How many of `solids`, from the first, draw their middles before their edges unchanged:
 /// all with the same opacity, and no edge cell on a later middle. And whether their middles
@@ -602,13 +602,15 @@ mod tests {
     /// In pieces, a page of a thousand small boxes takes two to three times as long to draw.
     #[test]
     fn only_large_boxes_draw_in_pieces() {
-        for side in [12.0, 24.0, 64.0, 160.0] {
+        for side in [12.0, 24.0, 64.0] {
             assert_eq!(split_run(&boxes(9, side), 1.0), (9, false), "{side}");
         }
-        assert_eq!(split_run(&boxes(9, 200.0), 1.0), (9, true));
-        assert_eq!(split_run(&boxes(9, 120.0), 2.0), (9, true), "at 2x");
+        for side in [100.0, 160.0] {
+            assert_eq!(split_run(&boxes(9, side), 1.0), (9, true), "{side}");
+        }
+        assert_eq!(split_run(&boxes(9, 60.0), 2.0), (9, true), "at 2x");
 
-        let card = [boxes(1, 600.0), boxes(8, 24.0)].concat();
+        let card = [boxes(1, 300.0), boxes(8, 24.0)].concat();
         assert!(split_run(&card, 1.0).1, "small boxes after a large one");
     }
 }
