@@ -31,45 +31,88 @@ fn pass(commands: &mut Commands, target: &wgpu::TextureView) {
     });
 }
 
-#[test]
-fn a_part_ends_after_400_passes() {
+/// The command buffers of each part of a frame of `passes`, with a copy before each when `copies`.
+fn parts_of(passes: usize, copies: bool) -> Vec<usize> {
     let engine = crate::health_tests::noop_engine();
     let target = target(&engine.device);
+    let mut commands = Commands::new(&engine.device);
 
-    for (passes, expected) in [
-        (0, vec![0]),
-        (1, vec![1]),
-        (400, vec![400]),
-        (401, vec![400, 1]),
-        (1500, vec![400, 400, 400, 300]),
-    ] {
-        let mut commands = Commands::new(&engine.device);
-        for _ in 0..passes {
-            pass(&mut commands, &target);
+    let _ = parts::take();
+    for _ in 0..passes {
+        if copies {
+            commands.insert_debug_marker("a copy");
         }
-        let submitted = commands.finish().submit(&engine.queue);
-
-        assert!(submitted.is_some());
-        assert_eq!(parts::take(), expected, "{passes} passes");
+        pass(&mut commands, &target);
     }
+    let submitted = commands.finish().submit(&engine.queue);
+
+    assert!(submitted.is_some());
     assert_eq!(engine.health().error_count(), 0);
+    parts::take()
 }
 
-/// Its own passes are not seen, so it is taken for eight.
+#[test]
+fn a_part_ends_after_200_command_buffers() {
+    assert_eq!(parts_of(0, false), [0]);
+    assert_eq!(parts_of(1, false), [2]);
+    assert_eq!(parts_of(100, false), [200]);
+    assert_eq!(parts_of(101, false), [200, 2]);
+    assert_eq!(parts_of(1500, false), [200; 15]);
+}
+
+#[test]
+fn copies_between_two_passes_count_once() {
+    assert_eq!(parts_of(66, true), [198]);
+    // The copy before the 67th pass is recorded already when the part ends.
+    assert_eq!(parts_of(67, true), [199, 2]);
+
+    let engine = crate::health_tests::noop_engine();
+    let mut commands = Commands::new(&engine.device);
+    for _ in 0..500 {
+        commands.insert_debug_marker("a copy");
+    }
+    let _ = commands.finish();
+
+    assert_eq!(parts::take(), [1]);
+}
+
+/// Its own passes are not seen, so it is taken for eight with copies between.
 #[test]
 fn a_primitive_that_records_passes_takes_room_for_them() {
     let engine = crate::health_tests::noop_engine();
     let target = target(&engine.device);
     let mut commands = Commands::new(&engine.device);
 
-    for _ in 0..395 {
+    for _ in 0..90 {
         pass(&mut commands, &target);
     }
     let _ = commands.for_primitive();
     pass(&mut commands, &target);
     let _ = commands.finish().submit(&engine.queue);
 
-    assert_eq!(parts::take(), [395, 9]);
+    assert_eq!(parts::take(), [180, 26]);
+}
+
+/// Adreno's kernel driver writes at most eight submissions into its ring at once, the others wait
+/// in memory. Which eight, of which frames, windows and programs, is not ours to say.
+#[test]
+fn the_ring_has_room_for_any_eight_parts() {
+    const RING: usize = 8191;
+    /// Command buffers wgpu adds to a submission: two for what was written to the queue, and one
+    /// each to change what textures are used for before and after.
+    const OWN: usize = 4;
+
+    let mut waiting: Vec<_> = [(4035, false), (1500, true), (100, false), (66, true)]
+        .into_iter()
+        .flat_map(|(passes, copies)| parts_of(passes, copies))
+        .collect();
+    waiting.sort_unstable_by(|a, b| b.cmp(a));
+
+    let words: usize = waiting[..8]
+        .iter()
+        .map(|buffers| 124 + 4 * (buffers + OWN))
+        .sum();
+    assert!(words <= RING, "{words} words of {RING}");
 }
 
 #[cfg(all(feature = "css", feature = "geometry"))]
@@ -77,17 +120,20 @@ mod drawn {
     use super::parts;
     use crate::Renderer;
     use crate::core::{Color, Point, Rectangle, Renderer as _, Size, Vector};
-    use crate::sheet_tests::random::{self, renderer};
+    use crate::sheet_tests::random::{self, apart, renderer};
     use crate::sheet_tests::{blurred, draw};
 
-    /// The pixels of what `draw` draws in parts of `most` passes, and the passes of each.
+    /// The pixels of what `draw` draws in parts of `most` command buffers, and those of each part.
     fn in_parts(most: usize, draw: impl FnOnce() -> Vec<u8>) -> (Vec<u8>, Vec<usize>) {
         let _ = parts::take();
         parts::set_most(Some(most));
         let pixels = draw();
         parts::set_most(None);
+        let parts = parts::take();
 
-        (pixels, parts::take())
+        // One more where something is copied after the last pass.
+        assert!(parts.iter().all(|part| *part <= most + 1), "{parts:?}");
+        (pixels, parts)
     }
 
     /// Blurred shapes, some over one another, each on a texture of its own.
@@ -106,25 +152,26 @@ mod drawn {
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn a_frame_of_very_many_blurred_shapes_goes_out_in_parts() {
-        let (mut renderer, mut whole) = (renderer(), renderer());
+        let (mut renderer, mut other) = (renderer(), renderer());
         renderer.keep_blurs = true;
-        whole.keep_blurs = true;
+        other.keep_blurs = true;
 
         for count in [1, 130, 400, 1500] {
             let scene = |renderer: &mut Renderer| shapes(renderer, count);
-            let (expected, all) = in_parts(usize::MAX, || draw(&mut whole, &scene, 1.0));
-            let _ = parts::take();
-            let pixels = draw(&mut renderer, &scene, 1.0);
-            let parts = parts::take();
-            println!("{count} shapes: {all:?} passes, in parts {parts:?}");
+            // Never whole, which is what hangs the GPU: cut at other places.
+            let (expected, others) = in_parts(130, || draw(&mut other, &scene, 1.0));
+            let (pixels, parts) = in_parts(200, || draw(&mut renderer, &scene, 1.0));
+            let all: usize = parts.iter().sum();
+            println!("{count} shapes: {all} command buffers, in parts {parts:?}");
 
-            assert_eq!(all.len(), 1);
-            assert_eq!(all[0], parts.iter().sum::<usize>());
-            assert!(all[0] >= count * 2, "{count} shapes take {all:?} passes");
-            let (last, full) = parts.split_last().expect("a part");
-            assert!(full.iter().all(|passes| *passes == 400), "{parts:?}");
-            assert!((1..=400).contains(last), "{parts:?}");
-            assert!(pixels == expected, "{count} shapes differ in parts");
+            assert_eq!(others.iter().sum::<usize>(), all);
+            assert!(all >= count * 4, "{count} shapes take {all}");
+            assert_eq!(parts.len() > 1, all > 200, "{parts:?}");
+            assert!(
+                pixels == expected,
+                "{count} shapes differ (pixels, by up to, first): {:?}",
+                apart(&pixels, &expected, 0, 400),
+            );
         }
         assert_eq!(renderer.engine.health().error_count(), 0);
     }
@@ -138,20 +185,29 @@ mod drawn {
             .unwrap_or(4);
         let (mut shared, mut alone) = (renderer(), renderer());
         alone.keep_blurs = true;
+        let mut differ = 0;
 
         for seed in 0..seeds {
             let (scene, scale) = (random::scene(seed), random::scale(seed));
+            let width = (random::WIDTH * scale) as u32;
             for renderer in [&mut shared, &mut alone] {
-                let mut draw = |most| in_parts(most, || random::draw(renderer, &scene, scale));
-                let (expected, all) = draw(usize::MAX);
-                for most in [1, 7, 400] {
-                    let (pixels, parts) = draw(most);
-
-                    assert_eq!(parts.len(), all[0].div_ceil(most).max(1));
-                    assert!(pixels == expected, "seed {seed} in parts of {most}");
+                let mut draw = |most| in_parts(most, || random::draw(renderer, &scene, scale)).0;
+                let expected = draw(200);
+                for most in [2, 14, 130] {
+                    let pixels = draw(most);
+                    if pixels != expected {
+                        differ += 1;
+                        println!(
+                            "seed {seed} in parts of {most} (pixels, by up to, first): {:?}; in \
+                             the same parts as at first: {:?}",
+                            apart(&pixels, &expected, 0, width),
+                            apart(&draw(200), &expected, 0, width),
+                        );
+                    }
                 }
             }
         }
+        assert_eq!(differ, 0, "drawings differ in other parts");
         for renderer in [shared, alone] {
             assert_eq!(renderer.engine.health().error_count(), 0);
         }
