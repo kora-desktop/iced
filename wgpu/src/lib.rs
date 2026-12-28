@@ -84,6 +84,8 @@ mod image;
 #[cfg(test)]
 mod blur_tests;
 #[cfg(test)]
+mod box_tests;
+#[cfg(test)]
 mod cached_tests;
 #[cfg(test)]
 mod capture_tests;
