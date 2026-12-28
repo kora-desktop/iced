@@ -287,23 +287,27 @@ impl Pipeline {
         range: Range<usize>,
         effects: bool,
     ) {
-        // Once the full pipeline exists it draws every quad: a phone GPU scrolls later with
-        // two programs in a frame than with the full one alone.
-        let pipeline = if effects {
+        render_pass.set_pipeline(if effects {
             self.effects()
         } else {
-            self.full
-                .get()
-                .and_then(Option::as_ref)
-                .unwrap_or(&self.plain)
-        };
-        render_pass.set_pipeline(pipeline);
+            self.whole()
+        });
         render_pass.set_bind_group(0, constants, &[offset]);
         render_pass.set_vertex_buffer(0, instances.buffer.slice(..));
 
         crate::profile::draw_call();
 
         render_pass.draw(0..6, range.start as u32..range.end as u32);
+    }
+
+    /// The pipeline for quads with no shadow or dash, drawn in one piece.
+    fn whole(&self) -> &wgpu::RenderPipeline {
+        // Once the full pipeline exists it draws every quad: a phone GPU scrolls later with
+        // two programs in a frame than with the full one alone.
+        self.full
+            .get()
+            .and_then(Option::as_ref)
+            .unwrap_or(&self.plain)
     }
 
     /// Draws quads with no shadow or dash in an unclipped layer as a flat middle and the
@@ -320,6 +324,18 @@ impl Pipeline {
         offset: usize,
         scale: f32,
     ) {
+        render_pass.set_bind_group(0, constants, &[at]);
+        render_pass.set_vertex_buffer(0, shared.buffer.slice(..));
+
+        let mut draw = |pipeline, vertices, quads: Range<usize>| {
+            if !quads.is_empty() {
+                let quads = (offset + quads.start) as u32..(offset + quads.end) as u32;
+                render_pass.set_pipeline(pipeline);
+                crate::profile::draw_call();
+                render_pass.draw(vertices, quads);
+            }
+        };
+
         let mut start = 0;
         let mut whole = 0;
         while start < solids.len() {
@@ -327,42 +343,20 @@ impl Pipeline {
             let end = start + count;
 
             if pays {
-                self.render_whole(render_pass, (constants, at), shared, offset, whole..start);
-                whole = end;
-
-                let instances = (offset + start) as u32..(offset + end) as u32;
                 let fill = if solids[start].is_opaque() {
                     &self.fill
                 } else {
                     &self.fill_blended
                 };
-                render_pass.set_bind_group(0, constants, &[at]);
-                render_pass.set_vertex_buffer(0, shared.buffer.slice(..));
-                render_pass.set_pipeline(fill);
-                crate::profile::draw_call();
-                render_pass.draw(48..54, instances.clone());
-                render_pass.set_pipeline(&self.edges);
-                crate::profile::draw_call();
-                render_pass.draw(0..48, instances);
+                draw(self.whole(), 0..6, whole..start);
+                draw(fill, 48..54, start..end);
+                draw(&self.edges, 0..48, start..end);
+                whole = end;
             }
 
             start = end;
         }
-        self.render_whole(render_pass, (constants, at), shared, offset, whole..start);
-    }
-
-    fn render_whole<'a>(
-        &'a self,
-        render_pass: &mut wgpu::RenderPass<'a>,
-        constants: (&'a wgpu::BindGroup, u32),
-        shared: &'a Instances,
-        offset: usize,
-        range: Range<usize>,
-    ) {
-        if !range.is_empty() {
-            let range = offset + range.start..offset + range.end;
-            self.render(render_pass, constants, shared, range, false);
-        }
+        draw(self.whole(), 0..6, whole..start);
     }
 }
 
@@ -371,7 +365,7 @@ const SPLIT_RUN: usize = 64;
 
 /// How many pixels the middles of a run cover for each of its quads before drawing them flat
 /// saves more than the eight cells around each middle cost.
-const MIDDLE_PAYS: f32 = 128.0 * 128.0;
+const MIDDLE_PAYS: f32 = 160.0 * 160.0;
 
 /// How many of `solids`, from the first, draw their middles before their edges unchanged:
 /// all with the same opacity, and no edge cell on a later middle. And whether their middles
@@ -608,11 +602,11 @@ mod tests {
     /// In pieces, a page of a thousand small boxes takes two to three times as long to draw.
     #[test]
     fn only_large_boxes_draw_in_pieces() {
-        for side in [12.0, 24.0, 64.0] {
+        for side in [12.0, 24.0, 64.0, 160.0] {
             assert_eq!(split_run(&boxes(9, side), 1.0), (9, false), "{side}");
         }
         assert_eq!(split_run(&boxes(9, 200.0), 1.0), (9, true));
-        assert_eq!(split_run(&boxes(9, 100.0), 2.0), (9, true), "at 2x");
+        assert_eq!(split_run(&boxes(9, 120.0), 2.0), (9, true), "at 2x");
 
         let card = [boxes(1, 600.0), boxes(8, 24.0)].concat();
         assert!(split_run(&card, 1.0).1, "small boxes after a large one");
