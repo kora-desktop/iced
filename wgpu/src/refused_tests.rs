@@ -66,7 +66,7 @@ fn shadowed(renderer: &mut Renderer, clipped: bool) {
         ..Shadow::default()
     };
     if clipped {
-        renderer.with_layer_rounded(screen(), 0.0.into(), |renderer| {
+        renderer.with_layer_rounded(screen().expand(8.0), 4.0.into(), |renderer| {
             quad(renderer, CARD, Color::WHITE, shadow);
         });
     } else {

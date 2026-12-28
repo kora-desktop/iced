@@ -41,7 +41,7 @@ fn draw(renderer: &mut Renderer, quad: Quad, fade: Linear, scale: f32, general: 
         );
     }
     if general {
-        renderer.with_layer_rounded(screen, 0.0.into(), |renderer| {
+        renderer.with_layer_rounded(screen.expand(8.0), 4.0.into(), |renderer| {
             renderer.fill_quad(quad, fade);
         });
     } else {
