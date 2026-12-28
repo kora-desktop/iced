@@ -8,6 +8,7 @@
 //! the last frame like everything else there.
 
 #[cfg(feature = "image")]
+use crate::commands::Commands;
 use crate::core::image;
 use crate::core::{Rectangle, Size, Transformation, Vector};
 use crate::graphics::Viewport;
@@ -287,7 +288,7 @@ impl Pipeline {
     pub fn render_stretched(
         &self,
         device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
         source_texture: &wgpu::TextureView,
         target: &wgpu::TextureView,
         bounds: Rectangle,

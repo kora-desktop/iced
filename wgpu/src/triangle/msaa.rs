@@ -1,3 +1,4 @@
+use crate::commands::Commands;
 use crate::core::{Rectangle, Size, Transformation};
 use crate::graphics;
 
@@ -277,7 +278,7 @@ impl Pipeline {
 
     pub fn render_pass<'a>(
         &self,
-        encoder: &'a mut wgpu::CommandEncoder,
+        encoder: &'a mut Commands,
         page: Page,
         store: wgpu::StoreOp,
     ) -> wgpu::RenderPass<'a> {
@@ -516,7 +517,7 @@ impl State {
     pub fn render(
         &self,
         pipeline: &Pipeline,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
         target: &wgpu::TextureView,
         page: Page,
         extent: Rectangle<u32>,

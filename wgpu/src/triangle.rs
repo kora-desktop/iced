@@ -2,6 +2,7 @@
 mod msaa;
 
 use crate::Buffer;
+use crate::commands::Commands;
 use crate::core::{Point, Rectangle, Size, Transformation, Vector};
 use crate::graphics::Antialiasing;
 use crate::graphics::mesh::{self, Mesh};
@@ -359,7 +360,7 @@ impl State {
     pub fn render(
         &mut self,
         pipeline: &Pipeline,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
         target: &wgpu::TextureView,
         batch: &Batch,
         bounds: Rectangle,
@@ -452,7 +453,7 @@ impl State {
         &mut self,
         pipeline: &Pipeline,
         device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut Commands,
         batches: impl IntoIterator<Item = (&'b Batch, Rectangle)>,
         screen_transformation: Transformation,
         region: Option<Rectangle<u32>>,
@@ -923,7 +924,7 @@ fn union(a: &Rectangle<u32>, b: &Rectangle<u32>) -> Rectangle<u32> {
 }
 
 fn render<'a>(
-    encoder: &mut wgpu::CommandEncoder,
+    encoder: &mut Commands,
     target: &wgpu::TextureView,
     frame: Size<u32>,
     msaa: Option<(&msaa::State, &msaa::Pipeline, msaa::Page)>,
