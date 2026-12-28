@@ -63,6 +63,7 @@ mod group;
 mod in_place;
 mod metal;
 mod pipeline_cache;
+mod places;
 mod quad;
 mod raster;
 mod shader;
@@ -107,6 +108,8 @@ mod image_rotation_tests;
 mod image_turn_tests;
 #[cfg(all(test, feature = "css", feature = "image"))]
 mod in_place_tests;
+#[cfg(all(test, feature = "geometry"))]
+mod kept_tests;
 #[cfg(test)]
 mod mesh_tests;
 #[cfg(test)]
