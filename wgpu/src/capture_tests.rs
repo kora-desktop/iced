@@ -323,6 +323,64 @@ fn content_is_ordered_the_same_while_it_is_captured() {
     assert_eq!(pixel(&covered, 58, 38), [0, 0, 0, 255]);
 }
 
+/// A page that is captured is over what came before it and under what follows in every frame: in
+/// the one that captures it, also where the window or a rounded clip cuts it, in those that draw
+/// the capture, and in those that draw it live for its glass.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn a_captured_page_has_its_place_in_the_order_in_every_frame() {
+    let window = rectangle(0.0, 0.0, 400.0, 320.0);
+    let before = rectangle(80.0, 40.0, 10.0, 10.0);
+    let cover = rectangle(55.0, 35.0, 10.0, 10.0);
+
+    for (glass, rounded, x) in [
+        (false, false, 0.0),
+        (false, false, -30.0),
+        (false, true, 0.0),
+        (true, false, -30.0),
+    ] {
+        let mut cached = renderer();
+        for step in 0..4_u8 {
+            let x = x + f32::from(step);
+            let page_and_cover = |r: &mut Renderer| {
+                r.with_translation(Vector::new(x, 0.0), |r| {
+                    r.with_layer(before, |r| fill(r, before, Color::BLACK));
+                    if r.is_cached(KEY) {
+                        r.draw_cached(KEY, page(), 1.0);
+                    } else {
+                        r.with_cached_draw(KEY, page(), |r| {
+                            if glass {
+                                r.draw_backdrop_blur(
+                                    rectangle(70.0, 60.0, 20.0, 10.0),
+                                    4.0,
+                                    [0.0; 4],
+                                    1.0,
+                                    1.0,
+                                );
+                            }
+                            r.with_layer(page(), |r| {
+                                fill(r, page(), Color::from_rgb(1.0, 0.0, 0.0));
+                            });
+                        });
+                    }
+                    fill(r, cover, Color::BLACK);
+                });
+            };
+            let pixels = frame(&mut cached, 1.0, |r| {
+                if rounded {
+                    r.with_layer_rounded(window, 12.0.into(), page_and_cover);
+                } else {
+                    page_and_cover(r);
+                }
+            });
+            let what = format!("glass {glass}, rounded {rounded}, at {x}");
+            let at = |left: f32, y| pixel(&pixels, (left + x) as u32, y);
+            assert_eq!(at(85.0, 45), [255, 0, 0, 255], "before the page, {what}");
+            assert_eq!(at(60.0, 40), [0, 0, 0, 255], "after the page, {what}");
+        }
+    }
+}
+
 /// What is drawn after a capture or a fade is ordered as it is without them.
 #[test]
 #[ignore = "needs a GPU adapter"]
