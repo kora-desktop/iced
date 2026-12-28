@@ -20,6 +20,7 @@ const SHADERS: &[(&str, &[&str])] = &[
     ("FILTER", &["filter.wgsl"]),
     ("GLASS", &["glass.wgsl"]),
     ("GROUP", &["group.wgsl"]),
+    ("SHEET", &["sheet.wgsl"]),
     ("IMAGE", &["vertex.wgsl", "color.wgsl", "image.wgsl"]),
     (
         "QUAD_SOLID",

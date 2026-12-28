@@ -56,12 +56,20 @@ pub fn apply(
         .zip(pixels.chunks_exact(width))
     {
         for (out, pixel) in row.chunks_exact_mut(4).zip(pixels) {
-            let alpha = pixel[3].round();
+            let alpha = round(pixel[3]);
             for (out, value) in out.iter_mut().zip(pixel) {
-                *out = value.round().min(alpha) as u8;
+                *out = round(*value).min(alpha) as u8;
             }
         }
     }
+}
+
+/// `value.round()` for a colour's small values, without a call for each.
+pub fn round(value: f32) -> f32 {
+    let whole = value as i32 as f32;
+    let rest = value - whole;
+
+    whole + f32::from(rest >= 0.5) - f32::from(rest <= -0.5)
 }
 
 /// The pixels are premultiplied, with blue first.
@@ -173,26 +181,54 @@ fn blur(pixels: &mut [[f32; 4]], width: usize, sigma: f32) {
         return;
     }
     let height = pixels.len() / width;
+    let spread = (3.0 * sigma).ceil() as usize + 4;
     let mut line = Vec::new();
     let mut out = Vec::new();
 
-    let mut each = |pixels: &mut [[f32; 4]], start: usize, step: usize, length: usize| {
-        line.clear();
-        line.extend((0..length).map(|i| pixels[start + i * step]));
-        if line.iter().all(|pixel| pixel[3] == 0.0) {
+    let mut each = |pixels: &mut [[f32; 4]]| {
+        let drawn = |pixel: &[f32; 4]| pixel[3] != 0.0;
+        let Some((first, last)) = pixels
+            .iter()
+            .position(drawn)
+            .zip(pixels.iter().rposition(drawn))
+        else {
             return;
-        }
+        };
+        // Nothing spreads further, so the rest of the line stays clear.
+        let first = first.saturating_sub(spread);
+        let last = (last + spread).min(pixels.len() - 1);
+
+        line.clear();
+        line.extend_from_slice(&pixels[first..=last]);
         blur_line(&mut line, &mut out, sigma);
-        for (i, pixel) in line.iter().enumerate() {
-            pixels[start + i * step] = *pixel;
-        }
+        pixels[first..=last].copy_from_slice(&line);
     };
 
     for y in 0..height {
-        each(pixels, y * width, 1, width);
+        each(&mut pixels[y * width..][..width]);
     }
+    // Lines of memory, where one column after another would miss the cache at each pixel.
+    let mut turned = vec![[0.0; 4]; pixels.len()];
+    turn(pixels, &mut turned, width);
     for x in 0..width {
-        each(pixels, x, width, height);
+        each(&mut turned[x * height..][..height]);
+    }
+    turn(&turned, pixels, height);
+}
+
+/// Writes the columns of a picture `width` wide as the rows of `to`.
+fn turn(from: &[[f32; 4]], to: &mut [[f32; 4]], width: usize) {
+    const BLOCK: usize = 16;
+    let height = from.len() / width;
+
+    for top in (0..height).step_by(BLOCK) {
+        for left in (0..width).step_by(BLOCK) {
+            for y in top..(top + BLOCK).min(height) {
+                for x in left..(left + BLOCK).min(width) {
+                    to[x * height + y] = from[y * width + x];
+                }
+            }
+        }
     }
 }
 
@@ -202,16 +238,20 @@ fn blur_line(line: &mut Vec<[f32; 4]>, out: &mut Vec<[f32; 4]>, sigma: f32) {
         let reach = (3.0 * sigma).ceil() as i32;
         let weight = |i: i32| (-0.5 * (i as f32 / sigma).powi(2)).exp();
         let total: f32 = (-reach..=reach).map(weight).sum();
+        let weights: Vec<f32> = (-reach..=reach).map(|i| weight(i) / total).collect();
+        let reach = reach as usize;
 
         out.clear();
-        out.extend((0..line.len() as i32).map(|at| {
+        out.extend((0..line.len()).map(|at| {
             let mut sum = [0.0; 4];
-            for i in -reach..=reach {
-                if let Some(pixel) = usize::try_from(at + i).ok().and_then(|i| line.get(i)) {
-                    let weight = weight(i) / total;
-                    for (sum, value) in sum.iter_mut().zip(pixel) {
-                        *sum += value * weight;
-                    }
+            let first = at.saturating_sub(reach);
+            let last = (at + reach).min(line.len() - 1);
+            for (pixel, weight) in line[first..=last]
+                .iter()
+                .zip(&weights[first + reach - at..])
+            {
+                for (sum, value) in sum.iter_mut().zip(pixel) {
+                    *sum += value * weight;
                 }
             }
             sum
@@ -227,41 +267,60 @@ fn blur_line(line: &mut Vec<[f32; 4]>, out: &mut Vec<[f32; 4]>, sigma: f32) {
     let end = (2.0 * reach + 1.0) * (reach * (reach + 1.0) - 3.0 * variance)
         / (6.0 * (variance - (reach + 1.0) * (reach + 1.0)));
     let length = 2.0 * reach + 1.0 + 2.0 * end;
-    let reach = reach as i64;
+    let reach = reach as usize;
+    let (end, length) = (f64::from(end), f64::from(length));
 
+    let mut padded: Vec<[f64; 4]> = Vec::with_capacity(line.len() + 2 * reach + 2);
     for _ in 0..3 {
-        let pixel = |i: i64| {
-            usize::try_from(i)
-                .ok()
-                .and_then(|i| line.get(i))
-                .map_or([0.0; 4], |pixel| pixel.map(f64::from))
-        };
+        // Clear for as far as a box reaches past either end.
+        padded.clear();
+        padded.resize(reach + 1, [0.0; 4]);
+        padded.extend(line.iter().map(|pixel| pixel.map(f64::from)));
+        padded.resize(line.len() + 2 * reach + 2, [0.0; 4]);
+
         let mut sum = [0.0_f64; 4];
-        for i in 0..=reach {
-            for (sum, value) in sum.iter_mut().zip(pixel(i)) {
+        for pixel in &padded[reach + 1..=2 * reach + 1] {
+            for (sum, value) in sum.iter_mut().zip(pixel) {
                 *sum += value;
             }
         }
 
-        out.clear();
-        for at in 0..line.len() as i64 {
-            let (before, after) = (pixel(at - reach - 1), pixel(at + reach + 1));
-            let last = pixel(at - reach);
-            let mut color = [0.0; 4];
+        let before = &padded[..line.len()];
+        let last = &padded[1..];
+        let after = &padded[2 * reach + 2..];
+        for (((color, before), last), after) in line.iter_mut().zip(before).zip(last).zip(after) {
             for c in 0..4 {
-                let ends = (before[c] + after[c]) * f64::from(end);
-                color[c] = ((sum[c] + ends) / f64::from(length)) as f32;
+                let ends = (before[c] + after[c]) * end;
+                color[c] = ((sum[c] + ends) / length) as f32;
                 sum[c] += after[c] - last[c];
             }
-            out.push(color);
         }
-        std::mem::swap(line, out);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rounding_matches_the_library() {
+        for step in 0..=255 * 512 {
+            let value = step as f32 / 512.0;
+            for value in [value, value.next_up(), value.next_down(), -value / 64.0] {
+                assert!(round(value) == value.round(), "{value}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_turned_picture_turns_back() {
+        let picture: Vec<[f32; 4]> = (0..35 * 18).map(|i| [i as f32; 4]).collect();
+        let (mut turned, mut back) = (picture.clone(), picture.clone());
+        turn(&picture, &mut turned, 35);
+        assert_eq!(turned[18], picture[1]);
+        turn(&turned, &mut back, 18);
+        assert_eq!(back, picture);
+    }
 
     #[test]
     fn a_blur_spreads_as_far_as_its_sigma_says() {

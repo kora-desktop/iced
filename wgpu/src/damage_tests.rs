@@ -10,6 +10,8 @@ use crate::core::{
 };
 use crate::graphics::Viewport;
 
+#[cfg(feature = "geometry")]
+mod canvas;
 mod cases;
 #[cfg(feature = "css")]
 mod css_glass;

@@ -14,8 +14,14 @@ use crate::graphics::opacity::{Region, Walk};
 
 use wgpu::util::DeviceExt;
 
-/// How many frames' worth of pixels the textures may hold together.
+/// How many frames' worth of pixels the textures may hold together before groups take larger ones
+/// than they need, to share them. Past [`MOST_HELD_FRAMES`], a group is left out.
 const MAX_HELD_FRAMES: u64 = 8;
+
+/// How many the textures ever hold together. The groups open at once take no more than a few
+/// frames (see [`crate::graphics::group`]), so with what a frame holds until its end there is
+/// always one left for the next.
+const MOST_HELD_FRAMES: u64 = 24;
 
 /// How many frames a texture outlives its last use.
 const GRACE: u32 = 2;
@@ -100,8 +106,8 @@ impl Pool {
         self.free.iter().map(Target::area).sum()
     }
 
-    /// A texture that holds at least `size`, and not much more. One pixel of
-    /// it, if it is a `picture` there is no room for.
+    /// A texture that holds at least `size`, and not much more while there is
+    /// room. One pixel of it, if it is a `picture` there is no room for at all.
     pub fn acquire(
         &mut self,
         compositor: Compositor<'_>,
@@ -175,19 +181,48 @@ impl Pool {
             return Ok(index);
         }
 
-        let limit = MAX_HELD_FRAMES * area(frame).max(area(wanted));
-        let held = |pool: &Self| {
+        let whole = area(frame).max(area(wanted));
+        let limit = MAX_HELD_FRAMES * whole;
+        let most = MOST_HELD_FRAMES * whole;
+        let held = |pool: &Self, wanted: Size<u32>| {
             pool.in_use + pool.free.iter().map(Target::area).sum::<u64>() + area(wanted)
         };
         // The textures of earlier frames make room for this one's.
-        if held(self) > limit {
+        if held(self, wanted) > limit {
             self.free.retain(|target| target.unused == 0);
         }
-        Err(if picture && held(self) > limit {
-            Size::new(1, 1)
-        } else {
-            wanted
-        })
+        if !picture || held(self, wanted) <= limit {
+            return Err(wanted);
+        }
+        if exact {
+            return Err(if held(self, wanted) > most {
+                Size::new(1, 1)
+            } else {
+                wanted
+            });
+        }
+
+        // One this frame is done with, however large, or one that every later group fits on: only
+        // the groups inside one another take more than one of those.
+        let holds =
+            |target: &Target| target.size.width >= size.width && target.size.height >= size.height;
+        if let Some((index, _)) = self
+            .free
+            .iter()
+            .enumerate()
+            .filter(|(_, target)| holds(target))
+            .min_by_key(|(_, target)| target.area())
+        {
+            return Ok(index);
+        }
+        let shared = Size::new(
+            wanted.width.max(frame.width),
+            wanted.height.max(frame.height),
+        );
+        Err([shared, wanted]
+            .into_iter()
+            .find(|size| held(self, *size) <= most)
+            .unwrap_or(Size::new(1, 1)))
     }
 
     /// Gives back a texture nothing draws on anymore.
@@ -379,6 +414,7 @@ impl Pass {
                 pool,
                 compositor,
                 encoder,
+                parts: None,
                 repeats: true,
             }
             .run(target, size, &picture.filters, None);
@@ -552,6 +588,19 @@ impl Pass {
         } else {
             wgpu::LoadOp::Load
         };
+        self.pass(encoder, load)
+    }
+
+    /// Goes on with the target after a pass on another one.
+    pub fn resume<'a>(&self, encoder: &'a mut wgpu::CommandEncoder) -> wgpu::RenderPass<'a> {
+        self.pass(encoder, wgpu::LoadOp::Load)
+    }
+
+    fn pass<'a>(
+        &self,
+        encoder: &'a mut wgpu::CommandEncoder,
+        load: wgpu::LoadOp<wgpu::Color>,
+    ) -> wgpu::RenderPass<'a> {
         let mut pass = begin_pass(encoder, self.target(), load);
 
         // Every pipeline draws as if on the whole frame. A smaller texture is
@@ -626,6 +675,7 @@ impl Pass {
                         pool,
                         compositor,
                         encoder,
+                        parts: None,
                         repeats: false,
                     }
                     .run(
@@ -700,6 +750,7 @@ impl Pass {
                 pool,
                 compositor,
                 encoder,
+                parts: None,
                 repeats: false,
             }
             .copy(&view, size)

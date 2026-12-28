@@ -55,7 +55,8 @@ fn draw_in(renderer: &mut Renderer, quads: &[(Quad, Color)], scale: f32, blurred
         }
     };
     if blurred {
-        renderer.with_layer_rounded(screen, 0.0.into(), fill);
+        // Rounded where nothing shows: square corners are a plain clip with `css`.
+        renderer.with_layer_rounded(screen.expand(8.0), 4.0.into(), fill);
     } else {
         fill(renderer);
     }
