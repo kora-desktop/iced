@@ -469,6 +469,8 @@ impl State {
         let size = msaa.size();
         let mut plan = Vec::new();
         let mut covered = Vec::new();
+        // Some drivers let a sample of a shape past the scissor that cuts it, which must not land on
+        // its neighbour: a pixel stays free between them on every page.
         let mut taken: Vec<Rectangle<u32>> = Vec::new();
 
         for (batch, bounds) in batches {
@@ -489,7 +491,7 @@ impl State {
                 None => {
                     let _ = self.drawn.insert(key, None);
                 }
-                Some(extent) if !taken.iter().any(|other| overlaps(other, &extent)) => {
+                Some(extent) if !taken.iter().any(|other| touches(other, &extent)) => {
                     taken.push(extent);
                     let drawn = Drawn {
                         page: msaa::Page::Main,
@@ -506,8 +508,6 @@ impl State {
         if moves {
             covered.sort_by_key(|(.., extent)| std::cmp::Reverse(extent.height));
         }
-        // Some drivers let a sample of a shape past the scissor that cuts it, which must not land on
-        // its neighbour.
         let mut shelves = Shelves::new(frame, 1, MAX_EXTRA);
         let mut in_place: [Vec<Rectangle<u32>>; MAX_EXTRA] = Default::default();
         let mut plans = vec![plan];
@@ -518,7 +518,7 @@ impl State {
                 in_place
                     .iter_mut()
                     .enumerate()
-                    .find(|(_, taken)| !taken.iter().any(|other| overlaps(other, &extent)))
+                    .find(|(_, taken)| !taken.iter().any(|other| touches(other, &extent)))
                     .map(|(page, taken)| {
                         taken.push(extent);
                         (page, Point::new(extent.x, extent.y))
@@ -828,6 +828,11 @@ pub(crate) use msaa::made as pages_made;
 
 fn overlaps(a: &Rectangle<u32>, b: &Rectangle<u32>) -> bool {
     intersection(a, b).is_some()
+}
+
+/// Whether no pixel is free between them.
+fn touches(a: &Rectangle<u32>, b: &Rectangle<u32>) -> bool {
+    a.x <= b.x + b.width && b.x <= a.x + a.width && a.y <= b.y + b.height && b.y <= a.y + a.height
 }
 
 fn intersection(a: &Rectangle<u32>, b: &Rectangle<u32>) -> Option<Rectangle<u32>> {

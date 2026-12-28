@@ -361,6 +361,68 @@ fn a_shape_that_stays_keeps_its_place_after_one_that_moved() {
     assert_eq!(pixels[place..place + 3], [0, 0, 0]);
 }
 
+/// How far `scene` is from itself with each shape in a pass of its own.
+fn from_behind(scene: &dyn Fn(&mut Renderer)) -> (usize, u8, Option<(u32, u32)>) {
+    let mut behind = renderer();
+    behind.triangle.behind = true;
+    let (a, b) = (
+        draw(&mut renderer(), scene, 1.0),
+        draw(&mut behind, scene, 1.0),
+    );
+    apart(&a, &b, 1, WIDTH as u32)
+}
+
+/// A shape that its group cuts stands on the page where the group starts, beside whatever is there
+/// on the frame. Some drivers let a sample of it past the cut.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn a_shape_cut_by_its_group_leaves_nothing_beside_another() {
+    let card = at(220.0, 150.0, 60.3, 90.0);
+    let (pixels, most, first) = from_behind(&|renderer| {
+        let group = Group {
+            filters: vec![Filter::Saturate(1.0), Filter::Blur(1.0)],
+            ..Group::default()
+        };
+        renderer.with_group(card, &group, |renderer| {
+            renderer.with_layer(card, |renderer| {
+                fill(renderer, card.expand(25.0), Color::WHITE);
+            });
+        });
+        for step in 0..6_u8 {
+            let step = f32::from(step);
+            let dot = at(60.0 + step * 0.5, 10.0 + step * 12.0, 14.0, 8.0);
+            renderer.with_layer(dot, |renderer| {
+                fill(renderer, dot, Color::from_rgb8(200, 90, 20));
+            });
+        }
+    });
+
+    assert_eq!(pixels, 0, "by {most}, from {first:?}");
+}
+
+/// Shapes side by side, each cut by its layer, in a frame that moves none: the first ones have
+/// the main page, and those over the wide one the pages after it.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn shapes_that_touch_leave_nothing_in_one_another() {
+    let (pixels, most, first) = from_behind(&|renderer| {
+        renderer.with_layer(at(0.0, 100.0, WIDTH, 100.0), |renderer| {
+            fill(renderer, frame(), Color::from_rgb8(0, 80, 0));
+        });
+        for y in [10.0, 110.0] {
+            for index in 0..24_u8 {
+                let cell = at(f32::from(index) * 16.0, y, 16.0, 16.0);
+                renderer.with_layer(cell, |renderer| {
+                    let shape = cell.expand(f32::from(index) * 0.7);
+                    fill(renderer, shape, Color::from_rgba8(200, 10 * index, 20, 0.6));
+                });
+            }
+        }
+    });
+
+    assert_eq!(pixels, 0, "by {most}, from {first:?}");
+}
+
 #[test]
 #[ignore = "needs a GPU adapter"]
 fn shared_blurs_are_out_of_reach_of_one_another() {
