@@ -1743,7 +1743,7 @@ async fn run_instance<P>(
                 if let Some(popup) =
                     popup_manager.keyboard_popup_mut(popup::PopupId(winit_popup_id))
                 {
-                    popup.modifiers = popup::track_modifiers(popup.modifiers, &event);
+                    popup.track_keyboard(&event);
                     let (iced_id, root_window) = (popup.iced_id, popup.root_window);
 
                     #[cfg(feature = "a11y")]
@@ -1768,6 +1768,14 @@ async fn run_instance<P>(
                     if let Some(root) = window_manager.get_mut(root_window) {
                         root.request_frame("popup");
                     }
+                } else if let Some((window_id, modifiers)) =
+                    popup_manager.window_after(popup::PopupId(winit_popup_id), &event)
+                    && let Some(window) = window_manager.get_mut(window_id)
+                {
+                    let scale_factor = window.state.scale_factor();
+                    let event = conversion::window_event(event, scale_factor, modifiers);
+                    events.extend(event.map(|event| (window_id, event)));
+                    window.request_frame("popup");
                 }
             }
             Event::EventLoopAwakened(event) => {
