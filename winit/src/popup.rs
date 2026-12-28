@@ -3,18 +3,21 @@
 //! This module provides infrastructure for rendering content to popup surfaces
 //! that can extend outside their parent window bounds.
 
-use crate::core::Size;
-use crate::core::theme;
-use crate::core::window;
+use crate::core::time::{Duration, Instant};
+use crate::core::{Event, Point, Size, mouse, theme, touch, window};
+use crate::graphics::compositor::SurfaceError;
 use crate::graphics::{Compositor, Viewport};
 use crate::program::Program;
 use crate::runtime::platform_specific::wayland::popup as runtime_popup;
+use crate::runtime::user_interface;
+use crate::window::{SurfaceErrors, Window};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ptr::NonNull;
 
 use winit::event::WindowEvent;
 use winit::keyboard::ModifiersState;
+use winit::platform::wayland::PopupFrames;
 use winit::raw_window_handle;
 
 /// Unique ID for a popup surface within iced.
@@ -28,6 +31,79 @@ impl PopupId {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(1);
         Self(COUNTER.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// Where the mouse and the last finger are on a popup.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Pointer {
+    mouse: Option<Point>,
+    /// The finger stays here once it lifts, until the mouse is used.
+    finger: Option<Point>,
+}
+
+impl Pointer {
+    pub fn mouse(at: Point) -> Self {
+        Self {
+            mouse: Some(at),
+            finger: None,
+        }
+    }
+
+    pub fn update(&mut self, event: &Event) {
+        use mouse::Event::{ButtonPressed, ButtonReleased, CursorLeft, CursorMoved, WheelScrolled};
+        use touch::Event::{FingerLifted, FingerLost, FingerMoved, FingerPressed};
+
+        match event {
+            Event::Mouse(CursorMoved { position }) => *self = Self::mouse(*position),
+            Event::Mouse(CursorLeft) => self.mouse = None,
+            // A mouse at rest is used where it was.
+            Event::Mouse(ButtonPressed(_) | ButtonReleased(_) | WheelScrolled { .. })
+                if self.mouse.is_some() =>
+            {
+                self.finger = None;
+            }
+            Event::Touch(
+                FingerPressed { position, .. }
+                | FingerMoved { position, .. }
+                | FingerLifted { position, .. }
+                | FingerLost { position, .. },
+            ) => self.finger = Some(*position),
+            _ => {}
+        }
+    }
+
+    /// The cursor widgets see. A finger's levitates, as a window's does.
+    pub fn cursor(self) -> mouse::Cursor {
+        match (self.finger, self.mouse) {
+            (Some(at), _) => mouse::Cursor::Levitating(at),
+            (None, Some(at)) => mouse::Cursor::Available(at),
+            (None, None) => mouse::Cursor::Unavailable,
+        }
+    }
+
+    pub fn is_mouse_over(self) -> bool {
+        self.mouse.is_some()
+    }
+}
+
+/// Asks `window`, which draws a popup, for the frame the popup `wants`. One that is due stays due.
+pub fn request_redraw<P, C>(window: &mut Window<P, C>, wants: window::RedrawRequest)
+where
+    P: Program,
+    C: Compositor<Renderer = P::Renderer>,
+    P::Theme: theme::Base,
+{
+    let due = window.redraw_at;
+    window.request_redraw(wants, "popup");
+    window.redraw_at = due.into_iter().chain(window.redraw_at).min();
+}
+
+/// The frame a popup wants after it was `updated`.
+pub fn wanted_frame(updated: &user_interface::State) -> window::RedrawRequest {
+    match updated {
+        user_interface::State::Updated { redraw_request, .. } => *redraw_request,
+        user_interface::State::Outdated { .. } => window::RedrawRequest::Wait,
     }
 }
 
@@ -132,6 +208,13 @@ where
     pub configured: bool,
     /// Whether a frame has been presented, which maps the popup.
     pub presented: bool,
+    /// Tells whether the compositor has shown the last frame, once the popup is configured.
+    pub frame_answers: Option<PopupFrames>,
+    /// The frames that failed, and when the surface was last configured anew for one.
+    surface_errors: SurfaceErrors,
+    /// Since when it waits for its last frame to be shown, for the automation door.
+    #[cfg(all(feature = "automation", target_os = "linux"))]
+    pub left_out_at: Option<Instant>,
     /// Where the compositor put the popup's surface, from its parent's
     /// surface origin, in logical pixels; `None` until configured.
     pub offset: Option<(i32, i32)>,
@@ -158,6 +241,54 @@ where
         refit(self.fit_within.is_some(), self.logical_size, content)
     }
 
+    /// Whether the popup can't be drawn before the compositor has shown its last frame.
+    ///
+    /// Presenting waits for that, and nothing shows a popup that is covered or was dismissed. Its
+    /// next frame is drawn once `Event::PopupShown` comes, also one of a new size: OpenGL keeps
+    /// the surface for it.
+    pub fn must_wait(&mut self) -> bool {
+        let waits = (self.frame_answers.as_ref()).is_some_and(PopupFrames::must_wait);
+        #[cfg(all(feature = "automation", target_os = "linux"))]
+        {
+            self.left_out_at = waits.then(|| self.left_out_at.unwrap_or_else(Instant::now));
+        }
+        waits
+    }
+
+    /// Follows up on a frame that was `presented`, or on one that failed, and returns when to
+    /// draw that again. `is_announced` is whether the compositor was asked to tell once it shows
+    /// the frame.
+    pub fn follow_up(
+        &mut self,
+        presented: Result<(), SurfaceError>,
+        is_announced: bool,
+        compositor: &mut C,
+    ) -> window::RedrawRequest {
+        let Err(error) = presented else {
+            // Mapped now, so it can parent a popup.
+            self.presented = true;
+            self.surface_errors.reset_outdated();
+            return window::RedrawRequest::Wait;
+        };
+
+        // Where memory ran out after that, the frame is on its way all the same.
+        if is_announced
+            && error != SurfaceError::OutOfMemory
+            && let Some(frames) = &self.frame_answers
+        {
+            frames.present_failed();
+        }
+
+        let again = retry(&mut self.surface_errors, &error, Instant::now());
+        if again == window::RedrawRequest::NextFrame
+            && let Some(surface) = self.surface.as_mut()
+        {
+            log::warn!("Error {error:?} when presenting a popup. Configuring it again.");
+            compositor.configure_surface(surface, self.size.width, self.size.height);
+        }
+        again
+    }
+
     /// Resize the surface the popup renders to, to `logical` pixels.
     pub fn resize(&mut self, logical: Size<u32>, compositor: &mut C) {
         let scale = self.scale_factor;
@@ -175,6 +306,18 @@ where
             compositor.configure_surface(surface, physical_w, physical_h);
         }
     }
+}
+
+/// When to draw a popup again whose frame failed with `error`: the next one is worth a surface
+/// configured anew, a later one is not.
+fn retry(errors: &mut SurfaceErrors, error: &SurfaceError, now: Instant) -> window::RedrawRequest {
+    window::RedrawRequest::At(match error {
+        SurfaceError::OutOfMemory => now + Duration::from_millis(100),
+        // It held up everything for a second.
+        SurfaceError::Timeout => now + SurfaceErrors::PAUSE,
+        _ if errors.recover(error, now) => return window::RedrawRequest::NextFrame,
+        _ => now + SurfaceErrors::PAUSE,
+    })
 }
 
 /// The size a popup at `current` logical pixels takes for its view to draw
@@ -397,6 +540,10 @@ where
                 renderer: None,
                 configured: false,
                 presented: false,
+                frame_answers: None,
+                surface_errors: SurfaceErrors::default(),
+                #[cfg(all(feature = "automation", target_os = "linux"))]
+                left_out_at: None,
                 offset: None,
                 modifiers: ModifiersState::empty(),
             },
@@ -418,6 +565,7 @@ where
         height: u32,
         offset: (i32, i32),
         popup_surface: PopupSurface,
+        frame_answers: PopupFrames,
         compositor: &mut C,
     ) -> bool {
         if let Some(popup) = self.entries.get_mut(&id) {
@@ -428,6 +576,7 @@ where
             }
             popup.winit_popup_id = Some(winit_popup_id);
             popup.configured = true;
+            popup.frame_answers = Some(frame_answers);
             popup.logical_size = Size::new(width, height);
 
             // width/height from Wayland are in logical coordinates
@@ -575,10 +724,14 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        KeyboardOptIns, ParentError, PopupId, PopupParent, refit, resolve_parent,
-        subtree_leaf_first, track_modifiers,
+        KeyboardOptIns, ParentError, Pointer, PopupId, PopupParent, SurfaceErrors, refit,
+        resolve_parent, retry, subtree_leaf_first, track_modifiers, wanted_frame,
     };
-    use crate::core::{Size, window};
+    use crate::core::time::{Duration, Instant};
+    use crate::core::{Event, Point, Size, mouse, touch, window};
+    use crate::runtime::UserInterface;
+    use crate::runtime::user_interface::Cache;
+    use iced_widget::{Space, mouse_area};
     use winit::event::WindowEvent;
     use winit::keyboard::ModifiersState;
 
@@ -587,6 +740,87 @@ mod tests {
     // (36px) shorter.
     const OPENED: Size<u32> = Size::new(280, 356);
     const SHRUNK: Size = Size::new(280.0, 320.0);
+
+    #[test]
+    fn a_finger_held_on_a_popup_is_due_a_frame_at_the_long_press() {
+        let row = mouse_area(Space::new().width(100).height(40)).on_right_press(());
+        let mut ui: UserInterface<'_, (), crate::core::Theme, ()> =
+            UserInterface::build(row, Size::new(100.0, 40.0), Cache::default(), &mut ());
+        let press = Event::Touch(touch::Event::FingerPressed {
+            id: touch::Finger(0),
+            position: Point::new(10.0, 10.0),
+        });
+        let mut pointer = Pointer::default();
+        pointer.update(&press);
+        let mut messages = Vec::new();
+        let mut frame_after = |event| {
+            let (updated, _) = ui.update(&[event], pointer.cursor(), &mut (), &mut messages);
+            wanted_frame(&updated)
+        };
+
+        let pressed = Instant::now();
+        let redrawn = || Event::Window(window::Event::RedrawRequested(Instant::now()));
+        for event in [press, redrawn()] {
+            let window::RedrawRequest::At(at) = frame_after(event) else {
+                panic!("a finger that stays sends nothing more")
+            };
+            let long_press = at.saturating_duration_since(pressed);
+            assert!(long_press >= Duration::from_millis(500), "{long_press:?}");
+            std::thread::sleep(at.saturating_duration_since(Instant::now()) / 2);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(frame_after(redrawn()), window::RedrawRequest::Wait);
+        assert_eq!(messages, [()]);
+    }
+
+    #[test]
+    fn the_mouse_hovers_on_a_popup_and_a_finger_does_not() {
+        let (at_mouse, at_finger) = (Point::new(10.0, 20.0), Point::new(30.0, 40.0));
+        let moved = Event::Mouse(mouse::Event::CursorMoved { position: at_mouse });
+        let left = Event::Mouse(mouse::Event::CursorLeft);
+        let clicked = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let delta = mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 };
+        let turned = Event::Mouse(mouse::Event::WheelScrolled { delta });
+        let id = touch::Finger(0);
+        let tapped =
+            |event: fn(touch::Finger, Point) -> touch::Event| Event::Touch(event(id, at_finger));
+        let down = tapped(|id, position| touch::Event::FingerPressed { id, position });
+        let up = tapped(|id, position| touch::Event::FingerLifted { id, position });
+
+        let mut pointer = Pointer::default();
+        let mut after = |event| {
+            pointer.update(event);
+            pointer.cursor()
+        };
+        assert_eq!(after(&down), mouse::Cursor::Levitating(at_finger));
+        assert_eq!(after(&up), mouse::Cursor::Levitating(at_finger));
+        assert_eq!(after(&moved), mouse::Cursor::Available(at_mouse));
+        for used in [&clicked, &turned] {
+            assert_eq!(after(&up), mouse::Cursor::Levitating(at_finger));
+            let at_rest = mouse::Cursor::Available(at_mouse);
+            assert_eq!(after(used), at_rest, "{used:?}");
+        }
+        assert_eq!(after(&left), mouse::Cursor::Unavailable);
+    }
+
+    #[test]
+    fn when_a_popup_whose_frame_failed_is_tried_again() {
+        use crate::graphics::compositor::SurfaceError::{Lost, OutOfMemory, Outdated, Timeout};
+        use window::RedrawRequest::{At, NextFrame};
+
+        let now = Instant::now();
+        let soon = now + Duration::from_millis(100);
+        let mut errors = SurfaceErrors::default();
+        let later = now + SurfaceErrors::PAUSE;
+        assert_eq!(retry(&mut errors, &OutOfMemory, now), At(soon));
+        assert_eq!(retry(&mut errors, &Timeout, now), At(later));
+        assert_eq!(retry(&mut errors, &Outdated, now), NextFrame);
+        assert_eq!(retry(&mut errors, &Lost, now), NextFrame);
+        assert_eq!(
+            retry(&mut errors, &Lost, soon),
+            At(soon + SurfaceErrors::PAUSE)
+        );
+    }
 
     #[test]
     fn a_fitted_popup_shrinks_to_a_view_that_lost_a_row() {

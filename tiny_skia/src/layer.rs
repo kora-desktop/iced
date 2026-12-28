@@ -446,7 +446,8 @@ impl Layer {
             return vec![];
         }
 
-        vec![previous.drawn_area(), current.drawn_area()]
+        let areas = [previous.drawn_area(), current.drawn_area()];
+        areas.into_iter().flatten().collect()
     }
 
     fn pictures(&self) -> &[graphics::group::Picture] {
@@ -470,11 +471,14 @@ impl Layer {
         })
     }
 
-    /// Everywhere this layer can draw on the frame.
-    pub fn drawn_area(&self) -> Rectangle {
-        self.pictures()
-            .last()
-            .map_or(self.bounds, graphics::group::Picture::area)
+    /// Everywhere this layer draws on the frame, if it draws anything.
+    pub fn drawn_area(&self) -> Option<Rectangle> {
+        if let Some(picture) = self.pictures().last() {
+            return Some(picture.area());
+        }
+        let stretch = self.group_stretch.map(|stretch| stretch.bounds);
+        let areas = self.content_bounds().into_iter().chain(stretch);
+        areas.reduce(|a, b| a.union(&b))
     }
 
     fn content_damage(previous: &Self, current: &Self) -> Vec<Rectangle> {

@@ -420,7 +420,7 @@ where
             | Event::Touch(touch::Event::FingerPressed { .. }) => {
                 let mouse_over = cursor.is_over(layout.bounds());
 
-                if mouse_over {
+                if mouse_over && !shell.is_event_captured() {
                     turn.ask(!self.is_toggled);
                     shell.publish(on_toggle(!self.is_toggled));
                     shell.capture_event();

@@ -339,6 +339,16 @@ fn draw_layers(
                     .picture()
                     .and_then(|picture| direct.get(picture).copied().flatten())
                 {
+                    // A hidden picture has no warp, which would pass for one with a canvas below.
+                    if !shown {
+                        open.push(OpenGroup {
+                            region: *region,
+                            area: None,
+                            damage: below,
+                            warp: None,
+                        });
+                        continue;
+                    }
                     let picture = &pictures[region.picture().unwrap_or_default()];
                     let outer = open.last().and_then(|group| group.warp.as_ref());
                     let target = open.iter().rposition(|group| group.warp.is_none());
@@ -1292,6 +1302,14 @@ impl core::Renderer for Renderer {
         self.layers.pop_clip();
     }
 
+    fn hold_layer(&mut self) {
+        self.layers.hold_clip();
+    }
+
+    fn release_layer(&mut self) {
+        self.layers.release_clip();
+    }
+
     fn start_transformation(&mut self, transformation: Transformation) {
         self.layers.push_transformation(transformation);
     }
@@ -1694,6 +1712,10 @@ mod rounded_group_tests;
 #[cfg(test)]
 #[path = "headless_damage_tests.rs"]
 mod headless_damage_tests;
+
+#[cfg(test)]
+#[path = "held_tests.rs"]
+mod held_tests;
 
 #[cfg(test)]
 #[path = "easing_damage_tests.rs"]

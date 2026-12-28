@@ -37,6 +37,9 @@ pub struct BackdropBlur {
     pub alpha: f32,
     /// Whether the region's edges land on whole device pixels, as a snapped quad's do.
     pub snap: bool,
+    /// What the blur may read: at its edges the backdrop is mirrored, so that nothing beside
+    /// a clip the region stands in shows through its blur. `None` reads the whole window.
+    pub within: Option<Rectangle>,
 }
 
 /// A backdrop blur region with layer indices for tracking which layers to render.
@@ -61,6 +64,7 @@ impl BackdropBlur {
             saturation: 1.0,
             alpha: 1.0,
             snap: false,
+            within: None,
         }
     }
 
@@ -103,6 +107,7 @@ impl BackdropBlur {
             saturation: saturation.max(0.0),
             alpha: 1.0,
             snap: false,
+            within: None,
         }
     }
 
@@ -110,6 +115,13 @@ impl BackdropBlur {
     #[must_use]
     pub fn snapped(mut self, snap: bool) -> Self {
         self.snap = snap;
+        self
+    }
+
+    /// Limits what the blur reads — see [`Self::within`].
+    #[must_use]
+    pub fn within(mut self, within: Option<Rectangle>) -> Self {
+        self.within = within;
         self
     }
 
@@ -155,7 +167,7 @@ struct BlurUniforms {
     /// filter_params.x = CSS `saturate()` amount (1.0 = identity)
     /// filter_params.y = 1.0 when the render target format is `*Srgb`
     /// filter_params.z = fade direction, matching the gradient-fade renderer (0–5)
-    /// filter_params.w = reserved
+    /// filter_params.w = 1.0 when `read_bounds` limits what the pass samples
     ///
     /// A whole `vec4` rather than a bare `f32`: WGSL rounds a uniform struct up
     /// to a 16-byte multiple, so a lone trailing scalar would make the Rust size
@@ -163,6 +175,8 @@ struct BlurUniforms {
     /// the Rust size, so that mismatch is a wgpu validation panic on the first
     /// blurred frame rather than anything the compiler would catch.
     filter_params: [f32; 4],
+    /// What the pass may sample (left, top, right, bottom), normalized.
+    read_bounds: [f32; 4],
 }
 
 /// Everything about a blur region's placement that every pass shares.
@@ -178,6 +192,8 @@ struct PassGeometry {
     tex_height: f32,
     /// Sampling radius in physical pixels.
     total_radius: f32,
+    /// What the blur may sample (left, top, right, bottom), normalized, when not everything.
+    read_bounds: Option<[f32; 4]>,
 }
 
 impl PassGeometry {
@@ -230,6 +246,23 @@ impl PassGeometry {
             total_radius
         );
 
+        // Only pixels wholly inside: one on the edge is part of what is beside it.
+        let read_bounds = blur.within.and_then(|within| {
+            let within = within * scale_factor;
+            let left = within.x.max(0.0).ceil();
+            let top = within.y.max(0.0).ceil();
+            let right = (within.x + within.width).min(tex_width).floor();
+            let bottom = (within.y + within.height).min(tex_height).floor();
+            (left < right && top < bottom).then(|| {
+                [
+                    left / tex_width,
+                    top / tex_height,
+                    right / tex_width,
+                    bottom / tex_height,
+                ]
+            })
+        });
+
         // Scale border radius by scale factor
         let scaled_border_radius = clamp_border_radii(
             [
@@ -249,7 +282,14 @@ impl PassGeometry {
             tex_width,
             tex_height,
             total_radius,
+            read_bounds,
         }
+    }
+
+    /// The last value of [`BlurUniforms::filter_params`], and what goes with it.
+    fn reads(&self) -> (f32, [f32; 4]) {
+        self.read_bounds
+            .map_or((0.0, [0.0, 0.0, 1.0, 1.0]), |bounds| (1.0, bounds))
     }
 }
 
@@ -294,11 +334,13 @@ fn build_uniforms(
         tex_width,
         tex_height,
         total_radius,
+        read_bounds: _,
     } = *geo;
+    let (limited, read_bounds) = geo.reads();
 
     // Saturation rides on the final pass alone, so identity is what every other
     // block carries.
-    let identity = [1.0, srgb, f32::from(fade_direction), 0.0];
+    let identity = [1.0, srgb, f32::from(fade_direction), limited];
 
     let mut all = Vec::with_capacity(8);
 
@@ -310,6 +352,7 @@ fn build_uniforms(
         border_radius,
         fade_params: [1.0, 0.0, 1.0, 0.0],
         filter_params: identity,
+        read_bounds,
     });
 
     // Pass 1: Restore.
@@ -323,7 +366,9 @@ fn build_uniforms(
             // saturation: saturating it would put saturated-but-unblurred
             // pixels in the fade region and seam against the scene outside.
             fade_params: [fade_start, 1.0, alpha, fade_end], // invert_fade
-            filter_params: identity,
+            // It puts back what is there, wherever that is.
+            filter_params: [1.0, srgb, f32::from(fade_direction), 0.0],
+            read_bounds,
         });
     }
 
@@ -336,6 +381,7 @@ fn build_uniforms(
             border_radius: [0.0; 4],
             fade_params: [1.0, 0.0, 1.0, 0.0],
             filter_params: identity,
+            read_bounds,
         });
     }
 
@@ -348,7 +394,8 @@ fn build_uniforms(
         params: [total_radius, 1.0, tex_width, tex_height],
         border_radius,
         fade_params: [fade_start, 0.0, alpha, fade_end],
-        filter_params: [saturation, srgb, f32::from(fade_direction), 0.0],
+        filter_params: [saturation, srgb, f32::from(fade_direction), limited],
+        read_bounds,
     });
 
     all
@@ -435,7 +482,8 @@ fn build_level_uniforms(
         saturation,
         srgb,
     );
-    let identity = [1.0, srgb, f32::from(fade_direction), 0.0];
+    let (limited, read_bounds) = geo.reads();
+    let identity = [1.0, srgb, f32::from(fade_direction), limited];
     let copy = |size: Size<u32>, radius: f32, direction: f32| BlurUniforms {
         quad_bounds: geo.quad_bounds,
         clip_bounds: geo.quad_bounds,
@@ -443,6 +491,7 @@ fn build_level_uniforms(
         border_radius: [0.0; 4],
         fade_params: [1.0, 0.0, 1.0, 0.0],
         filter_params: identity,
+        read_bounds,
     };
 
     // Erase, and restore when there is one.
@@ -1195,6 +1244,7 @@ impl Pipeline {
             border_radius: [0.0; 4],
             fade_params: [1.0, 0.0, 1.0, 0.0],
             filter_params: [1.0, self.srgb_flag(), 0.0, 0.0],
+            read_bounds: [0.0, 0.0, 1.0, 1.0],
         };
 
         let (constant_bg, _) = self.create_packed_uniforms(device, &[uniforms]);
@@ -1254,6 +1304,7 @@ impl Pipeline {
             border_radius: [0.0; 4],
             fade_params: [1.0, 0.0, 1.0, 0.0],
             filter_params: [1.0, self.srgb_flag(), 0.0, 0.0],
+            read_bounds: [0.0, 0.0, 1.0, 1.0],
         };
 
         let (constant_bg, _) = self.create_packed_uniforms(device, &[uniforms]);
@@ -2024,6 +2075,7 @@ mod tests {
             tex_width: 1920.0,
             tex_height: 1080.0,
             total_radius: 40.0,
+            read_bounds: None,
         }
     }
 
@@ -2051,7 +2103,7 @@ mod tests {
         // `min_binding_size` is derived from the Rust size. A mismatch is not a
         // compile error — it is a wgpu validation panic on the first blurred
         // frame, which is why this is asserted rather than trusted.
-        assert_eq!(std::mem::size_of::<BlurUniforms>(), 96);
+        assert_eq!(std::mem::size_of::<BlurUniforms>(), 112);
         assert_eq!(std::mem::size_of::<BlurUniforms>() % 16, 0);
     }
 

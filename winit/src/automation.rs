@@ -3,9 +3,9 @@
 //! The door, its switch and its protocol live there; this module only answers
 //! the door's requests from the windows, popups and pending events of this loop.
 use crate::core::window;
-use crate::core::{Event, Point, Size, Vector, mouse, theme};
+use crate::core::{Event, Size, Vector, mouse, theme};
 use crate::graphics::{Compositor, Viewport};
-use crate::popup::PopupManager;
+use crate::popup::{Pointer, PopupManager};
 use crate::program::{self, Program};
 use crate::runtime::user_interface::{self, UserInterface};
 use crate::window::WindowManager;
@@ -29,7 +29,7 @@ pub fn serve<P, C>(
         UserInterface<'_, P::Message, P::Theme, P::Renderer>,
     >,
     popup_manager: &mut PopupManager<P, C>,
-    popup_cursor_position: &mut FxHashMap<window::Id, Point>,
+    popup_pointers: &mut FxHashMap<window::Id, Pointer>,
     ui_caches: &mut FxHashMap<window::Id, user_interface::Cache>,
     events: &mut Vec<(window::Id, Event)>,
     messages: &[P::Message],
@@ -47,7 +47,10 @@ pub fn serve<P, C>(
         && messages.is_empty()
         && window_manager.iter_mut().all(|(_, window)| {
             !iced_automation::frame_due(window.redraw_requested_at, window.redraw_at, now)
-        });
+        })
+        && popup_manager
+            .iter()
+            .all(|(_, popup)| !iced_automation::frame_due(popup.left_out_at, None, now));
 
     iced_automation::serve(|ask| match ask {
         Ask::Idle => Answer::Idle(idle),
@@ -158,7 +161,7 @@ pub fn serve<P, C>(
                     toplevel.state.clear_cursor();
                     true
                 } else {
-                    popup_cursor_position.remove(&left).is_some()
+                    popup_pointers.remove(&left).is_some()
                         || popup_manager.find_by_iced_id(left).is_some()
                 };
 
@@ -177,7 +180,7 @@ pub fn serve<P, C>(
                 true
             } else if popup_manager.find_by_iced_id(window).is_some() {
                 if let Some(cursor) = cursor {
-                    let _ = popup_cursor_position.insert(window, cursor);
+                    let _ = popup_pointers.insert(window, Pointer::mouse(cursor));
                 }
 
                 true

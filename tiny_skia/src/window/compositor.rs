@@ -186,7 +186,7 @@ pub fn present(
                 damage::diff(
                     &last_frame.layers,
                     renderer.layers(),
-                    |layer| vec![layer.drawn_area()],
+                    |layer| layer.drawn_area().into_iter().collect(),
                     Layer::damage,
                 )
             })
@@ -302,7 +302,7 @@ pub fn screenshot(
         Some(last) => damage::diff(
             &last.layers,
             renderer.layers(),
-            |layer| vec![layer.drawn_area()],
+            |layer| layer.drawn_area().into_iter().collect(),
             Layer::damage,
         ),
         None => vec![full],

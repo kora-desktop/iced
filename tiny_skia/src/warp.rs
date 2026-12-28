@@ -9,6 +9,9 @@ use crate::group::Outline;
 use crate::layer::Layer;
 use crate::panel;
 
+/// The largest box drawn upright into a picture of its own first, in its own lengths.
+const MOST_UPRIGHT: f32 = 3840.0 * 2160.0;
+
 /// Where the layers of a picture drawn directly land, and what clips them.
 pub struct Warp {
     /// From the picture's pixels to the canvas below.
@@ -977,13 +980,15 @@ fn stretched_corners(
 }
 
 /// Whether a browser draws a quad under a rotation, skew or perspective from
-/// pieces it rendered upright: a rounded border without a shadow.
+/// pieces it rendered upright: a rounded border without a shadow, on a box
+/// no larger than a 4K screen.
 fn upright_pieces(quad: &Quad) -> bool {
     let rounded = <[f32; 4]>::from(quad.border.radius)
         .iter()
         .any(|radius| *radius > 0.0);
     let bordered = quad.border.widths().iter().any(|width| *width > 0.0);
-    rounded && bordered && quad.shadow.color.a <= 0.0
+    let fits = quad.bounds.width * quad.bounds.height <= MOST_UPRIGHT;
+    rounded && bordered && fits && quad.shadow.color.a <= 0.0
 }
 
 /// A quad drawn upright through `transformation` into a picture of its own,
@@ -999,6 +1004,10 @@ fn drawn_upright(
     let (x, y) = (local.x - 1.0, local.y - 1.0);
     let width = (local.width + 2.0).ceil();
     let height = (local.height + 2.0).ceil();
+    // The most scale a screen has, on each axis.
+    if width * height > MOST_UPRIGHT * 16.0 {
+        return None;
+    }
     let mut picture = tiny_skia::Pixmap::new(width as u32, height as u32)?;
     let mut mask = tiny_skia::Mask::new(width as u32, height as u32)?;
     mask.fill_path(

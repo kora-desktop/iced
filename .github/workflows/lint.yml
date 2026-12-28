@@ -1,5 +1,8 @@
 name: Lint
 on: [push, pull_request]
+env:
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+
 jobs:
   all:
     runs-on: ubuntu-latest
@@ -10,6 +13,10 @@ jobs:
         components: clippy
         targets: wasm32-unknown-unknown
     - uses: actions/checkout@master
+    - uses: kora-desktop/ci-actions/git-auth@v1
+      with:
+        client-id: ${{ vars.CI_APP_CLIENT_ID }}
+        private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
     - name: Install dependencies
       run: |
         export DEBIAN_FRONTED=noninteractive

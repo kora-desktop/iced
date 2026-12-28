@@ -6,6 +6,7 @@
 //! outside the quad; an inset one fills the padding box outside that shape.
 use crate::core::renderer::Quad;
 use crate::core::{Rectangle, Shadow, Transformation};
+use crate::engine;
 
 /// A standard deviation below which a blur is too small to see, in physical
 /// pixels; such a shadow is drawn sharp, with the fill's anti-aliasing.
@@ -21,6 +22,10 @@ pub fn reach(shadow: &Shadow) -> f32 {
 
     1.5 * shadow.blur_radius.max(0.0) + shadow.spread_radius.max(0.0)
 }
+
+/// The most pixels a shadow behind a warp is shaded in, those of a 4K screen: a larger one is
+/// shaded coarser. What is that large before the warp is far smaller after it.
+const MOST_SHADED: f32 = 3840.0 * 2160.0;
 
 /// The area `quad`'s shadow covers, in its own coordinates.
 pub fn bounds(quad: &Quad) -> Rectangle {
@@ -38,6 +43,40 @@ pub fn bounds(quad: &Quad) -> Rectangle {
         width: quad.bounds.width + reach * 2.0,
         height: quad.bounds.height + reach * 2.0,
     }
+}
+
+/// The part of `quad`'s shadow that `warp`, which comes after `transformation`, brings into
+/// `clip_bounds`, and what brings it there.
+pub fn warped(
+    quad: &Quad,
+    radii: [f32; 4],
+    transformation: Transformation,
+    clip_bounds: Rectangle,
+    warp: tiny_skia::Transform,
+) -> Option<(tiny_skia::Pixmap, tiny_skia::Transform)> {
+    let seen = engine::warped_bounds(clip_bounds, warp.invert()?)?;
+    // The filter reads the pixels beside the one it is on.
+    let area = (bounds(quad) * transformation).intersection(&seen.expand(2.0))?;
+    let area = engine::whole_pixels(area);
+    let coarse = (area.width * area.height / MOST_SHADED).sqrt().max(1.0);
+    let transformation = Transformation::scale(1.0 / coarse)
+        * Transformation::translate(-area.x, -area.y)
+        * transformation;
+    let part = Rectangle::with_size(area.size() * (1.0 / coarse));
+    let (left, top, pixmap) = pixmap(
+        quad,
+        bounds(quad) * transformation,
+        radii,
+        transformation,
+        part,
+    )?;
+
+    let place = warp
+        .pre_translate(area.x, area.y)
+        .pre_scale(coarse, coarse)
+        .pre_translate(left as f32, top as f32);
+
+    Some((pixmap, place))
 }
 
 /// The part of `quad`'s shadow inside `clip_bounds`, and where it goes.
@@ -117,7 +156,7 @@ pub fn pixmap(
 
     // Only alpha varies across a shadow, and it lands on one of 256 values once
     // rounded, so each pixel is a lookup rather than a colour conversion.
-    let color = crate::engine::into_color(shadow.color);
+    let color = engine::into_color(shadow.color);
     let rgb = color.to_color_u8();
     let shades: [tiny_skia::PremultipliedColorU8; 256] = std::array::from_fn(|alpha| {
         tiny_skia::ColorU8::from_rgba(rgb.red(), rgb.green(), rgb.blue(), alpha as u8).premultiply()

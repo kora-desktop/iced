@@ -81,6 +81,7 @@ use crate::core::{
 use crate::overlay::menu::{self, Menu};
 
 use std::borrow::Borrow;
+use std::cell::Cell;
 use std::f32;
 
 /// The default gap between an icon and text in a [`PickList`] item.
@@ -728,11 +729,11 @@ where
                 if self.on_select.is_some() =>
             {
                 if state.is_open {
-                    // Event wasn't processed by overlay, so cursor was clicked either outside its
-                    // bounds or on the drop-down, either way we close the overlay.
+                    // The menu takes a press beside it, so this one is on what picks nothing,
+                    // such as its border.
                     self.close(state, shell);
                     shell.capture_event();
-                } else if cursor.is_over(layout.bounds()) {
+                } else if cursor.is_over(layout.bounds()) && !shell.is_event_captured() {
                     self.open(state, shell);
                     shell.capture_event();
                 }
@@ -1128,6 +1129,8 @@ where
 
         if state.is_open {
             let bounds = layout.bounds().expand(self.menu_around);
+            let is_open = Cell::from_mut(&mut state.is_open);
+            let on_close = self.on_close.as_ref();
 
             let mut menu = Menu::new(
                 &mut state.menu,
@@ -1135,7 +1138,7 @@ where
                 &mut state.hovered_option,
                 &self.to_string,
                 |option| {
-                    state.is_open = false;
+                    is_open.set(false);
 
                     (on_select)(option)
                 },
@@ -1150,7 +1153,12 @@ where
             .ellipsis(self.ellipsis)
             .shaping(self.shaping)
             .keyboard(true)
-            .headers(self.headers);
+            .headers(self.headers)
+            .on_press_beside(move || {
+                is_open.set(false);
+
+                on_close.cloned()
+            });
 
             if let Some(header_font) = self.header_font {
                 menu = menu.header_font(header_font);

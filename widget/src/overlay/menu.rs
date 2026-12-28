@@ -50,6 +50,7 @@ where
     keyboard: bool,
     headers: &'a [(usize, String)],
     header_font: Option<Renderer::Font>,
+    on_press_beside: Option<Box<dyn Fn() -> Option<Message> + 'a>>,
 }
 
 impl<'a, 'b, T, Message, Theme, Renderer> Menu<'a, 'b, T, Message, Theme, Renderer>
@@ -94,6 +95,7 @@ where
             keyboard: false,
             headers: &[],
             header_font: None,
+            on_press_beside: None,
         }
     }
 
@@ -193,6 +195,13 @@ where
         self
     }
 
+    /// Sets what a left or finger press beside the open [`Menu`] does, and the message it
+    /// produces. The [`Menu`] takes that press, so nothing below it acts on it.
+    pub fn on_press_beside(mut self, on_press_beside: impl Fn() -> Option<Message> + 'a) -> Self {
+        self.on_press_beside = Some(Box::new(on_press_beside));
+        self
+    }
+
     /// Turns the [`Menu`] into an overlay [`Element`] at the given target
     /// position.
     ///
@@ -287,6 +296,7 @@ where
     edge_margin: f32,
     target_height: f32,
     class: &'a <Theme as Catalog>::Class<'b>,
+    on_press_beside: Option<Box<dyn Fn() -> Option<Message> + 'a>>,
 }
 
 impl<'a, 'b, Message, Theme, Renderer> Overlay<'a, 'b, Message, Theme, Renderer>
@@ -329,6 +339,7 @@ where
             keyboard,
             headers,
             header_font,
+            on_press_beside,
         } = menu;
 
         let State {
@@ -385,6 +396,7 @@ where
             edge_margin,
             target_height,
             class,
+            on_press_beside,
         }
     }
 }
@@ -590,6 +602,19 @@ where
         renderer: &Renderer,
         shell: &mut Shell<'_, Message>,
     ) {
+        if let Some(on_press_beside) = &self.on_press_beside
+            && let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+            | Event::Touch(touch::Event::FingerPressed { .. }) = event
+            && !cursor.is_over(layout.bounds())
+        {
+            if let Some(message) = on_press_beside() {
+                shell.publish(message);
+            }
+            shell.capture_event();
+            shell.request_redraw();
+            return;
+        }
+
         let list_layout = layout.children().next().unwrap();
         let bounds = list_layout.bounds();
 
