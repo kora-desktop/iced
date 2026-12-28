@@ -339,6 +339,28 @@ fn shapes_without_room_ahead_keep_their_place() {
     }
 }
 
+/// A shape that finds room on its page right where it lands is not moved, also after one that was.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn a_shape_that_stays_keeps_its_place_after_one_that_moved() {
+    let shape = |renderer: &mut Renderer, bounds: Rectangle, color: Color| {
+        renderer.with_layer(frame(), |renderer| fill(renderer, bounds, color));
+    };
+    let scene = |renderer: &mut Renderer| {
+        shape(renderer, frame(), Color::from_rgb8(0, 80, 0));
+        shape(renderer, at(10.0, 20.0, 30.0, 40.0), Color::WHITE);
+        // The one before it takes 32 pixels of the page, and one stays free.
+        shape(renderer, at(34.0, 0.0, 20.0, 20.0), Color::BLACK);
+        // With a blur, a frame moves its shapes.
+        let dot = at(350.0, 250.0, 12.0, 12.0);
+        blurred(renderer, dot, dot, 1.0, Color::WHITE);
+    };
+    let pixels = draw(&mut renderer(), &scene, 1.0);
+    let place = (10 * WIDTH as usize + 44) * 4;
+
+    assert_eq!(pixels[place..place + 3], [0, 0, 0]);
+}
+
 #[test]
 #[ignore = "needs a GPU adapter"]
 fn shared_blurs_are_out_of_reach_of_one_another() {

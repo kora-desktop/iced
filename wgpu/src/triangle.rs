@@ -567,9 +567,11 @@ impl State {
             }
 
             let mut render_pass = msaa.render_pass(encoder, *page, wgpu::StoreOp::Discard);
+            let mut moved = (0, 0);
 
             for (start, batch, bounds, drawn) in plan {
-                if drawn.by != (0, 0) {
+                if drawn.by != moved {
+                    moved = drawn.by;
                     render_pass.set_viewport(
                         drawn.by.0 as f32,
                         drawn.by.1 as f32,
