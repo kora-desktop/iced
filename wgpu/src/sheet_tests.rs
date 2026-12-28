@@ -423,6 +423,28 @@ fn shapes_that_touch_leave_nothing_in_one_another() {
     assert_eq!(pixels, 0, "by {most}, from {first:?}");
 }
 
+/// Shapes that end where the next one starts leave nothing past their edge: one page holds them.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn shapes_that_touch_uncut_share_a_page() {
+    let mut renderer = renderer();
+    let _ = draw(
+        &mut renderer,
+        &|renderer| {
+            for index in 0..40_u8 {
+                let (column, row) = (f32::from(index % 8), f32::from(index / 8));
+                let cell = at(column * 50.0, row * 60.0, 50.0, 60.0);
+                renderer.with_layer(cell, |renderer| {
+                    fill(renderer, cell, Color::from_rgb8(200, 6 * index, 20));
+                });
+            }
+        },
+        1.0,
+    );
+
+    assert_eq!(renderer.triangle.passes, 1);
+}
+
 #[test]
 #[ignore = "needs a GPU adapter"]
 fn shared_blurs_are_out_of_reach_of_one_another() {

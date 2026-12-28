@@ -398,7 +398,7 @@ impl State {
                 let Some(extent) = self
                     .extent(start, batch, bounds, screen_transformation, pipeline.size())
                     .zip(shown)
-                    .and_then(|(extent, shown)| intersection(&extent, &shown))
+                    .and_then(|((extent, _), shown)| intersection(&extent, &shown))
                     .and_then(|extent| self.within(extent))
                 else {
                     return;
@@ -469,9 +469,8 @@ impl State {
         let size = msaa.size();
         let mut plan = Vec::new();
         let mut covered = Vec::new();
-        // Some drivers let a sample of a shape past the scissor that cuts it, which must not land on
-        // its neighbour: a pixel stays free between them on every page.
-        let mut taken: Vec<Rectangle<u32>> = Vec::new();
+        // What the batches of a page draw on, and may leave past it.
+        let mut taken: Vec<(Rectangle<u32>, Rectangle<u32>)> = Vec::new();
 
         for (batch, bounds) in batches {
             let key = batch.as_ptr() as usize;
@@ -486,13 +485,13 @@ impl State {
 
             let extent = self
                 .extent(start, batch, bounds, screen_transformation, size)
-                .filter(|extent| region.is_none_or(|region| overlaps(&region, extent)));
+                .filter(|(extent, _)| region.is_none_or(|region| overlaps(&region, extent)));
             match extent {
                 None => {
                     let _ = self.drawn.insert(key, None);
                 }
-                Some(extent) if !taken.iter().any(|other| touches(other, &extent)) => {
-                    taken.push(extent);
+                Some((extent, spill)) if fits(&taken, extent, spill) => {
+                    taken.push((extent, spill));
                     let drawn = Drawn {
                         page: msaa::Page::Main,
                         extent,
@@ -501,26 +500,26 @@ impl State {
                     let _ = self.drawn.insert(key, Some(drawn));
                     plan.push((start, batch, bounds, drawn));
                 }
-                Some(extent) => covered.push((start, batch, bounds, extent)),
+                Some((extent, spill)) => covered.push((start, batch, bounds, extent, spill)),
             }
         }
 
         if moves {
-            covered.sort_by_key(|(.., extent)| std::cmp::Reverse(extent.height));
+            covered.sort_by_key(|(.., extent, _)| std::cmp::Reverse(extent.height));
         }
         let mut shelves = Shelves::new(frame, 1, MAX_EXTRA);
-        let mut in_place: [Vec<Rectangle<u32>>; MAX_EXTRA] = Default::default();
+        let mut in_place: [Vec<(Rectangle<u32>, Rectangle<u32>)>; MAX_EXTRA] = Default::default();
         let mut plans = vec![plan];
-        for (start, batch, bounds, extent) in covered {
+        for (start, batch, bounds, extent, spill) in covered {
             let place = if moves {
                 shelves.place(Size::new(extent.width, extent.height))
             } else {
                 in_place
                     .iter_mut()
                     .enumerate()
-                    .find(|(_, taken)| !taken.iter().any(|other| touches(other, &extent)))
+                    .find(|(_, taken)| fits(taken, extent, spill))
                     .map(|(page, taken)| {
-                        taken.push(extent);
+                        taken.push((extent, spill));
                         (page, Point::new(extent.x, extent.y))
                     })
             };
@@ -759,7 +758,8 @@ impl State {
     }
 
     /// The pixels a batch draws on, as `Layer::render` clips its meshes to
-    /// their layer and their triangles reach, on targets of `size`.
+    /// their layer and their triangles reach, on targets of `size`. Some drivers let a
+    /// sample of a shape past the scissor that cuts it: the pixels one may be on come second.
     fn extent(
         &self,
         start: usize,
@@ -767,7 +767,7 @@ impl State {
         bounds: Rectangle,
         screen_transformation: Transformation,
         size: Size<u32>,
-    ) -> Option<Rectangle<u32>> {
+    ) -> Option<(Rectangle<u32>, Rectangle<u32>)> {
         self.items(start, batch, screen_transformation)
             .flat_map(|(prepared, meshes, transformation)| {
                 meshes
@@ -777,10 +777,23 @@ impl State {
                         let clip = bounds
                             .intersection(&(mesh.clip_bounds() * transformation))
                             .and_then(Rectangle::snap)?;
-                        intersection(&clip, &on_pixels(draw.reach?, size)?)
+                        // A pixel more on each side covers how the device rounds.
+                        let extent = intersection(&clip, &on_pixels(draw.reach?, size, 1.0)?)?;
+                        let around = Rectangle {
+                            x: clip.x.saturating_sub(1),
+                            y: clip.y.saturating_sub(1),
+                            width: clip.width + clip.x.min(1) + 1,
+                            height: clip.height + clip.y.min(1) + 1,
+                        };
+                        // No sample is this close to the edge of a pixel.
+                        let spill = on_pixels(draw.reach?, size, -0.05)
+                            .and_then(|reach| intersection(&around, &reach))
+                            .map_or(extent, |spill| union(&extent, &spill));
+
+                        Some((extent, spill))
                     })
             })
-            .reduce(|a, b| union(&a, &b))
+            .reduce(|(a, b), (c, d)| (union(&a, &c), union(&b, &d)))
     }
 
     /// Frees the MSAA pages this window keeps after the main one.
@@ -838,9 +851,15 @@ fn overlaps(a: &Rectangle<u32>, b: &Rectangle<u32>) -> bool {
     intersection(a, b).is_some()
 }
 
-/// Whether no pixel is free between them.
-fn touches(a: &Rectangle<u32>, b: &Rectangle<u32>) -> bool {
-    a.x <= b.x + b.width && b.x <= a.x + a.width && a.y <= b.y + b.height && b.y <= a.y + a.height
+/// Whether nothing of a batch lands on what is `taken`, nor the other way around.
+fn fits(
+    taken: &[(Rectangle<u32>, Rectangle<u32>)],
+    extent: Rectangle<u32>,
+    spill: Rectangle<u32>,
+) -> bool {
+    !taken
+        .iter()
+        .any(|(other, others)| overlaps(other, &spill) || overlaps(others, &extent))
 }
 
 fn intersection(a: &Rectangle<u32>, b: &Rectangle<u32>) -> Option<Rectangle<u32>> {
@@ -857,13 +876,16 @@ fn intersection(a: &Rectangle<u32>, b: &Rectangle<u32>) -> Option<Rectangle<u32>
     })
 }
 
-/// Every pixel a box in clip space touches, on targets of `size`.
-fn on_pixels([left, top, right, bottom]: [f32; 4], size: Size<u32>) -> Option<Rectangle<u32>> {
-    // A pixel more on each side covers how the device rounds.
+/// Every pixel a box in clip space touches once it is `room` larger, on targets of `size`.
+fn on_pixels(
+    [left, top, right, bottom]: [f32; 4],
+    size: Size<u32>,
+    room: f32,
+) -> Option<Rectangle<u32>> {
     let along = |from: f32, to: f32, length: u32| {
         let pixels = |at: f32| (at + 1.0) / 2.0 * length as f32;
-        let first = (pixels(from).floor() - 1.0).clamp(0.0, length as f32) as u32;
-        let last = (pixels(to).ceil() + 1.0).clamp(0.0, length as f32) as u32;
+        let first = (pixels(from) - room).floor().clamp(0.0, length as f32) as u32;
+        let last = (pixels(to) + room).ceil().clamp(0.0, length as f32) as u32;
 
         (last > first).then(|| (first, last - first))
     };
@@ -1653,7 +1675,7 @@ mod shelf_tests {
         let reach = reach([[10.0, 20.0], [30.0, 25.5]].into_iter(), projection);
 
         assert_eq!(
-            on_pixels(reach.expect("two points"), size),
+            on_pixels(reach.expect("two points"), size, 1.0),
             Some(Rectangle {
                 x: 9,
                 y: 18,
