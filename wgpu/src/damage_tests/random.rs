@@ -702,8 +702,8 @@ fn random_scenes_look_the_same_in_parts() {
             pixels
         };
 
-        let expected = draw(&mut whole, usize::MAX);
-        for most in [1, 7] {
+        for most in [2, 14] {
+            let expected = draw(&mut whole, 200);
             let _ = parts::take();
             let pixels = draw(&mut renderer, most);
             cut += usize::from(parts::take().len() > 1);
