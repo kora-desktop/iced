@@ -476,6 +476,8 @@ impl Renderer {
         self.cached_draw_state.release();
         self.quad.release_memory();
         self.overlay_quad.release_memory();
+        self.triangle
+            .release_memory(&self.engine.triangle_pipeline, &self.engine.device);
         self.forget_frame();
         self.kept = None;
         self.backdrops = None;

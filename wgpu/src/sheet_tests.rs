@@ -617,4 +617,11 @@ fn windows_share_pages_without_making_them_again() {
     drop(first);
     show(&mut second, tall, &single);
     assert_eq!(extra(&second), 0, "kept after the window closed");
+
+    // And when the memory is needed.
+    show(&mut second, wide, &pile);
+    assert!(extra(&second) > 0);
+    second.release_memory();
+    assert_eq!(extra(&second), 0, "kept after the memory was released");
+    show(&mut second, wide, &pile);
 }

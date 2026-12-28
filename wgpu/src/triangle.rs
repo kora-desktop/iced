@@ -783,6 +783,14 @@ impl State {
             .reduce(|a, b| union(&a, &b))
     }
 
+    /// Frees the MSAA pages this window keeps after the main one.
+    pub fn release_memory(&mut self, pipeline: &Pipeline, device: &wgpu::Device) {
+        self.extra = [0; KEPT];
+        if let Some((state, pipeline)) = self.msaa.as_ref().zip(pipeline.msaa.as_ref()) {
+            state.keep(pipeline, device, 0);
+        }
+    }
+
     pub fn trim(&mut self) {
         self.storage.trim();
 
