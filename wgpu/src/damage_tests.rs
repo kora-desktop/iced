@@ -21,7 +21,7 @@ mod glass;
 mod meshes;
 #[cfg(all(feature = "image", feature = "svg"))]
 mod pictures;
-mod random;
+pub mod random;
 
 /// Twice the page each way: a page that changes all over is drawn whole.
 const WIDTH: u32 = 400;
