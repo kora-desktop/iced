@@ -764,6 +764,8 @@ where
                     _ => {}
                 }
             }
+            // A press outside the window, which no menu sees.
+            Event::Dismiss(_) if state.is_open => self.close(state, shell),
             Event::Mouse(mouse::Event::WheelScrolled {
                 delta: mouse::ScrollDelta::Lines { y, .. },
             }) => {
@@ -1470,18 +1472,23 @@ mod tests {
     /// Feeds one key to an open menu, returning whether it is still open and whether the
     /// key was captured.
     fn feed_open(named: keyboard::key::Named) -> (bool, bool) {
+        feed(&press(named), true)
+    }
+
+    /// Feeds `event` to a menu that `was_open`, returning the same.
+    fn feed(event: &Event, was_open: bool) -> (bool, bool) {
         let options = options();
         let mut pick_list: PickList<'_, String, &[String], &String, (), crate::Theme, ()> =
             PickList::new(None, &options[..], Clone::clone).on_select(|_| ());
         let mut tree = Tree::new(&pick_list as &dyn Widget<(), crate::Theme, ()>);
-        tree.state.downcast_mut::<State<()>>().is_open = true;
+        tree.state.downcast_mut::<State<()>>().is_open = was_open;
         let node = layout::Node::new(Size::new(100.0, 30.0));
         let mut messages = Vec::new();
         let mut shell = Shell::new(&mut messages);
 
         pick_list.update(
             &mut tree,
-            &press(named),
+            event,
             Layout::new(&node),
             mouse::Cursor::Unavailable,
             &(),
@@ -1500,6 +1507,14 @@ mod tests {
         assert_eq!(feed_open(Named::Escape), (false, true));
         assert_eq!(feed_open(Named::BrowserBack), (false, true));
         assert_eq!(feed_open(Named::ArrowLeft), (true, false));
+    }
+
+    /// The menu stayed open for a press on the window's title bar or on the desktop.
+    #[test]
+    fn a_press_outside_the_window_closes_the_open_menu() {
+        let press_away = Event::Dismiss(crate::core::dismiss::Event::Requested);
+        assert_eq!(feed(&press_away, true), (false, false));
+        assert_eq!(feed(&press_away, false), (false, false), "it opens none");
     }
 
     #[test]
