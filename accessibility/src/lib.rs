@@ -694,6 +694,9 @@ pub struct TreeBuilder {
     /// Where the enclosing scrollables show their content, in window
     /// coordinates; a node outside it is not on screen.
     clip: Option<Rectangle>,
+    /// The clip and scroll offset around the scrollable just reported, which
+    /// hold again after its content.
+    around_scrollable: Option<(Option<Rectangle>, Vector)>,
     /// Pending `labelled_by` cross-node relationships to resolve in `build()`.
     label_refs: Vec<(NodeId, widget::Id)>,
     /// Pending `described_by` cross-node relationships to resolve in `build()`.
@@ -720,6 +723,7 @@ impl TreeBuilder {
             announcements: Vec::new(),
             scroll_offset: Vector::ZERO,
             clip: None,
+            around_scrollable: None,
             label_refs: Vec::new(),
             desc_refs: Vec::new(),
         }
@@ -920,8 +924,12 @@ impl TreeBuilder {
 impl Operation for TreeBuilder {
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
         let parent = self.current_accessible.take();
-        let saved_offset = self.scroll_offset;
-        let saved_clip = self.clip;
+        // A scrollable reports itself before its content, so its own clip and
+        // offset are set by now; what follows it in its parent has neither.
+        let (saved_clip, saved_offset) = self
+            .around_scrollable
+            .take()
+            .unwrap_or((self.clip, self.scroll_offset));
         let saved_merged = self.merged;
 
         // The controls inside a merged widget are read after it, not inside
@@ -947,6 +955,7 @@ impl Operation for TreeBuilder {
         self.current_accessible = None;
         self.scroll_offset = saved_offset;
         self.clip = saved_clip;
+        self.around_scrollable = None;
         self.merged = saved_merged;
         self.merges_content = None;
 
@@ -1219,6 +1228,10 @@ impl Operation for TreeBuilder {
                 self.current_accessible = Some(node_id);
             }
         }
+
+        let _ = self
+            .around_scrollable
+            .get_or_insert((self.clip, self.scroll_offset));
 
         // With no node on screen, nothing inside is either.
         let visible = if self.current_accessible.is_some() {
@@ -3630,6 +3643,8 @@ mod tests {
             });
             // Outside the scrollable, in window coordinates.
             op.accessible(None, row(700.0), &button("composer"));
+            op.container(None, row(300.0));
+            op.traverse(&mut |op| op.accessible(None, row(310.0), &button("footer")));
         });
 
         let tree = builder.build();
@@ -3644,9 +3659,25 @@ mod tests {
 
         assert_eq!(
             labels,
-            ["composer", "cut at the bottom", "cut at the top", "visible"],
+            [
+                "composer",
+                "cut at the bottom",
+                "cut at the top",
+                "footer",
+                "visible"
+            ],
             "only what the viewport shows is read"
         );
+        for (label, y) in [("composer", 700.0), ("footer", 310.0), ("visible", 150.0)] {
+            let (_, node) = tree
+                .update
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label))
+                .expect("read above");
+            let top = node.bounds().expect("a place").y0;
+            assert_eq!(top, y, "{label} is read where it is drawn");
+        }
         assert!(
             !tree
                 .update
