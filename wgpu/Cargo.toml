@@ -76,9 +76,12 @@ bincode.workspace = true
 naga.workspace = true
 wgpu = { workspace = true, features = ["naga-ir"] }
 
-# The GL surface is told to skip its copy into the window (see `window::compositor`).
+# Vulkan frames carry their present time on Android (see present_time.rs), and the
+# GL surface is told to skip its copy into the window (see `window::compositor`).
 [target.'cfg(target_os = "android")'.dependencies]
-wgpu = { workspace = true, features = ["gles"] }
+ash = "0.38"
+libc = "0.2"
+wgpu = { workspace = true, features = ["vulkan", "gles"] }
 
 [build-dependencies]
 bincode.workspace = true
